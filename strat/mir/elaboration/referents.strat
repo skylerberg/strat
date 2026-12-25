@@ -1,0 +1,346 @@
+use core
+use core.types
+use mir.mir
+use mir.signature as callable
+use mir.task_accesses
+use support.language
+use type_properties
+use type_properties.program_types
+
+type Storage(headers: Map[UInt64, List[types.Type]], environments: Set[UInt64])
+
+type NamedStorage(
+  program: view core.Program,
+  locals: List[mir.LocalInfo],
+  dependencies: mir.BodyDependencies,
+  sliced: Set[UInt64],
+  added: Storage,
+  written: List[mir.Statement[mir.Executable]],
+)
+
+fn NamedStorage.emit(mut self, kind: own mir.StatementKind[mir.Executable], origin: core.Origin) {
+  mut self.written.push(mir.Statement(own kind, origin))
+}
+
+fn NamedStorage.allocate(
+  mut self, kind: own mir.LocalKind, type: own types.Type, dependencies: own mir.LocalDependencies, origin: core.Origin,
+) -> UInt64 {
+  let local = self.locals.length()
+  mut self.locals.push(mir.LocalInfo(own kind, binding: None, local_type: own type, origin, holding: mir.Holding.Value))
+  mut self.dependencies.locals.push(own dependencies)
+  local
+}
+
+fn no_dependencies() -> mir.LocalDependencies { mir.LocalDependencies(held: [], behind: []) }
+
+fn describe_elements(dependencies: mir.BodyDependencies, sequence: mir.Place) -> mir.LocalDependencies
+  uses Panic
+{
+  let Local(root) = sequence.root else { return no_dependencies() }
+  let recorded = dependencies.locals[root]
+  let access = mir.Access.Exclusive
+  var held = [mir.Dependency(path: [], source: mir.Source(root: mir.SourceRoot.Storage(root), path: []), access)]
+  for listed in [recorded.held, recorded.behind] {
+    for dependency in listed { mir.include_dependency(mut held, (copy dependency) with (path: [])) }
+  }
+  mir.include_dependency(mut held, mir.Dependency(path: [], source: mir.Source(root: mir.SourceRoot.Incoming(root), path: []), access))
+  mir.LocalDependencies(own held, behind: [])
+}
+
+fn is_range(place: mir.Place) -> Bool { place.projections.last() is Some(Range(..)) }
+
+fn NamedStorage.hold_header(
+  mut self, place: mut mir.Place, origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  let Some(Range(sequence, ..)) = place.projections.last() else { return }
+  let held = type_properties.slice_type(sequence).expect("compiler bug in MIR: a range selects from no sequence")
+  let type = types.make_view(program_types.normalize(self.program, held))
+  let elements = describe_elements(self.dependencies, place)
+  let header = mut self.allocate(mir.LocalKind.Temporary, copy type, own elements, origin)
+  mut self.added.headers.insert(header, [program_types.normalize(self.program, held)])
+  let range = mir.Operand.Borrow(place: copy place, operand_type: own type, mode: language.Mode.Read, origin)
+  let assignment = mir.Instruction.Assign(target: mir.Place.local(header), value: mir.Rvalue.Operand(own range), is_initialization: true)
+  mut self.emit(mir.StatementKind.Run(own assignment), origin)
+  place = mir.Place(root: mir.Root.Local(header), projections: [mir.Projection.DerefView])
+}
+
+fn NamedStorage.hold_operand(mut self, operand: mut mir.Operand, origin: core.Origin)
+  ensures operand is Use(..) ==> identical(operand, old(operand))
+  uses Panic, RunForever
+{
+  if mut operand is Borrow(place, mode: Mut, ..) { mut self.hold_header(mut place, origin) }
+}
+
+fn NamedStorage.hold_value(mut self, value: mut mir.Rvalue, origin: core.Origin)
+  uses Panic, RunForever
+{
+  match mut value {
+    Operand(held) | Reborrow(held) => mut self.hold_operand(mut held, origin)
+    Tuple(elements) => for element in mut elements { mut self.hold_operand(mut element, origin) }
+    Construct(fields, ..) => for field in mut fields { mut self.hold_operand(mut field.value, origin) }
+    _ => {}
+  }
+}
+
+fn NamedStorage.lend_headers(mut self, target: mir.Place, call: mut mir.Call)
+  uses Panic, RunForever
+{
+  let Local(result) = target.root else { return }
+  if !type_properties.holds_mut(fn(id) { Some(self.program.types.get(id)?.facts) }, self.locals[result].local_type) { return }
+  let Some(called) = callable.find_called(self.program, call) else { return }
+  let Some(storage) = callable.make_header_storage(called.ranges) else { return }
+  let recorded = self.dependencies.locals[result]
+  let elements = mir.LocalDependencies(
+    held: recorded.held.map(fn(dependency) { (copy dependency) with (path: []) }),
+    behind: recorded.behind.map(fn(dependency) { (copy dependency) with (path: []) }),
+  )
+  let headers = mut self.allocate(mir.LocalKind.Temporary, copy storage.type, own elements, call.origin)
+  mut self.added.headers.insert(headers, called.ranges.map(fn(range) { copy range.sequence }))
+  let lent = mir.Operand.Borrow(place: mir.Place.local(headers), operand_type: copy storage.type, mode: storage.mode, origin: call.origin)
+  mut call.arguments.push(mir.Argument(mode: storage.mode, value: own lent, is_proof: false))
+}
+
+let captured_address: types.Type = types.Type.Mut(types.Type.Primitive(language.Primitive.Unit))
+
+fn NamedStorage.name_statement(mut self, statement: own mir.Statement[mir.Executable])
+  uses Panic, RunForever
+{
+  var (kind, origin) = own statement
+  match mut kind {
+    Run(Assign(target, value: Lambda(body: lambda, captures), ..)) if !captures.is_empty() => {
+      let words = List.filled(copy captured_address, count: captures.length())
+      let environment = mut self.allocate(mir.LocalKind.Temporary, types.Type.Tuple(own words), no_dependencies(), origin)
+      mut self.added.environments.insert(environment)
+      let closed = mir.Executable.Close(target: copy target, body: lambda, captures: copy captures, environment)
+      return mut self.emit(mir.StatementKind.Added(own closed), origin)
+    }
+    Run(Assign(value, ..)) => mut self.hold_value(mut value, origin)
+    Run(Bind(local, source, mode, origin: borrowed_at)) if self.sliced.contains(local) => {
+      if mode is Mut && !is_range(source) { Panic.crash("compiler bug in MIR: a local borrows both a range and a whole sequence") }
+      let type = copy self.locals[local].local_type
+      self.locals[local].holding = mir.Holding.Value
+      mut self.added.headers.insert(local, [copy type])
+      let header = mir.Operand.Borrow(place: copy source, operand_type: own type, mode: language.Mode.Read, origin: borrowed_at)
+      let assignment = mir.Instruction.Assign(target: mir.Place.local(local), value: mir.Rvalue.Operand(own header), is_initialization: true)
+      return mut self.emit(mir.StatementKind.Run(own assignment), origin)
+    }
+    Run(Call(destination, call)) => {
+      for argument in mut call.arguments { mut self.hold_operand(mut argument.value, origin) }
+      if destination is Some(target) { mut self.lend_headers(target, mut call) }
+    }
+    Run(ProvideStart(provided, ..)) =>
+      for provider in mut provided { mut self.hold_operand(mut provider.value, origin) }
+    Run(Bind(..) | Assert(..) | Echo(_) | ProvideEnd) | Added(_) => {}
+  }
+  mut self.emit(own kind, origin)
+}
+
+fn list_sliced_locals(blocks: List[mir.BasicBlock[mir.Executable]]) -> Set[UInt64] {
+  var sliced: Set[UInt64] = []
+  for block in blocks {
+    for statement in block.statements {
+      if statement.kind is Run(Bind(local, source, ..)) && is_range(source) { mut sliced.insert(local) }
+    }
+  }
+  sliced
+}
+
+type References(
+  program: view core.Program,
+  locals: view List[mir.LocalInfo],
+  added: Storage,
+  bindings: mir.Delegations,
+  by_local: Map[UInt64, Set[UInt64]],
+)
+
+fn References.may_refer(self, holder: UInt64, storage: UInt64) -> Bool
+  uses Panic, RunForever
+{
+  let Some(sequences) = self.added.headers.get(storage) else { return true }
+  let type = self.locals[holder].local_type
+  sequences.contains(type) || callable.list_held_ranges(self.program, type).any(fn(range) { sequences.contains(range.sequence) })
+}
+
+fn References.reach(self, place: mir.Place) -> Set[UInt64] {
+  let Local(local) = place.root else { return [] }
+  if mir.is_in_sequence(place) { return [] }
+  if self.added.headers.contains(local) || self.added.environments.contains(local) { return [local] }
+  (copy self.by_local.get(local)).unwrap_or([])
+}
+
+fn References.reach_operand(self, operand: mir.Operand) -> Set[UInt64] {
+  if operand is Use(place, ..) | Borrow(place, ..) { self.reach(place) } else { [] }
+}
+
+fn References.include(mut self, target: mir.Place, reached: Set[UInt64]) -> Bool
+  uses Panic, RunForever
+{
+  if reached.is_empty() { return false }
+  let Local(local) = self.bindings.resource(target).root else { return false }
+  var has_changed = false
+  for storage in reached {
+    if self.by_local.get(local) is Some(known) && known.contains(storage) { continue }
+    if !self.may_refer(local, storage) { continue }
+    mut self.by_local.get_or_insert(local, default: []).insert(storage)
+    has_changed = true
+  }
+  has_changed
+}
+
+fn References.follow_call(mut self, destination: Option[mir.Place], call: mir.Call) -> Bool
+  uses Panic, RunForever
+{
+  var passed: Set[UInt64] = []
+  for argument in call.arguments { passed = passed.union(self.reach_operand(argument.value)) }
+  if passed.is_empty() { return false }
+  var has_changed = false
+  if destination is Some(target) { has_changed = mut self.include(target, passed) }
+  let stored = passed.intersection(self.added.environments)
+  for argument in call.arguments {
+    if argument.mode is Mut && argument.value is Borrow(place, ..) | Use(place, ..) && mut self.include(place, stored) { has_changed = true }
+  }
+  has_changed
+}
+
+fn References.follow(mut self, statement: mir.Statement[mir.Executable]) -> Bool
+  uses Panic, RunForever
+{
+  match statement.kind {
+    Added(Close(target, environment, ..)) => mut self.include(target, [environment])
+    Run(Bind(local, source, ..)) => {
+      let reached = self.reach(source)
+      mut self.include(mir.Place.local(local), reached)
+    }
+    Run(Assign(target, value, ..)) => {
+      var reached: Set[UInt64] = []
+      value.visit_inputs(
+        visit_operand: fn(operand, _) modifies reached { reached = reached.union(self.reach_operand(operand)) },
+        visit_capture: fn(_) {},
+      )
+      mut self.include(target, reached)
+    }
+    Run(Call(destination, call)) => mut self.follow_call(destination, call)
+    _ => false
+  }
+}
+
+fn find_references(program: view core.Program, body: view mir.Body[mir.Executable], added: own Storage) -> References
+  uses Panic, RunForever
+{
+  var references = References(program, locals: body.locals, own added, bindings: body.delegations(), by_local: [:])
+  var has_changed = true
+  while has_changed {
+    has_changed = false
+    for block in body.blocks {
+      for statement in block.statements { if mut references.follow(statement) { has_changed = true } }
+      if block.terminator is Cancel(returned: Some(sent), ..) {
+        let reached = references.reach_operand(sent.value)
+        if mut references.include(mir.Place.local(sent.local), reached) { has_changed = true }
+      }
+    }
+  }
+  own references
+}
+
+fn References.return_ranges(self, basic: mir.BasicBlock[mir.Executable], headers: Option[UInt64]) -> Option[mir.Statement[mir.Executable]]
+  uses Panic
+{
+  let Return(Some(Use(place, ..) | Borrow(place, ..))) = basic.terminator else { return None }
+  if !self.reach(place).any(fn(storage) { self.added.headers.contains(storage) }) { return None }
+  let Some(storage) = headers else {
+    Panic.crash("compiler bug in ownership: a range leaves a body that promises the whole sequence")
+  }
+  let returned = mir.Executable.ReturnRanges(value: copy place, headers: storage)
+  Some(mir.Statement(kind: mir.StatementKind.Added(own returned), origin: basic.terminator_origin))
+}
+
+internal type NamedBody(
+  body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies, referents: Map[UInt64, Set[UInt64]],
+)
+
+internal fn name_storage(
+  program: view core.Program, unnamed: own mir.Body[mir.Executable], dependencies: own mir.BodyDependencies,
+  returned: List[callable.ReturnedRange],
+) -> NamedBody
+  uses Panic, RunForever
+{
+  let (parameters: written_parameters, locals, blocks) = own unnamed
+  var parameters = own written_parameters
+  let sliced = list_sliced_locals(blocks)
+  var naming = NamedStorage(program, own locals, own dependencies, own sliced, added: Storage(headers: [:], environments: []), written: [])
+  var headers: Option[UInt64] = None
+  if callable.make_header_storage(returned) is Some(storage) {
+    let kind = mir.LocalKind.Parameter(mir.Access.Exclusive)
+    let local = mut naming.allocate(own kind, copy storage.type, no_dependencies(), blocks[mir.entry_block].terminator_origin)
+    mut parameters.push(local)
+    headers = Some(local)
+  }
+  var named: List[mir.BasicBlock[mir.Executable]] = List.with_capacity(blocks.length())
+  for block in own blocks {
+    var basic = own block
+    for statement in own basic.statements { mut naming.name_statement(own statement) }
+    basic.statements = own naming.written
+    naming.written = []
+    mut named.push(own basic)
+  }
+  let (locals: named_locals, dependencies: named_dependencies, added, ..) = own naming
+  var body = mir.Body.from_fields(own parameters, own named_locals, own named)
+    .unwrap_or_else(fn(message) { Panic.crash("compiler bug in MIR: ${message}") })
+  if added.headers.is_empty() && added.environments.is_empty() {
+    return NamedBody(own body, dependencies: own named_dependencies, referents: [:])
+  }
+  let references = find_references(program, body, own added)
+  let returns = body.blocks.map(fn(basic) { references.return_ranges(basic, headers) })
+  let referents = own references.by_local
+  var index: UInt64 = 0
+  for returned in own returns {
+    if own returned is Some(statement) { mut body.blocks[index].statements.push(own statement) }
+    index += 1
+  }
+  NamedBody(own body, dependencies: own named_dependencies, own referents)
+}
+
+fn is_across_tasks(tasks: List[task_accesses.TaskAccesses], storage: UInt64) -> Bool {
+  tasks.any(fn(task) { task.inside.contains(storage) && task.outside.contains(storage) })
+}
+
+fn end_returned_storage(body: mut mir.Body[mir.Executable], referents: Map[UInt64, Set[UInt64]])
+  modifies body.blocks
+  uses Panic
+{
+  for index in 0..body.blocks.length() {
+    let Some((kind: Added(ReturnRanges(value: (root: Local(returned), ..), ..)), origin)) = body.blocks[index].statements.last() else { continue }
+    var ended: List[UInt64] = []
+    for storage in referents[returned] { mut ended.push(storage) }
+    mut body.blocks[index].statements.push(mir.Statement(kind: mir.StatementKind.Added(mir.Executable.EndStorage(own ended)), origin))
+  }
+}
+
+internal fn place_storage(
+  body: mut mir.Body[mir.Executable], dependencies: mut mir.BodyDependencies, referents: Map[UInt64, Set[UInt64]],
+)
+  modifies body.locals, body.blocks, dependencies.locals
+  uses Panic
+{
+  end_returned_storage(mut body, referents)
+  let tasks = task_accesses.list_task_accesses(body)
+  var constant: List[UInt64] = []
+  for block in body.blocks {
+    for statement in block.statements {
+      if statement.kind is Added(Close(environment, ..)) && !is_across_tasks(tasks, environment) { mut constant.push(environment) }
+    }
+  }
+  for environment in constant { body.locals[environment].holding = mir.Holding.Constant }
+  if tasks.is_empty() { return }
+  for local, storages in referents {
+    for storage in storages {
+      if !is_across_tasks(tasks, storage) { continue }
+      let source = mir.Source(root: mir.SourceRoot.Storage(storage), path: [])
+      mir.include_dependency(
+        mut dependencies.locals[local].held, mir.Dependency(path: [], own source, access: mir.Access.Exclusive),
+      )
+    }
+  }
+}

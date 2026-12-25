@@ -66,15 +66,21 @@ foreign nonblocking fn task_next(task: UInt64) -> UInt64
 
 foreign nonblocking fn task_cancellable(task: UInt64) -> UInt64
 
-foreign nonblocking fn task_sibling(task: UInt64) -> UInt64
-
 foreign nonblocking fn task_thread(task: UInt64) -> UInt64
 
-foreign nonblocking fn task_blocking(task: UInt64) -> UInt64
+foreign nonblocking fn task_blocking_depth(task: UInt64) -> UInt64
 
 foreign nonblocking fn task_timer_position(task: UInt64) -> UInt64
 
 foreign nonblocking fn task_state(task: UInt64) -> UInt64
+
+foreign nonblocking fn task_parked_slot(task: UInt64) -> UInt64
+
+foreign nonblocking fn task_awaited_key(task: UInt64) -> UInt64
+
+foreign nonblocking fn task_siblings(task: UInt64) -> UInt64
+
+foreign nonblocking fn task_waiters(task: UInt64) -> UInt64
 
 foreign nonblocking fn group_lock(group: UInt64) -> UInt64
 
@@ -88,13 +94,17 @@ foreign nonblocking fn group_tasks(group: UInt64) -> UInt64
 
 foreign nonblocking fn group_children(group: UInt64) -> UInt64
 
-foreign nonblocking fn group_next(group: UInt64) -> UInt64
-
 foreign nonblocking fn group_joiner(group: UInt64) -> UInt64
+
+foreign nonblocking fn group_stopped(group: UInt64) -> UInt64
+
+foreign nonblocking fn group_siblings(group: UInt64) -> UInt64
 
 foreign nonblocking fn group_interrupted(group: UInt64) -> UInt64
 
-foreign nonblocking fn group_stopped(group: UInt64) -> UInt64
+foreign nonblocking fn link_next(links: UInt64) -> UInt64
+
+foreign nonblocking fn link_incoming(links: UInt64) -> UInt64
 
 foreign nonblocking fn caller_since(caller: UInt64) -> UInt64
 
@@ -106,7 +116,9 @@ foreign nonblocking fn wait_slot_lock(wait_slot: UInt64) -> UInt64
 
 foreign nonblocking fn wait_slot_wakes(wait_slot: UInt64) -> UInt64
 
-foreign nonblocking fn wait_slot_parked(wait_slot: UInt64) -> UInt64
+foreign nonblocking fn wait_slot_first(wait_slot: UInt64) -> UInt64
+
+foreign nonblocking fn wait_slot_last(wait_slot: UInt64) -> UInt64
 
 foreign nonblocking fn select_wait_slot(hash: UInt64) -> UInt64
 
@@ -149,6 +161,15 @@ foreign nonblocking fn allocate_task(fiber: UInt64, group: UInt64) -> UInt64
 internal foreign nonblocking fn current_task() -> UInt64
   uses capabilities.System
 
+foreign nonblocking fn allocate_root(group: UInt64) -> UInt64
+  uses capabilities.System
+
+foreign nonblocking fn adopt_running_fiber(task: UInt64) -> Bool
+  uses capabilities.System
+
+foreign nonblocking fn release_task(task: UInt64)
+  uses capabilities.System
+
 foreign nonblocking fn resume_task(task: UInt64) -> Bool
   uses capabilities.System
 
@@ -159,14 +180,21 @@ foreign nonblocking fn install_hooks(
   finish: (fn() uses capabilities.System, RunForever),
   begin: (fn() uses capabilities.System),
   end: (fn() uses capabilities.System),
+  finish_root: (fn(UInt64, Bool) uses capabilities.System, RunForever),
 )
   uses capabilities.System
 
-foreign nonblocking fn install_threads(
+foreign nonblocking fn install_callbacks(
   worker: (fn() uses capabilities.System, RunForever),
   monitor: (fn() uses capabilities.System, RunForever),
   event_poller: (fn() uses capabilities.System, RunForever),
+  descriptor_waiter: (fn(Int32, UInt64, Bool, UInt64, Bool, UInt64) -> Int32 uses capabilities.System),
 )
+  uses capabilities.System
+
+foreign nonblocking fn call_descriptor_waiter(
+  descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, has_limit: Bool, limit: UInt64,
+) -> Int32
   uses capabilities.System
 
 foreign nonblocking fn start_worker() -> Bool
@@ -302,7 +330,9 @@ impl capability Tasks for SystemTasks
   }
 
   fn yield_now(self) {
-    suspend_task()
+    if current_task() != 0 {
+      suspend_task()
+    }
   }
 }
 
@@ -369,7 +399,7 @@ internal fn is_cancelled() -> Bool
 fn interrupt_task(task: UInt64)
   uses capabilities.System
 {
-  if load(task_blocking(task)) != 0 {
+  if load(task_blocking_depth(task)) != 0 {
     interrupt_thread(load(task_thread(task)))
   }
 }
@@ -377,13 +407,12 @@ fn interrupt_task(task: UInt64)
 fn open_group() -> UInt64
   uses capabilities.System
 {
-  let parent = load(task_group(current_task()))
+  let parent = load(task_group(enter_scheduler()))
   let group = make_group(parent)
   let mutex = group_lock(parent)
   let children = group_children(parent)
   acquire(mutex)
-  store(group_next(group), load(children))
-  store(children, group)
+  link_first(children, Chain.Children, group)
   store(group_stopped(group), load(group_stopped(parent)))
   release(mutex)
   group
@@ -394,41 +423,54 @@ fn start_task(group: UInt64, task: UInt64)
 {
   ensure_pool()
   let mutex = group_lock(group)
-  let tasks = group_tasks(group)
   acquire(mutex)
-  store(task_sibling(task), load(tasks))
-  store(tasks, task)
+  link_first(group_tasks(group), Chain.Siblings, task)
   release(mutex)
   enqueue(task)
 }
 
-type Chain = Siblings | Children | Interrupted
+type Chain = Siblings | Children | Interrupted | Waiters
 
-fn next_link(chain: Chain, node: UInt64) -> UInt64
-  uses capabilities.System
-{
+fn find_links(chain: Chain, node: UInt64) -> UInt64 {
   match chain {
-    Siblings => task_sibling(node)
-    Children => group_next(node)
+    Siblings => task_siblings(node)
+    Children => group_siblings(node)
     Interrupted => group_interrupted(node)
+    Waiters => task_waiters(node)
   }
 }
 
-fn unlink(head: UInt64, chain: Chain, node: UInt64)
-  uses capabilities.System, RunForever
+fn next_in(chain: Chain, node: UInt64) -> UInt64
+  uses capabilities.System
 {
-  var link = head
-  while true {
-    let current = load(link)
-    if current == 0 {
-      intrinsic.crash("missing scheduler list member")
-    }
-    let next = next_link(chain, current)
-    if current == node {
-      store(link, load(next))
-      return
-    }
-    link = next
+  load(link_next(find_links(chain, node)))
+}
+
+fn link_first(head: UInt64, chain: Chain, node: UInt64)
+  uses capabilities.System
+{
+  let links = find_links(chain, node)
+  let next = load(head)
+  store(link_next(links), next)
+  store(link_incoming(links), head)
+  if next != 0 {
+    store(link_incoming(find_links(chain, next)), link_next(links))
+  }
+  store(head, node)
+}
+
+fn unlink(chain: Chain, node: UInt64)
+  uses capabilities.System
+{
+  let links = find_links(chain, node)
+  let next = load(link_next(links))
+  let incoming = load(link_incoming(links))
+  if incoming == 0 || load(incoming) != node {
+    intrinsic.crash("missing scheduler list member")
+  }
+  store(incoming, next)
+  if next != 0 {
+    store(link_incoming(find_links(chain, next)), incoming)
   }
 }
 
@@ -448,6 +490,9 @@ fn finish_task()
   uses capabilities.System, RunForever
 {
   let task = current_task()
+  if task == 0 {
+    return
+  }
   let group = load(task_group(task))
   if load(group_parent(group)) == 0 {
     end_root(group)
@@ -456,7 +501,7 @@ fn finish_task()
   let mutex = group_lock(group)
   let tasks = group_tasks(group)
   acquire(mutex)
-  unlink(tasks, Chain.Siblings, task)
+  unlink(Chain.Siblings, task)
   var joiner: UInt64 = 0
   if load(tasks) == 0 {
     joiner = exchange(group_joiner(group), desired: 0)
@@ -483,7 +528,7 @@ fn join_group(group: UInt64)
     let interrupts = interrupter_lock()
     let groups = interrupter_groups()
     acquire(interrupts)
-    unlink(groups, Chain.Interrupted, group)
+    unlink(Chain.Interrupted, group)
     if load(groups) == 0 {
       store(interrupt_pending(), 0)
     }
@@ -492,7 +537,7 @@ fn join_group(group: UInt64)
   let parent = load(group_parent(group))
   let parent_mutex = group_lock(parent)
   acquire(parent_mutex)
-  unlink(group_children(parent), Chain.Children, group)
+  unlink(Chain.Children, group)
   release(parent_mutex)
   release_group(group)
 }
@@ -511,12 +556,12 @@ fn interrupt_group(group: UInt64, wake_parked: Bool)
     if wake_parked {
       cancel_wait(task)
     }
-    task = load(task_sibling(task))
+    task = next_in(Chain.Siblings, task)
   }
   var child = load(group_children(group))
   while child != 0 {
     interrupt_group(child, wake_parked)
-    child = load(group_next(child))
+    child = next_in(Chain.Children, child)
   }
   release(mutex)
 }
@@ -527,10 +572,8 @@ fn notify_cancelled(group: UInt64)
   ensure_monitor()
   interrupt_group(group, wake_parked: true)
   let mutex = interrupter_lock()
-  let groups = interrupter_groups()
   acquire(mutex)
-  store(group_interrupted(group), load(groups))
-  store(groups, group)
+  link_first(interrupter_groups(), Chain.Interrupted, group)
   store(interrupt_pending(), 1)
   release(mutex)
   rouse_monitor()
@@ -593,7 +636,12 @@ fn blocking_begin()
   if task == 0 {
     return
   }
-  store(task_blocking(task), 1)
+  let depth = task_blocking_depth(task)
+  let is_nested = load(depth) != 0
+  increment(depth)
+  if is_nested {
+    return
+  }
   let caller = find_caller()
   store(caller_since(caller), load(tick_count()))
   if load(has_ready()) != 0 {
@@ -608,6 +656,11 @@ fn blocking_end()
   if task == 0 {
     return
   }
+  let depth = task_blocking_depth(task)
+  if load(depth) > 1 {
+    decrement(depth)
+    return
+  }
   let since = caller_since(find_caller())
   if exchange(since, desired: 0) == counted {
     let mutex = pool_lock()
@@ -615,7 +668,7 @@ fn blocking_end()
     decrement(blocked_count())
     release(mutex)
   }
-  store(task_blocking(task), 0)
+  store(depth, 0)
 }
 
 fn monitor_idle() -> Bool
@@ -652,7 +705,7 @@ fn retry_interrupts()
   var group = load(interrupter_groups())
   while group != 0 {
     interrupt_group(group, wake_parked: false)
-    group = load(group_interrupted(group))
+    group = next_in(Chain.Interrupted, group)
   }
   release(mutex)
 }
@@ -707,6 +760,33 @@ fn ensure_poller()
   release(mutex)
 }
 
+fn wait_in_task_for_descriptor(
+  descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, has_limit: Bool, limit: UInt64,
+) -> Int32
+  uses capabilities.System
+{
+  if !register_descriptor(descriptor, key, writing) {
+    return unregistered
+  }
+  let awaited = if writing { key | 1 } else { key }
+  let timeout = if has_limit { Some(limit) } else { None }
+  wait_as(current_task(), awaited, ticket, cancellable: true, timeout: timeout)
+}
+
+internal fn await_descriptor(
+  descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, limit: Option[UInt64],
+) -> Option[Bool]
+  uses capabilities.System
+{
+  if current_task() == 0 {
+    return None
+  }
+  let outcome = call_descriptor_waiter(
+    descriptor, key, writing, ticket, has_limit: limit is Some(_), limit: limit.unwrap_or(0),
+  )
+  if outcome == unregistered { None } else { Some(outcome == timed_out) }
+}
+
 internal fn register_descriptor(descriptor: Int32, key: UInt64, writing: Bool) -> Bool
   uses capabilities.System
 {
@@ -724,6 +804,10 @@ fn arm_timer(deadline: UInt64)
     intrinsic.crash("cannot arm the scheduler timer")
   }
 }
+
+let timed_out: Int32 = 0
+let woken: Int32 = 1
+let unregistered: Int32 = 2
 
 let running: UInt64 = 0
 let parking: UInt64 = 1
@@ -902,9 +986,14 @@ fn ready_task(task: UInt64)
 fn resume(task: UInt64)
   uses capabilities.System
 {
-  if !resume_task(task) {
-    return
+  if resume_task(task) {
+    settle(task)
   }
+}
+
+fn settle(task: UInt64)
+  uses capabilities.System
+{
   let state = task_state(task)
   if !replace(state, expected: parking, desired: parked_state) {
     enqueue(task)
@@ -930,13 +1019,34 @@ fn run_tasks(done: UInt64)
   }
 }
 
-internal fn run_scheduler(root: UInt64)
+internal fn enter_scheduler() -> UInt64
+  uses capabilities.System
+{
+  let task = current_task()
+  if task != 0 {
+    return task
+  }
+  install_hooks(finish: finish_task, begin: blocking_begin, end: blocking_end, finish_root: finish_root)
+  install_callbacks(worker, monitor, event_poller: poller, descriptor_waiter: wait_in_task_for_descriptor)
+  let root = allocate_root(make_group(parent: 0))
+  if root == 0 {
+    intrinsic.crash("cannot create a task")
+  }
+  if !adopt_running_fiber(root) {
+    intrinsic.crash("a thread that foreign code started cannot start a task or wait as one")
+  }
+  root
+}
+
+fn finish_root(root: UInt64, is_suspended: Bool)
   uses capabilities.System, RunForever
 {
-  install_hooks(finish: finish_task, begin: blocking_begin, end: blocking_end)
-  install_threads(worker, monitor, event_poller: poller)
-  let group = make_group(parent: 0)
-  resume(make_task(root, group))
+  let group = load(task_group(root))
+  if is_suspended {
+    settle(root)
+  } else {
+    release_task(root)
+  }
   run_tasks(done: group_ended(group))
   release_group(group)
 }
@@ -944,6 +1054,7 @@ internal fn run_scheduler(root: UInt64)
 internal fn install_signals(wanted: UInt64) -> UInt64
   uses capabilities.System
 {
+  let _ = enter_scheduler()
   ensure_poller()
   let mutex = signals_lock()
   let address = signals_handled()
@@ -1078,7 +1189,7 @@ fn remove_timer(timers: mut List[Timer], index: UInt64) -> Timer
   own removed
 }
 
-fn monotonic_time() -> UInt64
+internal fn monotonic_time() -> UInt64
   uses capabilities.System
 {
   let now = clock.monotonic_nanoseconds()
@@ -1156,64 +1267,59 @@ fn end_timer(position: UInt64) -> Bool
   index == 0
 }
 
-type Wake =
-  | All(key: UInt64)
-  | Oldest(key: UInt64)
-  | Cancel(task: UInt64)
-
-type Waiter(task: UInt64, key: UInt64)
-
-fn detach_waiters(
-  parked: mut List[Waiter],
-  wake: Wake,
-  link: (fn(UInt64, UInt64) -> UInt64 uses generic Link),
-) -> UInt64
-  uses generic Link
-{
-  if wake is All(key) {
-    var ready: UInt64 = 0
-    for waiter in parked.reversed() {
-      if waiter.key == key {
-        ready = link(waiter.task, ready)
-      }
-    }
-    mut parked.retain(fn(waiter) { waiter.key != key })
-    return ready
-  }
-  for index in 0..parked.length()
-    invariant parked.length() == old(parked.length())
-  {
-    let selected = match wake {
-      All(key) | Oldest(key) => key == parked[index].key
-      Cancel(task) => task == parked[index].task
-    }
-    if selected {
-      let waiter = mut parked.remove_at(index)
-      return link(waiter.task, 0)
-    }
-  }
-  0
-}
-
-fn detach(slot: UInt64, wake: Wake) -> UInt64
+fn park_waiter(slot: UInt64, task: UInt64, key: UInt64)
   uses capabilities.System
 {
-  let address = wait_slot_parked(slot)
-  var parked: List[Waiter] = []
-  intrinsic.exchange_storage(mut parked.storage, slot: address)
-  let ready = detach_waiters(mut parked, wake, link: fn(task, head) {
-    store(task_next(task), head)
-    task
-  })
-  if !parked.is_empty() {
-    intrinsic.exchange_storage(mut parked.storage, slot: address)
+  let links = task_waiters(task)
+  let last = wait_slot_last(slot)
+  let end = load(last)
+  let incoming = if end == 0 { wait_slot_first(slot) } else { end }
+  store(link_next(links), 0)
+  store(link_incoming(links), incoming)
+  store(incoming, task)
+  store(last, link_next(links))
+  store(task_awaited_key(task), key)
+  store(task_parked_slot(task), slot)
+}
+
+fn detach_waiter(slot: UInt64, task: UInt64)
+  uses capabilities.System
+{
+  unlink(Chain.Waiters, task)
+  let links = task_waiters(task)
+  if load(link_next(links)) == 0 {
+    store(wait_slot_last(slot), load(link_incoming(links)))
+  }
+  store(task_parked_slot(task), 0)
+}
+
+fn detach_waiters(slot: UInt64, key: UInt64, single: Bool) -> UInt64
+  uses capabilities.System, RunForever
+{
+  var ready: UInt64 = 0
+  var last: UInt64 = 0
+  var task = load(wait_slot_first(slot))
+  while task != 0 {
+    let next = next_in(Chain.Waiters, task)
+    if load(task_awaited_key(task)) == key {
+      detach_waiter(slot, task)
+      store(task_next(task), 0)
+      if last == 0 {
+        ready = task
+      } else {
+        store(task_next(last), task)
+      }
+      if single {
+        return ready
+      }
+      last = task
+    }
+    task = next
   }
   ready
 }
 
-fn find_wait_slot(key: UInt64) -> UInt64
-  uses capabilities.System
-{
+fn find_wait_slot(key: UInt64) -> UInt64 {
   select_wait_slot(hash: integers.wrapping_multiply(key, 0x9E3779B97F4A7C15) >> 54)
 }
 
@@ -1226,7 +1332,12 @@ internal fn watch_key(key: UInt64) -> UInt64
 internal fn wait_on(key: UInt64, ticket: UInt64, cancellable: Bool, timeout: Option[UInt64]) -> Int32
   uses capabilities.System
 {
-  let task = current_task()
+  wait_as(enter_scheduler(), key, ticket, cancellable, timeout)
+}
+
+fn wait_as(task: UInt64, key: UInt64, ticket: UInt64, cancellable: Bool, timeout: Option[UInt64]) -> Int32
+  uses capabilities.System
+{
   let position = task_timer_position(task)
   if timeout is Some(duration) {
     begin_timer(position, key, duration)
@@ -1241,17 +1352,13 @@ internal fn wait_on(key: UInt64, ticket: UInt64, cancellable: Bool, timeout: Opt
   if load(wait_slot_wakes(slot)) != ticket || (cancellable && is_cancelled()) {
     release(mutex)
   } else {
-    let address = wait_slot_parked(slot)
-    var parked: List[Waiter] = []
-    intrinsic.exchange_storage(mut parked.storage, slot: address)
-    mut parked.push(Waiter(task, key))
-    intrinsic.exchange_storage(mut parked.storage, slot: address)
+    park_waiter(slot, task, key)
     park(task, mutex)
   }
   if cancellable {
     store(cancellation, 0)
   }
-  if timeout is Some(_) && end_timer(position) { 0 } else { 1 }
+  if timeout is Some(_) && end_timer(position) { timed_out } else { woken }
 }
 
 fn wake_key(key: UInt64, single: Bool)
@@ -1262,7 +1369,7 @@ fn wake_key(key: UInt64, single: Bool)
   let wakes = wait_slot_wakes(slot)
   acquire(mutex)
   store(wakes, intrinsic.wrapping_add(load(wakes), right: 1))
-  var ready = detach(slot, if single { Wake.Oldest(key) } else { Wake.All(key) })
+  var ready = detach_waiters(slot, key, single)
   release(mutex)
   while ready != 0 {
     let task = ready
@@ -1280,9 +1387,12 @@ fn cancel_wait(task: UInt64)
   }
   let mutex = wait_slot_lock(slot)
   acquire(mutex)
-  let ready = detach(slot, Wake.Cancel(task))
+  let is_parked = load(task_parked_slot(task)) == slot
+  if is_parked {
+    detach_waiter(slot, task)
+  }
   release(mutex)
-  if ready != 0 {
-    ready_task(ready)
+  if is_parked {
+    ready_task(task)
   }
 }

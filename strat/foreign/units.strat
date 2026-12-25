@@ -1,5 +1,10 @@
+use backend.c_objects.contents
+use backend.c_objects.elf
+use backend.c_objects.mach_o
+use backend.c_objects.resolution
 use foreign.c_compiler
 use foreign.adapters
+use foreign.object_errors
 use core.identity
 use standard.binary
 use standard.cryptography
@@ -12,7 +17,7 @@ use support.profile
 public type ForeignUnit(
   module_path: path.ModulePath,
   definitions: List[identity.DefinitionId],
-  objects: List[files.Path],
+  objects: List[contents.CompiledObject],
   libraries: List[String],
   digest: List[UInt8],
 )
@@ -21,6 +26,8 @@ public type ForeignProblem =
   | MissingCompanion(file: files.Path)
   | MissingDeclarations(file: files.Path, directive: String)
   | Rejected(output: String)
+  | Unlinkable(message: String)
+  | DuplicateDefinition(duplicate: resolution.DuplicateDefinition)
 
 public type ForeignFailure(definition: identity.DefinitionId, problem: ForeignProblem)
 
@@ -44,7 +51,7 @@ fn render_sources(
   let direct = functions.filter(fn(function) { function.header is Some(_) })
   if !direct.is_empty() {
     mut sources.push(c_compiler.CUnit(
-      text: adapters.render_header_unit(direct),
+      text: adapters.render_header_unit(direct).to_bytes(),
       quoted_directory: None,
       name: "the foreign declarations of ${module_path.to_string()}",
     ))
@@ -52,10 +59,10 @@ fn render_sources(
   let implemented = functions.filter(fn(function) { function.header is None })
   if implemented.first() is Some(first) {
     let file = package.locate_companion(module_path)
-    let Some(text) = package.companions.get(file) else {
+    let Some(source) = package.companions.get(file) else {
       return Err(ForeignFailure(definition: first.definition, problem: ForeignProblem.MissingCompanion(own file)))
     }
-    match adapters.render_companion_unit(file, text, implemented) {
+    match adapters.render_companion_unit(file, source, implemented) {
       Ok(unit) => mut sources.push(c_compiler.CUnit(text: own unit, quoted_directory: file.parent(), name: c_compiler.path_string(file)))
       Err(directive) => return Err(ForeignFailure(
         definition: first.definition, problem: ForeignProblem.MissingDeclarations(own file, own directive),
@@ -65,14 +72,74 @@ fn render_sources(
   Ok(own sources)
 }
 
-fn is_header_path(included: String, header: String, quoted_directory: Option[files.Path]) -> Bool {
-  if included == header || included.ends_with("/include/${header}") {
-    return true
+public fn parse_object(
+  compiler: c_compiler.Compiler, unit_identity: String, bytes: List[UInt8],
+) -> Result[contents.CObject, contents.ObjectError] {
+  match compiler.system.os {
+    Macos => mach_o.read(unit_identity, bytes)
+    Linux => elf.read(unit_identity, bytes, compiler.system.architecture)
   }
-  match quoted_directory {
-    Some(directory) => included == c_compiler.path_string(directory.join(header))
-    None => false
+}
+
+let atomic_library: String = "atomic"
+
+internal fn find_atomic_calls(earlier: List[ForeignUnit], compiled: List[ForeignUnit]) -> List[ForeignFailure] {
+  let linked: List[view List[ForeignUnit]] = [earlier, compiled]
+  var defined: Set[String] = []
+  for units in linked {
+    for unit in units {
+      if unit.libraries.contains(atomic_library) { return [] }
+      for (object, ..) in unit.objects { for (name, ..) in object.definitions { mut defined.insert(copy name) } }
+    }
   }
+  var failures: List[ForeignFailure] = []
+  for unit in compiled {
+    let Some(definition) = copy unit.definitions.first() else { continue }
+    for (file, object) in unit.objects {
+      for name in object.undefined {
+        if !name.starts_with("__atomic_") || defined.contains(name) { continue }
+        mut failures.push(ForeignFailure(definition, problem: ForeignProblem.Unlinkable(
+          "${file}: `${name}` is a function of the library `atomic`; include a header that `[foreign]` lists with that library, such as \"stdatomic.h\" = [\"atomic\"]",
+        )))
+      }
+    }
+  }
+  own failures
+}
+
+fn read_object(
+  compiler: c_compiler.Compiler, owner: identity.DefinitionId, unit_identity: String, unit_name: String,
+  bytes: List[UInt8],
+) -> Result[contents.CompiledObject, ForeignFailure] {
+  match parse_object(compiler, unit_identity, bytes) {
+    Ok(object) => Ok(contents.CompiledObject(file: copy unit_name, own object))
+    Err(error) => {
+      let message = "${unit_name}: ${object_errors.describe(error)}"
+      Err(ForeignFailure(definition: owner, problem: ForeignProblem.Unlinkable(own message)))
+    }
+  }
+}
+
+internal fn find_duplicates(earlier: List[ForeignUnit], compiled: List[ForeignUnit]) -> List[ForeignFailure] {
+  var definers = resolution.Definers.empty()
+  for unit in earlier {
+    for (file, object) in unit.objects {
+      for definition in object.definitions { let _ = mut definers.add(file, definition) }
+    }
+  }
+  var failures: List[ForeignFailure] = []
+  for unit in compiled {
+    for (file, object) in unit.objects {
+      for defined in object.definitions {
+        if mut definers.add(file, defined) is Err(duplicate) && copy unit.definitions.first() is Some(owner) {
+          mut failures.push(ForeignFailure(
+            definition: owner, problem: ForeignProblem.DuplicateDefinition(copy duplicate),
+          ))
+        }
+      }
+    }
+  }
+  own failures
 }
 
 fn compile_module(
@@ -83,7 +150,7 @@ fn compile_module(
   functions: List[adapters.ForeignFunction],
 ) -> Result[ForeignUnit, ForeignFailure]
   requires !functions.is_empty()
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   let owner = functions[0].definition
   var libraries: List[String] = []
@@ -92,15 +159,18 @@ fn compile_module(
   }
   let reject = fn(output: own String) { ForeignFailure(definition: owner, problem: ForeignProblem.Rejected(own output)) }
   var encoder = binary.Encoder.new()
-  var objects: List[files.Path] = []
+  var objects: List[contents.CompiledObject] = []
   for unit in render_sources(package, module_path, functions)? {
     let quoted_directory = copy unit.quoted_directory
+    let unit_name = copy unit.name
     let compiled = c_compiler.compile_unit(compiler, build_profile, unit).map_error(reject)?
-    mut encoder.bytes(compiled.digest.bytes())
-    mut objects.push(copy compiled.object)
+    mut encoder.bytes(cryptography.blake3(compiled.object)[..])
+    let unit_identity =
+      if quoted_directory is Some(_) { "the companion of ${module_path.to_string()}" } else { copy unit_name }
+    mut objects.push(read_object(compiler, owner, unit_identity, unit_name, compiled.object)?)
     if quoted_directory is Some(_) {
       for (header, listed) in package.headers {
-        if !listed.is_empty() && compiled.included.any(fn(path) { is_header_path(path, header, quoted_directory) }) {
+        if !listed.is_empty() && compiled.includes(header) {
           mut libraries.append_items(listed)
         }
       }
@@ -121,8 +191,9 @@ public fn compile(
   compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   packages: List[adapters.ForeignPackage],
+  earlier: List[ForeignUnit],
 ) -> Result[List[ForeignUnit], List[ForeignFailure]]
-  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   let units: tasks.Cell[List[ForeignUnit]] = tasks.Cell.new([])
   let failures: tasks.Cell[List[ForeignFailure]] = tasks.Cell.new([])
@@ -148,7 +219,17 @@ public fn compile(
     mut rejected.sort_by_key_stable(fn(failure) { failure.definition })
     return Err(own rejected)
   }
-  var compiled = units.read(fn(list) { copy list })
+  var compiled = units.update(fn(list: mut List[ForeignUnit]) {
+    let finished = own list
+    list = []
+    own finished
+  })
   mut compiled.sort_by_key_stable(fn(unit) { copy unit.module_path })
+  let duplicates = find_duplicates(earlier, compiled)
+  if !duplicates.is_empty() { return Err(own duplicates) }
+  if compiler.system.os is Linux {
+    let atomic_calls = find_atomic_calls(earlier, compiled)
+    if !atomic_calls.is_empty() { return Err(own atomic_calls) }
+  }
   Ok(own compiled)
 }
