@@ -1,0 +1,160 @@
+use backend.interpreter.faults
+use backend.interpreter.objects
+use backend.ir
+use backend.meaning
+use backend.scalar
+use backend.symbol
+use standard.numbers.integers
+use support.tables
+
+public type Value =
+  | Word(pointer: objects.Pointer)
+  | Vector(bits: meaning.VectorBits)
+
+public fn word(bits: UInt64) -> Value
+  cost allocations == 0
+{
+  Value.Word(objects.at_address(bits))
+}
+
+fn from_meaning(value: meaning.VectorValue) -> Value
+  cost allocations == 0
+{
+  match value {
+    Scalar(bits) => word(bits)
+    Vector(bits) => Value.Vector(bits)
+  }
+}
+
+public fn conform(type: scalar.Scalar, value: Value) -> Option[Value]
+  cost allocations == 0
+{
+  match type, value {
+    Vector(..), Vector(_) => Some(value)
+    Integer(width), Word(pointer) => Some(word(meaning.truncate(width, pointer.address)))
+    Float32, Word(pointer) => Some(word(meaning.truncate(scalar.Width.Bits32, pointer.address)))
+    Float64 | Pointer, Word(pointer) => Some(word(pointer.address))
+    _, _ => None
+  }
+}
+
+public fn encode(type: scalar.Scalar, value: Value) -> Option[List[UInt8]] {
+  match conform(type, value)? {
+    Vector(bits) => Some(bits.to_little_endian_bytes())
+    Word(pointer) => {
+      let count = type.bytes()
+      if count > 8 { return None }
+      Some(copy pointer.address.to_little_endian_bytes()[..count])
+    }
+  }
+}
+
+public fn decode_bits(bytes: List[UInt8]) -> UInt64 {
+  var bits: UInt64 = 0
+  for byte in bytes.reversed() { bits = (bits << 8) | integers.from_integer(byte) }
+  bits
+}
+
+public fn decode(type: scalar.Scalar, bytes: List[UInt8]) -> Value
+  requires bytes.length() == type.bytes()
+{
+  if type is Vector(..) { return Value.Vector(meaning.VectorBits.from_little_endian_bytes(bytes)) }
+  word(decode_bits(bytes))
+}
+
+public type Operands(node: tables.Id[ir.Node], values: List[Value])
+
+fn Operands.mismatch(self) -> faults.Fault
+  cost allocations == 0
+{
+  faults.Fault.WrongOperands(self.node)
+}
+
+public fn Operands.pointer(self, position: UInt64) -> Result[objects.Pointer, faults.Fault] {
+  if self.values.get(position) is Some(Word(pointer)) { Ok(pointer) } else { Err(self.mismatch()) }
+}
+
+public fn Operands.bits(self, position: UInt64) -> Result[UInt64, faults.Fault] { Ok(self.pointer(position)?.address) }
+
+fn Operands.vector(self, position: UInt64) -> Result[meaning.VectorBits, faults.Fault] {
+  if self.values.get(position) is Some(Vector(bits)) { Ok(bits) } else { Err(self.mismatch()) }
+}
+
+public fn Operands.value(self, position: UInt64) -> Result[Value, faults.Fault] {
+  (copy self.values.get(position)).ok_or(self.mismatch())
+}
+
+public fn Operands.encoded(self, position: UInt64, type: scalar.Scalar) -> Result[List[UInt8], faults.Fault] {
+  encode(type, self.value(position)?).ok_or(self.mismatch())
+}
+
+fn Operands.combine(self, operator: meaning.Binary) -> Result[Value, faults.Fault] {
+  let (left, right) = (self.bits(0)?, self.bits(1)?)
+  let is_defined = match operator {
+    OnIntegers(operator: Divide(signedness) | Remainder(signedness), width) => meaning.is_divisor(signedness, width, left, right)
+    _ => true
+  }
+  if is_defined { Ok(word(meaning.evaluate_binary(operator, left, right))) } else { Err(faults.Fault.UndefinedOperation(self.node)) }
+}
+
+fn Operands.round_to_integer(
+  self, signedness: scalar.Signedness, source: meaning.Precision, target: scalar.Width,
+) -> Result[Value, faults.Fault] {
+  match meaning.convert_to_integer(signedness, source, target, self.bits(0)?) {
+    Some(bits) => Ok(word(bits))
+    None => Err(faults.Fault.UndefinedOperation(self.node))
+  }
+}
+
+fn Operands.element_address(self, stride: UInt64, offset: Int64) -> Result[Value, faults.Fault] {
+  let (address, object) = self.pointer(0)?
+  let element = integers.wrapping_add(address, integers.wrapping_multiply(self.bits(1)?, stride))
+  Ok(Value.Word(objects.Pointer(address: integers.wrapping_add(element, offset.to_unsigned_bits()), object)))
+}
+
+public fn Operands.evaluate(
+  self, operator: ir.Operator, memory: objects.Memory, slots: List[tables.Id[objects.Object]],
+) -> Result[Value, faults.Fault]
+  uses Panic
+{
+  match operator {
+    Constant(bits, ..) => Ok(word(bits))
+    VectorConstant(bits, ..) => Ok(Value.Vector(bits))
+    SymbolAddress(referent, offset) => {
+      let Some((address, object)) = memory.find_symbol(referent) else { return Err(faults.Fault.UnknownSymbol(copy referent)) }
+      Ok(Value.Word(objects.Pointer(address: integers.wrapping_add(address, offset), object)))
+    }
+    SlotAddress(slot) => {
+      let object = slots[slot.index]
+      Ok(Value.Word(objects.Pointer(address: memory.object(object).start, object: Some(object))))
+    }
+    ElementAddress(stride, offset) => self.element_address(stride, offset)
+    Unary(operator: unary) => Ok(word(meaning.evaluate_unary(unary, self.bits(0)?)))
+    Binary(operator: binary) => self.combine(binary)
+    Divide(signedness, width) => self.combine(meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Divide(signedness), width))
+    Remainder(signedness, width) => self.combine(meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Remainder(signedness), width))
+    FusedMultiplyAdd(precision) =>
+      Ok(word(meaning.evaluate_fused_multiply_add(precision, self.bits(0)?, self.bits(1)?, self.bits(2)?)))
+    Compare(comparison) => Ok(word(if meaning.evaluate_comparison(comparison, self.bits(0)?, self.bits(1)?) { 1 } else { 0 }))
+    Convert(conversion: FloatToInteger(signedness, source, target)) | FloatToInteger(signedness, source, target) =>
+      self.round_to_integer(signedness, source, target)
+    Convert(conversion) => Ok(word(meaning.evaluate_conversion(conversion, self.bits(0)?)))
+    Select(type) => conform(type, self.value(if self.bits(0)? != 0 { 1 } else { 2 })?).ok_or(self.mismatch())
+    VectorUnary(operator: unary, lane, width) => {
+      let operand = match unary {
+        Splat => meaning.VectorValue.Scalar(self.bits(0)?)
+        MoveMask | BitwiseNot => meaning.VectorValue.Vector(self.vector(0)?)
+      }
+      Ok(from_meaning(meaning.evaluate_vector_unary(unary, lane, width, operand)))
+    }
+    VectorBinary(operator: binary, lane, width) => {
+      let right = match binary {
+        ShiftLeft | ShiftRight | RotateRight => meaning.VectorValue.Scalar(self.bits(1)?)
+        Add | Subtract | MultiplyFloat64 | And | Or | ExclusiveOr | CompareEqual => meaning.VectorValue.Vector(self.vector(1)?)
+      }
+      Ok(Value.Vector(meaning.evaluate_vector_binary(binary, lane, width, self.vector(0)?, right)))
+    }
+    Parameter(_) | Result(_) | Load(_) | Store(_) | Copy | Exchange(_) | Allocate | Free | Begin(_) | End(_) | Atomic(_) | Call(_) =>
+      Err(faults.Fault.WithoutBlock(self.node))
+  }
+}

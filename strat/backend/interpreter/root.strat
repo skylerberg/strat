@@ -1,1564 +1,269 @@
-use backend.interpreter.declared_effects
+use backend.interpreter.checking
+use backend.interpreter.faults
+use backend.interpreter.frames
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.ir
 use backend.meaning
-use backend.object
-use backend.routines
 use backend.scalar
-use backend.ssa
-use backend.ssa.checker
-use backend.ssa.footprints
-use backend.ssa.slot_reach
-use backend.stack_slots
+use backend.signature
 use backend.symbol
-use standard.core
 use standard.numbers.integers
-use standard.ordering
-use support.rounding
+use support.tables
 
-type Frame(values: Map[ssa.ValueId, meaning.VectorValue], current: Map[ssa.RegionId, ssa.ValueId], owners: Owners)
+public opaque type Program(functions: Map[symbol.Symbol, checking.CheckedFunction])
 
-fn Frame.value(self, value: ssa.ValueId) -> Result[meaning.VectorValue, Fault] {
-  match self.values.get(value) {
-    Some(held) => Ok(held)
-    None => Err(Fault.UndefinedValue(value))
-  }
-}
+public fn Program.empty() -> Program { Program(functions: [:]) }
 
-fn Frame.word(self, value: ssa.ValueId) -> Result[UInt64, Fault] {
-  match self.values.get(value) {
-    Some(Scalar(word)) => Ok(word)
-    _ => Err(Fault.UndefinedValue(value))
-  }
-}
-
-fn Frame.vector(self, value: ssa.ValueId) -> Result[meaning.VectorBits, Fault] {
-  match self.values.get(value) {
-    Some(Vector(bits)) => Ok(bits)
-    _ => Err(Fault.UndefinedValue(value))
-  }
-}
-
-fn Frame.set_word(mut self, value: ssa.ValueId, word: UInt64) {
-  mut self.values.insert(value, meaning.VectorValue.Scalar(word))
-}
-
-fn Frame.set_value(mut self, value: ssa.ValueId, held: meaning.VectorValue) {
-  mut self.values.insert(value, held)
-}
-
-fn Frame.words(self, values: List[ssa.ValueId]) -> Result[List[UInt64], Fault] {
-  var words: List[UInt64] = []
-  for value in values {
-    mut words.push(self.word(value)?)
-  }
-  Ok(own words)
-}
-
-fn Frame.require_current(self, function: ssa.Draft, contents: ssa.ValueId) -> Result[ssa.RegionId, Fault] {
-  let Some(region) = ssa.find_region(function.values, contents) else {
-    return Err(Fault.UndefinedValue(contents))
-  }
-  if self.current.get(region) != Some(contents) {
-    return Err(Fault.StaleContents(contents))
-  }
-  Ok(region)
-}
-
-fn Frame.define_contents(mut self, function: ssa.Draft, contents: ssa.ValueId) -> Result[Unit, Fault] {
-  let Some(region) = ssa.find_region(function.values, contents) else {
-    return Err(Fault.UndefinedValue(contents))
-  }
-  mut self.current.insert(region, contents)
+public fn Program.add(mut self, symbol: symbol.Symbol, function: own ir.Function) -> Result[Unit, checking.Defect]
+  uses Panic
+{
+  mut self.functions.insert(symbol, checking.CheckedFunction.create(own function)?)
   Ok(Unit)
 }
 
-fn Frame.replace_contents(mut self, function: ssa.Draft, contents: ssa.Write) -> Result[Unit, Fault] {
-  let _ = self.require_current(function, contents.input)?
-  mut self.define_contents(function, contents.output)
+public type Answer =
+  | Returned(results: List[values.Value])
+  | Stopped
+
+public type Argument =
+  | Observed(value: values.Value)
+  | Address
+
+public type OutsideCall(callee: symbol.Referent, arguments: List[Argument])
+
+public type Position(symbol: symbol.Symbol, block: tables.Id[ir.Block])
+
+public type Ending =
+  | Returned(results: List[values.Value])
+  | Stopped
+  | Faulted(fault: faults.Fault, at: Position)
+  | Unfinished
+
+public type Run(ending: Ending, calls: List[OutsideCall], memory: objects.Memory, initial_object_count: UInt64)
+
+type Execution(frames: List[frames.Frame], memory: objects.Memory, calls: List[OutsideCall])
+
+type Request(callee: symbol.Referent, signature: signature.Signature, arguments: List[values.Value])
+
+type Effect =
+  | Finished(value: Option[values.Value])
+  | Requested(request: Request)
+
+fn conform_all(types: List[scalar.Scalar], passed: List[values.Value]) -> Option[List[values.Value]] {
+  if types.length() != passed.length() { return None }
+  var conformed: List[values.Value] = List.with_capacity(types.length())
+  for type, value in types.zip(passed) { mut conformed.push(values.conform(type, value)?) }
+  Some(own conformed)
 }
 
-fn Frame.discard_contents(mut self, function: ssa.Draft, contents: ssa.ValueId) -> Result[Unit, Fault] {
-  let region = self.require_current(function, contents)?
-  mut self.current.remove(region)
-  Ok(Unit)
-}
-
-fn Frame.consume_contents(mut self, function: ssa.Draft, contents: List[ssa.ValueId]) -> Result[Unit, Fault]
+fn request_call(
+  frame: mut frames.Frame, checked: checking.CheckedFunction, memory: objects.Memory, callee: ir.Callee, operands: List[tables.Id[ir.Node]],
+) -> Result[Request, faults.Fault]
   uses Panic
 {
-  for value in contents {
-    let region = self.require_current(function, value)?
-    mut self.current.remove(region)
-    mut self.owners.forget(region)
+  let (referent, signature) = match callee {
+    Named(function: Defined(symbol: defined, signature: described)) => (symbol.Referent.Defined(defined), copy described)
+    Named(function: Imported(symbol: imported, signature: described)) => (symbol.Referent.Imported(copy imported), copy described)
+    Pointed(signature: described) => {
+      let address = (mut frame.read_word(checked, memory, operands[described.parameters().length()]))?
+      (memory.find_code(address)?, copy described)
+    }
   }
-  Ok(Unit)
+  let passed = (mut frame.read_all(checked, memory, operands[..signature.parameters().length()]))?
+  let Some(arguments) = conform_all(signature.parameters(), passed) else { return Err(faults.Fault.WrongSignature(own referent)) }
+  Ok(Request(callee: own referent, own signature, own arguments))
 }
 
-fn Frame.claim(
-  mut self,
-  function: ssa.Draft,
-  memory: Memory,
-  contents: ssa.ValueId,
-  address: UInt64,
-  count: UInt64,
-  is_written: Bool,
-) -> Result[Unit, Fault]
+fn run_atomic(operator: ir.AtomicOperator, operands: values.Operands, memory: mut objects.Memory) -> Result[values.Value, faults.Fault]
   uses Panic
 {
-  let Some(region) = ssa.find_region(function.values, contents) else {
-    return Err(Fault.UndefinedValue(contents))
-  }
-  mut self.owners.claim(memory, region, address, count, is_written)
-}
-
-fn Frame.include_callee(
-  mut self,
-  function: ssa.Draft,
-  effects: ssa.MemoryEffects,
-  callee: Owners,
-  memory: Memory,
-) -> Result[Unit, Fault]
-  uses Panic
-{
-  var listed = effects.reads.filter_map(fn(contents) { ssa.find_region(function.values, contents) })
-  mut listed.append(effects.writes.filter_map(fn(write) { ssa.find_region(function.values, write.input) }))
-  mut listed.append(effects.creates.filter_map(fn(contents) { ssa.find_region(function.values, contents) }))
-  mut self.owners.include_callee(callee, memory, listed)?
-  for write in effects.writes {
-    if ssa.find_region(function.values, write.input) is Some(region) {
-      mut self.owners.forget(region)
-    }
-  }
-  Ok(Unit)
-}
-
-fn is_accepted(operator: meaning.Binary, left: UInt64, right: UInt64) -> Bool
-  ensures result ==> meaning.accepts_operands(operator, left, right)
-{
-  match operator {
-    OnIntegers(operator: Divide(signedness) | Remainder(signedness), width) =>
-      meaning.is_divisor(signedness, width, left, right)
-    _ => true
-  }
-}
-
-fn evaluate(
-  frame: Frame,
-  header: ssa.Header,
-  slots: List[UInt64],
-  memory: Memory,
-  operation: ssa.Operation,
-) -> Result[meaning.VectorValue, Fault]
-  uses Panic
-{
-  match operation {
-    Constant(bits, ..) => Ok(meaning.VectorValue.Scalar(bits))
-    SlotAddress(slot) => Ok(meaning.VectorValue.Scalar(slots[slot.index]))
-    SymbolAddress(referent, offset) => {
-      let named = header.referents.at(referent.index)
-      match memory.addresses.get(named) {
-        Some(address) => Ok(meaning.VectorValue.Scalar(integers.wrapping_add(address, offset)))
-        None => Err(Fault.UnresolvedAddress(copy named))
-      }
-    }
-    Unary(operator, value) => Ok(meaning.VectorValue.Scalar(meaning.evaluate_unary(operator, frame.word(value)?)))
-    Binary(operator, left, right) => {
-      let first = frame.word(left)?
-      let second = frame.word(right)?
-      if is_accepted(operator, first, second) {
-        Ok(meaning.VectorValue.Scalar(meaning.evaluate_binary(operator, first, second)))
-      } else {
-        Err(Fault.UndefinedOperation(right))
-      }
-    }
-    Convert(conversion: FloatToInteger(signedness, source, target), value) =>
-      match meaning.convert_to_integer(signedness, source, target, frame.word(value)?) {
-        Some(converted) => Ok(meaning.VectorValue.Scalar(converted))
-        None => Err(Fault.UndefinedOperation(value))
-      }
-    Convert(conversion, value) => Ok(meaning.VectorValue.Scalar(meaning.evaluate_conversion(conversion, frame.word(value)?)))
-    FusedMultiplyAdd(precision, first, second, addend) => Ok(
-      meaning.VectorValue.Scalar(
-        meaning.evaluate_fused_multiply_add(precision, frame.word(first)?, frame.word(second)?, frame.word(addend)?),
-      ),
-    )
-    Compare(comparison, left, right) => Ok(
-      meaning.VectorValue.Scalar(
-        if meaning.evaluate_comparison(comparison, frame.word(left)?, frame.word(right)?) { 1 } else { 0 },
-      ),
-    )
-    Select(condition, yes, no, ..) => if frame.word(condition)? != 0 { frame.value(yes) } else { frame.value(no) }
-    ElementAddress(base, index, stride, offset) => {
-      let scaled = integers.wrapping_multiply(frame.word(index)?, stride)
-      Ok(
-        meaning.VectorValue.Scalar(
-          integers.wrapping_add(integers.wrapping_add(frame.word(base)?, scaled), offset.to_unsigned_bits()),
-        ),
-      )
-    }
-    VectorConstant(bits, ..) => Ok(meaning.VectorValue.Vector(bits))
-    VectorUnary(operator, lane, width, value) => {
-      let operand = match operator {
-        Splat => meaning.VectorValue.Scalar(frame.word(value)?)
-        MoveMask | BitwiseNot => meaning.VectorValue.Vector(frame.vector(value)?)
-      }
-      Ok(meaning.evaluate_vector_unary(operator, lane, width, operand))
-    }
-    VectorBinary(operator, lane, width, left, right) => {
-      let first = frame.vector(left)?
-      let second = match operator {
-        ShiftLeft | ShiftRight | RotateRight => meaning.VectorValue.Scalar(frame.word(right)?)
-        Add | Subtract | MultiplyFloat64 | And | Or | ExclusiveOr | CompareEqual => meaning.VectorValue.Vector(frame.vector(right)?)
-      }
-      Ok(meaning.VectorValue.Vector(meaning.evaluate_vector_binary(operator, lane, width, first, second)))
-    }
-  }
-}
-
-fn build_dependents(values: List[ssa.Value]) -> List[List[ssa.ValueId]] {
-  var dependents: List[List[ssa.ValueId]] = List.filled([], count: values.length())
-  for index, value in values.enumerate()
-    invariant dependents.length() == values.length()
-  {
-    if value is Computed(operation) {
-      for operand_index in 0..operation.operand_count()
-        invariant dependents.length() == values.length()
-      {
-        let operand = operation.operand(operand_index)
-        if operand.index < index {
-          mut dependents[operand.index].push(ssa.ValueId(index))
-        }
-      }
-    }
-  }
-  dependents
-}
-
-fn collect_dependents(
-  dependents: List[List[ssa.ValueId]],
-  visited: mut Set[UInt64],
-  affected: mut List[UInt64],
-  index: UInt64,
-)
-  requires index < dependents.length()
-  decreases dependents.length() - index
-{
-  for dependent in dependents[index] {
-    if dependent.index > index && dependent.index < dependents.length() && mut visited.insert_new(dependent.index) {
-      mut affected.push(dependent.index)
-      collect_dependents(dependents, mut visited, mut affected, dependent.index)
-    }
-  }
-}
-
-fn recompute_dependents(
-  frame: mut Frame,
-  function: ssa.Draft,
-  slots: List[UInt64],
-  memory: Memory,
-  dependents: List[List[ssa.ValueId]],
-  changed: List[ssa.ValueId],
-)
-  uses Panic
-{
-  if changed.is_empty() {
-    return
-  }
-  var visited: Set[UInt64] = []
-  var affected: List[UInt64] = []
-  for value in changed {
-    if value.index < dependents.length() {
-      collect_dependents(dependents, mut visited, mut affected, value.index)
-    }
-  }
-  if affected.is_empty() {
-    return
-  }
-  mut affected.sort()
-  for index in affected {
-    let identifier = ssa.ValueId(index)
-    if function.values.get(index) is Some(Computed(operation)) {
-      match evaluate(frame, function.header, slots, memory, operation) {
-        Ok(value) => mut frame.set_value(identifier, value)
-        Err(_) => mut frame.values.remove(identifier)
-      }
-    }
-  }
-}
-
-fn compute_available(frame: mut Frame, function: ssa.Draft, slots: List[UInt64], memory: Memory)
-  uses Panic
-{
-  for index, value in function.values.enumerate() {
-    let identifier = ssa.ValueId(index)
-    if value is Computed(operation) && evaluate(frame, function.header, slots, memory, operation) is Ok(held) {
-      mut frame.set_value(identifier, held)
-    }
-  }
-}
-
-fn enter_block(frame: mut Frame, function: ssa.Draft, edge: ssa.Edge) -> Result[List[ssa.ValueId], Fault]
-  uses Panic
-{
-  let parameters = function.blocks[edge.target.index].parameters
-  if parameters.length() != edge.arguments.length() {
-    return Err(Fault.WrongArity(edge.target))
-  }
-  var incoming: List[(ssa.ValueId, meaning.VectorValue)] = []
-  var changed: List[ssa.ValueId] = []
-  for parameter, argument in parameters.zip(edge.arguments) {
-    if ssa.find_region(function.values, parameter) is Some(_) {
-      mut frame.replace_contents(function, ssa.Write(input: argument, output: parameter))?
-    } else {
-      mut incoming.push((parameter, frame.value(argument)?))
-      mut changed.push(parameter)
-    }
-  }
-  for (parameter, held) in incoming {
-    mut frame.set_value(parameter, held)
-  }
-  Ok(own changed)
-}
-
-fn Memory.bind(mut self, referent: symbol.Referent, address: UInt64) {
-  mut self.addresses.insert(copy referent, address)
-  mut self.referents.insert(address, copy referent)
-}
-
-public fn Memory.address_of(mut self, referent: symbol.Referent) -> UInt64
-  uses Panic
-{
-  if self.addresses.get(referent) is Some(address) {
-    return address
-  }
-  let address = mut self.reserve(0, alignment: 16, AllocationKind.Reserved)
-  mut self.bind(referent, address)
-  address
-}
-
-fn write_reference(memory: mut Memory, start: UInt64, reference: object.Reference)
-  uses Panic
-{
-  let location = start + reference.offset
-  let target = integers.wrapping_add(mut memory.address_of(reference.target), reference.addend.to_unsigned_bits())
-  let value = match reference.field {
-    Absolute64 | Absolute32 | SignedAbsolute32 => target
-    Relative32 => meaning.wrapping_difference(target, location)
-    Arm64Branch26 | Arm64PageHigh21 | Arm64PageLow12(_) =>
-      Panic.crash("the interpreter does not run machine instructions")
-  }
-  let bytes = value.to_little_endian_bytes().to_list()
-  mut memory.write_bytes(location, copy bytes[..reference.field.width()])
-}
-
-public fn Memory.load_fragments(mut self, fragments: List[object.Fragment])
-  uses Panic
-{
-  var starts: List[UInt64] = []
-  for fragment in fragments {
-    let is_writable = match fragment.section {
-      ReadOnlyData => false
-      WritableData | ZeroedData(_) => true
-      Code => Panic.crash("the interpreter does not run machine instructions")
-    }
-    let referent = symbol.Referent.Defined(fragment.symbol)
-    if self.addresses.contains_key(referent) {
-      Panic.crash("${fragment.name} already has an address")
-    }
-    let start = mut self.reserve(fragment.length(), fragment.alignment, AllocationKind.Static(is_writable))
-    if fragment.section is ZeroedData(length) {
-      mut self.write_bytes(start, List.filled(0, count: length))
-    } else {
-      mut self.write_bytes(start, fragment.bytes)
-    }
-    mut self.bind(referent, start)
-    mut starts.push(start)
-  }
-  for fragment, start in fragments.zip(starts) {
-    for reference in fragment.references {
-      write_reference(mut self, start, reference)
-    }
-  }
-}
-
-public type Fault =
-  | StaleContents(value: ssa.ValueId)
-  | UndefinedValue(value: ssa.ValueId)
-  | FalseClaim(value: ssa.ValueId)
-  | UndefinedOperation(operand: ssa.ValueId)
-  | PartialOverlap(first: ssa.ValueId, second: ssa.ValueId)
-  | AliasedRegions(address: UInt64, first: ssa.RegionId, second: ssa.RegionId)
-  | AbandonedMemory(address: UInt64)
-  | UnlistedRegion(address: UInt64, region: ssa.RegionId)
-  | UnwrittenAddress(address: UInt64)
-  | OutOfMemory
-  | UnallocatedAddress(address: UInt64)
-  | ReadOnlyAddress(address: UInt64)
-  | UseAfterFree(address: UInt64)
-  | UseAfterReturn(address: UInt64)
-  | DoubleFree(address: UInt64)
-  | InvalidFree(address: UInt64)
-  | UnresolvedAddress(referent: symbol.Referent)
-  | UnknownFunction(symbol: symbol.Symbol, arguments: List[UInt64], origin: Option[ssa.Origin])
-  | UnknownCode(address: UInt64)
-  | UnknownStack(pointer: UInt64)
-  | ReturnedFromStack
-  | WrongArity(block: ssa.BlockId)
-  | ReachedUnreachable
-  | StillRunning(symbol: symbol.Symbol)
-  | UndeclaredEffect(symbol: symbol.Symbol, address: UInt64)
-  | UndeclaredAlias(symbol: symbol.Symbol, address: UInt64)
-  | UndeclaredCreation(symbol: symbol.Symbol, address: UInt64)
-  | FrameTooLarge(symbol: symbol.Symbol)
-  | UndeclaredReference(symbol: symbol.Symbol)
-
-type Activation(
-  symbol: symbol.Symbol,
-  frame: Frame,
-  dependents: List[List[ssa.ValueId]],
-  stack: UInt64,
-  slots: List[UInt64],
-  occupants: Set[ssa.SlotId],
-  awaited: Set[ssa.SlotId],
-  named_slots: slot_reach.SlotAddresses,
-  block: ssa.BlockId,
-  position: UInt64,
-  contract: declared_effects.Contract,
-)
-
-type Stack(activations: List[Activation], belongs_to_host: Bool)
-
-type Suspension =
-  | Waiting(stack: Stack)
-  | Unstarted(entry: UInt64, argument: UInt64)
-
-type Progress =
-  | Called(callee: symbol.Referent, arguments: List[UInt64], origin: Option[ssa.Origin])
-  | TailCalled(callee: symbol.Referent, arguments: List[UInt64])
-  | Returned(values: List[UInt64])
-
-fn activate(
-  functions: Map[symbol.Symbol, ssa.Draft],
-  memory: mut Memory,
-  symbol: symbol.Symbol,
-  arguments: List[UInt64],
-  origin: Option[ssa.Origin],
-) -> Result[Activation, Fault]
-  uses Panic, RunForever
-{
-  let Some(function) = functions.get(symbol) else {
-    return Err(Fault.UnknownFunction(symbol, arguments: copy arguments, origin))
-  }
-  if checker.require_known_parts(function) is Err(_) { return Err(Fault.UndeclaredReference(symbol)) }
-  let named_slots = slot_reach.find_slot_addresses(function, slot_reach.is_address)
-  for value in function.values {
-    if value is Computed(SymbolAddress(referent, ..)) {
-      let _ = mut memory.address_of(function.header.referents.at(referent.index))
-    }
-  }
-  let contract = declared_effects.open_contract(memory, function, arguments)
-  let placement = stack_slots.place_slots(function).map_error(fn(_) { Fault.FrameTooLarge(symbol) })?
-  let stack = mut memory.reserve(placement.bytes, alignment: 16, AllocationKind.Slot)
-  let slots = placement.offsets.map(fn(offset) { stack + offset })
-  let dependents = build_dependents(function.values)
-  var frame = Frame(values: [:], current: [:], owners: Owners.empty())
-  var next_argument: UInt64 = 0
-  for parameter in function.blocks[0].parameters {
-    if ssa.find_region(function.values, parameter) is Some(_) {
-      mut frame.define_contents(function, parameter)?
-    } else {
-      mut frame.set_word(parameter, arguments[next_argument])
-      next_argument += 1
-    }
-  }
-  compute_available(mut frame, function, slots, memory)
-  Ok(
-    Activation(
-      symbol,
-      own frame,
-      own dependents,
-      stack,
-      own slots,
-      occupants: [],
-      awaited: [],
-      own named_slots,
-      block: ssa.BlockId(0),
-      position: 0,
-      own contract,
-    ),
-  )
-}
-
-fn scalar_of(function: ssa.Draft, value: ssa.ValueId) -> Result[scalar.Scalar, Fault] {
-  ssa.find_scalar_type(function.values, value).ok_or(Fault.UndefinedValue(value))
-}
-
-fn size_of(function: ssa.Draft, value: ssa.ValueId) -> Result[UInt64, Fault] {
-  Ok(scalar_of(function, value)?.bytes())
-}
-
-fn run_atomic(
-  frame: mut Frame,
-  function: ssa.Draft,
-  memory: mut Memory,
-  output: ssa.ValueId,
-  address: ssa.ValueId,
-  contents: ssa.Write,
-) -> Result[(UInt64, UInt64), Fault]
-  uses Panic
-{
-  mut frame.replace_contents(function, contents)?
-  let location = frame.word(address)?
-  let previous = memory.load(meaning.word, location)?
   let count = meaning.word.bytes()
-  mut frame.claim(function, memory, contents.input, location, count, is_written: true)?
-  mut frame.set_word(output, previous)
-  Ok((location, previous))
+  let pointer = operands.pointer(0)?
+  if pointer.address % count != 0 { return Err(faults.Fault.Misaligned(pointer.address)) }
+  let previous = values.decode_bits(memory.read(pointer, count)?)
+  let written: Option[UInt64] = match operator {
+    Load => None
+    Exchange => Some(operands.bits(1)?)
+    Add => Some(integers.wrapping_add(previous, operands.bits(1)?))
+    Or => Some(previous | operands.bits(1)?)
+    CompareExchange => {
+      let (expected, desired) = (operands.bits(1)?, operands.bits(2)?)
+      if previous == expected { Some(desired) } else { None }
+    }
+  }
+  if written is Some(bits) { mut memory.write(pointer, bits.to_little_endian_bytes().to_list())? }
+  Ok(values.word(previous))
 }
 
-type StepOutcome =
-  | Continued(changed: List[ssa.ValueId])
-  | Suspended(progress: Progress)
-
-fn run_step(
-  frame: mut Frame,
-  function: ssa.Draft,
-  slots: List[UInt64],
-  memory: mut Memory,
-  step: ssa.Step,
-) -> Result[StepOutcome, Fault]
+fn run_effect(
+  frame: mut frames.Frame, checked: checking.CheckedFunction, memory: mut objects.Memory, node: tables.Id[ir.Node],
+) -> Result[Effect, faults.Fault]
   uses Panic
 {
-  match step {
-    Assume(value, claim) => {
-      let address = frame.word(value)?
-      if !memory.is_readable(address, claim.readable_bytes()) {
-        return Err(Fault.FalseClaim(value))
-      }
-      return Ok(StepOutcome.Continued([]))
+  let (operator, operands: nodes) = checked.node(node)
+  if operator is Call(callee) { return Ok(Effect.Requested(request_call(mut frame, checked, memory, callee, nodes)?)) }
+  let operands = (mut frame.read_operands(checked, memory, node))?
+  let value = match operator {
+    Load(type) => Some(values.decode(type, memory.read(operands.pointer(0)?, type.bytes())?))
+    Store(type) => {
+      mut memory.write(operands.pointer(0)?, operands.encoded(1, type)?)?
+      None
     }
-    Trap(output, operation) => {
-      mut frame.set_value(output, evaluate(frame, function.header, slots, memory, operation.expression())?)
-      return Ok(StepOutcome.Continued([output]))
+    Copy => {
+      mut memory.move_bytes(target: operands.pointer(0)?, source: operands.pointer(1)?, count: operands.bits(2)?)?
+      None
     }
-    Load(output, address, contents) => {
-      let _ = frame.require_current(function, contents)?
-      let location = frame.word(address)?
-      mut frame.set_value(output, memory.load_value(scalar_of(function, output)?, location)?)
-      mut frame.claim(function, memory, contents, location, count: size_of(function, output)?, is_written: false)?
-      return Ok(StepOutcome.Continued([output]))
+    Exchange(bytes) => {
+      mut memory.exchange_bytes(operands.pointer(0)?, operands.pointer(1)?, count: bytes)?
+      None
     }
-    Store(address, value, contents) => {
-      mut frame.replace_contents(function, contents)?
-      let location = frame.word(address)?
-      mut memory.store_value(scalar_of(function, value)?, location, frame.value(value)?)?
-      mut frame.claim(function, memory, contents.input, location, count: size_of(function, value)?, is_written: true)?
+    Allocate => Some(values.Value.Word(mut memory.allocate(operands.bits(0)?)?))
+    Free => {
+      mut memory.free(operands.pointer(0)?, count: operands.bits(1)?)?
+      None
     }
-    Copy(target, source, bytes, contents, source_contents) => {
-      let _ = frame.require_current(function, source_contents)?
-      mut frame.replace_contents(function, contents)?
-      let count = frame.word(bytes)?
-      mut memory.move_bytes(frame.word(target)?, frame.word(source)?, count)?
-      mut frame.claim(function, memory, source_contents, frame.word(source)?, count, is_written: false)?
-      mut frame.claim(function, memory, contents.input, frame.word(target)?, count, is_written: true)?
+    Begin(slot) => {
+      mut memory.begin(frame.slots[slot.index])
+      None
     }
-    Exchange(first, second, bytes: (count, ..), contents) => {
-      mut frame.replace_contents(function, contents)?
-      let (first_start, second_start) = (frame.word(first)?, frame.word(second)?)
-      let distance = ordering.max(first_start, second_start) - ordering.min(first_start, second_start)
-      if 0 < distance && distance < count { return Err(Fault.PartialOverlap(first, second)) }
-      mut memory.exchange_bytes(first_start, second_start, count)?
-      for start in [first_start, second_start] {
-        mut frame.claim(function, memory, contents.input, start, count, is_written: true)?
-      }
+    End(slot) => {
+      mut memory.end(frame.slots[slot.index])
+      None
     }
-    Allocate(address, bytes, contents, ..) => {
-      let count = frame.word(bytes)?
-      if count > core.maximum_length { return Err(Fault.OutOfMemory) }
-      let location = mut memory.allocate(count)
-      mut frame.set_word(address, location)
-      mut frame.define_contents(function, contents)?
-      return Ok(StepOutcome.Continued([address]))
-    }
-    Free(address, bytes, contents, ..) => {
-      mut frame.discard_contents(function, contents)?
-      if ssa.find_region(function.values, contents) is Some(region) {
-        mut frame.owners.abandon(region)
-      }
-      let block = frame.word(address)?
-      mut memory.free(block, frame.word(bytes)?)?
-      mut frame.owners.freed.push(block)
-    }
-    Adopt(output, contents) => {
-      mut frame.consume_contents(function, [contents])?
-      mut frame.define_contents(function, output)?
-    }
-    Absent(contents) => mut frame.define_contents(function, contents)?
-    Discard(contents) => mut frame.discard_contents(function, contents)?
-    Dead(contents, ..) => mut frame.replace_contents(function, contents)?
-    AtomicLoad(output, address, contents) => {
-      let _ = run_atomic(mut frame, function, mut memory, output, address, contents)?
-      return Ok(StepOutcome.Continued([output]))
-    }
-    AtomicUpdate(output, operator, address, value, contents) => {
-      let operand = frame.word(value)?
-      let (location, previous) = run_atomic(mut frame, function, mut memory, output, address, contents)?
-      let updated = match operator {
-        Exchange => operand
-        Add => integers.wrapping_add(previous, operand)
-        Or => previous | operand
-      }
-      mut memory.store(meaning.word, location, bits: updated)?
-      return Ok(StepOutcome.Continued([output]))
-    }
-    AtomicCompareExchange(output, address, expected, desired, contents) => {
-      let compared = frame.word(expected)?
-      let replacement = frame.word(desired)?
-      let (location, previous) = run_atomic(mut frame, function, mut memory, output, address, contents)?
-      if previous == compared {
-        mut memory.store(meaning.word, location, bits: replacement)?
-      }
-      return Ok(StepOutcome.Continued([output]))
-    }
-    Call(callee, arguments, effects, site, ..) => {
-      for contents in effects.reads {
-        let _ = frame.require_current(function, contents)?
-      }
-      mut frame.consume_contents(function, effects.consumes)?
-      let referent = resolve_callee(frame, function, memory, callee)?
-      let origin = match site {
-        Some(named) if named.index < function.header.sites.length() =>
-          Some(function.header.sites.site(named).origin)
-        _ => None
-      }
-      return Ok(StepOutcome.Suspended(Progress.Called(callee: own referent, arguments: frame.words(arguments)?, origin)))
-    }
+    Atomic(operator: atomic) => Some(run_atomic(atomic, operands, mut memory)?)
+    _ => Some(operands.evaluate(operator, memory, frame.slots)?)
   }
-  Ok(StepOutcome.Continued([]))
+  Ok(Effect.Finished(value))
 }
 
-fn resolve_callee(
-  frame: Frame,
-  function: ssa.Draft,
-  memory: Memory,
-  callee: ssa.Callee,
-) -> Result[symbol.Referent, Fault]
+fn choose_edge(
+  frame: mut frames.Frame, checked: checking.CheckedFunction, memory: objects.Memory, exit: ir.Exit,
+) -> Result[UInt64, faults.Fault]
   uses Panic
 {
-  match callee {
-    Declared(called) => match function.header.functions.at(called.index) {
-      Defined(symbol: target, ..) => Ok(symbol.Referent.Defined(target))
-      Imported(symbol: imported, ..) => Ok(symbol.Referent.Imported(copy imported))
-    }
-    Address(address, ..) => {
-      let location = frame.word(address)?
-      let Some(target) = memory.referents.get(location) else {
-        return Err(Fault.UnknownCode(location))
-      }
-      Ok(copy target)
-    }
+  if exit.operands.is_empty() { return Ok(0) }
+  let chosen = (mut frame.read_word(checked, memory, exit.operands[0]))?.address
+  match exit.kind {
+    Switch(values: cases) => Ok(cases.index_of(chosen).unwrap_or(cases.length()))
+    _ => Ok(if chosen != 0 { 0 } else { 1 })
   }
 }
 
-fn choose_edge(frame: Frame, terminator: ssa.Terminator) -> Result[ssa.Edge, Fault] {
-  match terminator {
-    Jump(edge) => Ok(copy edge)
-    Branch(condition, yes, no) => Ok(if frame.word(condition)? != 0 { copy yes } else { copy no })
-    Switch(value, cases, otherwise) => {
-      let word = frame.word(value)?
-      match cases.find(fn(case) { case.value == word }) {
-        Some(case) => Ok(copy case.edge)
-        None => Ok(copy otherwise)
-      }
-    }
-    Return(..) | TailCall(..) | Unreachable(_) => Err(Fault.ReachedUnreachable)
-  }
-}
-
-fn Activation.advance(mut self, function: ssa.Draft, memory: mut Memory) -> Result[Progress, Fault]
-  uses Panic, RunForever
-{
-  while true {
-    let block = function.blocks[self.block.index]
-    let changed = if self.position < block.steps.length() {
-      let step = block.steps[self.position]
-      mut self.begin_slots(function, mut memory, step)
-      match run_step(mut self.frame, function, self.slots, mut memory, step)? {
-        Suspended(progress) => return Ok(own progress)
-        Continued(changed) => {
-          match step {
-            Discard(contents) => mut self.end_slots(function, mut memory, contents)
-            Dead(slot, ..) => mut self.end_slot(function, mut memory, slot)
-            _ => {}
-          }
-          self.position += 1
-          own changed
-        }
-      }
-    } else {
-      if block.terminator is Return(values, contents) {
-        for value in contents {
-          let _ = self.frame.require_current(function, value)?
-        }
-        return Ok(Progress.Returned(self.frame.words(values)?))
-      }
-      if block.terminator is TailCall(callee, arguments, contents, ..) {
-        for value in contents {
-          let _ = self.frame.require_current(function, value)?
-        }
-        let referent = resolve_callee(self.frame, function, memory, callee)?
-        return Ok(Progress.TailCalled(callee: own referent, arguments: self.frame.words(arguments)?))
-      }
-      if !mut memory.follow_edge() { return Err(Fault.StillRunning(self.symbol)) }
-      let edge = choose_edge(self.frame, block.terminator)?
-      let changed = enter_block(mut self.frame, function, edge)?
-      self.block = edge.target
-      self.position = 0
-      own changed
-    }
-    recompute_dependents(mut self.frame, function, self.slots, memory, self.dependents, changed)
-  }
-}
-
-fn Activation.finish_call(mut self, function: ssa.Draft, memory: Memory, returned: List[UInt64]) -> Result[Unit, Fault]
+fn Execution.enter(
+  mut self, program: Program, answer: (fn(symbol.Referent, List[values.Value], mut objects.Memory) -> Result[Answer, faults.Fault] uses Panic modifies captures),
+  request: Request,
+) -> Result[Option[Ending], faults.Fault]
   uses Panic
 {
-  let Call(results, effects, ..) = function.blocks[self.block.index].steps[self.position] else {
-    Panic.crash("the activation does not wait for a call")
-  }
-  for output, word in results.zip(returned) {
-    mut self.frame.set_word(output, word)
-  }
-  for contents in effects.writes {
-    mut self.frame.replace_contents(function, contents)?
-  }
-  for contents in effects.creates {
-    mut self.frame.define_contents(function, contents)?
-  }
-  self.position += 1
-  recompute_dependents(mut self.frame, function, self.slots, memory, self.dependents, changed: results)
-  Ok(Unit)
-}
-
-fn Stack.finish_call(
-  mut self,
-  functions: Map[symbol.Symbol, ssa.Draft],
-  memory: Memory,
-  returned: List[UInt64],
-) -> Result[Unit, Fault]
-  uses Panic
-{
-  let top = self.activations.length() - 1
-  let function = functions[self.activations[top].symbol]
-  mut self.activations[top].finish_call(function, memory, returned)
-}
-
-fn Stack.include_callee(
-  mut self,
-  functions: Map[symbol.Symbol, ssa.Draft],
-  touched: Owners,
-  memory: Memory,
-) -> Result[Unit, Fault]
-  uses Panic
-{
-  let top = self.activations.length() - 1
-  let caller = self.activations[top]
-  let function = functions[caller.symbol]
-  let Call(effects, ..) = function.blocks[caller.block.index].steps[caller.position] else {
-    Panic.crash("the activation does not wait for a call")
-  }
-  mut self.activations[top].frame.include_callee(function, effects, touched, memory)
-}
-
-fn suspend(memory: mut Memory, suspension: own Suspension) -> UInt64
-  uses Panic
-{
-  let pointer = mut memory.reserve(0, alignment: 16, AllocationKind.Reserved)
-  mut memory.suspended.insert(pointer, own suspension)
-  pointer
-}
-
-fn switch_stack(
-  functions: Map[symbol.Symbol, ssa.Draft],
-  memory: mut Memory,
-  stack: own Stack,
-  save: UInt64,
-  restore: UInt64,
-) -> Result[Stack, Fault]
-  uses Panic, RunForever
-{
-  let saved = suspend(mut memory, Suspension.Waiting(own stack))
-  mut memory.store(scalar.Scalar.Pointer, save, bits: saved)?
-  let pointer = memory.load(scalar.Scalar.Pointer, restore)?
-  let Some(suspension) = copy memory.suspended.get(pointer) else {
-    return Err(Fault.UnknownStack(pointer))
-  }
-  mut memory.suspended.remove(pointer)
-  match own suspension {
-    Waiting(waiting) => {
-      var resumed = own waiting
-      mut resumed.finish_call(functions, memory, returned: [])?
-      Ok(own resumed)
+  let (callee, signature: described, arguments) = request
+  if callee is Defined(symbol) && program.functions.get(symbol) is Some(checked) {
+    let own_signature = checked.function().signature()
+    if own_signature.parameters() != described.parameters() || own_signature.results() != described.results() {
+      return Err(faults.Fault.WrongSignature(copy callee))
     }
-    Unstarted(entry, argument) => {
-      let Some(Defined(symbol)) = copy memory.referents.get(entry) else {
-        return Err(Fault.UnknownCode(entry))
-      }
-      let first = activate(functions, mut memory, symbol, [argument], origin: None)?
-      Ok(Stack(activations: [own first], belongs_to_host: false))
+    mut self.frames.push(frames.Frame.create(symbol, checked, mut self.memory, arguments))
+    return Ok(None)
+  }
+  var observed: List[Argument] = List.with_capacity(arguments.length())
+  for type, value in described.parameters().zip(arguments) {
+    mut observed.push(if type is Pointer { Argument.Address } else { Argument.Observed(value) })
+  }
+  mut self.calls.push(OutsideCall(callee: copy callee, arguments: own observed))
+  match answer(callee, arguments, mut self.memory)? {
+    Stopped => Ok(Some(Ending.Stopped))
+    Returned(results) => {
+      if described.outcome() is Diverges { return Err(faults.Fault.ReturnedFromDiverging(copy callee)) }
+      let Some(conformed) = conform_all(described.results(), results) else { return Err(faults.Fault.WrongSignature(copy callee)) }
+      Ok(mut self.return_to_caller(program, own conformed))
     }
   }
 }
 
-fn Stack.leave(
-  mut self, functions: Map[symbol.Symbol, ssa.Draft], memory: mut Memory, returned: Option[List[UInt64]],
-) -> Result[Unit, Fault]
-  uses Panic, RunForever
-{
-  let finished = (mut self.activations.try_pop()).expect("a stack has no activation to leave")
-  mut memory.release_slot(finished.stack)
-  let touched = finished.contract.verify_effects(memory, finished.frame.owners)?
-  if returned is Some(values) {
-    finished.contract.verify_return(memory, functions[finished.symbol].signature(), values)?
-  }
-  if self.activations.is_empty() { return Ok(Unit) }
-  mut self.include_callee(functions, touched, memory)
-}
-
-fn Stack.include_observed(mut self, functions: Map[symbol.Symbol, ssa.Draft], memory: mut Memory) -> Result[Unit, Fault]
+fn Execution.return_to_caller(mut self, program: Program, results: own List[values.Value]) -> Option[Ending]
   uses Panic
 {
-  let touched = (copy memory.observed).expect("a call outside the program is observed")
-  memory.observed = None
-  if self.activations.is_empty() { Ok(Unit) } else { mut self.include_callee(functions, touched, memory) }
+  if self.frames.is_empty() { return Some(Ending.Returned(own results)) }
+  let caller = mut self.frames[self.frames.length() - 1]
+  let blocks = program.functions[caller.symbol].function().blocks().entries()
+  mut caller.finish_call(blocks[caller.block.index].effects[caller.position], results)
+  None
 }
 
-fn Stack.enter(
-  mut self,
-  functions: Map[symbol.Symbol, ssa.Draft],
-  call_foreign: (fn(symbol.Import, List[UInt64], mut Memory) -> List[UInt64] uses Panic modifies captures),
-  memory: mut Memory,
-  callee: symbol.Referent,
-  arguments: List[UInt64],
-  origin: Option[ssa.Origin],
-) -> Result[Option[List[UInt64]], Fault]
-  uses Panic, RunForever
+fn Execution.leave(mut self)
+  uses Panic
 {
-  match callee {
-    Imported(imported) => {
-      memory.observed = Some(Owners.empty())
-      let returned = call_foreign(imported, arguments, mut memory)
-      mut self.include_observed(functions, mut memory)?
-      Ok(Some(own returned))
+  let finished = mut self.frames.pop()
+  (own finished).leave(mut self.memory)
+}
+
+fn Execution.advance(
+  mut self, program: Program, answer: (fn(symbol.Referent, List[values.Value], mut objects.Memory) -> Result[Answer, faults.Fault] uses Panic modifies captures),
+) -> Result[Option[Ending], faults.Fault]
+  uses Panic
+{
+  let frame = mut self.frames[self.frames.length() - 1]
+  let checked = program.functions[frame.symbol]
+  let function = checked.function()
+  let (effects, exit, ..) = function.blocks().entries()[frame.block.index]
+  if frame.position < effects.length() {
+    let node = effects[frame.position]
+    match run_effect(mut frame, checked, mut self.memory, node)? {
+      Requested(request) => return mut self.enter(program, answer, request)
+      Finished(value) => mut frame.finish(node, value)
     }
-    Defined(routine) if (routine == routines.allocate_buffer || routine == routines.free_buffer)
-      && !functions.contains_key(routine) =>
-    {
-      memory.observed = Some(Owners.empty())
-      let returned = mut memory.serve(routine, arguments)?
-      mut self.include_observed(functions, mut memory)?
-      Ok(Some(own returned))
-    }
-    Defined(symbol) => {
-      mut self.activations.push(activate(functions, mut memory, symbol, arguments, copy origin)?)
+    return Ok(None)
+  }
+  match exit.kind {
+    Jump | Branch | Switch(_) => {
+      let edge = exit.edges[choose_edge(mut frame, checked, self.memory, exit)?]
+      let arguments = (mut frame.read_all(checked, self.memory, edge.arguments))?
+      mut frame.enter(function, edge.target, arguments)
       Ok(None)
     }
+    Return => {
+      if function.signature().outcome() is Diverges { return Err(faults.Fault.ReturnedFromDiverging(symbol.Referent.Defined(frame.symbol))) }
+      let read = (mut frame.read_all(checked, self.memory, exit.operands))?
+      let Some(results) = conform_all(function.signature().results(), read) else {
+        return Err(faults.Fault.WrongSignature(symbol.Referent.Defined(frame.symbol)))
+      }
+      mut self.leave()
+      Ok(mut self.return_to_caller(program, own results))
+    }
+    TailCall(callee) => {
+      let request = request_call(mut frame, checked, self.memory, callee, exit.operands)?
+      mut self.leave()
+      mut self.enter(program, answer, request)
+    }
+    Unreachable => Err(faults.Fault.ReachedUnreachable)
   }
 }
 
 public fn run(
-  functions: Map[symbol.Symbol, ssa.Draft],
-  call_foreign: (fn(symbol.Import, List[UInt64], mut Memory) -> List[UInt64] uses Panic modifies captures),
-  memory: mut Memory,
+  program: Program,
+  answer: (fn(symbol.Referent, List[values.Value], mut objects.Memory) -> Result[Answer, faults.Fault] uses Panic modifies captures),
+  memory: own objects.Memory,
   entry: symbol.Symbol,
-  arguments: List[UInt64],
-) -> Result[List[UInt64], Fault]
-  uses Panic, RunForever
+  arguments: List[values.Value],
+  step_limit: UInt64,
+) -> Run
+  uses Panic
 {
-  let first = activate(functions, mut memory, entry, arguments, origin: None)?
-  var stack = Stack(activations: [own first], belongs_to_host: true)
-  while true {
-    let top = stack.activations.length() - 1
-    let function = functions[stack.activations[top].symbol]
-    let returned = match mut stack.activations[top].advance(function, mut memory)? {
-      Returned(values) => {
-        mut stack.leave(functions, mut memory, returned: Some(copy values))?
-        Some(copy values)
-      }
-      TailCalled(callee, arguments: passed) => {
-        mut stack.leave(functions, mut memory, returned: None)?
-        mut stack.enter(functions, call_foreign, mut memory, callee, passed, origin: None)?
-      }
-      Called(callee, arguments: passed, origin) => match callee {
-        Defined(Machine(SwitchStack)) => {
-          stack = switch_stack(functions, mut memory, own stack, save: passed[0], restore: passed[1])?
-          None
-        }
-        Defined(Machine(StartStack)) => {
-          let suspension = Suspension.Unstarted(entry: passed[1], argument: passed[2])
-          Some([suspend(mut memory, own suspension)])
-        }
-        _ => mut stack.enter(functions, call_foreign, mut memory, callee, passed, origin)?
-      }
+  let initial_object_count = memory.object_count()
+  let checked = program.functions.get(entry).expect("the program holds no function of this name")
+  let passed = conform_all(checked.function().signature().parameters(), arguments).expect("the arguments do not fit the signature")
+  var execution = Execution(frames: [], own memory, calls: [])
+  mut execution.frames.push(frames.Frame.create(entry, checked, mut execution.memory, passed))
+  var ending = Ending.Unfinished
+  for _ in 0..step_limit {
+    let top = execution.frames[execution.frames.length() - 1]
+    let at = Position(symbol: top.symbol, block: top.block)
+    match mut execution.advance(program, answer) {
+      Ok(None) => continue
+      Ok(Some(reached)) => ending = own reached
+      Err(fault) => ending = Ending.Faulted(own fault, at)
     }
-    if returned is Some(values) {
-      if !stack.activations.is_empty() {
-        mut stack.finish_call(functions, memory, returned: values)?
-      } else if stack.belongs_to_host {
-        return Ok(copy values)
-      } else {
-        return Err(Fault.ReturnedFromStack)
-      }
-    }
+    break
   }
-}
-
-type AllocationKind =
-  | Heap
-  | Mapped
-  | Slot
-  | Static(is_writable: Bool)
-  | Reserved
-
-internal type Object(start: UInt64, end: UInt64)
-
-type Allocation(start: UInt64, size: UInt64, kind: AllocationKind, is_live: Bool, occupied: List[Object])
-
-public opaque type Memory(
-  bytes: Map[UInt64, UInt8],
-  allocations: List[Allocation],
-  next_address: UInt64,
-  addresses: Map[symbol.Referent, UInt64],
-  referents: Map[UInt64, symbol.Referent],
-  suspended: Map[UInt64, Suspension],
-  observed: Option[Owners],
-  remaining_edges: Option[UInt64],
-)
-
-type AccessKind = Reading | Writing
-
-let first_address: UInt64 = 0x4000_0000
-
-public fn Memory.empty() -> Memory {
-  Memory(
-    bytes: [:], allocations: [], next_address: first_address, addresses: [:], referents: [:], suspended: [:], observed: None,
-    remaining_edges: None,
-  )
-}
-
-public fn Memory.limit_edges(mut self, count: UInt64)
-  cost allocations == 0
-{
-  self.remaining_edges = Some(count)
-}
-
-fn Memory.follow_edge(mut self) -> Bool
-  cost allocations == 0
-{
-  let Some(remaining) = self.remaining_edges else { return true }
-  if remaining == 0 { return false }
-  self.remaining_edges = Some(remaining - 1)
-  true
-}
-
-fn Memory.reserve(mut self, bytes: UInt64, alignment: UInt64, kind: AllocationKind) -> UInt64
-  uses Panic
-{
-  let granularity = ordering.max(alignment, 16)
-  let start = rounding.round_up(self.next_address, alignment: granularity)
-  self.next_address = start + (bytes / 16 + 1) * 16
-  mut self.allocations.push(Allocation(start, size: bytes, kind, is_live: true, occupied: []))
-  start
-}
-
-public fn Memory.allocate(mut self, bytes: UInt64) -> UInt64
-  uses Panic
-{
-  mut self.allocate_aligned(bytes, alignment: 16)
-}
-
-public fn Memory.allocate_aligned(mut self, bytes: UInt64, alignment: UInt64) -> UInt64
-  uses Panic
-{
-  mut self.reserve(bytes, alignment, AllocationKind.Heap)
-}
-
-public fn Memory.map(mut self, bytes: UInt64, alignment: UInt64) -> UInt64
-  uses Panic
-{
-  mut self.reserve(bytes, alignment, AllocationKind.Mapped)
-}
-
-fn Memory.is_mapped(self, address: UInt64) -> Bool
-  cost allocations == 0
-{
-  self.is_allocated(address) && self.find_allocation(address) is Some(index) && self.allocations[index].kind is Mapped
-}
-
-fn Memory.find_allocation(self, address: UInt64) -> Option[UInt64]
-  ensures result is Some(index) ==> index < self.allocations.length()
-  cost allocations == 0
-{
-  var low: UInt64 = 0
-  var high = self.allocations.length()
-  while low < high
-    invariant low <= high && high <= self.allocations.length()
-    decreases high - low
-  {
-    let middle = low + (high - low) / 2
-    if self.allocations[middle].start <= address {
-      low = middle + 1
-    } else {
-      high = middle
-    }
-  }
-  if low == 0 { None } else { Some(low - 1) }
-}
-
-fn Memory.is_allocated(self, address: UInt64) -> Bool
-  cost allocations == 0
-{
-  let Some(index) = self.find_allocation(address) else { return false }
-  let allocation = self.allocations[index]
-  allocation.start <= address && address - allocation.start < allocation.size
-}
-
-internal fn Memory.allocation_count(self) -> UInt64 { self.allocations.length() }
-
-internal fn Memory.is_created_since(self, address: UInt64, allocation_count: UInt64) -> Bool {
-  self.find_allocation(address) is Some(index) && index >= allocation_count
-}
-
-internal fn Memory.find_object(self, address: UInt64) -> Option[Object]
-  ensures result is Some(object) ==> object.start <= address && address < object.end
-  cost allocations == 0
-{
-  let allocation = self.allocations[self.find_allocation(address)?]
-  if !allocation.is_live { return None }
-  let object = match allocation.kind {
-    Slot => copy allocation.occupied.find(fn(slot) { slot.start <= address && address < slot.end })?
-    Heap | Static(_) => {
-      let length = ordering.max(allocation.size, 1)
-      Object(start: allocation.start, end: integers.checked_add(allocation.start, length)?)
-    }
-    Mapped | Reserved => return None
-  }
-  if object.start <= address && address < object.end { Some(own object) } else { None }
-}
-
-public fn Memory.points_to_object(self, address: UInt64) -> Bool { self.find_object(address) is Some(_) }
-
-fn Memory.occupy(mut self, object: Object) {
-  if self.find_allocation(object.start) is Some(index) {
-    mut self.allocations[index].occupied.retain(fn(other) { other.end <= object.start || object.end <= other.start })
-    mut self.allocations[index].occupied.push(copy object)
-  }
-}
-
-fn Memory.vacate(mut self, start: UInt64) {
-  if self.find_allocation(start) is Some(index) {
-    mut self.allocations[index].occupied.retain(fn(object) { object.start != start })
-  }
-}
-
-fn Memory.release(mut self, index: UInt64)
-  requires index < self.allocations.length()
-{
-  let start = self.allocations[index].start
-  let size = self.allocations[index].size
-  self.allocations[index].is_live = false
-  for offset in 0..size {
-    mut self.bytes.remove(integers.wrapping_add(start, offset))
-  }
-}
-
-public fn Memory.free(mut self, address: UInt64, bytes: UInt64) -> Result[Unit, Fault] {
-  let Some(index) = self.find_allocation(address) else {
-    return Err(Fault.InvalidFree(address))
-  }
-  let allocation = self.allocations[index]
-  if allocation.start != address || allocation.size != bytes || allocation.kind != AllocationKind.Heap {
-    return Err(Fault.InvalidFree(address))
-  }
-  if !allocation.is_live {
-    return Err(Fault.DoubleFree(address))
-  }
-  mut self.release(index)
-  if mut self.observed is Some(touched) { mut touched.freed.push(address) }
-  Ok(Unit)
-}
-
-fn Memory.serve(mut self, routine: symbol.Symbol, arguments: List[UInt64]) -> Result[List[UInt64], Fault]
-  uses Panic
-{
-  if routine == routines.allocate_buffer { return Ok([mut self.allocate(arguments[0])]) }
-  mut self.free(arguments[0], arguments[1])?
-  Ok([])
-}
-
-fn Memory.release_slot(mut self, address: UInt64) {
-  if self.find_allocation(address) is Some(index) {
-    mut self.release(index)
-  }
-}
-
-internal fn Memory.is_constant(self, address: UInt64) -> Bool {
-  match self.find_allocation(address) {
-    Some(index) => self.allocations[index].kind == AllocationKind.Static(is_writable: false)
-    None => false
-  }
-}
-
-fn Memory.is_released_slot(self, address: UInt64) -> Bool {
-  match self.find_allocation(address) {
-    Some(index) => self.allocations[index].kind is Slot && !self.allocations[index].is_live
-    None => false
-  }
-}
-
-public fn Memory.live_blocks(self) -> List[UInt64] {
-  self.allocations.filter(fn(allocation) { allocation.is_live && allocation.kind is Heap }).map(fn(allocation) {
-    allocation.start
-  })
-}
-
-public fn Memory.block_size(self, address: UInt64) -> Option[UInt64] {
-  let allocation = self.allocations[self.find_allocation(address)?]
-  if allocation.is_live && allocation.start == address { Some(allocation.size) } else { None }
-}
-
-public fn Memory.read_bytes(self, address: UInt64, count: UInt64) -> Option[List[UInt8]] {
-  var bytes: List[UInt8] = []
-  for offset in 0..count {
-    let location = integers.wrapping_add(address, offset)
-    match self.bytes.get(location) {
-      Some(byte) => mut bytes.push(byte)
-      None if self.is_mapped(location) => mut bytes.push(0)
-      None => return None
-    }
-  }
-  Some(own bytes)
-}
-
-public fn Memory.write_bytes(mut self, address: UInt64, bytes: List[UInt8]) {
-  for offset, byte in bytes.enumerate() {
-    let location = integers.wrapping_add(address, offset)
-    mut self.bytes.insert(location, byte)
-    if self.is_allocated(location) && mut self.observed is Some(touched) { mut touched.include(location, is_written: true, is_private: false) }
-  }
-}
-
-public fn Memory.read_scalar(self, type: scalar.Scalar, address: UInt64) -> Option[UInt64] {
-  var bits: UInt64 = 0
-  for byte in self.read_bytes(address, count: type.bytes())?.reversed() {
-    bits = integers.wrapping_add(integers.wrapping_multiply(bits, 256), integers.from_integer(byte))
-  }
-  Some(bits)
-}
-
-public fn Memory.write_scalar(mut self, type: scalar.Scalar, address: UInt64, bits: UInt64) {
-  let count = match type {
-    Vector(..) => return
-    _ => type.bytes()
-  }
-  let bytes = bits.to_little_endian_bytes().to_list()
-  mut self.write_bytes(address, copy bytes[..count])
-}
-
-public fn Memory.read_vector(self, address: UInt64) -> Option[meaning.VectorBits] {
-  let bytes = self.read_bytes(address, count: 16)?
-  if bytes.length() == 16 { Some(meaning.VectorBits.from_little_endian_bytes(bytes)) } else { None }
-}
-
-public fn Memory.write_vector(mut self, address: UInt64, bits: meaning.VectorBits) {
-  mut self.write_bytes(address, bits.to_little_endian_bytes())
-}
-
-public fn Memory.read(self, address: UInt64) -> Option[UInt64] {
-  self.read_scalar(scalar.Scalar.Pointer, address)
-}
-
-public fn Memory.write(mut self, address: UInt64, word: UInt64) {
-  mut self.write_scalar(scalar.Scalar.Pointer, address, bits: word)
-}
-
-fn Memory.require_written(self, address: UInt64, length: UInt64) -> Result[Unit, Fault]
-  cost allocations == 0
-{
-  for offset in 0..length {
-    let location = integers.wrapping_add(address, offset)
-    if !self.bytes.contains_key(location) && !self.is_mapped(location) {
-      return Err(Fault.UnwrittenAddress(location))
-    }
-  }
-  Ok(Unit)
-}
-
-fn Memory.is_readable(self, address: UInt64, bytes: UInt64) -> Bool {
-  if self.find_allocation(address) is Some(index) && self.allocations[index].kind is Slot {
-    let frame = self.allocations[index]
-    if frame.start <= address && address - frame.start <= frame.size { return frame.is_live }
-  }
-  self.require_access(address, length: bytes, AccessKind.Reading) is Ok(_)
-}
-
-fn Memory.require_access(self, address: UInt64, length: UInt64, access: AccessKind) -> Result[Unit, Fault]
-  cost allocations == 0
-{
-  if length == 0 {
-    return Ok(Unit)
-  }
-  if self.find_allocation(address) is Some(index) {
-    let allocation = self.allocations[index]
-    if allocation.start <= address && address - allocation.start < allocation.size {
-      if !allocation.is_live {
-        return Err(if allocation.kind is Slot { Fault.UseAfterReturn(address) } else { Fault.UseAfterFree(address) })
-      }
-      let available = if allocation.kind is Slot {
-        let Some(object) = self.find_object(address) else { return Err(Fault.UnallocatedAddress(address)) }
-        object.end - address
-      } else {
-        allocation.size - (address - allocation.start)
-      }
-      if length > available {
-        return Err(Fault.UnallocatedAddress(integers.wrapping_add(address, available)))
-      }
-      if access is Writing && allocation.kind == AllocationKind.Static(is_writable: false) {
-        return Err(Fault.ReadOnlyAddress(address))
-      }
-      return Ok(Unit)
-    }
-  }
-  let written = self.require_written(address, length)
-  if access is Writing && written is Err(UnwrittenAddress(location)) {
-    return Err(Fault.UnallocatedAddress(location))
-  }
-  own written
-}
-
-fn Memory.load(self, type: scalar.Scalar, address: UInt64) -> Result[UInt64, Fault] {
-  let length = type.bytes()
-  self.require_access(address, length, AccessKind.Reading)?
-  self.require_written(address, length)?
-  self.read_scalar(type, address).ok_or(Fault.UnwrittenAddress(address))
-}
-
-fn Memory.store(mut self, type: scalar.Scalar, address: UInt64, bits: UInt64) -> Result[Unit, Fault] {
-  self.require_access(address, length: type.bytes(), AccessKind.Writing)?
-  mut self.write_scalar(type, address, bits)
-  Ok(Unit)
-}
-
-fn Memory.load_value(self, type: scalar.Scalar, address: UInt64) -> Result[meaning.VectorValue, Fault] {
-  match type {
-    Vector(width, ..) => {
-      let length = width.bytes()
-      self.require_access(address, length, AccessKind.Reading)?
-      self.require_written(address, length)?
-      self.read_vector(address).map(fn(bits) { meaning.VectorValue.Vector(bits) }).ok_or(Fault.UnwrittenAddress(address))
-    }
-    _ => Ok(meaning.VectorValue.Scalar(self.load(type, address)?))
-  }
-}
-
-fn Memory.store_value(
-  mut self,
-  type: scalar.Scalar,
-  address: UInt64,
-  value: meaning.VectorValue,
-) -> Result[Unit, Fault]
-  uses Panic
-{
-  match type, value {
-    Vector(width, ..), Vector(bits) => {
-      self.require_access(address, length: width.bytes(), AccessKind.Writing)?
-      mut self.write_vector(address, bits)
-      Ok(Unit)
-    }
-    _, Scalar(bits) => mut self.store(type, address, bits)
-    _, _ => Panic.crash("vector value mismatch in store")
-  }
-}
-
-fn Memory.exchange_bytes(mut self, first: UInt64, second: UInt64, count: UInt64) -> Result[Unit, Fault] {
-  self.require_access(first, length: count, AccessKind.Writing)?
-  self.require_access(second, length: count, AccessKind.Writing)?
-  for offset in 0..count {
-    let (left, right) = (integers.wrapping_add(first, offset), integers.wrapping_add(second, offset))
-    let (left_byte, right_byte) = (copy self.bytes.get(left), copy self.bytes.get(right))
-    mut self.put_byte(left, right_byte)
-    mut self.put_byte(right, left_byte)
-  }
-  Ok(Unit)
-}
-
-fn Memory.put_byte(mut self, address: UInt64, byte: Option[UInt8]) {
-  match byte {
-    Some(written) => mut self.bytes.insert(address, written)
-    None => mut self.bytes.remove(address)
-  }
-}
-
-fn Memory.move_bytes(mut self, target: UInt64, source: UInt64, count: UInt64) -> Result[Unit, Fault] {
-  self.require_access(source, length: count, AccessKind.Reading)?
-  self.require_access(target, length: count, AccessKind.Writing)?
-  var moved: List[Option[UInt8]] = []
-  for offset in 0..count {
-    mut moved.push(copy self.bytes.get(integers.wrapping_add(source, offset)))
-  }
-  for offset, byte in moved.enumerate() {
-    let location = integers.wrapping_add(target, offset)
-    mut self.put_byte(location, byte)
-  }
-  Ok(Unit)
-}
-
-fn list_slots(function: ssa.Draft, contents: ssa.ValueId) -> List[ssa.SlotId]
-  uses Panic
-{
-  match ssa.find_region(function.values, contents) {
-    Some(region) => function.regions[region.index].places.filter_map(fn(place) { place.slot() })
-    None => []
-  }
-}
-
-fn Activation.clear_slot(mut self, function: ssa.Draft, memory: mut Memory, slot: ssa.SlotId)
-  uses Panic
-{
-  let start = self.slots[slot.index]
-  for address in start..start + function.header.slots[slot.index].bytes {
-    mut memory.bytes.remove(address)
-    mut self.frame.owners.touches.remove(address)
-  }
-}
-
-fn Activation.begin_slot(mut self, function: ssa.Draft, memory: mut Memory, slot: ssa.SlotId)
-  uses Panic
-{
-  let (start, bytes) = (self.slots[slot.index], function.header.slots[slot.index].bytes)
-  mut self.clear_slot(function, mut memory, slot)
-  for occupant in copy self.occupants {
-    if ssa.ranges_meet(start, bytes, self.slots[occupant.index], function.header.slots[occupant.index].bytes) {
-      mut self.occupants.remove(occupant)
-      mut self.awaited.insert(occupant)
-    }
-  }
-  mut self.occupants.insert(slot)
-  mut memory.occupy(Object(start, end: start + bytes))
-}
-
-fn Activation.begin_slots(mut self, function: ssa.Draft, memory: mut Memory, step: ssa.Step)
-  uses Panic
-{
-  for operand_index in 0..step.operand_count() {
-    for slot in copy self.named_slots.slots_of(step.operand(operand_index)) {
-      if function.header.slots[slot.index].bytes > 0 && !self.occupants.contains(slot) { mut self.awaited.insert(slot) }
-    }
-  }
-  if self.awaited.is_empty() || step is Dead(..) { return }
-  let footprint = footprints.trace(step)
-  for position in 0..footprint.length() {
-    let access = footprint.access(position)
-    if access is Begin(_) | End(_) { continue }
-    for contents in [access.used(), access.defined()].filter_map(fn(accessed) { copy accessed }) {
-      for slot in list_slots(function, contents) {
-        if !self.awaited.contains(slot) { continue }
-        mut self.awaited.remove(slot)
-        mut self.begin_slot(function, mut memory, slot)
-      }
-    }
-  }
-}
-
-fn Activation.holds_contents(self, function: ssa.Draft, slot: ssa.SlotId) -> Bool
-  uses Panic
-{
-  for region, _ in self.frame.current {
-    if function.regions[region.index].places.any(fn(place) { place.slot() == Some(slot) }) {
-      return true
-    }
-  }
-  false
-}
-
-fn Activation.end_slots(mut self, function: ssa.Draft, memory: mut Memory, contents: ssa.ValueId)
-  uses Panic
-{
-  for slot in list_slots(function, contents) {
-    if self.occupants.contains(slot) && !self.holds_contents(function, slot) {
-      mut self.vacate_slot(function, mut memory, slot)
-      mut self.awaited.insert(slot)
-    }
-  }
-}
-
-fn Activation.vacate_slot(mut self, function: ssa.Draft, memory: mut Memory, slot: ssa.SlotId)
-  uses Panic
-{
-  mut self.clear_slot(function, mut memory, slot)
-  mut self.occupants.remove(slot)
-  mut memory.vacate(self.slots[slot.index])
-}
-
-fn Activation.end_slot(mut self, function: ssa.Draft, memory: mut Memory, slot: ssa.SlotId)
-  uses Panic
-{
-  mut self.awaited.remove(slot)
-  if self.occupants.contains(slot) { mut self.vacate_slot(function, mut memory, slot) }
-}
-
-internal type Owner(region: ssa.RegionId, generation: UInt64)
-
-internal type Claim(owner: Owner, is_written: Bool)
-
-internal type Touch(claims: List[Claim], is_written: Bool, is_private: Bool)
-
-internal type Owners(
-  touches: Map[UInt64, Touch], generations: Map[ssa.RegionId, UInt64], abandoned: Set[Owner], freed: List[UInt64],
-)
-
-fn Owners.empty() -> Owners {
-  Owners(touches: [:], generations: [:], abandoned: [], freed: [])
-}
-
-fn Owners.include(mut self, address: UInt64, is_written: Bool, is_private: Bool) {
-  let touch = mut self.touches.get_or_insert(address, default: Touch(claims: [], is_written: false, is_private: true))
-  touch.is_written = touch.is_written || is_written
-  touch.is_private = touch.is_private && is_private
-}
-
-fn Owners.generation(self, region: ssa.RegionId) -> UInt64 {
-  match self.generations.get(region) {
-    Some(generation) => generation
-    None => 0
-  }
-}
-
-fn Owners.forget(mut self, region: ssa.RegionId)
-  uses Panic
-{
-  mut self.generations.insert(region, self.generation(region) + 1)
-}
-
-fn Owners.abandon(mut self, region: ssa.RegionId)
-  uses Panic
-{
-  mut self.abandoned.insert(Owner(region, generation: self.generation(region)))
-  mut self.forget(region)
-}
-
-fn Owners.is_abandoned(self, address: UInt64) -> Bool {
-  self.touches.get(address) is Some(touch) && touch.claims.any(fn(claim) { self.abandoned.contains(claim.owner) })
-}
-
-fn Owners.list_live_claims(self, address: UInt64) -> List[Claim] {
-  match self.touches.get(address) {
-    Some(touch) => touch.claims.filter(fn(claim) { claim.owner.generation == self.generation(claim.owner.region) })
-    None => []
-  }
-}
-
-fn find_conflict(claims: List[Claim], region: ssa.RegionId, is_written: Bool) -> Option[ssa.RegionId] {
-  match claims.find(fn(claim) { claim.owner.region != region && (is_written || claim.is_written) }) {
-    Some(claim) => Some(claim.owner.region)
-    None => None
-  }
-}
-
-fn Owners.claim(
-  mut self,
-  memory: Memory,
-  region: ssa.RegionId,
-  start: UInt64,
-  count: UInt64,
-  is_written: Bool,
-) -> Result[Unit, Fault]
-  uses Panic
-{
-  if memory.is_constant(start) {
-    return Ok(Unit)
-  }
-  let owner = Owner(region, generation: self.generation(region))
-  for offset in 0..count {
-    let address = start + offset
-    if self.is_abandoned(address) {
-      return Err(Fault.AbandonedMemory(address))
-    }
-    let live = self.list_live_claims(address)
-    if find_conflict(live, region, is_written) is Some(other) {
-      return Err(Fault.AliasedRegions(address, first: other, second: region))
-    }
-    var claims = live.filter(fn(claim) { claim.owner != owner })
-    let was_written = live.any(fn(claim) { claim.owner == owner && claim.is_written })
-    mut claims.push(Claim(owner, is_written: is_written || was_written))
-    mut self.include(address, is_written, is_private: false)
-    if mut self.touches.get_mut(address) is Some(touch) { touch.claims = own claims }
-  }
-  Ok(Unit)
-}
-
-fn Owners.include_callee(mut self, callee: Owners, memory: Memory, listed: List[ssa.RegionId]) -> Result[Unit, Fault]
-  uses Panic
-{
-  for address, reached in callee.touches {
-    if self.is_abandoned(address) {
-      return Err(Fault.AbandonedMemory(address))
-    }
-    let live = self.list_live_claims(address)
-    if live.first() is Some(claim) {
-      let Some(reaching) = live.find(fn(candidate) { listed.contains(candidate.owner.region) }) else {
-        return Err(Fault.UnlistedRegion(address, region: claim.owner.region))
-      }
-      let region = reaching.owner.region
-      if find_conflict(live, region, is_written: reached.is_written) is Some(other) {
-        return Err(Fault.AliasedRegions(address, first: other, second: region))
-      }
-    }
-    if !memory.is_released_slot(address) {
-      mut self.include(address, reached.is_written, reached.is_private)
-    }
-  }
-  mut self.freed.append_items(callee.freed)
-  Ok(Unit)
-}
-
-public type ReportKind = Panicked | FailedAssertion | ReachedTodo
-
-public type Report(kind: ReportKind, message: String, origin: Option[ssa.Origin])
-
-let int: scalar.Scalar = scalar.Scalar.Integer(scalar.Width.Bits32)
-
-fn find_kind(called: symbol.Symbol) -> Option[ReportKind] {
-  if called == routines.routine_symbol(routines.Routine.Panic) {
-    Some(ReportKind.Panicked)
-  } else if called == routines.routine_symbol(routines.Routine.FailAssertion) {
-    Some(ReportKind.FailedAssertion)
-  } else if called == routines.routine_symbol(routines.Routine.ReachTodo) {
-    Some(ReportKind.ReachedTodo)
-  } else {
-    None
-  }
-}
-
-fn find_failure(called: symbol.Symbol) -> Option[routines.Failure]
-  uses Panic
-{
-  for failure in routines.list_failures() {
-    if called == routines.routine_symbol(routines.Routine.Fail(failure)) { return Some(failure) }
-  }
-  None
-}
-
-public fn Memory.read_report(self, fault: Fault) -> Option[Report]
-  uses Panic
-{
-  let UnknownFunction(symbol: called, arguments, origin) = fault else {
-    return None
-  }
-  if find_failure(called) is Some(failure) {
-    return Some(Report(kind: ReportKind.Panicked, message: failure.message(), origin))
-  }
-  let kind = find_kind(called)?
-  let start = copy arguments.get(0)?
-  let length = copy arguments.get(1)?
-  Some(Report(kind, message: String.from_utf8(self.read_bytes(start, count: length)?).ok()?, origin))
+  Run(own ending, calls: own execution.calls, memory: own execution.memory, initial_object_count)
 }

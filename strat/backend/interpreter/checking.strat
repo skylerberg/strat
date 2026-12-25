@@ -1,0 +1,229 @@
+use backend.ir
+use backend.ir.flow
+use backend.ssa
+use backend.ssa.graph
+use support.tables
+
+public type Defect =
+  | UnorderedBlocks
+  | WrongEntryParameters
+  | NotParameter(node: tables.Id[ir.Node])
+  | PlacedTwice(node: tables.Id[ir.Node])
+  | UnknownSlot(node: tables.Id[ir.Node])
+  | WrongOperandCount(node: tables.Id[ir.Node])
+  | WrongExit(block: tables.Id[ir.Block])
+  | WrongArguments(source: tables.Id[ir.Block], target: tables.Id[ir.Block])
+  | ReadBeforeDefinition(node: tables.Id[ir.Node], block: tables.Id[ir.Block])
+
+type Point(block: UInt64, position: UInt64)
+
+type Definition =
+  | Everywhere
+  | From(point: Point)
+  | Nowhere
+
+public opaque type CheckedFunction(function: ir.Function, definitions: tables.Table[ir.Node, Definition])
+
+public fn CheckedFunction.function(self) -> view ir.Function
+  views self
+  ensures identical(result, self.function)
+  cost allocations == 0
+{
+  self.function
+}
+
+public fn CheckedFunction.node(self, node: tables.Id[ir.Node]) -> view ir.Node
+  views self
+  uses Panic
+  ensures ir.names_nodes(result.operands, count: node.index)
+{
+  let entry = self.function.nodes().entries()[node.index]
+  if !entry.operands.all(fn(operand) { operand.index < node.index }) { Panic.crash("node ${node.index} reads a later node") }
+  entry
+}
+
+public fn CheckedFunction.defining_block(self, node: tables.Id[ir.Node]) -> Option[UInt64]
+  uses Panic
+  cost allocations == 0
+{
+  if self.definitions.entries()[node.index] is From(point) { Some(point.block) } else { None }
+}
+
+fn precedes(flow: graph.Graph, first: Point, second: Point) -> Bool
+  cost allocations == 0
+{
+  if first.block == second.block { return first.position <= second.position }
+  second.block < flow.block_count() && flow.dominators().dominates(ssa.BlockId(first.block), block: ssa.BlockId(second.block))
+}
+
+fn is_defined_at(flow: graph.Graph, definition: Definition, reader: Point) -> Bool
+  cost allocations == 0
+{
+  match definition {
+    Everywhere => true
+    From(point) => precedes(flow, point, reader)
+    Nowhere => false
+  }
+}
+
+fn later(flow: graph.Graph, first: Definition, second: Definition) -> Definition
+  cost allocations == 0
+{
+  match first, second {
+    Everywhere, _ => second
+    _, Everywhere => first
+    From(one), From(other) => {
+      if precedes(flow, one, other) { second } else if precedes(flow, other, one) { first } else { Definition.Nowhere }
+    }
+    _, _ => Definition.Nowhere
+  }
+}
+
+fn place_listed_nodes(function: ir.Function) -> Result[tables.Table[ir.Node, Option[Point]], Defect] {
+  let blocks = function.blocks()
+  var placed: tables.Table[ir.Node, Option[Point]] = tables.Table.filled(None, count: function.nodes().length())
+  for block in 0..blocks.length() {
+    let (parameters, effects, ..) = blocks.at(blocks.key(block))
+    for parameter in parameters {
+      if !function.nodes().has(parameter) || !(function.nodes().at(parameter).operator is Parameter(_)) {
+        return Err(Defect.NotParameter(parameter))
+      }
+      place(mut placed, parameter, Point(block, position: 0))?
+    }
+    for position, effect in effects.enumerate() { place(mut placed, effect, Point(block, position: position + 1))? }
+  }
+  Ok(own placed)
+}
+
+fn place(placed: mut tables.Table[ir.Node, Option[Point]], node: tables.Id[ir.Node], point: Point) -> Result[Unit, Defect] {
+  if !placed.has(node) || placed.at(node) is Some(_) { return Err(Defect.PlacedTwice(node)) }
+  mut placed.set(node, Some(point))
+  Ok(Unit)
+}
+
+fn find_definitions(function: ir.Function, flow: graph.Graph) -> Result[tables.Table[ir.Node, Definition], Defect]
+  uses Panic
+{
+  let placed = place_listed_nodes(function)?
+  var definitions: List[Definition] = List.with_capacity(placed.length())
+  for node, point in function.nodes().entries().zip(placed.entries()) {
+    mut definitions.push(match point {
+      Some(listed) => Definition.From(listed)
+      None if node.operator is Parameter(_) => Definition.Nowhere
+      None => node.operands.fold(Definition.Everywhere, fn(latest, operand) { later(flow, latest, definitions[operand.index]) })
+    })
+  }
+  Ok(tables.Table.from(own definitions))
+}
+
+fn count_operands(operator: ir.Operator) -> Option[UInt64]
+  cost allocations == 0
+{
+  match operator {
+    Parameter(_) | Constant(..) | VectorConstant(..) | SymbolAddress(..) | SlotAddress(_) | Begin(_) | End(_) => Some(0)
+    Unary(_) | Convert(_) | VectorUnary(..) | FloatToInteger(..) | Load(_) | Allocate | Result(_) => Some(1)
+    ElementAddress(..) | Binary(_) | Compare(_) | VectorBinary(..) | Divide(..) | Remainder(..) | Store(_) | Exchange(_) | Free => Some(2)
+    FusedMultiplyAdd(_) | Select(_) | Copy => Some(3)
+    Atomic(operator: atomic) => match atomic {
+      Load => Some(1)
+      Exchange | Add | Or => Some(2)
+      CompareExchange => Some(3)
+    }
+    Call(callee) => count_call_operands(callee)
+  }
+}
+
+fn count_call_operands(callee: ir.Callee) -> Option[UInt64]
+  cost allocations == 0
+{
+  match callee {
+    Named(function) => Some(function.signature().parameters().length())
+    Pointed(signature) => {
+      let count = signature.parameters().length()
+      if count < UInt64.maximum { Some(count + 1) } else { None }
+    }
+  }
+}
+
+fn check_nodes(function: ir.Function) -> Result[Unit, Defect] {
+  let nodes = function.nodes()
+  for position in 0..nodes.length() {
+    let node = nodes.key(position)
+    let (operator, operands) = nodes.at(node)
+    if operator is SlotAddress(slot) | Begin(slot) | End(slot) && !function.slots().has(slot) { return Err(Defect.UnknownSlot(node)) }
+    if count_operands(operator) != Some(operands.length()) { return Err(Defect.WrongOperandCount(node)) }
+  }
+  Ok(Unit)
+}
+
+fn has_right_exit(function: ir.Function, exit: ir.Exit) -> Bool {
+  let (operand_count, edge_count) = (exit.operands.length(), exit.edges.length())
+  match exit.kind {
+    Jump => operand_count == 0 && edge_count == 1
+    Branch => operand_count == 1 && edge_count == 2
+    Switch(values) => operand_count == 1 && edge_count > 0 && edge_count - 1 == values.length()
+    Return => operand_count == function.signature().results().length() && edge_count == 0
+    TailCall(callee) => count_call_operands(callee) == Some(operand_count) && edge_count == 0
+    Unreachable => operand_count == 0 && edge_count == 0
+  }
+}
+
+fn check_blocks(function: ir.Function) -> Result[Unit, Defect]
+  uses Panic
+{
+  let blocks = function.blocks()
+  if blocks.length() == 0 { return Err(Defect.UnorderedBlocks) }
+  let entered = blocks.at(blocks.key(0)).parameters.map(fn(parameter) { copy function.nodes().entries()[parameter.index].operator })
+  if entered != function.signature().parameters().map(fn(type) { ir.Operator.Parameter(type) }) { return Err(Defect.WrongEntryParameters) }
+  for position in 0..blocks.length() {
+    let block = blocks.key(position)
+    let exit = blocks.at(block).exit
+    if !has_right_exit(function, exit) { return Err(Defect.WrongExit(block)) }
+    for edge in exit.edges {
+      if blocks.entries()[edge.target.index].parameters.length() != edge.arguments.length() {
+        return Err(Defect.WrongArguments(source: block, target: edge.target))
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_operands(
+  flow: graph.Graph, definitions: tables.Table[ir.Node, Definition], operands: List[tables.Id[ir.Node]], reader: Point,
+) -> Result[Unit, Defect]
+  uses Panic
+{
+  for operand in operands {
+    if !is_defined_at(flow, definitions.entries()[operand.index], reader) {
+      return Err(Defect.ReadBeforeDefinition(node: operand, block: tables.Id(reader.block)))
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_reads(function: ir.Function, flow: graph.Graph, definitions: tables.Table[ir.Node, Definition]) -> Result[Unit, Defect]
+  uses Panic
+{
+  let blocks = function.blocks()
+  for position in 0..blocks.length() {
+    let (effects, exit, ..) = blocks.at(blocks.key(position))
+    for index, effect in effects.enumerate() {
+      check_operands(flow, definitions, function.nodes().entries()[effect.index].operands, Point(block: position, position: index))?
+    }
+    let end = Point(block: position, position: effects.length())
+    check_operands(flow, definitions, exit.operands, end)?
+    for edge in exit.edges { check_operands(flow, definitions, edge.arguments, end)? }
+  }
+  Ok(Unit)
+}
+
+public fn CheckedFunction.create(function: own ir.Function) -> Result[CheckedFunction, Defect]
+  uses Panic
+{
+  let flow = flow.describe_flow(function).ok_or(Defect.UnorderedBlocks)?
+  check_nodes(function)?
+  let definitions = find_definitions(function, flow)?
+  check_blocks(function)?
+  check_reads(function, flow, definitions)?
+  Ok(CheckedFunction(own function, own definitions))
+}
