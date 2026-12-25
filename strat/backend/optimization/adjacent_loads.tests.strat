@@ -1,0 +1,147 @@
+use backend.interpreter
+use backend.meaning
+use backend.optimization.memory
+use backend.optimization.unused_steps
+use backend.scalar
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.drafting
+
+let half: scalar.Width = scalar.Width.Bits32
+let wide: scalar.Width = scalar.Width.Bits64
+
+type Piece(offset: Int64, shift: UInt64)
+
+type Between = Nothing | StoreThroughAlias | Branch
+
+fn convert(
+  builder: mut drafting.Builder, conversion: meaning.Conversion, value: ssa.ValueId,
+) -> ssa.ValueId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.compute(ssa.Operation.Convert(conversion, value))
+}
+
+fn combine_words(
+  builder: mut drafting.Builder, operator: meaning.IntegerBinary, left: ssa.ValueId, right: ssa.ValueId,
+) -> ssa.ValueId
+  ensures builder.block_count() == old(builder.block_count())
+{
+  mut builder.compute(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width: wide), left, right))
+}
+
+fn build_joined(pieces: List[Piece], width: scalar.Width, swaps: Bool, between: Between) -> checker.Function
+  uses Panic
+{
+  var builder = memory.start_aliasing([memory.pointer, memory.pointer], results: [memory.word])
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(0))
+  let entry = mut builder.add_block()
+  let base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let other = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  var contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
+  var joined = memory.number(mut builder, bits: 0)
+  var block = entry
+  for index, (offset, shift) in pieces.enumerate()
+    invariant block.index < builder.block_count()
+  {
+    if index + 1 == pieces.length() {
+      if between is StoreThroughAlias {
+        let stored = memory.number(mut builder, bits: 0)
+        contents = memory.store(mut builder, block, region, address: other, value: stored, contents)
+      }
+      if between is Branch {
+        let is_zero = memory.is_less(mut builder, joined, memory.number(mut builder, bits: 1))
+        let otherwise = mut builder.add_block()
+        let next = mut builder.add_block()
+        let nothing = memory.number(mut builder, bits: 0)
+        if block.index >= builder.block_count() || otherwise.index >= builder.block_count() || next.index >= builder.block_count() {
+          Panic.crash("a block is missing")
+        }
+        mut builder.finish_block(block, memory.branch(is_zero, yes: otherwise, no: next))
+        mut builder.finish_block(otherwise, ssa.Terminator.Return(values: [nothing], contents: [contents]))
+        block = next
+        if block.index >= builder.block_count() { Panic.crash("the last block is missing") }
+      }
+    }
+    let address = memory.field(mut builder, base, offset)
+    let output = mut builder.output(ssa.ValueType.Scalar(scalar.Scalar.Integer(width)))
+    mut builder.add_step(block, ssa.Step.Load(output, address, contents))
+    let ordered = if swaps {
+      let operator = meaning.Unary.OnInteger(operator: meaning.IntegerUnary.SwapBytes, width)
+      mut builder.compute(ssa.Operation.Unary(operator, value: output))
+    } else {
+      output
+    }
+    let extended = convert(mut builder, meaning.Conversion.ZeroExtend(source: width, target: wide), ordered)
+    let raised = combine_words(mut builder, meaning.IntegerBinary.ShiftLeft, extended, memory.number(mut builder, bits: shift))
+    joined = combine_words(mut builder, meaning.IntegerBinary.Or, joined, raised)
+  }
+  mut builder.finish_block(block, ssa.Terminator.Return(values: [joined], contents: [contents]))
+  memory.finish(own builder)
+}
+
+fn join(function: own checker.Function) -> checker.Function
+  uses Panic
+{
+  memory.accept_rewriting(unused_steps.remove_unused_steps(memory.accept_rewriting(join_loads(own function))))
+}
+
+fn read_with(function: checker.Function) -> Result[List[UInt64], interpreter.Fault]
+  uses Panic, RunForever
+{
+  var held = interpreter.Memory.empty()
+  let start = mut held.allocate(8)
+  let other = mut held.allocate(8)
+  mut held.write_bytes(start, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+  memory.run_in(function, mut held, [start, other])
+}
+
+let bytes_from_the_greatest: List[Piece] = [
+  Piece(offset: 0, shift: 24), Piece(offset: 1, shift: 16), Piece(offset: 2, shift: 8), Piece(offset: 3, shift: 0),
+]
+
+test "bytes joined from the least are one load" uses Panic, RunForever {
+  let bytes = List.generate(8, fn(index) { Piece(offset: index.to_signed_bits(), shift: 8 * index) })
+  let joined = join(build_joined(bytes, scalar.Width.Bits8, swaps: false, Between.Nothing))
+  assert memory.count_loads(joined) == 1 && read_with(joined) == Ok([0x8877_6655_4433_2211])
+}
+
+test "bytes joined from the greatest are one load with swapped bytes" uses Panic, RunForever {
+  let joined = join(build_joined(bytes_from_the_greatest, scalar.Width.Bits8, swaps: false, Between.Nothing))
+  assert memory.count_loads(joined) == 1 && read_with(joined) == Ok([0x1122_3344])
+}
+
+test "swapped halves joined from the greatest are one load" uses Panic, RunForever {
+  let halves = [Piece(offset: 0, shift: 32), Piece(offset: 4, shift: 0)]
+  let joined = join(build_joined(halves, half, swaps: true, Between.Nothing))
+  assert memory.count_loads(joined) == 1 && read_with(joined) == Ok([0x1122_3344_5566_7788])
+}
+
+test "halves in the other order than their bytes stay two loads" uses Panic, RunForever {
+  let halves = [Piece(offset: 0, shift: 32), Piece(offset: 4, shift: 0)]
+  let joined = join(build_joined(halves, half, swaps: false, Between.Nothing))
+  assert memory.count_loads(joined) == 2 && read_with(joined) == Ok([0x4433_2211_8877_6655])
+}
+
+test "bytes with a gap between them stay apart" uses Panic, RunForever {
+  let apart = [
+    Piece(offset: 0, shift: 0), Piece(offset: 2, shift: 8), Piece(offset: 4, shift: 16), Piece(offset: 6, shift: 24),
+  ]
+  let joined = join(build_joined(apart, scalar.Width.Bits8, swaps: false, Between.Nothing))
+  assert memory.count_loads(joined) == 4 && read_with(joined) == Ok([0x7755_3311])
+}
+
+test "bytes read before and after a write stay apart" uses Panic, RunForever {
+  let joined = join(build_joined(bytes_from_the_greatest, scalar.Width.Bits8, swaps: false, Between.StoreThroughAlias))
+  assert memory.count_loads(joined) == 4 && read_with(joined) == Ok([0x1122_3344])
+}
+
+test "a joined load stands where the last byte is read" uses Panic, RunForever {
+  let joined = join(build_joined(bytes_from_the_greatest, scalar.Width.Bits8, swaps: false, Between.Branch))
+  let width = scalar.Scalar.Integer(half)
+  let is_joined = fn(block: ssa.Block) {
+    block.steps.any(fn(step) { step is Load(output, ..) && ssa.find_scalar_type(joined.draft().values, output) == Some(width) })
+  }
+  assert joined.draft().blocks.count_where(fn(block) { is_joined(block) }) == 1 && !is_joined(joined.draft().blocks[0])
+  assert read_with(joined) == Ok([0x1122_3344])
+}
