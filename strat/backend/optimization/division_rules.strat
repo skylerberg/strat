@@ -1,0 +1,136 @@
+use backend.meaning
+use backend.optimization.expressions
+use backend.optimization.terms
+use backend.rules
+use backend.rules.bounds
+use backend.rules.division
+use backend.rules.quotients
+use backend.scalar
+use backend.ssa
+use standard.numbers.integers
+use support.tables
+
+let unsigned: scalar.Signedness = scalar.Signedness.Unsigned
+
+let signed: scalar.Signedness = scalar.Signedness.Signed
+
+let half: scalar.Width = scalar.Width.Bits32
+
+public type Ranges(dividend: bounds.Bounds, divisor: bounds.Bounds)
+
+public fn drop_sign(division: expressions.Integers, ranges: Ranges) -> expressions.Integers
+  cost allocations == 0
+{
+  if !quotients.ignores_sign(division.width, ranges.dividend, ranges.divisor) { return division }
+  match division.operator {
+    Divide(Signed) => division with (operator: meaning.IntegerBinary.Divide(unsigned))
+    Remainder(Signed) => division with (operator: meaning.IntegerBinary.Remainder(unsigned))
+    _ => division
+  }
+}
+
+public fn divide_below(division: expressions.Integers, limit: quotients.DividendLimit) -> Option[terms.Term] {
+  let (operator, width, left: dividend, right: divisor) = division
+  let (numerator, denominator) = (terms.known(dividend), terms.known(divisor))
+  match operator, limit {
+    Remainder(Unsigned), Divisor => Some(own numerator)
+    Divide(Unsigned), Divisor => Some(terms.number(width, bits: 0))
+    Remainder(Unsigned), TwiceDivisor => {
+      let is_below = terms.test(meaning.IntegerComparison.Less(unsigned), width, terms.known(dividend), terms.known(divisor))
+      let excess = terms.integers(meaning.IntegerBinary.Subtract, width, terms.known(dividend), own denominator)
+      Some(terms.selection(scalar.Scalar.Integer(width), own is_below, own numerator, own excess))
+    }
+    Divide(Unsigned), TwiceDivisor => {
+      let is_reached = terms.test(meaning.IntegerComparison.LessOrEqual(unsigned), width, own denominator, own numerator)
+      Some(terms.resized(source: scalar.Width.Bits8, target: width, own is_reached))
+    }
+    _, _ => None
+  }
+}
+
+public fn fits_half(division: expressions.Integers, ranges: Ranges) -> Bool
+  cost allocations == 0
+{
+  division.operator is Divide(Unsigned) | Remainder(Unsigned) && division.width is Bits64
+    && quotients.fits_width(half, ranges.dividend, ranges.divisor)
+}
+
+public fn simplify(known: expressions.Expressions, division: expressions.Integers) -> Option[terms.Term] {
+  let ranges = Ranges(dividend: known.range_of(division.left)?, divisor: known.range_of(division.right)?)
+  let reduced = drop_sign(division, ranges)
+  if quotients.find_dividend_limit(reduced.width, ranges.dividend, ranges.divisor) is Some(limit) {
+    let is_power_of_two = known.constant_of(division.right) is Some(bits) && integers.count_ones(bits) == 1
+    if limit is Divisor || !is_power_of_two { return divide_below(reduced, limit) }
+  }
+  let replacement = rules.simplify_binary(reduced.operator, reduced.width, known.operand(reduced.left), known.operand(reduced.right))
+  if replacement is None && known.constant_of(reduced.right) is None { return None }
+  if reduced == division { return None }
+  Some(terms.integers(reduced.operator, reduced.width, terms.known(reduced.left), terms.known(reduced.right)))
+}
+
+fn divide_by_unsigned_magic(width: scalar.Width, dividend: tables.Id[ssa.Node], magic: division.UnsignedMagic) -> terms.Term {
+  let shifted = fn(value: own terms.Term, amount: UInt64) {
+    terms.integers(meaning.IntegerBinary.ShiftRight(unsigned), width, own value, terms.number(width, amount))
+  }
+  let multiply = fn() {
+    terms.integers(
+      meaning.IntegerBinary.MultiplyHigh(unsigned), width, shifted(terms.known(dividend), magic.pre_shift), terms.number(width, magic.multiplier),
+    )
+  }
+  if !magic.needs_add { return shifted(multiply(), magic.shift) }
+  let difference = terms.integers(meaning.IntegerBinary.Subtract, width, shifted(terms.known(dividend), magic.pre_shift), multiply())
+  shifted(terms.integers(meaning.IntegerBinary.Add, width, multiply(), shifted(own difference, 1)), magic.shift)
+}
+
+fn divide_by_power_of_two(width: scalar.Width, dividend: tables.Id[ssa.Node], shift: UInt64) -> terms.Term
+  requires shift < 8 * width.bytes()
+{
+  let bits = 8 * width.bytes()
+  let shifted = fn(signedness: scalar.Signedness, value: own terms.Term, amount: UInt64) {
+    terms.integers(meaning.IntegerBinary.ShiftRight(signedness), width, own value, terms.number(width, amount))
+  }
+  let sign = shifted(signed, terms.known(dividend), bits - 1)
+  let bias = shifted(unsigned, own sign, bits - shift)
+  shifted(signed, terms.integers(meaning.IntegerBinary.Add, width, terms.known(dividend), own bias), shift)
+}
+
+fn divide_by_signed_magic(width: scalar.Width, dividend: tables.Id[ssa.Node], magic: division.SignedMagic) -> terms.Term {
+  let shifted = fn(signedness: scalar.Signedness, value: own terms.Term, amount: UInt64) {
+    terms.integers(meaning.IntegerBinary.ShiftRight(signedness), width, own value, terms.number(width, amount))
+  }
+  let product = terms.integers(
+    meaning.IntegerBinary.MultiplyHigh(signed), width, terms.known(dividend), terms.number(width, magic.multiplier),
+  )
+  let adjusted = if magic.needs_add {
+    terms.integers(meaning.IntegerBinary.Add, width, own product, terms.known(dividend))
+  } else {
+    own product
+  }
+  let sign = shifted(unsigned, terms.known(dividend), 8 * width.bytes() - 1)
+  terms.integers(meaning.IntegerBinary.Add, width, shifted(signed, own adjusted, magic.shift), own sign)
+}
+
+fn subtract_multiple(width: scalar.Width, dividend: tables.Id[ssa.Node], quotient: own terms.Term, divisor: UInt64) -> terms.Term {
+  let multiple = terms.integers(meaning.IntegerBinary.Multiply, width, own quotient, terms.number(width, divisor))
+  terms.integers(meaning.IntegerBinary.Subtract, width, terms.known(dividend), own multiple)
+}
+
+public fn expand(known: expressions.Expressions, division: expressions.Integers) -> Option[terms.Term] {
+  let (operator, width, left: dividend, right) = division
+  let negated = fn(is_negative: Bool, quotient: own terms.Term) {
+    if is_negative { terms.negative(width, own quotient) } else { own quotient }
+  }
+  match rules.simplify_binary(operator, width, known.operand(dividend), known.operand(right))? {
+    UnsignedMultiplyDivide(magic) => Some(divide_by_unsigned_magic(width, dividend, magic))
+    UnsignedMultiplyRemainder(divisor, magic) =>
+      Some(subtract_multiple(width, dividend, divide_by_unsigned_magic(width, dividend, magic), divisor))
+    SignedPowerOfTwoDivide(shift, is_negative) if shift < 8 * width.bytes() =>
+      Some(negated(is_negative, divide_by_power_of_two(width, dividend, shift)))
+    SignedPowerOfTwoRemainder(divisor, shift) if shift < 8 * width.bytes() =>
+      Some(subtract_multiple(width, dividend, divide_by_power_of_two(width, dividend, shift), divisor))
+    SignedMultiplyDivide(magic, is_negative) => Some(negated(is_negative, divide_by_signed_magic(width, dividend, magic)))
+    SignedMultiplyRemainder(divisor, magic) =>
+      Some(subtract_multiple(width, dividend, divide_by_signed_magic(width, dividend, magic), divisor))
+    _ => None
+  }
+}

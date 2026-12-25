@@ -1,0 +1,187 @@
+use backend.meaning
+use backend.optimization.expressions
+use backend.optimization.interval_tests
+use backend.optimization.properties
+use backend.optimization.terms
+use backend.rules
+use backend.rules.intervals
+use backend.rules.orders
+use backend.scalar
+use backend.ssa
+use support.tables
+
+let byte: scalar.Width = scalar.Width.Bits8
+
+public fn negate(known: expressions.Expressions, condition: tables.Id[ssa.Node]) -> Option[terms.Term] {
+  let (comparison, left, right) = known.comparison_of(condition)?
+  let opposite = match comparison {
+    OfIntegers(comparison: integer_comparison, width) => {
+      let (comparison: negated, is_swapped) = rules.negate_comparison(integer_comparison)
+      return Some(if is_swapped {
+        terms.test(negated, width, terms.known(right), terms.known(left))
+      } else {
+        terms.test(negated, width, terms.known(left), terms.known(right))
+      })
+    }
+    OfPointers(is_equal) => meaning.Comparison.OfPointers(!is_equal)
+    OfFloats(comparison: float_comparison, precision) => meaning.Comparison.OfFloats(comparison: float_comparison.negate(), precision)
+    SignedOverflow(..) => return None
+  }
+  Some(terms.comparison(opposite, terms.known(left), terms.known(right)))
+}
+
+public fn invert(known: expressions.Expressions, condition: tables.Id[ssa.Node]) -> terms.Term {
+  negate(known, condition).unwrap_or(
+    terms.test(meaning.IntegerComparison.Equal, byte, terms.known(condition), terms.number(byte, bits: 0)),
+  )
+}
+
+public fn find_negated(known: expressions.Expressions, condition: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Node]]
+  cost allocations == 0
+{
+  let (comparison: OfIntegers(comparison: Equal, width: Bits8), left, right) = known.comparison_of(condition)? else { return None }
+  if known.constant_of(right) == Some(0) { Some(left) } else { None }
+}
+
+public fn write_order(type: scalar.Scalar, function: orders.OrderFunction) -> Option[terms.Term] {
+  let Integer(width) = type else { return None }
+  let (pair, outcomes) = function
+  let (less, equal, greater) = outcomes
+  let compare = fn(comparison: meaning.IntegerComparison, is_swapped: Bool) {
+    if is_swapped {
+      terms.test(comparison, pair.width, terms.known(pair.right), terms.known(pair.left))
+    } else {
+      terms.test(comparison, pair.width, terms.known(pair.left), terms.known(pair.right))
+    }
+  }
+  let choose = fn(comparison: meaning.IntegerComparison, yes: own terms.Term, no: own terms.Term) {
+    terms.selection(type, compare(comparison, false), own yes, own no)
+  }
+  let below = meaning.IntegerComparison.Less(pair.signedness)
+  if less == equal && equal == greater { return Some(terms.number(width, less)) }
+  if orders.find_test(outcomes, pair.signedness) is Some(Compares(comparison, is_swapped)) {
+    return Some(terms.resized(source: byte, target: width, compare(comparison, is_swapped)))
+  }
+  if less == equal {
+    return Some(choose(meaning.IntegerComparison.LessOrEqual(pair.signedness), terms.number(width, less), terms.number(width, greater)))
+  }
+  if equal == greater { return Some(choose(below, terms.number(width, less), terms.number(width, greater))) }
+  if less == greater { return Some(choose(meaning.IntegerComparison.Equal, terms.number(width, equal), terms.number(width, less))) }
+  let rest = choose(meaning.IntegerComparison.Equal, terms.number(width, equal), terms.number(width, greater))
+  Some(choose(below, terms.number(width, less), own rest))
+}
+
+public fn express_order(
+  known: expressions.Expressions, type: scalar.Scalar, operator: ssa.Operator, operands: List[tables.Id[ssa.Node]],
+) -> Option[terms.Term] {
+  if !operands.any(fn(operand) { known.order_of(operand) is Some(_) }) { return None }
+  write_order(type, properties.derive_order(known, operator, operands)?.normalize())
+}
+
+type Connective: meaning.IntegerBinary.And | meaning.IntegerBinary.Or
+
+fn join_tests(
+  known: expressions.Expressions, connective: Connective, first: interval_tests.IntervalTest, second: interval_tests.IntervalTest,
+) -> Option[terms.Term] {
+  if first.tested != second.tested || first.width != second.width { return None }
+  match first.interval.combine(first.width, second.interval, is_union: connective is Or)? {
+    Nothing => Some(terms.truth(false))
+    Within(interval) => Some(interval_tests.IntervalTest(tested: first.tested, width: first.width, interval).write())
+  }
+}
+
+let deepest_chain: UInt64 = 3
+
+fn absorb_test(
+  known: expressions.Expressions, connective: Connective, chain: tables.Id[ssa.Node], test: interval_tests.IntervalTest, depth: UInt64,
+) -> Option[terms.Term]
+  decreases depth
+{
+  if interval_tests.find_test(known, chain, holds: true) is Some(former) { return join_tests(known, connective, former, test) }
+  if depth == 0 { return None }
+  let (operator, width, left, right) = known.integers_of(chain)?
+  if operator != connective || width != byte { return None }
+  for (part, other) in [(right, left), (left, right)] {
+    if absorb_test(known, connective, part, test, depth - 1) is Some(joined) {
+      return Some(terms.integers(connective, byte, terms.known(other), copy joined))
+    }
+  }
+  None
+}
+
+fn is_number_test(known: expressions.Expressions, tested: tables.Id[ssa.Node], value: tables.Id[ssa.Node]) -> Bool {
+  known.comparison_of(tested) is Some((comparison: OfFloats(comparison: Equal, ..), left, right)) && left == value && right == value
+}
+
+fn order_number(known: expressions.Expressions, number_test: tables.Id[ssa.Node], unordered: tables.Id[ssa.Node]) -> Option[terms.Term] {
+  let (comparison: OfFloats(comparison, precision), left, right) = known.comparison_of(unordered)? else { return None }
+  let is_ordered = (known.is_number(right) && is_number_test(known, number_test, left))
+    || (known.is_number(left) && is_number_test(known, number_test, right))
+  let ordered = match comparison {
+    NotLessOrEqual if is_ordered => meaning.FloatComparison.Less
+    NotLess if is_ordered => meaning.FloatComparison.LessOrEqual
+    _ => return None
+  }
+  Some(terms.comparison(meaning.Comparison.OfFloats(comparison: ordered, precision), terms.known(right), terms.known(left)))
+}
+
+public fn simplify_connective(known: expressions.Expressions, operation: expressions.Integers) -> Option[terms.Term] {
+  let (operator, left, right, ..) = operation
+  if operator is And {
+    if order_number(known, left, right) is Some(ordered) { return Some(copy ordered) }
+    if order_number(known, right, left) is Some(ordered) { return Some(copy ordered) }
+  }
+  if operator is And | Or {
+    if interval_tests.find_test(known, right, holds: true) is Some(test)
+      && absorb_test(known, operator, left, test, deepest_chain) is Some(joined)
+    {
+      return Some(copy joined)
+    }
+    let test = interval_tests.find_test(known, left, holds: true)?
+    return absorb_test(known, operator, right, test, deepest_chain)
+  }
+  if operator is ExclusiveOr && known.constant_of(right) == Some(1) && known.is_truth(left) { Some(invert(known, left)) } else { None }
+}
+
+fn decide_by_order(
+  known: expressions.Expressions, premise: tables.Id[ssa.Node], holds: Bool, question: tables.Id[ssa.Node],
+) -> Option[Bool] {
+  let (pair, outcomes: allowed) = known.order_of(premise)?
+  let asked = known.order_of(question)?.over(pair)?
+  var decided: Option[Bool] = None
+  for (is_allowed, answer) in [(allowed.less, asked.less), (allowed.equal, asked.equal), (allowed.greater, asked.greater)] {
+    if (is_allowed != 0) != holds { continue }
+    if decided is Some(earlier) && earlier != (answer != 0) { return None }
+    decided = Some(answer != 0)
+  }
+  decided
+}
+
+fn decide_by_interval(
+  known: expressions.Expressions, premise: tables.Id[ssa.Node], holds: Bool, question: tables.Id[ssa.Node],
+) -> Option[Bool] {
+  let given = interval_tests.find_test(known, premise, holds)?
+  let asked = interval_tests.find_test(known, question, holds: true)?
+  if given.tested != asked.tested || given.width != asked.width { return None }
+  let is_excluded = fn(interval: intervals.Interval) { given.interval.combine(given.width, interval, is_union: false) is Some(Nothing) }
+  if is_excluded(asked.interval) { return Some(false) }
+  let Some(outside) = asked.interval.complement(asked.width) else { return Some(true) }
+  if is_excluded(outside) { Some(true) } else { None }
+}
+
+public fn decide_given(
+  known: expressions.Expressions, premise: tables.Id[ssa.Node], holds: Bool, question: tables.Id[ssa.Node], depth: UInt64,
+) -> Option[Bool]
+  decreases depth
+{
+  if premise == question { return Some(holds) }
+  if decide_by_order(known, premise, holds, question) is Some(answer) { return Some(answer) }
+  if decide_by_interval(known, premise, holds, question) is Some(answer) { return Some(answer) }
+  if depth == 0 { return None }
+  let (operator, width, left, right) = known.integers_of(premise)?
+  if width != byte || !(operator is And && holds) && !(operator is Or && !holds) { return None }
+  match decide_given(known, left, holds, question, depth - 1) {
+    Some(answer) => Some(answer)
+    None => decide_given(known, right, holds, question, depth - 1)
+  }
+}

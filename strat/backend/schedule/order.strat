@@ -1,0 +1,289 @@
+use backend.schedule.flag_sharing
+use backend.schedule.parameter_updates
+use backend.schedule.placement
+use backend.schedule.tree_shapes
+use backend.ssa
+use backend.ssa.uses
+use support.tables
+
+type State =
+  | Elsewhere
+  | Waiting(before_effect: UInt64, has_reader_here: Bool)
+  | Entered(before_effect: UInt64)
+  | Placed
+
+transparent proof fn count_waiting(states: Sequence[State]) -> Integer {
+  states.sum(fn(state) { if state is Waiting(..) { 1 } else { 0 } })
+}
+
+type Visit(node: tables.Id[ssa.Node], has_operands: Bool)
+
+type Sequencing(
+  states: List[State], steps: List[placement.Computation], selects: Map[tables.Id[ssa.Node], List[tables.Id[ssa.Node]]],
+  proof block_count: UInt64,
+)
+  invariant placement.are_computed_in(steps, node_count: states.length(), block_count)
+
+fn Sequencing.demand(mut self, operands: List[tables.Id[ssa.Node]], before_effect: UInt64, reads_here: Bool)
+  requires ssa.names_nodes(operands, count: self.states.length())
+  ensures self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count)
+{
+  for position in 0..operands.length()
+    invariant self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count)
+  {
+    let operand = operands[position]
+    if self.states[operand.index] is Waiting(before_effect: earlier, has_reader_here) {
+      self.states[operand.index] = State.Waiting(
+        before_effect: if before_effect < earlier { before_effect } else { earlier }, has_reader_here: has_reader_here || reads_here,
+      )
+    }
+  }
+}
+
+fn Sequencing.expect_block(
+  mut self, function: ssa.Function, sharing: flag_sharing.FlagSharing, effects: List[tables.Id[ssa.Node]], computed: List[tables.Id[ssa.Node]],
+)
+  requires self.states.length() == function.nodes().length()
+  requires ssa.names_nodes(effects, count: function.nodes().length()) && ssa.names_nodes(computed, count: function.nodes().length())
+  ensures self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count)
+{
+  for position in 0..computed.length()
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+  {
+    let node = computed[position]
+    self.states[node.index] = State.Waiting(before_effect: effects.length(), has_reader_here: false)
+    let (operator, operands) = function.node(node)
+    if operator is Select(_) && !operands.is_empty() { mut self.selects.get_or_insert(operands[0], default: []).push(node) }
+  }
+  for position in 0..effects.length()
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+  {
+    let effect = function.node(effects[position])
+    if !placement.is_machine_step(effect.operator) { continue }
+    self.states[effects[position].index] = State.Waiting(before_effect: position, has_reader_here: false)
+    mut self.demand(effect.operands, before_effect: position, reads_here: true)
+  }
+  for position in 0..computed.length()
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+  {
+    let node = computed[position]
+    if self.states[node.index] is Waiting(before_effect, ..) {
+      mut self.demand(function.node(node).operands, before_effect, reads_here: true)
+      if sharing.find_checked_arithmetic(node) is Some(arithmetic) && function.nodes().has(arithmetic) {
+        mut self.demand([arithmetic], before_effect, reads_here: true)
+      }
+    }
+  }
+}
+
+fn push_operands(
+  pending: mut List[Visit], operands: List[tables.Id[ssa.Node]], shapes: List[tree_shapes.TreeShape],
+)
+  requires ssa.names_nodes(operands, count: shapes.length())
+  requires forall i in 0..pending.length() => pending[i].node.index < shapes.length()
+  ensures forall i in 0..pending.length() => pending[i].node.index < shapes.length()
+{
+  let has_shared_part = operands.any(fn(operand) { shapes.get(operand.index) is Some(shape) && shape.has_shared_part })
+  var visits: List[Visit] = List.with_capacity(operands.length())
+  for distance in 0..operands.length()
+    invariant forall i in 0..visits.length() => visits[i].node.index < shapes.length()
+  {
+    mut visits.push(Visit(node: operands[operands.length() - 1 - distance], has_operands: false))
+  }
+  if !has_shared_part { mut visits.sort_by_key_stable(fn(visit) { shapes.get(visit.node.index).map(fn(shape) { shape.height }) }) }
+  for visit in visits
+    invariant forall i in 0..pending.length() => pending[i].node.index < shapes.length()
+  {
+    if visit.node.index < shapes.length() { mut pending.push(visit) }
+  }
+}
+
+fn Sequencing.is_ready(self, function: ssa.Function, arm: tables.Id[ssa.Node]) -> Bool
+  requires function.nodes().knows(arm)
+{
+  match self.states.get(arm.index) {
+    Some(Waiting(..)) => function.node(arm).operator is Constant(..)
+    Some(Entered(_)) => false
+    Some(Elsewhere | Placed) | None => true
+  }
+}
+
+fn Sequencing.add(mut self, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block])
+  requires node.index < self.states.length() && block.index < self.block_count
+  ensures self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count) && count_waiting(self.states.model()) <= old(count_waiting(self.states.model()))
+{
+  self.states[node.index] = State.Placed
+  mut self.steps.push(placement.Computation(node, block))
+}
+
+fn Sequencing.add_selects_of(mut self, function: ssa.Function, select: tables.Id[ssa.Node], block: tables.Id[ssa.Block], before_effect: UInt64)
+  requires function.nodes().knows(select) && block.index < self.block_count && self.states.length() == function.nodes().length()
+  ensures self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count) && count_waiting(self.states.model()) <= old(count_waiting(self.states.model()))
+{
+  let (operator, operands) = function.node(select)
+  if !(operator is Select(_)) || operands.is_empty() { return }
+  let Some(alike) = mut self.selects.take(operands[0]) else { return }
+  for other in alike
+    invariant self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count) && count_waiting(self.states.model()) <= old(count_waiting(self.states.model()))
+  {
+    if !function.nodes().has(other) || !(self.states[other.index] is Waiting(before_effect: demanded, ..) && demanded == before_effect) { continue }
+    let arms = function.node(other).operands
+    if !(forall i in 1..arms.length() => self.is_ready(function, arms[i])) { continue }
+    for position in 1..arms.length()
+      invariant self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count) && count_waiting(self.states.model()) <= old(count_waiting(self.states.model()))
+    {
+      if self.states[arms[position].index] is Waiting(..) { mut self.add(arms[position], block) }
+    }
+    mut self.add(other, block)
+  }
+}
+
+fn Sequencing.add_results(mut self, results: tables.Rows[ssa.Node, tables.Id[ssa.Node]], call: tables.Id[ssa.Node], block: tables.Id[ssa.Block])
+  requires results.knows(call) && results.length() == self.states.length() && block.index < self.block_count
+  requires ssa.names_nodes(results.items(), count: results.length())
+  ensures identical(self.states, old(self).states) && self.block_count == old(self.block_count)
+{
+  let read = results.at(call)
+  for position in 0..read.length()
+    invariant identical(self.states, old(self).states) && self.block_count == old(self.block_count)
+  {
+    proof { assert tables.is_among(results.items(), read[position]) }
+    mut self.steps.push(placement.Computation(node: read[position], block))
+  }
+}
+
+fn Sequencing.place_tree(
+  mut self, function: ssa.Function, sharing: flag_sharing.FlagSharing, shapes: List[tree_shapes.TreeShape], results: tables.Rows[ssa.Node, tables.Id[ssa.Node]],
+  root: tables.Id[ssa.Node], block: tables.Id[ssa.Block],
+)
+  requires function.nodes().knows(root) && block.index < self.block_count && self.states.length() == function.nodes().length()
+  requires shapes.length() == function.nodes().length() && results.length() == function.nodes().length()
+  requires ssa.names_nodes(results.items(), count: results.length())
+  ensures self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count)
+{
+  var pending = [Visit(node: root, has_operands: false)]
+  while mut pending.try_pop() is Some((node, has_operands))
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+    invariant forall i in 0..pending.length() => pending[i].node.index < shapes.length()
+    decreases count_waiting(self.states.model()), pending.length()
+  {
+    match self.states[node.index] {
+      Waiting(before_effect, ..) if !has_operands => {
+        self.states[node.index] = State.Entered(before_effect)
+        mut pending.push(Visit(node, has_operands: true))
+        push_operands(mut pending, function.node(node).operands, shapes)
+        if sharing.find_checked_arithmetic(node) is Some(arithmetic) && function.nodes().has(arithmetic) {
+          mut pending.push(Visit(node: arithmetic, has_operands: false))
+        }
+      }
+      Entered(before_effect) if has_operands => {
+        mut self.add(node, block)
+        if function.node(node).operator is Call(..) { mut self.add_results(results, call: node, block) }
+        mut self.add_selects_of(function, node, block, before_effect)
+      }
+      _ => {}
+    }
+  }
+}
+
+fn list_updates(function: ssa.Function, exit: ssa.Exit) -> List[tables.Id[ssa.Node]]
+  requires forall i in 0..exit.edges.length() =>
+    function.blocks().knows(exit.edges[i].target) && ssa.names_nodes(exit.edges[i].arguments, count: function.nodes().length())
+  ensures ssa.names_nodes(result, count: function.nodes().length())
+{
+  var updates: List[tables.Id[ssa.Node]] = []
+  for index in 0..exit.edges.length()
+    invariant ssa.names_nodes(updates, count: function.nodes().length())
+  {
+    let (target, arguments) = exit.edges[index]
+    for position in 0..arguments.length()
+      invariant ssa.names_nodes(updates, count: function.nodes().length())
+    {
+      if parameter_updates.ends_parameter(function, value: arguments[position], target) { mut updates.push(arguments[position]) }
+    }
+  }
+  own updates
+}
+
+fn reads_updated_parameter(function: ssa.Function, reader: tables.Id[ssa.Node], updates: List[tables.Id[ssa.Node]]) -> Bool
+  requires function.nodes().knows(reader) && ssa.names_nodes(updates, count: function.nodes().length())
+{
+  let operands = function.node(reader).operands
+  for position in 0..updates.length() {
+    if parameter_updates.find_updated_parameter(function, updates[position]) is Some(parameter) && operands.contains(parameter) { return true }
+  }
+  false
+}
+
+fn Sequencing.place_block(
+  mut self, function: ssa.Function, sharing: flag_sharing.FlagSharing, shapes: List[tree_shapes.TreeShape], results: tables.Rows[ssa.Node, tables.Id[ssa.Node]],
+  block: tables.Id[ssa.Block], computed: List[tables.Id[ssa.Node]],
+)
+  requires function.blocks().knows(block) && self.block_count == function.blocks().length() && self.states.length() == function.nodes().length()
+  requires shapes.length() == function.nodes().length() && results.length() == function.nodes().length()
+  requires ssa.names_nodes(results.items(), count: results.length())
+  requires ssa.names_nodes(computed, count: function.nodes().length())
+  ensures self.states.length() == old(self.states.length()) && self.block_count == old(self.block_count)
+{
+  let (effects, exit, ..) = function.block(block)
+  mut self.expect_block(function, sharing, effects, computed)
+  for position in 0..effects.length()
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+  {
+    mut self.place_tree(function, sharing, shapes, results, root: effects[position], block)
+  }
+  let updates = list_updates(function, exit)
+  let is_deferred = Set.from_elements(copy updates).union(Set.from_elements(copy exit.operands))
+  for distance in 0..computed.length()
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+  {
+    let node = computed[computed.length() - 1 - distance]
+    if self.states[node.index] is Waiting(has_reader_here: false, ..) && !is_deferred.contains(node) {
+      mut self.place_tree(function, sharing, shapes, results, root: node, block)
+    }
+  }
+  for position in 0..exit.operands.length()
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+  {
+    if reads_updated_parameter(function, exit.operands[position], updates) {
+      mut self.place_tree(function, sharing, shapes, results, root: exit.operands[position], block)
+    }
+  }
+  for position in 0..updates.length()
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+  {
+    mut self.place_tree(function, sharing, shapes, results, root: updates[position], block)
+  }
+  for position in 0..exit.operands.length()
+    invariant self.states.length() == function.nodes().length() && self.block_count == old(self.block_count)
+  {
+    mut self.place_tree(function, sharing, shapes, results, root: exit.operands[position], block)
+  }
+}
+
+internal fn order_nodes(
+  function: ssa.Function, readers: uses.Uses, sharing: flag_sharing.FlagSharing,
+  standing: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]], results: tables.Rows[ssa.Node, tables.Id[ssa.Node]],
+  computed: tables.Rows[ssa.Block, tables.Id[ssa.Node]],
+) -> List[placement.Computation]
+  requires standing.length() == function.nodes().length() && readers.node_count() == function.nodes().length() && results.length() == function.nodes().length()
+  requires ssa.names_nodes(results.items(), count: results.length())
+  requires computed.length() == function.blocks().length() && ssa.names_nodes(computed.items(), count: function.nodes().length())
+  ensures placement.are_computed_in(result, function.nodes().length(), function.blocks().length())
+{
+  let blocks = function.blocks()
+  let shapes = tree_shapes.measure_trees(function, readers, standing)
+  let states = List.filled(State.Elsewhere, count: function.nodes().length())
+  var ordering = Sequencing(own states, steps: [], selects: [:], block_count: blocks.length())
+  for position in 0..blocks.length()
+    invariant ordering.states.length() == function.nodes().length() && ordering.block_count == blocks.length()
+  {
+    let block = blocks.key(position)
+    let nodes = computed.at(block)
+    proof {
+      assert forall i in 0..nodes.length() => tables.is_among(computed.items(), nodes[i])
+    }
+    mut ordering.place_block(function, sharing, shapes, results, block, computed: nodes)
+  }
+  own ordering.steps
+}
