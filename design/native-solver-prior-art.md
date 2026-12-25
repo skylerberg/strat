@@ -227,3 +227,22 @@ groups.
   reason alone. In the compiler it saturates: two records equal a third one
   element by element, both facts match only an element of the third, and the
   query mentions none at the index that matters.
+
+## Prices
+
+A price converts work into effort, and effort is what a budget limits. The
+prices follow a measurement of about 300 queries of the library, the parser
+and the ownership kernel: the share of the charges of each kind of work,
+against its share of the time.
+
+| Work | Charged before | Time |
+|---|---|---|
+| Acting on an assigned literal | 49% | 26% |
+| Checking the candidates of a trigger | 14% | 3% |
+| Computing the matches of a trigger | 3% | 13% |
+| Adding instances | 9% | 10% |
+| Judging instances | 6% | 5% |
+| Pivots | 6% | 4% |
+
+The first three changed. The same work costs about 14% less in all. An
+earlier price of the scan for a clause was five times its time.
