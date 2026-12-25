@@ -366,3 +366,22 @@ it has the rules, and the irrelevant facts cost it the budget.
   milliseconds, 68% of it for this. A match now costs 1, and a new
   substitution pays for itself. It proves 4 more of the 44 misses and 1 more
   of the others, and it loses none.
+
+## The budget
+
+A budget of 1,000,000 was set with builds of release v0.0.94. A build by
+v0.0.99 runs the same effort in about half of the time or less, so the search
+stopped after 0.2 to 1 second on the hard queries that were timed. A full
+budget is now 2,000,000 and a reduced one 200,000. This is more time and not a
+better search.
+
+| Full comparison | Misses, library | Misses, compiler | Time, library | Time, compiler |
+|---|---|---|---|---|
+| 1,000,000 | 4 | 35 | 45 s | 279 s |
+| 2,000,000 | 3 | 24 | 39 s | 363 s |
+| Z3 in the second run | | | 273 s | 773 s |
+
+Within one budget, no split between two strategies proves more than one
+strategy alone: drawing instances at depth 2 before the search, or never doing
+so. Matching is about 13% of the time of slow queries, so matching only what is
+new could save at most that.
