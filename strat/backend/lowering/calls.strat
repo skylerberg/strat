@@ -12,7 +12,6 @@ use backend.lowering.lowered
 use backend.lowering.operands
 use backend.lowering.places
 use backend.lowering.structures
-use backend.meaning
 use backend.shapes
 use backend.ssa
 use backend.ssa.sites
@@ -31,52 +30,39 @@ fn find_moved_local(shapes: shapes.Shapes, locals: places.Locals, operand: mir.O
   uses Panic
 {
   let Use(place: (root: Local(local), projections), operand_type, consumption: MayMove, ..) = operand else { return None }
-  if projections.is_empty() && locals.bindings.get(local) is Some(At(_)) && !shapes.read(shapes.find(operand_type)).is_plain {
+  if projections.is_empty() && locals.bindings.get(local) is Some(At(_) | Behind(_)) && !shapes.read(shapes.find(operand_type)).is_plain {
     Some(local)
   } else {
     None
   }
 }
 
-fn pass(
+fn read_argument(
   shapes: shapes.Shapes,
   builder: mut emission.Builder,
   requests: mut lowered.Requests,
   reports: mut lowered.Reports,
   locals: places.Locals,
-  parameter: types.ParameterType,
-  access: arrangement.Access,
+  parameter: arrangement.Parameter,
   operand: mir.Operand,
-) -> values.Component
+) -> values.Value
   uses Panic, RunForever
 {
-  if access is Lend | ChangeElements | Change {
-    let located = operands.locate_operand(shapes, mut builder, mut requests, mut reports, locals, operand)
-    return places.pass(shapes, located, is_moved: false)
+  if parameter.passing is ByAddress {
+    values.Value.Stored(operands.locate_operand(shapes, mut builder, mut requests, mut reports, locals, operand))
+  } else {
+    operands.read_operand(shapes, mut builder, mut requests, mut reports, locals, operand)
   }
-  let component = operands.read_operand(shapes, mut builder, mut requests, mut reports, locals, operand)
-  let is_moved = parameter.mode is Own && component.is_moved && find_moved_local(shapes, locals, operand) is Some(_)
-  values.Component(value: own component.value, is_moved)
 }
 
-fn is_aliased(builder: emission.Builder, passed: List[values.Component], index: UInt64) -> Bool
+fn can_give_up(shapes: shapes.Shapes, builder: emission.Builder, passed: List[values.Value], index: UInt64) -> Bool
   uses Panic
 {
-  let Stored(location, layout: held) = passed[index].value else { return false }
-  for other, component in passed.enumerate() {
-    if other != index && !values.is_disjoint_from(builder, location, target_bytes: held.size, component.value) {
-      return true
-    }
+  let Stored(place) = passed[index] else { return true }
+  for other, value in passed.enumerate() {
+    if other != index && values.may_meet(shapes, builder, place, value) { return false }
   }
-  false
-}
-
-fn keep_aliased(builder: emission.Builder, passed: mut List[values.Component])
-  uses Panic
-{
-  for index in 0..passed.length() {
-    if passed[index].is_moved && is_aliased(builder, passed, index) { passed[index].is_moved = false }
-  }
+  true
 }
 
 fn pass_each(
@@ -88,25 +74,39 @@ fn pass_each(
   signature: callable.Signature,
   received: List[arrangement.Parameter],
   call: mir.Call,
-) -> List[values.Component]
+) -> List[value_calls.Argument]
   uses Panic, RunForever
 {
   let arguments = call.arguments
   if arguments.length() != signature.parameters.length() {
     Panic.crash("a call passes ${arguments.length()} arguments for ${signature.parameters.length()} parameters")
   }
-  var passed: List[values.Component] = List.with_capacity(arguments.length())
+  var operands_passed: List[view mir.Operand] = []
+  var passed: List[values.Value] = List.with_capacity(arguments.length())
   for parameter, argument in signature.parameters.zip(arguments) {
     if parameter.is_proof { continue }
-    let access = received[passed.length()].access
-    mut passed.push(pass(shapes, mut builder, mut requests, mut reports, locals, parameter, access, argument.value))
+    let position = passed.length()
+    mut passed.push(read_argument(shapes, mut builder, mut requests, mut reports, locals, received[position], argument.value))
+    mut operands_passed.push(argument.value)
   }
-  keep_aliased(builder, mut passed)
-  own passed
+  var settled: List[value_calls.Argument] = List.with_capacity(passed.length())
+  for index, value in passed.enumerate() {
+    let is_given = find_moved_local(shapes, locals, operands_passed[index]) is Some(_) && can_give_up(shapes, builder, passed, index)
+    mut settled.push(value_calls.Argument.Passed(
+      if value is Stored(place) && received[index].access is Consume && !is_given { values.take(shapes, mut builder, place) } else { copy value },
+    ))
+  }
+  own settled
 }
 
-internal fn pass_record(record: own tables.Id[ssa.Node]) -> values.Component {
-  values.Component(value: values.hold_pointer(record), is_moved: false)
+internal fn pass_record(record: tables.Id[ssa.Node]) -> value_calls.Argument { value_calls.Argument.Word(record) }
+
+fn meets_no_argument(
+  shapes: shapes.Shapes, builder: emission.Builder, target: values.Place, arguments: List[value_calls.Argument],
+) -> Bool
+  uses Panic
+{
+  arguments.all(fn(argument) { !(argument is Passed(value) && values.may_meet(shapes, builder, target, value)) })
 }
 
 internal fn finish_call(
@@ -114,38 +114,41 @@ internal fn finish_call(
   builder: mut emission.Builder,
   target: own value_calls.CallTarget,
   called: callables.Callable,
-  arguments: own List[values.Component],
-  destination: Option[places.TypedLocation],
+  arguments: List[value_calls.Argument],
+  destination: Option[values.Place],
   origin: sites.Origin,
 ) -> Completion
   uses Panic
 {
-  let table = shapes.layouts()
-  if destination is Some(located) && called.returned is Some((layout: produced, passing)) {
-    let can_write_directly = match passing {
-      InRegisters(_) => true
-      ByAddress => values.are_disjoint_from(builder, located.location, target_bytes: produced.size, arguments)
-      Erased => false
-    }
-    if can_write_directly {
-      value_calls.call_into(
-        table, mut builder, own target, called, own arguments, origin, located.location,
-      )
-      return Completion.Completes
-    }
+  let registers = value_calls.pass_arguments(shapes, mut builder, called, arguments)
+  let Some((layout: produced, passing)) = called.returned else {
+    let _ = value_calls.call(mut builder, own target, called.signature, own registers, origin)
+    return Completion.Diverges
   }
-  let returned = value_calls.call(table, mut builder, own target, called, own arguments, origin)
-  if called.returned is None { return Completion.Diverges }
-  if destination is Some(located) && !(returned is Nothing) {
-    values.write_value(table, mut builder, located.location, returned)
+  if !(passing is ByAddress) {
+    let results = value_calls.call(mut builder, own target, called.signature, own registers, origin)
+    if destination is Some(place) { values.write(shapes, mut builder, place, values.Value.Held(registers: own results, shape: place.shape())) }
+    return Completion.Completes
+  }
+  let is_direct = destination is Some(place) && meets_no_argument(shapes, builder, place, arguments)
+  let address = if is_direct && destination is Some(place) {
+    place.address(mut builder)
+  } else {
+    mut builder.begin_for_statement(values.describe_slot(produced))
+  }
+  var operands = [address]
+  mut operands.append(own registers)
+  let _ = value_calls.call(mut builder, own target, called.signature, own operands, origin)
+  if !is_direct && destination is Some(place) {
+    values.write(shapes, mut builder, place, values.read(shapes, mut builder, values.at(address, place.shape())))
   }
   Completion.Completes
 }
 
-fn pass_capabilities(capabilities: capabilities_module.Capabilities, uses: types.CapabilitySet) -> List[values.Component]
+fn pass_capabilities(capabilities: capabilities_module.Capabilities, uses: types.CapabilitySet) -> List[value_calls.Argument]
   uses Panic, RunForever
 {
-  var passed: List[values.Component] = []
+  var passed: List[value_calls.Argument] = []
   for capability in callables.list_capabilities(uses) {
     mut passed.push(pass_record(capabilities.find(capability)))
   }
@@ -161,7 +164,7 @@ fn call_function(
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   call: mir.Call,
-  destination: Option[places.TypedLocation],
+  destination: Option[values.Place],
   origin: sites.Origin,
 ) -> Completion
   uses Panic, RunForever
@@ -172,7 +175,7 @@ fn call_function(
   )
   mut arguments.append(pass_capabilities(capabilities, signature.uses))
   let target = value_calls.CallTarget.Defined(function.symbol)
-  finish_call(shapes, mut builder, own target, function.callable, own arguments, destination, origin)
+  finish_call(shapes, mut builder, own target, function.callable, arguments, destination, origin)
 }
 
 fn select_method(
@@ -205,7 +208,7 @@ fn call_method(
   capabilities: capabilities_module.Capabilities,
   method: identity.DefinitionId.Operation,
   call: mir.Call,
-  destination: Option[places.TypedLocation],
+  destination: Option[values.Place],
   origin: sites.Origin,
 ) -> Completion
   uses Panic, RunForever
@@ -215,19 +218,19 @@ fn call_method(
     let message = operands.locate_operand(
       shapes, mut builder, mut requests, mut reports, locals, call.arguments[0].value,
     )
-    let text = places.hold_sequence(shapes, message)
-    expansion.report_text(shapes.layouts(), mut builder, text, origin)
+    let text = message
+    expansion.report_text(shapes, mut builder, text, origin)
     return Completion.Diverges
   }
   let (written: signature, callable: called) = callees.find_method(method)
   let record = capabilities.find(owner)
   let target = select_method(shapes, mut builder, mut requests, capabilities.dispatch(), record, owner, method)
-  var arguments = [pass_record(own record)]
+  var arguments = [pass_record(record)]
   mut arguments.append(
     pass_each(shapes, mut builder, mut requests, mut reports, locals, signature, called.parameters[1..], call),
   )
   mut arguments.append(pass_capabilities(capabilities, signature.uses))
-  finish_call(shapes, mut builder, own target, called, own arguments, destination, origin)
+  finish_call(shapes, mut builder, own target, called, arguments, destination, origin)
 }
 
 internal fn load_method(
@@ -253,39 +256,40 @@ internal fn call_operation(
   dispatch: callable.Dispatch,
   record: own tables.Id[ssa.Node],
   method: identity.StableKey,
-  arguments: own List[values.Component],
+  arguments: own List[value_calls.Argument],
   origin: sites.Origin,
-) -> values.Value
+) -> List[tables.Id[ssa.Node]]
   uses Panic
 {
   let operation = identity.DefinitionId.Operation(method)
   let capability = shapes.definitions.operations[operation].owner
   let called = callees.find_method(operation)
   let target = select_method(shapes, mut builder, mut requests, dispatch, record, capability, operation)
-  var passed = [pass_record(own record)]
+  var passed = [pass_record(record)]
   mut passed.append(own arguments)
-  value_calls.call(shapes.layouts(), mut builder, own target, called.callable, own passed, origin)
+  let registers = value_calls.pass_arguments(shapes, mut builder, called.callable, passed)
+  value_calls.call(mut builder, own target, called.callable.signature, own registers, origin)
 }
 
 fn call_closure(
   shapes: shapes.Shapes,
   builder: mut emission.Builder,
   capabilities: capabilities_module.Capabilities,
-  closure: values.Location,
+  closure: values.Place,
   called: callable_table.PointedFunction,
-  passed: own List[values.Component],
-  destination: Option[places.TypedLocation],
+  passed: own List[value_calls.Argument],
+  destination: Option[values.Place],
   origin: sites.Origin,
 ) -> Completion
   uses Panic, RunForever
 {
   let (written: signature, callable: described) = called
   let (code, environment) = places.read_function(mut builder, closure)
-  var arguments = [pass_record(own environment)]
+  var arguments = [pass_record(environment)]
   mut arguments.append(own passed)
   mut arguments.push(pass_record(capabilities.pass_table(mut builder, signature.uses)))
   let target = value_calls.CallTarget.Address(code)
-  finish_call(shapes, mut builder, own target, described, own arguments, destination, origin)
+  finish_call(shapes, mut builder, own target, described, arguments, destination, origin)
 }
 
 fn call_value(
@@ -298,7 +302,7 @@ fn call_value(
   capabilities: capabilities_module.Capabilities,
   function: mir.Operand,
   call: mir.Call,
-  destination: Option[places.TypedLocation],
+  destination: Option[values.Place],
   origin: sites.Origin,
 ) -> Completion
   uses Panic, RunForever
@@ -308,7 +312,7 @@ fn call_value(
   let passed = pass_each(
     shapes, mut builder, mut requests, mut reports, locals, called.written, called.callable.parameters[1..], call,
   )
-  call_closure(shapes, mut builder, capabilities, closure.location, called, own passed, destination, origin)
+  call_closure(shapes, mut builder, capabilities, closure, called, own passed, destination, origin)
 }
 
 fn apply_operation(
@@ -319,7 +323,7 @@ fn apply_operation(
   locals: places.Locals,
   operation: mir.OperationCall,
   call: mir.Call,
-  destination: places.TypedLocation,
+  destination: values.Place,
 )
   uses Panic, RunForever
 {
@@ -336,8 +340,7 @@ fn apply_operation(
     return structures.compare_order(shapes, mut builder, mut requests.routines, left, right, destination)
   }
   let is_equal = structures.compare_equal(shapes, mut builder, mut requests.routines, left, right)
-  let equal = values.Value.Scalar(value: is_equal, type: meaning.truth)
-  values.write_value(shapes.layouts(), mut builder, destination.location, equal)
+  values.write(shapes, mut builder, destination, values.hold_one(is_equal, destination.shape()))
 }
 
 fn update_shared(
@@ -349,7 +352,7 @@ fn update_shared(
   locals: places.Locals,
   capabilities: capabilities_module.Capabilities,
   arguments: List[mir.Argument],
-  destination: Option[places.TypedLocation],
+  destination: Option[values.Place],
   origin: sites.Origin,
 ) -> Completion
   uses Panic, RunForever
@@ -358,16 +361,17 @@ fn update_shared(
   let change = operands.locate_operand(shapes, mut builder, mut requests, mut reports, locals, arguments[2].value)
   let function_type = learning.find_function_type(arguments[2].value)
   let parameters = function_type.parameters
-  let state = shapes.layout_of(shapes.find(parameters[0].type))
-  let guarded = expansion.lock_shared(shapes.layouts(), mut builder, shared, contents: state, origin)
-  let changed = values.Component(value: values.Value.Stored(location: own guarded, layout: state), is_moved: false)
+  let guarded = expansion.lock_shared(shapes, mut builder, shared, contents: shapes.find(parameters[0].type), origin)
+  let changed = value_calls.Argument.Passed(values.Value.Stored(guarded))
   let called = callees.find_closure(function_type)
-  let input = pass(shapes, mut builder, mut requests, mut reports, locals, parameters[1], called.callable.parameters[2].access, arguments[1].value)
+  let input = value_calls.Argument.Passed(
+    read_argument(shapes, mut builder, mut requests, mut reports, locals, called.callable.parameters[2], arguments[1].value),
+  )
   let completion = call_closure(
-    shapes, mut builder, capabilities, change.location, called, [own changed, own input], destination, origin,
+    shapes, mut builder, capabilities, change, called, [own changed, own input], destination, origin,
   )
   if completion is Completes {
-    expansion.unlock_shared(shapes.layouts(), mut builder, shared, origin)
+    expansion.unlock_shared(mut builder, shared, origin)
   }
   completion
 }
@@ -384,7 +388,7 @@ fn lower_intrinsic(
     | intrinsic.Operation.IntegerProperty,
   type_arguments: List[types.Type],
   arguments: List[mir.Argument],
-  destination: Option[places.TypedLocation],
+  destination: Option[values.Place],
   origin: sites.Origin,
 ) -> Completion
   uses Panic, RunForever
@@ -401,8 +405,8 @@ fn lower_intrinsic(
       intrinsics.lower_integer_property(shapes, mut builder, property, type_arguments[0], destination)
     Runtime(applied) => match applied {
       OutOfMemory => {
-        let text = buffers.open_argument(shapes, mut builder, mut requests, mut reports, locals, arguments[0].value)
-        expansion.report_text(shapes.layouts(), mut builder, text, origin)
+        let text = operands.locate_operand(shapes, mut builder, mut requests, mut reports, locals, arguments[0].value)
+        expansion.report_text(shapes, mut builder, text, origin)
         return Completion.Diverges
       }
       SeedPart | SharedNew | SharedKey | SharedView | ExchangeStorage | StaticMemory => intrinsics.lower_runtime(
@@ -434,17 +438,16 @@ internal fn pull(
   next: mir.Callee,
   cursor: mir.Place,
   origin: sites.Origin,
-) -> places.TypedLocation
+) -> values.Place
   uses Panic, RunForever
 {
   let (written: signature, function) = callees.find_function(learning.find_instance(next))
   let receiver = places.locate(shapes, mut builder, mut requests, mut reports, locals, cursor)
-  let held = places.hold(shapes, receiver)
-  var arguments = [values.Component(value: own held, is_moved: false)]
+  var arguments = [value_calls.Argument.Passed(values.Value.Stored(receiver))]
   mut arguments.append(pass_capabilities(capabilities, signature.uses))
-  let pulled = places.begin(shapes, mut builder, shapes.find(signature.output))
+  let pulled = values.begin_storage(shapes, mut builder, shapes.find(signature.output))
   let target = value_calls.CallTarget.Defined(function.symbol)
-  let _ = finish_call(shapes, mut builder, own target, function.callable, own arguments, Some(copy pulled), origin)
+  let _ = finish_call(shapes, mut builder, own target, function.callable, arguments, Some(pulled), origin)
   own pulled
 }
 
@@ -461,7 +464,7 @@ internal fn lower_call(
 ) -> Completion
   uses Panic, RunForever
 {
-  let destination: Option[places.TypedLocation] = match written {
+  let destination: Option[values.Place] = match written {
     Some(place) => Some(places.locate(shapes, mut builder, mut requests, mut reports, locals, place))
     None => None
   }
