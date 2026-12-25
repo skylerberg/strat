@@ -299,4 +299,12 @@ match its source. The cause is unknown.
 
 Most checks do not reproduce it: 331 replays with guard edges and scribbled
 memory did not, nor did a full comparison of the library and the compiler with
-a build of `efa4b7738`.
+a build of `efa4b7738`. A check of `strat/driver` with that build under an
+allocator that guards both ends of each block, and that holds freed blocks to
+detect a second free or a late write, reported nothing. The defect therefore
+depends on the schedule of the tasks, and not on the queries alone.
+
+Release v0.0.94 lacks `7968e60f2`, which fixes drops that free a value that a
+sibling task still reads, and drops of an overwritten value before its last
+read. Releases from v0.0.96 have the fix. Whether it is the cause is not
+proven. The branch now merges `main`, so v0.0.99 builds it.
