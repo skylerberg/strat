@@ -609,3 +609,7 @@ function agree on the values of all arguments and differ in their own. It takes
 12% fewer instructions on slow queries, and it proves 78 instead of 81 of the
 past misses and 694 instead of 692 of the others. A full comparison missed 9
 queries instead of 5.
+
+Rejected: deciding the variant of each named value first. It proves 76 of the
+past misses instead of 81. For the values that the goal names alone it proves
+81, and a full comparison misses 5 queries as before, one of them another one.
