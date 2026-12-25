@@ -1,0 +1,886 @@
+use backend.claims
+use backend.emission.contents_flow
+use backend.emission.declared_behavior
+use backend.emission.function_bodies
+use backend.emission.instructions
+use backend.emission.naming
+use backend.emission.region_owners
+use backend.emission.slot_facts
+use backend.emission.tracing
+use backend.regions
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.printing
+use backend.symbol
+use standard.collections
+
+internal fn mark_initialized(owned: region_owners.OwnedRegions, crossing: contents_flow.CrossingRegions) -> collections.BitSet
+  ensures result.length() == crossing.count
+{
+  var initialized = collections.BitSet.new(crossing.count)
+  for index, facts in owned.facts.enumerate()
+    invariant initialized.length() == crossing.count
+  {
+    if facts.is_initialized_by_caller() { crossing.mark(mut initialized, ssa.RegionId(index), is_marked: true) }
+  }
+  own initialized
+}
+
+public type EmissionError =
+  | UnfinishedBlock(block: ssa.BlockId)
+  | AlreadyEndedBlock(block: ssa.BlockId)
+  | UnknownBlock(block: ssa.BlockId)
+  | UnknownPlace
+  | ChangedConstant(slot: ssa.SlotId)
+  | Undeclared(behavior: declared_behavior.Undeclared)
+
+public fn EmissionError.print(self) -> String {
+  match self {
+    UnfinishedBlock(block) => "b${block.index} has no ending"
+    AlreadyEndedBlock(block) => "b${block.index} has two endings"
+    UnknownBlock(block) => "b${block.index} is not a block of the function"
+    UnknownPlace => "a step names a place of another function"
+    ChangedConstant(slot) => "the constant slot s${slot.index} changes after it is filled"
+    Undeclared(behavior) => "the signature does not declare that ${behavior.print()}"
+  }
+}
+
+internal type OpenBlock(parameters: List[ssa.ValueId], steps: List[instructions.Step], ending: Option[instructions.Ending])
+
+public opaque type Writer(
+  names: naming.Names,
+  parameters: List[ssa.ValueId],
+  values: List[instructions.Value],
+  computed: Map[ssa.Operation, ssa.ValueId],
+  block: ssa.BlockId,
+  blocks: List[OpenBlock],
+  relations: List[naming.Relation],
+  partly_owned: List[naming.PlaceId],
+  lent: List[declared_behavior.Lent],
+  temporaries: List[naming.PlaceId],
+  constant_slots: List[ssa.SlotId],
+  failure: Option[EmissionError],
+)
+  invariant block.index < blocks.length()
+  invariant parameters.length() == names.header.function.signature.parameters().length()
+  invariant naming.relations_are_named(relations, count: names.places.length())
+  invariant naming.are_named(partly_owned, names.places.length())
+  invariant declared_behavior.are_lent_places_named(lent, count: names.places.length())
+  invariant forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+  invariant forall i in 0..blocks.length() =>
+    blocks[i].ending is Some(ending) ==> instructions.ending_targets_blocks(ending, blocks.length())
+  invariant forall i in 0..values.length() => instructions.names_referent(values[i], count: names.header.referents.length())
+
+public opaque type Point(block: ssa.BlockId)
+
+public type Entry(writer: Writer, parameters: List[ssa.ValueId])
+
+public type Arms(yes: Point, no: Point)
+
+public type Selection(cases: List[Point], otherwise: Point)
+
+public type Arrival(point: Point, arguments: List[ssa.ValueId])
+
+public opaque type Loop(head: ssa.BlockId)
+  invariant head.index >= 1
+
+public type LoopEntry(loop: Loop, parameters: List[ssa.ValueId])
+
+public fn enter(function: own signature.Function.Defined) -> Entry
+  ensures result.parameters.length() == old(function).signature.parameters().length()
+{
+  var parameters: List[ssa.ValueId] = []
+  var values: List[instructions.Value] = []
+  for type in function.signature.parameters()
+    invariant parameters.length() == visited.length()
+    invariant forall i in 0..values.length() => values[i] is Parameter(_)
+  {
+    mut parameters.push(ssa.ValueId(values.length()))
+    mut values.push(instructions.Value.Parameter(type))
+  }
+  var places: collections.Interner[ssa.Place] = collections.Interner.default()
+  let relations = tracing.name_relations(mut places, tracing.list_entry_relations(function.signature))
+  let writer = Writer(
+    names: naming.Names(header: ssa.Header.create(own function), own places),
+    parameters: copy parameters,
+    own values,
+    computed: [:],
+    block: ssa.BlockId(0),
+    blocks: [OpenBlock(parameters: [], steps: [], ending: None)],
+    own relations,
+    partly_owned: [],
+    lent: [],
+    temporaries: [],
+    constant_slots: [],
+    failure: None,
+  )
+  Entry(own writer, own parameters)
+}
+
+fn Writer.fail(mut self, error: own EmissionError)
+  ensures self.block_count() == old(self.block_count())
+  ensures identical(self.names, old(self.names))
+  cost time O(1)
+  cost allocations == 0
+{
+  if self.failure is None {
+    self.failure = Some(own error)
+  }
+}
+
+public fn Writer.parameter_count(self) -> UInt64
+  ensures result == self.parameters.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.parameters.length()
+}
+
+internal fn Writer.block_count(self) -> UInt64
+  ensures result == self.blocks.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.blocks.length()
+}
+
+fn Writer.add_value(mut self, value: own instructions.Value) -> ssa.ValueId
+  requires instructions.names_referent(value, count: self.names.header.referents.length())
+  ensures self.block_count() == old(self.block_count())
+  ensures identical(self.names, old(self.names))
+{
+  let identifier = ssa.ValueId(self.values.length())
+  mut self.values.push(own value)
+  identifier
+}
+
+fn Writer.add_parameters(mut self, block: ssa.BlockId, types: List[scalar.Scalar]) -> List[ssa.ValueId]
+  requires block.index < self.block_count()
+  ensures self.block_count() == old(self.block_count())
+  ensures result.length() == types.length()
+{
+  var parameters: List[ssa.ValueId] = List.with_capacity(types.length())
+  for type in types
+    invariant self.block_count() == old(self.block_count())
+    invariant parameters.length() == visited.length()
+  {
+    let parameter = mut self.add_value(instructions.Value.Parameter(type))
+    mut self.blocks[block.index].parameters.push(parameter)
+    mut parameters.push(parameter)
+  }
+  parameters
+}
+
+fn Writer.add_block(mut self) -> ssa.BlockId
+  ensures result.index == old(self.block_count()) && result.index >= 1
+  ensures self.block_count() == old(self.block_count()) + 1
+{
+  let index = self.blocks.length()
+  mut self.blocks.push(OpenBlock(parameters: [], steps: [], ending: None))
+  ssa.BlockId(index)
+}
+
+theorem open_blocks_stay_declared(before: naming.Names, after: naming.Names, blocks: List[OpenBlock])
+  requires naming.names_extend(before, after)
+  requires forall i in 0..blocks.length() => instructions.steps_are_declared(before, blocks[i].steps)
+  ensures forall i in 0..blocks.length() => instructions.steps_are_declared(after, blocks[i].steps)
+{
+  assert forall i in 0..blocks.length() =>
+    {
+      instructions.declared_steps_stay_declared(before, after, blocks[i].steps)
+      instructions.steps_are_declared(after, blocks[i].steps)
+    }
+}
+
+theorem written_names_extend(before: naming.Names, after: naming.Names, blocks: List[OpenBlock], values: List[instructions.Value])
+  requires naming.names_extend(before, after)
+  requires forall i in 0..blocks.length() => instructions.steps_are_declared(before, blocks[i].steps)
+  requires forall i in 0..values.length() => instructions.names_referent(values[i], count: before.header.referents.length())
+  ensures forall i in 0..blocks.length() => instructions.steps_are_declared(after, blocks[i].steps)
+  ensures forall i in 0..values.length() => instructions.names_referent(values[i], count: after.header.referents.length())
+{
+  open_blocks_stay_declared(before, after, blocks)
+  instructions.named_referents_stay_named(values, before.header.referents.length(), after.header.referents.length())
+}
+
+internal fn Writer.locate_call(mut self, origin: Option[ssa.Origin]) -> Option[ssa.SiteId]
+  ensures self.block_count() == old(self.block_count())
+  ensures naming.names_extend(old(self.names), self.names) && self.names.header.knows_site(result)
+{
+  let Some(site) = origin else {
+    return None
+  }
+  proof let previous = self.names
+  var names = own self.names
+  let located = mut names.header.add_site(site, caller: None)
+  proof {
+    written_names_extend(previous, names, self.blocks, self.values)
+  }
+  self.names = own names
+  Some(located)
+}
+
+internal fn Writer.name_place(mut self, place: own ssa.Place) -> naming.PlaceId
+  ensures self.block_count() == old(self.block_count())
+  ensures naming.names_extend(old(self.names), self.names) && result.index < self.names.places.length()
+{
+  proof let previous = self.names
+  var names = own self.names
+  let named = naming.name_place(mut names.places, own place)
+  proof {
+    written_names_extend(previous, names, self.blocks, self.values)
+  }
+  self.names = own names
+  named
+}
+
+public fn Writer.name_root(mut self, root: ssa.RegionRoot) -> naming.PlaceId {
+  mut self.name_place(ssa.Place(root, path: [], extent: signature.Extent.Exact))
+}
+
+public fn Writer.name_declared(mut self, place: signature.Place) -> naming.PlaceId {
+  mut self.name_place(ssa.name_in_callee(place))
+}
+
+public fn Writer.find_place(self, place: naming.PlaceId) -> Option[view ssa.Place]
+  views self
+{
+  naming.find_place(self.names.places, place)
+}
+
+public fn Writer.are_byte_ranges_disjoint(
+  self,
+  first: naming.PlaceId,
+  first_offset: UInt64,
+  first_bytes: UInt64,
+  second: naming.PlaceId,
+  second_offset: UInt64,
+  second_bytes: UInt64,
+) -> Bool {
+  match self.find_place(first), self.find_place(second) {
+    Some(left), Some(right) =>
+      regions.are_disjoint(
+        tracing.extend_place(left, [signature.PathStep.Bytes(offset: first_offset, length: first_bytes)]),
+        tracing.extend_place(right, [signature.PathStep.Bytes(offset: second_offset, length: second_bytes)]),
+      )
+    _, _ => false
+  }
+}
+
+fn Writer.derive_place(mut self, place: naming.PlaceId, derive: fn(ssa.Place) -> ssa.Place) -> naming.PlaceId
+  ensures self.block_count() == old(self.block_count())
+{
+  if place.index >= self.names.places.length() {
+    mut self.fail(EmissionError.UnknownPlace)
+    return place
+  }
+  mut self.name_place(derive(self.names.places.at(place.index)))
+}
+
+public fn Writer.extend(mut self, place: naming.PlaceId, steps: List[signature.PathStep]) -> naming.PlaceId {
+  mut self.derive_place(place, derive: fn(object) { tracing.extend_place(object, steps) })
+}
+
+public fn Writer.reach(mut self, place: naming.PlaceId) -> naming.PlaceId {
+  mut self.derive_place(place, derive: tracing.as_reachable)
+}
+
+public fn Writer.extend_reach(mut self, place: naming.PlaceId, steps: List[signature.PathStep]) -> naming.PlaceId {
+  mut self.derive_place(place, derive: fn(object) { tracing.extend_place(object, steps) with (extent: signature.Extent.Reachable) })
+}
+
+fn Writer.admit_place(mut self, place: naming.PlaceId) -> Bool
+  ensures self.block_count() == old(self.block_count()) && identical(self.names, old(self.names))
+  ensures result == (place.index < self.names.places.length())
+  cost time O(1)
+  cost allocations == 0
+{
+  if place.index >= self.names.places.length() {
+    mut self.fail(EmissionError.UnknownPlace)
+    return false
+  }
+  true
+}
+
+fn Writer.admit_pair(mut self, first: naming.PlaceId, second: naming.PlaceId) -> Bool
+  ensures self.block_count() == old(self.block_count()) && identical(self.names, old(self.names))
+  ensures result == (first.index < self.names.places.length() && second.index < self.names.places.length())
+  cost time O(1)
+  cost allocations == 0
+{
+  mut self.admit_place(first) && mut self.admit_place(second)
+}
+
+internal fn access(memory: Memory) -> naming.Access
+  ensures result.location == naming.Location.One(memory.place)
+{
+  naming.Access(address: memory.address, location: naming.Location.One(memory.place))
+}
+
+internal fn Writer.record(mut self, step: own instructions.Step)
+  requires instructions.step_is_declared(self.names, step)
+  ensures self.block_count() == old(self.block_count())
+  ensures identical(self.names, old(self.names))
+{
+  if self.blocks[self.block.index].ending is Some(_) {
+    mut self.fail(EmissionError.AlreadyEndedBlock(self.block))
+  } else {
+    mut self.blocks[self.block.index].steps.push(own step)
+  }
+}
+
+internal fn Writer.end(mut self, ending: own instructions.Ending)
+  requires instructions.ending_targets_blocks(ending, self.block_count())
+  ensures self.block_count() == old(self.block_count())
+  cost allocations == 0
+{
+  if self.blocks[self.block.index].ending is Some(_) {
+    mut self.fail(EmissionError.AlreadyEndedBlock(self.block))
+  } else {
+    self.blocks[self.block.index].ending = Some(own ending)
+  }
+}
+
+internal fn Writer.output(mut self, type: scalar.Scalar) -> ssa.ValueId
+  ensures self.block_count() == old(self.block_count())
+  ensures identical(self.names, old(self.names))
+{
+  mut self.add_value(instructions.Value.Output(type))
+}
+
+public fn Writer.compute(mut self, operation: own ssa.Operation) -> ssa.ValueId
+  requires !(operation is SymbolAddress(..))
+{
+  mut self.name_operation(own operation)
+}
+
+public fn Writer.address_of(mut self, referent: own symbol.Referent, offset: UInt64) -> ssa.ValueId {
+  proof let previous = self.names
+  var names = own self.names
+  let named = mut names.header.name_referent(own referent)
+  proof {
+    written_names_extend(previous, names, self.blocks, self.values)
+  }
+  self.names = own names
+  mut self.name_operation(ssa.Operation.SymbolAddress(referent: named, offset))
+}
+
+internal fn Writer.name_operation(mut self, operation: own ssa.Operation) -> ssa.ValueId
+  requires instructions.names_referent(instructions.Value.Computed(operation), count: self.names.header.referents.length())
+{
+  if self.computed.get(operation) is Some(existing) {
+    return existing
+  }
+  let identifier = mut self.add_value(instructions.Value.Computed(copy operation))
+  mut self.computed.insert(own operation, identifier)
+  identifier
+}
+
+public fn Writer.trap(mut self, operation: ssa.TrappingOperation) -> ssa.ValueId {
+  let output = mut self.output(operation.expression().result())
+  mut self.record(instructions.Step.Trap(output, operation))
+  output
+}
+
+public fn Writer.reserve(mut self, slot: ssa.Slot) -> Memory {
+  let identifier = ssa.SlotId(self.names.header.slots.length())
+  mut self.names.header.slots.push(slot)
+  let address = mut self.compute(ssa.Operation.SlotAddress(identifier))
+  let root = ssa.RegionRoot.SlotMemory(identifier)
+  Memory(address, place: mut self.name_root(root))
+}
+
+public fn Writer.reserve_constant(mut self, slot: ssa.Slot) -> Memory {
+  mut self.constant_slots.push(ssa.SlotId(self.names.header.slots.length()))
+  mut self.reserve(slot)
+}
+
+public fn Writer.reserve_for_statement(mut self, slot: ssa.Slot) -> Memory {
+  let memory = mut self.reserve(slot)
+  mut self.temporaries.push(memory.place)
+  memory
+}
+
+public fn Writer.end_statement(mut self) {
+  let ended = own self.temporaries
+  self.temporaries = []
+  for place in ended {
+    mut self.discard(place)
+  }
+}
+
+fn Writer.add_relations(mut self, related: List[tracing.RelatedPlaces])
+  ensures self.block_count() == old(self.block_count()) && naming.names_extend(old(self.names), self.names)
+{
+  proof let previous = self.names
+  var names = own self.names
+  let relations = tracing.name_relations(mut names.places, related)
+  proof {
+    written_names_extend(previous, names, self.blocks, self.values)
+  }
+  self.names = own names
+  mut self.relations.append(own relations)
+}
+
+public fn Writer.relate(mut self, first: naming.PlaceId, second: naming.PlaceId) {
+  if mut self.admit_pair(first, second) {
+    mut self.relations.push(naming.Relation(first, second))
+  }
+}
+
+public fn Writer.mark_partly_owned(mut self, place: naming.PlaceId) {
+  if mut self.admit_place(place) {
+    mut self.partly_owned.push(place)
+  }
+}
+
+public fn Writer.lend_mutably(mut self, place: naming.PlaceId) {
+  if mut self.admit_place(place) {
+    mut self.lent.push(declared_behavior.Lent(place, block: self.block))
+  }
+}
+
+public fn Writer.find_type(self, value: ssa.ValueId) -> Option[scalar.Scalar] {
+  self.values.get(value.index).map(fn(defined) { defined.type() })
+}
+
+public fn Writer.load(mut self, type: scalar.Scalar, source: Memory) -> ssa.ValueId {
+  let output = mut self.output(type)
+  if mut self.admit_place(source.place) {
+    mut self.record(instructions.Step.Load(output, source: access(source)))
+  }
+  output
+}
+
+public fn Writer.store(mut self, target: Memory, value: ssa.ValueId) {
+  if mut self.admit_place(target.place) {
+    mut self.record(instructions.Step.Store(target: access(target), value))
+  }
+}
+
+public fn Writer.copy_bytes(mut self, target: Memory, source: Memory, bytes: ssa.ValueId) {
+  if mut self.admit_pair(target.place, source.place) {
+    mut self.record(instructions.Step.Copy(target: access(target), source: access(source), bytes))
+  }
+}
+
+public fn Writer.allocate(mut self, bytes: ssa.ValueId, origin: Option[ssa.Origin]) -> Memory {
+  let address = mut self.output(scalar.Scalar.Pointer)
+  let site = mut self.locate_call(origin)
+  let root = ssa.RegionRoot.Allocated(ordinal: address.index)
+  let place = mut self.name_place(ssa.Place(root, path: [], extent: signature.Extent.Exact))
+  let memory = Memory(address, place)
+  mut self.record(instructions.Step.Allocate(memory: access(memory), bytes, site))
+  memory
+}
+
+public fn Writer.adopt(mut self, memory: naming.PlaceId, owner: naming.PlaceId) {
+  if mut self.admit_pair(memory, owner) {
+    mut self.record(instructions.Step.Adopt(memory: naming.Location.One(memory), owner: naming.Location.One(owner)))
+  }
+}
+
+public fn Writer.free(mut self, memory: Memory, bytes: ssa.ValueId, origin: Option[ssa.Origin]) {
+  let site = mut self.locate_call(origin)
+  if mut self.admit_place(memory.place) {
+    mut self.record(instructions.Step.Free(memory: access(memory), bytes, site))
+  }
+}
+
+public fn Writer.discard(mut self, place: naming.PlaceId) {
+  if mut self.admit_place(place) {
+    mut self.record(instructions.Step.Discard(naming.Location.One(place)))
+  }
+}
+
+public fn Writer.access_atomically(mut self, target: Memory, operation: instructions.AtomicOperation) -> ssa.ValueId {
+  let output = mut self.output(scalar.Scalar.Integer(scalar.Width.Bits64))
+  if mut self.admit_place(target.place) {
+    mut self.record(instructions.Step.AccessAtomically(output, target: access(target), operation))
+  }
+  output
+}
+
+fn Writer.name_callee(mut self, callee: own instructions.Callee) -> ssa.Callee
+  ensures self.block_count() == old(self.block_count()) && naming.names_extend(old(self.names), self.names)
+  ensures self.names.header.knows(result)
+  ensures self.names.header.signature(result) == old(callee).signature()
+{
+  proof let previous = self.names
+  var names = own self.names
+  let named = match own callee {
+    Declared(function) => mut names.header.declare(own function)
+    Address(address, signature) => mut names.header.describe(address, own signature)
+  }
+  proof {
+    written_names_extend(previous, names, self.blocks, self.values)
+  }
+  self.names = own names
+  named
+}
+
+fn Writer.admit_arguments(mut self, arguments: List[naming.Argument]) -> Bool
+  ensures self.block_count() == old(self.block_count()) && identical(self.names, old(self.names))
+  ensures result ==> naming.arguments_are_named(arguments, self.names.places.length())
+{
+  for argument in arguments
+    invariant self.block_count() == old(self.block_count()) && identical(self.names, old(self.names))
+    invariant forall i in 0..visited.length() => arguments[i].is_named(self.names.places.length())
+  {
+    if !argument.is_named(self.names.places.length()) {
+      mut self.fail(EmissionError.UnknownPlace)
+      return false
+    }
+  }
+  true
+}
+
+fn Writer.produce(mut self, types: List[scalar.Scalar], results: own List[List[naming.PlaceId]]) -> List[naming.CallResult]
+  requires types.length() == results.length()
+  ensures self.block_count() == old(self.block_count()) && identical(self.names, old(self.names))
+  ensures result.length() == old(results).length()
+{
+  var produced: List[naming.CallResult] = List.with_capacity(results.length())
+  for places in own results
+    invariant self.block_count() == old(self.block_count()) && identical(self.names, old(self.names))
+    invariant produced.length() == visited.length()
+  {
+    let value = mut self.output(types[produced.length()])
+    mut produced.push(naming.CallResult(value, own places))
+  }
+  own produced
+}
+
+public fn Writer.call(
+  mut self,
+  callee: own instructions.Callee,
+  arguments: own List[naming.Argument],
+  results: own List[List[naming.PlaceId]],
+  origin: Option[ssa.Origin],
+) -> List[ssa.ValueId]
+  requires instructions.accepts(callee, arguments, result_count: results.length())
+  ensures result.length() == results.length()
+{
+  let produced = mut self.produce(callee.signature().results(), own results)
+  let outputs = produced.map(fn(result) { result.value })
+  if !naming.results_are_named(produced, self.names.places.length()) || !(mut self.admit_arguments(arguments)) {
+    mut self.fail(EmissionError.UnknownPlace)
+    return own outputs
+  }
+  let related = tracing.relate_call(self.names.places, callee.signature(), arguments, produced)
+  proof let count = self.names.places.length()
+  mut self.add_relations(related)
+  let named = mut self.name_callee(own callee)
+  let site = mut self.locate_call(origin)
+  proof {
+    signature.equal_signatures_take_equally_many(self.names.header.signature(named), old(callee).signature())
+    naming.named_arguments_stay_named(arguments, before: count, after: self.names.places.length())
+    naming.named_results_stay_named(produced, before: count, after: self.names.places.length())
+  }
+  mut self.record(instructions.Step.Call(callee: named, own arguments, results: own produced, site))
+  own outputs
+}
+
+public fn Writer.branch(mut self, condition: ssa.ValueId) -> Arms {
+  let yes = mut self.add_block()
+  let no = mut self.add_block()
+  mut self.end(instructions.Ending.Branch(condition, yes, no))
+  Arms(yes: Point(yes), no: Point(no))
+}
+
+public fn Writer.switch(mut self, value: ssa.ValueId, cases: List[UInt64]) -> Selection
+  ensures result.cases.length() == cases.length()
+{
+  var points: List[Point] = List.with_capacity(cases.length())
+  var targets: List[instructions.SwitchTarget] = List.with_capacity(cases.length())
+  for case in cases
+    invariant points.length() == visited.length()
+    invariant forall i in 0..targets.length() => 1 <= targets[i].target.index && targets[i].target.index < self.block_count()
+  {
+    let target = mut self.add_block()
+    mut targets.push(instructions.SwitchTarget(value: case, target))
+    mut points.push(Point(target))
+  }
+  let otherwise = mut self.add_block()
+  mut self.end(instructions.Ending.Switch(value, cases: own targets, otherwise))
+  Selection(cases: own points, otherwise: Point(otherwise))
+}
+
+public fn Writer.resume(mut self, point: Point)
+  ensures self.block_count() == old(self.block_count())
+{
+  if point.block.index < self.block_count() {
+    self.block = point.block
+  } else {
+    mut self.fail(EmissionError.UnknownBlock(point.block))
+  }
+}
+
+public fn Writer.leave(self, arguments: List[ssa.ValueId]) -> Arrival {
+  Arrival(point: Point(self.block), arguments: copy arguments)
+}
+
+public fn Writer.join(mut self, arrivals: List[Arrival], types: List[scalar.Scalar]) -> List[ssa.ValueId]
+  ensures result.length() == types.length()
+{
+  if arrivals.length() == 1 && arrivals[0].arguments.length() == types.length() {
+    mut self.resume(arrivals[0].point)
+    return copy arrivals[0].arguments
+  }
+  let target = mut self.add_block()
+  for arrival in arrivals
+    invariant target.index < self.block_count()
+  {
+    mut self.resume(arrival.point)
+    mut self.end(instructions.Ending.Jump(target, arguments: copy arrival.arguments))
+  }
+  self.block = target
+  mut self.add_parameters(target, types)
+}
+
+public fn Writer.start_loop(mut self, arguments: List[ssa.ValueId], types: List[scalar.Scalar]) -> LoopEntry
+  ensures result.parameters.length() == types.length()
+{
+  let head = mut self.add_block()
+  mut self.end(instructions.Ending.Jump(target: head, arguments: copy arguments))
+  self.block = head
+  LoopEntry(loop: Loop(head), parameters: mut self.add_parameters(head, types))
+}
+
+public fn Writer.repeat(mut self, loop: Loop, arguments: List[ssa.ValueId]) {
+  if loop.head.index < self.block_count() {
+    mut self.end(instructions.Ending.Jump(target: loop.head, arguments: copy arguments))
+  } else {
+    mut self.fail(EmissionError.UnknownBlock(loop.head))
+  }
+}
+
+public fn Writer.return_values(mut self, values: List[ssa.ValueId]) {
+  mut self.end(instructions.Ending.Return(copy values))
+}
+
+public fn Writer.end_unreachable(mut self) {
+  mut self.end(instructions.Ending.Unreachable)
+}
+
+internal type ConstantFill(block: UInt64, offsets: Set[UInt64], is_named: Bool)
+
+internal type ConstantFills(by_slot: Map[ssa.SlotId, ConstantFill])
+
+fn ConstantFills.accepts_store(mut self, location: instructions.SlotAddressOffset, block: UInt64) -> Bool {
+  if location.offset % slot_facts.word_bytes != 0 { return false }
+  if !self.by_slot.contains_key(location.slot) {
+    mut self.by_slot.insert(location.slot, ConstantFill(block, offsets: [location.offset], is_named: false))
+    return true
+  }
+  let Some(fill) = mut self.by_slot.get_mut(location.slot) else { return false }
+  fill.block == block && !fill.is_named && mut fill.offsets.insert_new(location.offset)
+}
+
+internal fn ConstantFills.name(mut self, values: List[instructions.Value], value: ssa.ValueId, block: UInt64) {
+  if instructions.extract_slot_offset(values, value) is Some(location) {
+    mut self.by_slot.get_or_insert(location.slot, default: ConstantFill(block, offsets: [], is_named: true)).is_named = true
+  }
+}
+
+fn list_changed_places(names: naming.Names, step: instructions.Step) -> List[ssa.Place]
+  requires instructions.step_is_declared(names, step)
+{
+  if step is Call(callee, arguments, results, ..) {
+    let (writes, consumes, creates, ..) = tracing.list_effects(names.places, names.header.signature(callee), arguments, results)
+    var changed = own writes
+    mut changed.append(own consumes)
+    mut changed.append(own creates)
+    return own changed
+  }
+  let changed = match step {
+    Store(target, ..) | Copy(target, ..) | AccessAtomically(target, ..) => target.location.places()
+    Allocate(memory, ..) | Free(memory, ..) => memory.location.places()
+    Adopt(memory, owner) => {
+      var moved = memory.places()
+      mut moved.append(owner.places())
+      own moved
+    }
+    Discard(memory) => memory.places()
+    Assume(..) | Trap(..) | Load(..) | Call(..) => []
+  }
+  changed.filter_map(fn(named) {
+    match naming.find_place(names.places, named) {
+      Some(place) => Some(copy place)
+      None => None
+    }
+  })
+}
+
+fn find_changed_constant(
+  names: naming.Names, values: List[instructions.Value], constant_slots: List[ssa.SlotId], blocks: List[instructions.Block],
+) -> Option[EmissionError]
+  requires forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+{
+  if constant_slots.is_empty() { return None }
+  let constants = Set.from_elements(copy constant_slots)
+  var fills = ConstantFills(by_slot: [:])
+  for block_index in 0..blocks.length() {
+    let steps = blocks[block_index].steps
+    for step_index in 0..steps.length() {
+      let step = steps[step_index]
+      let filled = match step {
+        Store(target, ..) => match instructions.extract_slot_offset(values, target.address) {
+          Some(location) if constants.contains(location.slot) => Some(location)
+          _ => None
+        }
+        _ => None
+      }
+      if filled is Some(location) && !(mut fills.accepts_store(location, block_index)) {
+        return Some(EmissionError.ChangedConstant(location.slot))
+      }
+      for place in list_changed_places(names, step) {
+        if place.path.contains(signature.PathStep.Pointee) { continue }
+        if place.root is SlotMemory(slot)
+          && constants.contains(slot)
+          && !(filled is Some(location) && location.slot == slot)
+        {
+          return Some(EmissionError.ChangedConstant(slot))
+        }
+      }
+      for operand_index in 0..step.operand_count() { mut fills.name(values, step.operand(operand_index), block_index) }
+    }
+  }
+  None
+}
+
+public fn Writer.finish(own self) -> Result[function_bodies.Body, EmissionError] {
+  if own self.failure is Some(error) {
+    return Err(own error)
+  }
+  let names = own self.names
+  let count = self.blocks.length()
+  var blocks: List[instructions.Block] = List.with_capacity(count)
+  for open in own self.blocks
+    invariant blocks.length() == visited.length()
+    invariant forall i in 0..blocks.length() => instructions.steps_are_declared(names, blocks[i].steps)
+    invariant forall i in 0..blocks.length() => instructions.ending_targets_blocks(blocks[i].ending, count)
+  {
+    let Some(ending) = own open.ending else {
+      return Err(EmissionError.UnfinishedBlock(ssa.BlockId(blocks.length())))
+    }
+    var steps = own open.steps
+    mut steps.shrink_to_fit()
+    mut blocks.push(instructions.Block(parameters: own open.parameters, own steps, own ending))
+  }
+  var values = own self.values
+  mut values.shrink_to_fit()
+  let constant_slots = own self.constant_slots
+  let relations = own self.relations
+  let partly_owned = own self.partly_owned
+  let lent = own self.lent
+  if find_changed_constant(names, values, constant_slots, blocks) is Some(error) { return Err(copy error) }
+  if declared_behavior.find_undeclared(
+    names, relations, partly_owned, lent, constant_slots, self.parameters, values, blocks,
+  ) is Some(undeclared) {
+    return Err(EmissionError.Undeclared(own undeclared))
+  }
+  Ok(
+    function_bodies.Body(
+      own names,
+      parameters: own self.parameters,
+      own relations,
+      own values,
+      own blocks,
+      own constant_slots,
+      known_parameters: [],
+    ),
+  )
+}
+
+public fn Writer.complete(own self) -> function_bodies.Body
+  uses Panic
+{
+  let function = self.names.header.function.symbol
+  match own self.finish() {
+    Ok(body) => own body
+    Err(error) => Panic.crash("compiler bug: the body of ${printing.print_symbol(function)} is invalid: ${error.print()}")
+  }
+}
+
+public opaque type Memory(address: ssa.ValueId, place: naming.PlaceId)
+
+public type OutsideRoot:
+  ssa.RegionRoot.External
+  | ssa.RegionRoot.StaticData
+  | ssa.RegionRoot.ParameterMemory
+  | ssa.RegionRoot.ResultMemory
+
+public fn follow_pointer(pointer: ssa.ValueId, referent: naming.PlaceId) -> Memory {
+  Memory(address: pointer, place: referent)
+}
+
+public fn Memory.address(self) -> ssa.ValueId
+  cost time O(1)
+  cost allocations == 0
+{
+  self.address
+}
+
+public fn Memory.place(self) -> naming.PlaceId
+  cost time O(1)
+  cost allocations == 0
+{
+  self.place
+}
+
+public fn Writer.enter_memory(mut self, root: OutsideRoot, address: ssa.ValueId) -> Memory {
+  Memory(address, place: mut self.name_root(root))
+}
+
+public fn Writer.receive_object(mut self, parameter: UInt64, contents: Option[claims.Claim]) -> Memory
+  requires parameter < self.parameter_count()
+{
+  let address = self.parameters[parameter]
+  if contents is Some(claim) { mut self.record(instructions.Step.Assume(value: address, claim)) }
+  mut self.enter_memory(ssa.RegionRoot.ParameterMemory(parameter), address)
+}
+
+public fn Writer.access_object(
+  mut self, start: ssa.ValueId, contents: claims.Claim, offset: UInt64, accessed: naming.PlaceId,
+) -> Memory {
+  mut self.record(instructions.Step.Assume(value: start, claim: contents))
+  follow_pointer(mut self.compute_offset(start, offset), accessed)
+}
+
+public fn Writer.compute_element(
+  mut self,
+  base: ssa.ValueId,
+  index: ssa.ValueId,
+  stride: UInt64,
+) -> ssa.ValueId {
+  mut self.compute(ssa.Operation.ElementAddress(base, index, stride, offset: 0))
+}
+
+public fn Writer.compute_offset(mut self, base: ssa.ValueId, bytes: UInt64) -> ssa.ValueId {
+  if bytes == 0 {
+    return base
+  }
+  let word = scalar.Scalar.Integer(scalar.Width.Bits64)
+  let index = mut self.compute(ssa.Operation.Constant(type: word, bits: bytes))
+  mut self.compute_element(base, index, stride: 1)
+}
+
+public fn Writer.skip(mut self, memory: Memory, bytes: UInt64) -> Memory {
+  Memory(address: mut self.compute_offset(memory.address, bytes), place: memory.place)
+}
+
+public fn Writer.step(mut self, elements: Memory, index: ssa.ValueId, stride: UInt64) -> Memory {
+  Memory(address: mut self.compute_element(elements.address, index, stride), place: elements.place)
+}
+
+public fn Writer.narrow(mut self, memory: Memory, steps: List[signature.PathStep]) -> Memory {
+  Memory(address: memory.address, place: mut self.extend(memory.place, steps))
+}
+
+public fn Writer.load_pointee(mut self, holder: Memory, offset: UInt64, steps: List[signature.PathStep]) -> Memory {
+  let source = mut self.skip(holder, offset)
+  let address = mut self.load(scalar.Scalar.Pointer, source)
+  Memory(address, place: mut self.extend(holder.place, steps))
+}

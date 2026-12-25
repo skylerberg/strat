@@ -1,0 +1,184 @@
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.frame_size
+use standard.ordering
+
+internal type PlacedSlot(offset: UInt64, end: UInt64, slot: UInt64, alignment: UInt64)
+  invariant 1 <= alignment && alignment <= 16 && offset < end && end <= ssa.greatest_stack_bytes
+
+type Cell(start: UInt64, end: UInt64, alignment: UInt64, members: List[PlacedSlot])
+  invariant 1 <= alignment && alignment <= 16 && start < end && end <= ssa.greatest_stack_bytes
+  invariant forall i in 0..members.length() => start <= members[i].offset && members[i].end <= end
+
+fn find_accessed_slots(draft: ssa.Draft) -> List[Option[UInt64]]
+  requires checker.names_known_parts(draft)
+  ensures result.length() == draft.values.length()
+  ensures forall i in 0..result.length() => result[i] is Some(slot) ==> slot < draft.header.slots.length()
+{
+  let slot_count = draft.header.slots.length()
+  var slots: List[Option[UInt64]] = List.with_capacity(draft.values.length())
+  for index in 0..draft.values.length()
+    invariant slots.length() == index
+    invariant forall i in 0..index => slots[i] is Some(slot) ==> slot < slot_count
+  {
+    let slot: Option[UInt64] = match draft.values[index] {
+      Computed(SlotAddress(slot)) => Some(slot.index)
+      Computed(ElementAddress(base, ..)) => copy slots[base.index]
+      _ => None
+    }
+    mut slots.push(slot)
+  }
+  slots
+}
+
+internal fn list_slot_accesses(draft: ssa.Draft) -> List[UInt64]
+  requires checker.names_known_parts(draft)
+  ensures forall i in 0..result.length() => result[i] < draft.header.slots.length()
+{
+  let slot_count = draft.header.slots.length()
+  let slots = find_accessed_slots(draft)
+  var accesses: List[UInt64] = []
+  for index in 0..draft.blocks.length()
+    invariant forall i in 0..accesses.length() => accesses[i] < slot_count
+  {
+    let block = draft.blocks[index]
+    for position in 0..block.steps.length()
+      invariant forall i in 0..accesses.length() => accesses[i] < slot_count
+    {
+      let step = block.steps[position]
+      if step is Assume(..) { continue }
+      proof {
+        assert ssa.step_refers_below(step, count: draft.values.length())
+        ssa.step_names_values_below(step, count: draft.values.length())
+      }
+      for operand_index in 0..step.operand_count()
+        invariant forall i in 0..accesses.length() => accesses[i] < slot_count
+      {
+        let operand = step.operand(operand_index)
+        if slots[operand.index] is Some(slot) { mut accesses.push(slot) }
+      }
+    }
+  }
+  accesses
+}
+
+transparent proof fn name_slots(cells: List[Cell], slot_count: UInt64) -> Bool {
+  forall i in 0..cells.length() => forall j in 0..cells[i].members.length() => cells[i].members[j].slot < slot_count
+}
+
+fn split_cells(placed: List[PlacedSlot], slot_count: UInt64) -> List[Cell]
+  requires forall i in 0..placed.length() => placed[i].slot < slot_count
+  ensures name_slots(result, slot_count)
+{
+  var ordered = copy placed
+  mut ordered.sort()
+  var cells: List[Cell] = []
+  for index in 0..ordered.length()
+    invariant name_slots(cells, slot_count)
+    invariant index == 0 ==> cells.length() == 0
+    invariant index > 0 && cells.length() > 0 ==> cells[cells.length() - 1].start <= ordered[index - 1].offset
+  {
+    let slot = ordered[index]
+    if cells.length() > 0 {
+      let last = cells.length() - 1
+      if slot.offset < cells[last].end {
+        let (start, end, alignment, members: earlier) = copy cells[last]
+        var members = own earlier
+        mut members.push(slot)
+        cells[last] = Cell(
+          start, end: ordering.max(end, slot.end), alignment: ordering.max(alignment, slot.alignment), own members,
+        )
+        continue
+      }
+    }
+    mut cells.push(Cell(start: slot.offset, end: slot.end, alignment: slot.alignment, members: [slot]))
+  }
+  cells
+}
+
+type WeightedCell(cell: Cell, bytes_per_access: UInt64)
+
+fn weigh_cells(cells: List[Cell], accesses: List[UInt64], slot_count: UInt64) -> List[WeightedCell]
+  requires name_slots(cells, slot_count) && (forall i in 0..accesses.length() => accesses[i] < slot_count)
+  ensures forall i in 0..result.length() =>
+    forall j in 0..result[i].cell.members.length() => result[i].cell.members[j].slot < slot_count
+{
+  let cell_count = cells.length()
+  var cell_of: List[Option[UInt64]] = List.filled(None, count: slot_count)
+  for index in 0..cell_count
+    invariant cell_of.length() == slot_count
+    invariant forall i in 0..slot_count => cell_of[i] is Some(cell) ==> cell < cell_count
+  {
+    let members = cells[index].members
+    for position in 0..members.length()
+      invariant cell_of.length() == slot_count
+      invariant forall i in 0..slot_count => cell_of[i] is Some(cell) ==> cell < cell_count
+    {
+      cell_of[members[position].slot] = Some(index)
+    }
+  }
+  var access_counts: List[UInt64] = List.filled(0, count: cell_count)
+  for index in 0..accesses.length()
+    invariant access_counts.length() == cell_count
+    invariant forall i in 0..cell_count => access_counts[i] <= index
+  {
+    if cell_of[accesses[index]] is Some(cell) { access_counts[cell] += 1 }
+  }
+  var weighted: List[WeightedCell] = List.with_capacity(cell_count)
+  for index in 0..cell_count
+    invariant weighted.length() == index
+    invariant forall i in 0..index =>
+      forall j in 0..weighted[i].cell.members.length() => weighted[i].cell.members[j].slot < slot_count
+  {
+    let cell = cells[index]
+    let count = access_counts[index]
+    let bytes_per_access = if count == 0 { UInt64.maximum } else { (cell.end - cell.start) / count }
+    mut weighted.push(WeightedCell(cell: copy cell, bytes_per_access))
+  }
+  weighted
+}
+
+fn Cell.earliest_start(self, limit: UInt64) -> UInt64
+  requires limit <= ssa.greatest_stack_bytes
+  ensures limit <= result && result < limit + self.alignment
+{
+  let phase = self.start % self.alignment
+  let limit_phase = limit % self.alignment
+  if limit_phase <= phase { limit + (phase - limit_phase) } else { limit + (self.alignment - limit_phase) + phase }
+}
+
+internal type Packing(offsets: List[UInt64], bytes: UInt64)
+  invariant bytes <= ssa.greatest_stack_bytes
+
+internal fn pack_densest_first(
+  placed: List[PlacedSlot], accesses: List[UInt64], slot_count: UInt64,
+) -> Result[Packing, frame_size.FrameTooLarge]
+  requires forall i in 0..placed.length() => placed[i].slot < slot_count
+  requires forall i in 0..accesses.length() => accesses[i] < slot_count
+  ensures result is Ok(packing) ==>
+    packing.offsets.length() == slot_count
+      && (forall i in 0..slot_count => packing.offsets[i] <= packing.bytes)
+{
+  var weighted = weigh_cells(split_cells(placed, slot_count), accesses, slot_count)
+  mut weighted.sort_by_key_stable(fn(entry) { entry.bytes_per_access })
+  var offsets: List[UInt64] = List.filled(0, count: slot_count)
+  var bytes: UInt64 = 0
+  for index in 0..weighted.length()
+    invariant bytes <= ssa.greatest_stack_bytes && offsets.length() == slot_count
+    invariant forall i in 0..slot_count => offsets[i] <= bytes
+  {
+    let cell = weighted[index].cell
+    let start = cell.earliest_start(limit: bytes)
+    let limit = start + (cell.end - cell.start)
+    frame_size.require_fitting_frame(limit)?
+    for position in 0..cell.members.length()
+      invariant offsets.length() == slot_count
+      invariant forall i in 0..slot_count => offsets[i] <= limit
+    {
+      let member = cell.members[position]
+      offsets[member.slot] = start + (member.offset - cell.start)
+    }
+    bytes = limit
+  }
+  Ok(Packing(own offsets, bytes))
+}

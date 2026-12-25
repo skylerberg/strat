@@ -70,9 +70,7 @@ public type AnalysisWrite(
   body_hash: List[UInt8],
   contract: List[UInt8],
   ownership_facts: Option[List[UInt8]],
-  instantiations: Option[List[UInt8]],
   evaluations: Option[List[UInt8]],
-  run_sites_hash: Option[List[UInt8]],
   exports_body_cost: Bool,
   evaluated_calls: List[identity.DefinitionId],
 )
@@ -84,16 +82,14 @@ public type ProofWrite(
   bodies: List[identity.DefinitionId],
   evaluation_roots: List[identity.DefinitionId],
   cost_roots: List[identity.DefinitionId],
-  non_aborting_roots: List[identity.DefinitionId],
 )
 
-public type CFragmentWrite(
-  definition_id: identity.DefinitionId,
-  linker_symbol_hash: List[UInt8],
-  code: CFragment,
+public type MachineCode(
+  owner: identity.StableKey,
+  symbol: List[UInt8],
+  input_digest: List[UInt8],
+  fragment: List[UInt8],
 )
-
-public type CFragment(input_hash: List[UInt8], extra_inputs: List[identity.StableKey], fragment: List[UInt8])
 
 public type TestResultWrite(
   definition_id: identity.DefinitionId,
@@ -107,7 +103,6 @@ public type ForeignDigestWrite(definition_id: identity.DefinitionId, digest: Lis
 public type CallGraphWrite(
   definition_id: identity.DefinitionId,
   references: List[identity.DefinitionId],
-  non_aborting_calls: List[identity.DefinitionId],
 )
 
 public type DeclarationInput(
@@ -140,7 +135,7 @@ public type PendingAnalysis(
 
 public type SourceStamp(package: String, file_id: identity.FileId, source_hash: List[UInt8])
 
-public opaque type Store(database: backend.Store)
+public opaque type Store(database: backend.Store, accepted: Map[UInt64, sync.Accepted])
 
 public fn corrupt(message: String) -> kv.Error {
   tables.corrupt(message)
@@ -160,11 +155,36 @@ public fn Store.open(path: files.Path, access: kv.Access) -> Result[Store, kv.Er
   let database = backend.Backend.from_environment()?.open(
     path, schema: tables.make_schema()?, access, durability: durability.Durability.ProcessCrash,
   )?
-  Ok(Store(own database))
+  Ok(Store(own database, accepted: [:]))
 }
 
 public fn Store.open_memory() -> Result[Store, kv.Error] {
-  Ok(Store(database: backend.Store.new_memory(tables.make_schema()?)))
+  Ok(Store(database: backend.Store.new_memory(tables.make_schema()?), accepted: [:]))
+}
+
+fn Store.read[Output: Storable](
+  mut self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Read, Panic, RunForever modifies captures),
+) -> Result[Output, kv.Error]
+  uses Panic, RunForever
+{
+  let accepted = self.accepted
+  mut self.database.read_snapshot[Output](fn() modifies body {
+    sync.require_synced(accepted)?
+    body()
+  })
+}
+
+fn Store.write_results[Output: Storable](
+  mut self,
+  body: (fn() -> Result[Output, kv.Error] uses kv.Read, kv.Write, Panic, RunForever modifies captures),
+) -> Result[Option[Output], kv.Error]
+  uses Panic, RunForever
+{
+  let accepted = self.accepted
+  mut self.database.write_transaction[Option[Output]](fn() modifies body {
+    if sync.is_synced(accepted)? { Ok(Some(own body()?)) } else { Ok(None) }
+  })
 }
 
 public fn Store.count_current_files(mut self, stamps: List[SourceStamp]) -> Result[UInt64, kv.Error]
@@ -197,29 +217,56 @@ public fn Store.export_packages(mut self, names: List[String], destination: file
 public fn Store.retain_packages(mut self, names: List[String]) -> Result[Unit, kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.write_transaction(fn() { sync.retain_packages(names) })
+  mut self.database.write_transaction(fn() { sync.retain_packages(names) })?
+  mut self.accepted.retain(fn(_, expected) { names.contains(expected.row.name) })
+  Ok(Unit)
 }
 
 public fn Store.sync_packages(mut self, packages: List[PackageSource]) -> Result[List[PackageSyncResult], kv.Error]
   uses Panic, RunForever
 {
-  let current = mut self.database.read_snapshot(fn() { sync.compare_packages(packages) })?
-  if own current is Some(results) { return Ok(own results) }
-  mut self.database.write_transaction(fn() { sync.sync_packages(packages) })
+  let ids = packages.map(fn(package) { tables.package_id(package.name) })
+  let current = mut self.database.read_snapshot[Option[(List[PackageSyncResult], Map[UInt64, tables.PackageRow])]](fn() {
+    let Some(results) = sync.compare_packages(packages)? else { return Ok(None) }
+    Ok(Some((copy results, own sync.read_packages(ids)?)))
+  })?
+  let (results, rows) = match own current {
+    Some(unchanged) => own unchanged
+    None => mut self.database.write_transaction[(List[PackageSyncResult], Map[UInt64, tables.PackageRow])](fn() {
+      let results = sync.sync_packages(packages)?
+      Ok((own results, own sync.read_packages(ids)?))
+    })?
+  }
+  self.accepted = [:]
+  for package in packages {
+    let id = tables.package_id(package.name)
+    if rows.get(id) is Some(row) { mut self.accepted.insert(id, value: sync.accept(copy row, package)) }
+  }
+  Ok(own results)
 }
 
 public fn Store.sync_package_files(mut self, updates: List[PackageUpdate]) -> Result[Unit, kv.Error]
   uses Panic, RunForever
 {
   if updates.is_empty() { return Ok(Unit) }
-  mut self.database.write_transaction(fn() { sync.sync_files(updates) })
+  let accepted = self.accepted
+  let rows = mut self.database.write_transaction(fn() {
+    sync.require_synced(accepted)?
+    sync.sync_files(updates)?
+    var ids: List[UInt64] = []
+    for id in accepted.keys() { mut ids.push(id) }
+    sync.read_packages(ids)
+  })?
+  self.accepted = [:]
+  for entry in own rows { mut self.accepted.insert(entry.key, value: sync.Accepted(row: own entry.value, target: None)) }
+  Ok(Unit)
 }
 
 public fn Store.read_file_sources(mut self, file_ids: List[identity.FileId]) -> Result[List[FileSourceRow], kv.Error]
   uses Panic, RunForever
 {
   if file_ids.is_empty() { return Ok([]) }
-  mut self.database.read_snapshot[List[FileSourceRow]](fn() {
+  mut self.read[List[FileSourceRow]](fn() {
     var ordered = copy file_ids
     mut ordered.sort_unique()
     var rows: List[FileSourceRow] = []
@@ -238,7 +285,7 @@ public fn Store.importers(
   uses Panic, RunForever
 {
   if removed_modules.is_empty() { return Ok([]) }
-  mut self.database.read_snapshot[List[(UInt64, identity.FileId)]](fn() {
+  mut self.read[List[(UInt64, identity.FileId)]](fn() {
     var found: Set[(UInt64, identity.FileId)] = []
     for module in removed_modules {
       for entry in tables.list_rows[UInt64](tables.importers, prefix: tables.file_key(module))? {
@@ -261,7 +308,7 @@ public fn Store.file_indexes(mut self, files: List[identity.FileId]) -> Result[L
 public fn Store.file_stamps(mut self, package_ids: List[UInt64]) -> Result[Map[UInt64, List[FileStamp]], kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot[Map[UInt64, List[FileStamp]]](fn() {
+  mut self.read[Map[UInt64, List[FileStamp]]](fn() {
     var stamps: Map[UInt64, List[FileStamp]] = [:]
     for package in package_ids {
       var incomplete: Set[identity.FileId] = []
@@ -282,7 +329,7 @@ public fn Store.file_stamps(mut self, package_ids: List[UInt64]) -> Result[Map[U
 public fn Store.list_source_modules(mut self, package_ids: List[UInt64]) -> Result[Map[UInt64, List[SourceModule]], kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot[Map[UInt64, List[SourceModule]]](fn() {
+  mut self.read[Map[UInt64, List[SourceModule]]](fn() {
     var modules: Map[UInt64, List[SourceModule]] = [:]
     for package in package_ids {
       var listed: List[SourceModule] = []
@@ -305,14 +352,14 @@ fn Store.select(
   uses Panic, RunForever
 {
   if package_ids.is_empty() { return Ok([]) }
-  mut self.database.read_snapshot(fn() { Ok(tables.list_packages(package_ids)?.filter(selects)) })
+  mut self.read(fn() { Ok(tables.list_packages(package_ids)?.filter(selects)) })
 }
 
 public fn Store.declared_ids(mut self, candidates: List[identity.DefinitionId]) -> Result[List[identity.DefinitionId], kv.Error]
   uses Panic, RunForever
 {
   if candidates.is_empty() { return Ok([]) }
-  mut self.database.read_snapshot[List[identity.DefinitionId]](fn() {
+  mut self.read[List[identity.DefinitionId]](fn() {
     var declared: List[identity.DefinitionId] = []
     for id in candidates {
       if tables.read_declaration(id.stable_key())? is Some(row) && row.definition_id == id { mut declared.push(id) }
@@ -358,7 +405,7 @@ public fn Store.list_invalid_definitions(mut self, package_ids: List[UInt64]) ->
 public fn Store.list_pending_proofs(mut self, package_ids: List[UInt64]) -> Result[List[identity.DefinitionId], kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot[List[identity.DefinitionId]](fn() {
+  mut self.read[List[identity.DefinitionId]](fn() {
     var ids: List[identity.DefinitionId] = []
     for key in pending.list_unproved(package_ids)? {
       if tables.read_declaration(key)? is Some(row) { mut ids.push(row.definition_id) }
@@ -373,7 +420,7 @@ public fn Store.proof_reports(
 ) -> Result[List[(identity.DefinitionId, Option[List[UInt8]])], kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot[List[(identity.DefinitionId, Option[List[UInt8]])]](fn() {
+  mut self.read[List[(identity.DefinitionId, Option[List[UInt8]])]](fn() {
     let unproved = pending.list_unproved(package_ids)?
     var reports: List[(identity.DefinitionId, Option[List[UInt8]])] = []
     for listing in tables.list_packages(package_ids)? {
@@ -397,7 +444,7 @@ public fn Store.pending_analysis(
 ) -> Result[PendingAnalysis, kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot(fn() { pending.list_pending_analysis(package_ids, checked_packages, implicit_roots) })
+  mut self.read(fn() { pending.list_pending_analysis(package_ids, checked_packages, implicit_roots) })
 }
 
 fn Store.load(
@@ -408,7 +455,7 @@ fn Store.load(
   uses Panic, RunForever
 {
   if definition_ids.is_empty() { return Ok([]) }
-  mut self.database.read_snapshot[List[StageBlob]](fn() {
+  mut self.read[List[StageBlob]](fn() {
     var ordered = copy definition_ids
     mut ordered.sort_unique()
     var blobs: List[StageBlob] = []
@@ -424,6 +471,7 @@ fn Store.load(
 fn read_analysis(row: tables.DeclarationRow) -> Result[Option[tables.AnalysisRow], kv.Error]
   uses kv.Read
 {
+  if !(row.stage is Analyzed) { return Ok(None) }
   tables.read_row[tables.AnalysisRow](tables.analysis, key: tables.definition_key(row.definition_id.stable_key()))
 }
 
@@ -431,7 +479,7 @@ public fn Store.load_definitions(mut self, keys: List[identity.StableKey]) -> Re
   uses Panic, RunForever
 {
   if keys.is_empty() { return Ok([]) }
-  mut self.database.read_snapshot[List[StageBlob]](fn() {
+  mut self.read[List[StageBlob]](fn() {
     var definitions: List[StageBlob] = List.with_capacity(keys.length())
     for key in keys {
       let Some(definition) = read_input(key)? else { return Err(corrupt("Missing definition ${key.to_string()}")) }
@@ -449,24 +497,10 @@ public fn Store.list_positions_for_ids(mut self, definition_ids: List[identity.D
   })
 }
 
-public fn Store.list_previous_instantiations(
-  mut self, definition_ids: List[identity.DefinitionId],
-) -> Result[List[StageBlob], kv.Error]
-  uses Panic, RunForever
-{
-  mut self.load(definition_ids, read: fn(row) {
-    match own read_analysis(row)? {
-      Some(analysis) => Ok(own analysis.instantiations)
-      None => Ok(None)
-    }
-  })
-}
-
 public fn Store.list_ownership_facts(mut self, definition_ids: List[identity.DefinitionId]) -> Result[List[StageBlob], kv.Error]
   uses Panic, RunForever
 {
   mut self.load(definition_ids, read: fn(row) {
-    if !(row.stage is Analyzed) { return Ok(None) }
     match own read_analysis(row)? {
       Some(analysis) => Ok(own analysis.ownership_facts)
       None => Ok(None)
@@ -480,7 +514,6 @@ public fn Store.list_clean_evaluations_for_ids(
   uses Panic, RunForever
 {
   mut self.load(definition_ids, read: fn(row) {
-    if !(row.stage is Analyzed) { return Ok(None) }
     match own read_analysis(row)? {
       Some(analysis) => Ok(own analysis.evaluations)
       None => Ok(None)
@@ -509,7 +542,7 @@ public fn Store.declaration_stamps(
 ) -> Result[Map[identity.DefinitionId, DeclarationStamp], kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot[Map[identity.DefinitionId, DeclarationStamp]](fn() {
+  mut self.read[Map[identity.DefinitionId, DeclarationStamp]](fn() {
     var stamps: Map[identity.DefinitionId, DeclarationStamp] = [:]
     for id in definitions {
       let Some(row) = tables.read_declaration(id.stable_key())? else { continue }
@@ -528,32 +561,33 @@ public fn Store.declaration_stamps(
   })
 }
 
-public fn Store.list_c_fragments(mut self, reachable: List[identity.DefinitionId]) -> Result[List[CFragment], kv.Error]
+public fn Store.list_machine_code(
+  mut self, owners: List[identity.StableKey],
+) -> Result[List[MachineCode], kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot[List[CFragment]](fn() {
-    var fragments: List[CFragment] = []
-    for id in reachable {
-      let key = id.stable_key()
-      let Some(row) = tables.read_declaration(key)? else { continue }
-      if row.definition_id != id || !(row.stage is Analyzed) { continue }
-      for entry in tables.list_rows[CFragment](tables.c_fragments, prefix: tables.definition_key(key))? {
-        let _, code = own entry
-        mut fragments.push(own code)
+  mut self.read[List[MachineCode]](fn() {
+    var stored: List[MachineCode] = []
+    for owner in owners {
+      let prefix = tables.definition_key(owner)
+      for (key, row) in own tables.list_rows[tables.MachineCodeRow](tables.machine_code, prefix)? {
+        let (input_digest, fragment) = own row
+        mut stored.push(MachineCode(owner, symbol: copy key[prefix.length()..], own input_digest, own fragment))
       }
     }
-    Ok(own fragments)
+    Ok(own stored)
   })
 }
 
-public fn Store.list_profile_test_results(
+public fn Store.list_test_results(
   mut self, package_ids: List[UInt64], profile: profile.Profile,
 ) -> Result[List[StageBlob], kv.Error]
   uses Panic, RunForever
 {
   let tests = mut self.select(package_ids, selects: fn(listing) { listing.kind is Test && listing.stage is Analyzed })?
   mut self.load(list_ids(tests), read: fn(row) {
-    Ok(tables.read_artifact(row.definition_id.stable_key(), profile)?.test_result)
+    let key = tables.profile_key(row.definition_id.stable_key(), profile)
+    Ok(tables.read_row[tables.TestResultRow](tables.test_results, key)?.map(fn(stored) { copy stored.result }))
   })
 }
 
@@ -561,7 +595,8 @@ public fn Store.write_core(mut self, writes: List[CoreWrite]) -> Result[Unit, kv
   uses Panic, RunForever
 {
   if writes.is_empty() { return Ok(Unit) }
-  mut self.database.write_transaction(fn() { writes_module.write_core(writes) })
+  let _ = mut self.write_results(fn() { writes_module.write_core(writes) })?
+  Ok(Unit)
 }
 
 public fn Store.write_analysis(
@@ -570,7 +605,8 @@ public fn Store.write_analysis(
   uses Panic, RunForever
 {
   if writes.is_empty() && ownership_failures.is_empty() { return Ok([]) }
-  mut self.database.write_transaction(fn() { writes_module.write_analysis(writes, ownership_failures) })
+  let changed = mut self.write_results(fn() { writes_module.write_analysis(writes, ownership_failures) })?
+  Ok((own changed).unwrap_or([]))
 }
 
 public fn Store.write_proof(
@@ -579,14 +615,16 @@ public fn Store.write_proof(
   uses Panic, RunForever
 {
   if writes.is_empty() && call_graph_dependencies.is_empty() { return Ok(Unit) }
-  mut self.database.write_transaction(fn() { writes_module.write_proofs(writes, calls: call_graph_dependencies) })
+  let _ = mut self.write_results(fn() { writes_module.write_proofs(writes, calls: call_graph_dependencies) })?
+  Ok(Unit)
 }
 
-public fn Store.write_c_fragments(mut self, writes: List[CFragmentWrite]) -> Result[Unit, kv.Error]
+public fn Store.write_machine_code(mut self, writes: List[MachineCode]) -> Result[Unit, kv.Error]
   uses Panic, RunForever
 {
   if writes.is_empty() { return Ok(Unit) }
-  mut self.database.write_transaction(fn() { writes_module.write_c_fragments(writes) })
+  let _ = mut self.write_results(fn() { writes_module.write_machine_code(writes) })?
+  Ok(Unit)
 }
 
 public fn Store.write_foreign_digests(
@@ -595,7 +633,8 @@ public fn Store.write_foreign_digests(
   uses Panic, RunForever
 {
   if writes.is_empty() { return Ok(Unit) }
-  mut self.database.write_transaction(fn() { writes_module.write_foreign_digests(writes, build_profile) })
+  let _ = mut self.write_results(fn() { writes_module.write_foreign_digests(writes, build_profile) })?
+  Ok(Unit)
 }
 
 public fn Store.write_test_result(
@@ -604,7 +643,8 @@ public fn Store.write_test_result(
   uses Panic, RunForever
 {
   if writes.is_empty() { return Ok(Unit) }
-  mut self.database.write_transaction(fn() { writes_module.write_test_results(writes) })
+  let _ = mut self.write_results(fn() { writes_module.write_test_results(writes) })?
+  Ok(Unit)
 }
 
 public fn Store.infer[Output: Storable](
@@ -613,7 +653,7 @@ public fn Store.infer[Output: Storable](
 ) -> Result[Output, kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot(body)
+  mut self.read(body)
 }
 
 public fn read_input(key: identity.StableKey) -> Result[Option[StageBlob], kv.Error]
@@ -660,5 +700,13 @@ public fn Store.list_requirements(
 ) -> Result[List[identity.StableKey], kv.Error]
   uses Panic, RunForever
 {
-  mut self.database.read_snapshot(fn() { graph.list_requirements(roots, compiled) })
+  mut self.read(fn() { graph.list_requirements(roots, compiled) })
+}
+
+public fn Store.list_run_requirements(
+  mut self, roots: List[identity.StableKey],
+) -> Result[List[identity.StableKey], kv.Error]
+  uses Panic, RunForever
+{
+  mut self.read(fn() { graph.list_run_requirements(roots) })
 }

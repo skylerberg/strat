@@ -95,6 +95,15 @@ impl capability CoreInput for Fixture {
     if self.fail { return Err(Unit) }
     Ok(mut self.definitions.take(key))
   }
+
+  fn list_operations(mut self, capability: identity.DefinitionId.Capability) -> Result[List[identity.DefinitionId.Operation], Unit] {
+    if self.fail { return Err(Unit) }
+    var operations: List[identity.DefinitionId.Operation] = []
+    for _, definition in self.definitions {
+      if definition is Operation(header, owner, ..) && owner == capability { mut operations.push(header.id) }
+    }
+    Ok(own operations)
+  }
 }
 
 fn check_prepared(
@@ -130,12 +139,28 @@ fn ResolvedFile.check(
   own checked.program
 }
 
+internal fn check_library(text: String, module: path.ModulePath) -> core.Program
+  uses Panic, RunForever
+{
+  let input = resolve_module(text, module)
+  let Ok(program) = input.check(input.files.sources.list_ids(), loaded: core.Program.empty()) else {
+    Panic.crash("expected a checked library, got a failed check")
+  }
+  own program
+}
+
 internal fn checked_function(text: String) -> core.Definition.Function
+  uses Panic, RunForever
+{
+  checked_against(text, library: core.Program.empty())
+}
+
+internal fn checked_against(text: String, library: own core.Program) -> core.Definition.Function
   uses Panic, RunForever
 {
   let input = resolve_source(text)
   let id = input.function_id()
-  let Ok(program) = input.check(input.files.sources.list_ids(), loaded: core.Program.empty()) else {
+  let Ok(program) = input.check(input.files.sources.list_ids(), loaded: own library) else {
     Panic.crash("expected a checked function, got a failed check")
   }
   var functions = own program.functions
@@ -1218,7 +1243,7 @@ test "a method used in a contract and another in a body have separate selections
     fn valid(flag: Flag) -> Bool
       requires flag.allowed()
     { flag.read() }
-    fn Flag.allowed(self) -> Bool { true }
+    fn Flag.allowed(self) -> Bool cost allocations == 0 { true }
     fn Flag.read(self) -> Bool { true }
     """)
   let ids = input.files.sources.list_ids()
@@ -1250,13 +1275,13 @@ test "a constant initializer selects its callee in the body" uses Panic, RunFore
 test "a rebound contract call replaces its callee even when the return type stays Bool" uses Panic, RunForever {
   let previous = checked_program("""
     fn valid() requires before() {}
-    fn before() -> Bool { true }
-    fn after() -> Bool { true }
+    fn before() -> Bool cost allocations == 0 { true }
+    fn after() -> Bool cost allocations == 0 { true }
     """)
   let edited = resolve_source("""
     fn valid() requires after() {}
-    fn before() -> Bool { true }
-    fn after() -> Bool { true }
+    fn before() -> Bool cost allocations == 0 { true }
+    fn after() -> Bool cost allocations == 0 { true }
     """)
   let ids = edited.files.sources.list_ids()
   let clean = check_prepared(ids, edited.declarations, edited.files, edited.resolutions, core.Program.empty(), [])
@@ -1942,18 +1967,38 @@ test "alternatives share the payload local" uses Panic, RunForever {
   Panic.crash("expected both alternatives to bind the same local as the arm, got different bindings")
 }
 
-test "a restricted method call records the variant obligation" uses Panic, RunForever {
-  let program = checked_program("""
+let label_that_owns_or_views: String = """
+  type Entry[T](value: T)
+  type Label[T] = Owned(value: T) | Lent(entry: view Entry[T])
+  fn use_value[T](value: T) {}
+  """
+
+test "alternatives cannot own a binding in one and view it in another" uses Panic, RunForever {
+  let text = """
+    ${label_that_owns_or_views}
+    fn read[T](label: own Label[T]) {
+      match own label { Owned(value) | Lent(entry: (value)) => use_value(value) }
+    }
+    """
+  let reported = expect_rejection(text, diagnostic.TypesCode.WrongMode)
+  testing.expect_start(reported, text, at: "value)) => use_value")
+}
+
+test "alternatives may bind a plain value that one owns and the other views" uses Panic, RunForever {
+  let _ = checked_function("""
+    fn read(label: own Label[Bool]) -> Bool {
+      match own label { Owned(value) | Lent(entry: (value)) => value }
+    }
+    ${label_that_owns_or_views}
+    """)
+}
+
+test "a method restricted to a variant rejects the sum as its receiver" uses Panic, RunForever {
+  let _ = expect_rejection("""
     type Message = Move(distance: UInt64) | Stop
     fn Message.read(self: Self.Move) -> UInt64 { self.distance }
     fn call(message: Message) -> UInt64 { message.read() }
-    """)
-  for _, function in program.functions {
-    if function.body is Written(body: (value: Some((kind: Call((arguments, ..)), ..)), ..), ..)
-      && arguments.first() is Some((kind: Convert(conversion: Refine, ..), type: Variants(indices, ..), ..))
-      && indices.first() is Some((index: 0)) { return }
-  }
-  Panic.crash("expected a conversion to Message.Move on the receiver, got a different argument")
+    """, diagnostic.TypesCode.Mismatch)
 }
 
 test "a variant binding retains the selected payload type" uses Panic, RunForever {
@@ -2548,4 +2593,120 @@ test "an unbounded quantifier over a type in a compiled function body is rejecte
     """
   let reported = expect_rejection(text, diagnostic.TypesCode.ProofOnly)
   testing.expect_start(reported, text, at: "forall")
+}
+
+type MonitorRejection = CallbackMayDeadlock | CallerMayReenter | MonitorNeedsTasks
+
+fn find_monitor_rejection(text: String) -> Option[MonitorRejection]
+  uses Panic, RunForever
+{
+  let source = """
+    public capability Tasks { fn yield_now() }
+    type Scheduler()
+    impl capability Tasks for Scheduler { fn yield_now(self) {} }
+    capability Clock { fn now() -> Bool }
+    ${text}
+    """
+  let input = resolve_module(source, path.make_standard_module(["capabilities"]))
+  var inputs = Inputs.empty()
+  var fixture = Fixture.empty()
+  let batch = provide CoreInput from mut fixture {
+    check_batch(input.files.sources.list_ids(), input.declarations, input.files, input.resolutions, mut inputs)
+  }
+  let Err(errors) = batch.program else { return None }
+  match errors.first() {
+    Some((reason: Rejected(diagnostics), ..)) if errors.length() == 1 => match diagnostics.first() {
+      Some(CallbackMayDeadlock(..)) => Some(MonitorRejection.CallbackMayDeadlock)
+      Some(CallerMayReenter(..)) => Some(MonitorRejection.CallerMayReenter)
+      Some(MonitorNeedsTasks(..)) => Some(MonitorRejection.MonitorNeedsTasks)
+      _ => Panic.crash("expected a rejected monitor, got another diagnostic")
+    }
+    _ => Panic.crash("expected one rejection, got ${errors.length()} failures")
+  }
+}
+
+fn declare_runner(parameter: String) -> String {
+  """
+    capability Runner { fn run(work: ${parameter}) }
+    type Machine(is_started: Bool)
+    impl capability Runner for Machine { fn run(mut self, work: ${parameter}) { self.is_started = true } }
+    """
+}
+
+test "a monitor rejects an operation that receives an effectful function inside any value" uses Panic, RunForever {
+  let effectful = "(fn() uses Clock)"
+  for parameter in [
+    effectful, "(Bool, ${effectful})", "Array[${effectful}, 2]", "Choice[${effectful}]", "Holder", "Nested", "fn() -> Holder",
+  ] {
+    let source = """
+      type Choice[Value] = Absent | Present(value: Value)
+      type Holder(work: ${effectful})
+      type Nested = Empty | Holding(holder: Choice[Holder])
+      ${declare_runner(parameter)}
+      fn drive() uses Tasks {
+        var machine = Machine(is_started: false)
+        provide Runner from mut machine { Tasks.yield_now() }
+      }
+      """
+    if find_monitor_rejection(source) != Some(MonitorRejection.CallbackMayDeadlock) {
+      Panic.crash("expected a rejected parameter of type ${parameter}")
+    }
+  }
+}
+
+test "a monitor accepts an operation whose functions are pure" uses Panic, RunForever {
+  for parameter in ["fn() -> Bool", "Chain", "fn((fn() uses Clock))"] {
+    let source = """
+      type Chain = Last | indirect Following(work: fn() -> Bool, next: Chain)
+      ${declare_runner(parameter)}
+      fn drive() uses Tasks {
+        var machine = Machine(is_started: false)
+        provide Runner from mut machine { Tasks.yield_now() }
+      }
+      """
+    if find_monitor_rejection(source) is Some(_) { Panic.crash("expected an accepted parameter of type ${parameter}") }
+  }
+}
+
+test "a provider is a monitor where `Tasks` is in scope" uses Panic, RunForever {
+  let runner = declare_runner("(fn() uses Clock)")
+  let provision = "var machine = Machine(is_started: false)\n provide Runner from mut machine"
+  for function in [
+    "fn drive() uses Tasks { ${provision} {} }",
+    "fn drive() { provide Tasks from Scheduler() { ${provision} {} } }",
+    "fn drive() { ${provision}, Tasks from Scheduler() {} }",
+    "fn drive(run: (fn() uses generic Granted)) uses generic Granted { ${provision} { run() } }",
+    "test provide Runner(run) { ${provision} { run() } }",
+    "fn hand(work: (fn() uses Tasks)) {}\n fn drive() { hand(fn() { ${provision} { Tasks.yield_now() } }) }",
+  ] {
+    if find_monitor_rejection("${runner}\n${function}") != Some(MonitorRejection.CallbackMayDeadlock) {
+      Panic.crash("expected a rejected callback in ${function}")
+    }
+  }
+  assert find_monitor_rejection("${runner}\nfn drive() { ${provision} {} }") is None
+}
+
+test "a provider with a `mut self` method needs `Tasks` if `Tasks` is provided inside its block" uses Panic, RunForever {
+  let counter = """
+    capability Counter { fn count() }
+    type Tally(is_counted: Bool)
+    impl capability Counter for Tally { fn count(mut self) { self.is_counted = true } }
+    """
+  let inside = "provide Tasks from Scheduler() { concurrent for _ in 0..2 { Counter.count() } }"
+  let provision = "var tally = Tally(is_counted: false)\n provide Counter from mut tally { ${inside} }"
+  assert find_monitor_rejection("${counter}\nfn drive() { ${provision} }") == Some(MonitorRejection.MonitorNeedsTasks)
+  assert find_monitor_rejection("${counter}\nfn drive() uses Tasks { ${provision} }") is None
+}
+
+test "an implementation that its methods change cannot take a capability from the caller of an operation" uses Panic, RunForever {
+  let source = """
+    capability Alarm { fn ring() uses Clock }
+    capability Counter { fn count() }
+    type Bell(is_rung: Bool)
+    impl capability Alarm for Bell { fn ring(self) uses Clock { let _ = Clock.now() } }
+    impl capability Counter for Bell { fn count(mut self) { self.is_rung = true } }
+    """
+  let provision = "var bell = Bell(is_rung: false)\n provide Alarm, Counter from mut bell {}"
+  assert find_monitor_rejection("${source}\nfn drive() { ${provision} }") == Some(MonitorRejection.CallerMayReenter)
+  assert find_monitor_rejection("${source}\nfn drive(bell: Bell) { provide Alarm from bell {} }") is None
 }

@@ -385,7 +385,7 @@ type, a method name or a desugaring origin.
 Verify that the body dependency traversal visits both callees in a
 compound map update. Change each method independently and compare a
 reload with a clean check. Check that [a call in the target executes
-once](../integration-tests/codegen/feature/a_call_in_a_compound_assignment_target_runs_once.strat)
+once](../integration-tests/codegen/feature/a_call_in_an_assignment_target_runs_once.strat)
 and that a missing key retains its proof obligation.
 
 ### For loops
@@ -742,7 +742,7 @@ explicit function type with unconditional `uses Panic` must allow for
 that effect.
 
 An inferred alias preserves conditional capabilities. Check both
-[a discharged condition](../integration-tests/codegen/runs/alias_preserves_conditional_capability.strat)
+[a discharged condition](../integration-tests/codegen/runs/a_function_value_keeps_the_condition_of_its_capability.strat)
 and [an unproved guard](../integration-tests/capabilities/prover.capability_condition-alias_requires_the_guard.strat).
 
 ### Local bindings
@@ -816,8 +816,8 @@ generic parameter can change which operations the concrete type supports.
 | `Forward` | The capture can pass mutation through to a callback's environment while leaving the binding unchanged. |
 | `Written` | The lambda or a nested lambda may write the binding, including through a mutable argument. |
 
-The [prover](prover/lowering/verify_calls.strat) uses potential writes
-across sibling callbacks to determine which values can change.
+The [prover](prover/mutable_captures.strat) derives the closures that
+each call can reach. The call can change their mutable captures.
 [Ownership](ownership_kernel/kernel.strat) distinguishes invoking a
 captured callback from modifying the binding that holds it.
 
@@ -880,7 +880,7 @@ between definitions. Each of the following has its own `DefinitionId`.
 
 The [existing identity scheme](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/core/identity.strat) can derive a member's
 ID from its owner and name. The result is a single key. A call identifies
-its operation directly. The [code generator](codegen/lowering/generated.strat)
+its operation directly. The [backend](mir/signature.strat)
 can assign dispatch slots when it needs a layout. Changing declaration
 order must never redirect a stored call to another operation.
 

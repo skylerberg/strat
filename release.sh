@@ -3,7 +3,6 @@ set -eu
 
 repository=skylerberg/strat
 root=$(cd "$(dirname "$0")" && pwd)
-prefix=${STRAT_HOME:-${HOME:?set HOME or STRAT_HOME}/.strat}
 
 fail() {
   echo "release.sh: $*" >&2
@@ -12,7 +11,7 @@ fail() {
 
 usage() {
   cat <<EOF
-Usage: release.sh TAG [--run-id ID] [--prove] [--no-install] [--allow-dirty]
+Usage: release.sh TAG [--bootstrap TAG] [--run-id ID] [--prove] [--no-install] [--allow-dirty]
 
 Builds and packages the macos-arm64 release archive locally on this machine,
 retrieves the linux-x86_64 archive from GitHub Actions, publishes the GitHub
@@ -24,6 +23,8 @@ macOS runner. When TAG already exists on origin (for example after a stalled
 macOS runner), reuses that tag's release.yml run and cancels the stalled run
 once the Linux archive is downloaded.
 
+  --bootstrap TAG Build with this release on both platforms (default: the latest
+                  release). A reused release.yml run keeps its own.
   --run-id ID     Use this specific release.yml workflow run for linux-x86_64.
   --prove         Run proofs during the local macOS build (default skips proofs
                   because the GitHub linux-x86_64 job proves the same commit).
@@ -33,6 +34,7 @@ EOF
 }
 
 tag=
+bootstrap=
 run_id=
 prove_local=0
 install_after=1
@@ -40,6 +42,11 @@ allow_dirty=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --bootstrap)
+      [ "$#" -ge 2 ] || fail "--bootstrap needs a release tag"
+      bootstrap=$2
+      shift 2
+      ;;
     --run-id)
       [ "$#" -ge 2 ] || fail "--run-id needs a workflow run ID"
       run_id=$2
@@ -96,17 +103,6 @@ command -v git >/dev/null 2>&1 || fail "git is required"
 command -v xcrun >/dev/null 2>&1 || fail "xcrun is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
-bootstrap_strat="${prefix}/bin/strat"
-bootstrap_standard="${prefix}/share/strat/standard"
-bootstrap_archive=""
-for name in standard.sqlite standard.db; do
-  if [ -f "${prefix}/share/strat/${name}" ]; then
-    bootstrap_archive="${prefix}/share/strat/${name}"
-  fi
-done
-[ -x "$bootstrap_strat" ] || fail "bootstrap compiler not found at $bootstrap_strat; run ./install.sh first"
-[ -d "$bootstrap_standard" ] || fail "bootstrap standard library not found at $bootstrap_standard"
-
 cd "$root"
 
 if [ "$allow_dirty" -eq 0 ] && [ -n "$(git status --porcelain)" ]; then
@@ -116,6 +112,9 @@ fi
 if gh release view "$tag" --repo "$repository" >/dev/null 2>&1; then
   fail "release $tag is already published on $repository"
 fi
+
+bootstrap=$(gh release view ${bootstrap:+"$bootstrap"} --repo "$repository" --json tagName -q .tagName) ||
+  fail "no release to build with; pass --bootstrap"
 
 head_sha=$(git rev-parse HEAD)
 remote_tag_sha=$(git ls-remote --tags origin "refs/tags/${tag}^{}" "refs/tags/${tag}" | tail -n 1 | awk '{ print $1 }')
@@ -153,6 +152,7 @@ else
     --repo "$repository" \
     --ref main \
     -f "tag=${tag}" \
+    -f "bootstrap=${bootstrap}" \
     -f skip_macos=true
   attempts=0
   while [ "$attempts" -lt 30 ]; do
@@ -171,20 +171,18 @@ work_dir=$(mktemp -d "${TMPDIR:-/tmp}/strat-release-${tag}.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 trap 'exit 1' INT TERM
 mkdir -p "${work_dir}/release"
+"${root}/install.sh" --version "$bootstrap" --prefix "${work_dir}/bootstrap"
+bootstrap_strat="${work_dir}/bootstrap/bin/strat"
 
 STRAT_CC=$(xcrun --find clang)
 STRAT_CFLAGS="-isysroot $(xcrun --show-sdk-path)"
 export STRAT_CC STRAT_CFLAGS
 
-echo "Building macos-arm64 compiler locally with ${bootstrap_strat}"
+echo "Building macos-arm64 compiler locally with ${bootstrap}"
 if [ "$prove_local" -eq 1 ]; then
-  STRAT_STANDARD="$bootstrap_standard" \
-    STRAT_STANDARD_ARCHIVE="$bootstrap_archive" \
-    "$bootstrap_strat" build -C strat/driver -o "${work_dir}/strat"
+  "$bootstrap_strat" build -C strat/driver -o "${work_dir}/strat"
 else
-  STRAT_STANDARD="$bootstrap_standard" \
-    STRAT_STANDARD_ARCHIVE="$bootstrap_archive" \
-    "$bootstrap_strat" build --skip-proofs -C strat/driver -o "${work_dir}/strat"
+  "$bootstrap_strat" build --skip-proofs -C strat/driver -o "${work_dir}/strat"
 fi
 
 echo "Packaging and smoketesting strat-${tag}-macos-arm64.tar.gz"

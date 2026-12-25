@@ -12,9 +12,11 @@ use type_checker
 use type_checker.constraints
 use type_checker.contracts
 use type_checker.inference_diagnostics as inference
+use type_checker.locals as locals_module
 use type_checker.methods
 use type_checker.patterns
 use type_checker.refinements
+use type_checker.sequences
 use type_properties
 
 internal fn clauses(
@@ -221,17 +223,41 @@ fn bind_once(
 ) -> (core.Place, core.Statement)
   uses Panic
 {
-  let name = if mutable { "loop cursor" } else { "loop collection" }
-  let mode = if value.type is View(_) { language.Mode.Read } else { language.Mode.Own }
-  let local = mut body.locals.allocate(name, value.type, mode, mutable, is_proof: false)
+  let name = if mutable { "loop cursor" } else { "iterated collection" }
+  let type = copy patterns.matched_type(value)
+  let mode = if value.kind is BorrowMut(_) {
+    language.Mode.Mut
+  } else if type is View(_) {
+    language.Mode.Read
+  } else {
+    language.Mode.Own
+  }
+  let is_changed = mutable || mode is Mut
+  let local = mut body.locals.allocate(name, type, mode, mutable: is_changed, is_proof: false)
   let binding = core.Binding(id: local, name: None, origin)
   let pattern = core.Pattern(
-    origin, type: copy value.type, annotation: core.TypeAnnotation.Inferred,
-    kind: core.PatternKind.Bind(own binding, mode, mutable, is_proof: false),
+    origin, type: copy type, annotation: core.TypeAnnotation.Inferred,
+    kind: core.PatternKind.Bind(own binding, mode, mutable: is_changed, is_proof: false),
   )
-  let place = core.Place(root: core.Root.Local(local, type: copy value.type, origin), projections: [])
+  let place = core.Place(root: core.Root.Local(local, own type, origin), projections: [])
   let kind = core.StatementKind.Let(own pattern, own value, otherwise: None, is_proof: false)
   (own place, core.Statement(node: mut body.fresh_node(), origin, own kind))
+}
+
+fn is_replaceable(locals: locals_module.Locals, place: core.Place) -> Bool {
+  let Local(local, type: root_type, ..) = place.root else { return false }
+  if !locals.is_assignable(local) { return false }
+  var is_viewed = types.strip_mut(root_type) is View(_)
+  for projection in place.projections {
+    if is_viewed && !(projection.kind is Deref) { return true }
+    if types.strip_mut(projection.result) is View(_) { is_viewed = true }
+  }
+  false
+}
+
+fn needs_no_evaluation(place: core.Place) -> Bool {
+  !(place.root is Temporary(_))
+    && place.projections.all(fn(projection) { !(projection.kind is Index(..) | Range(..)) })
 }
 
 fn stable_place(
@@ -242,9 +268,7 @@ fn stable_place(
 ) -> (core.Place, Option[core.Statement])
   uses Panic
 {
-  if value.kind is Read(place) | BorrowMut(place) && !(place.root is Temporary(_))
-    && place.projections.all(fn(projection) { !(projection.kind is Index(..) | Range(..)) })
-  {
+  if value.kind is Read(place) | BorrowMut(place) && needs_no_evaluation(place) && !is_replaceable(body.locals, place) {
     return (copy place, None)
   }
   let place, statement = bind_once(own value, origin, mutable, mut body)
@@ -295,10 +319,14 @@ fn collection_iteration(
   uses Panic, RunForever, type_checker.CoreInput
 {
   let origin = core.Origin.Desugared(construct: written.id, reason: core.Desugaring.ForLoop)
-  let input = type_checker.infer_expression(callees, mut cache, scope, written, None, mut body)?
-  let mode = match written.syntax {
+  let inferred = type_checker.infer_expression(callees, mut cache, scope, written, None, mut body)?
+  let written_mode = match written.syntax {
     Mode(mode, inner) if !type_checker.has_method_base(inner) => mode
     _ => language.Mode.Read
+  }
+  let (input, mode) = match sequences.as_plain_array(callees, mut cache, scope, inferred, mut body)? {
+    Some(array) => (own array, language.Mode.Own)
+    None => (own inferred, written_mode)
   }
   let item = type_properties.known_type(types.strip_wrappers(input.type))
   if item is Some(collection) && collection.collection_method(well_known.CollectionOperation.Cursor) is Some(name)
@@ -442,11 +470,10 @@ internal fn while_loop(
       mut checked.push(core.LoopClause.Decreases(origin, expressions: [own measure]))
     }
   }
-  let facts = type_checker.condition_facts(callees, cache, body.locals, condition)
-  let saved = mut body.locals.narrow(facts.when_true)
-  let checked_body = loop_body(callees, mut cache, scope, written.body, mut body)
-  mut body.locals.restore(saved)
-  let block = checked_body?
+  let entered = copy body.locals.facts
+  body.locals.facts = body.locals.outcomes(callees, cache, condition).when_true
+  let block = loop_body(callees, mut cache, scope, written.body, mut body)?
+  body.locals.facts = own entered
   Ok(core.StatementKind.While(own condition, clauses: own checked, body: own block))
 }
 
@@ -468,7 +495,7 @@ internal fn for_loop(
     Some(type) => Some(type)
     None => None
   }
-  let annotation = match written.annotation {
+  let annotation: core.TypeAnnotation.Explicit | core.TypeAnnotation.Inferred = match written.annotation {
     Some(annotation) => core.TypeAnnotation.Explicit(origin: core.Origin.Written(node: annotation.id))
     None => core.TypeAnnotation.Inferred
   }
@@ -511,6 +538,52 @@ internal fn for_loop(
   )))
 }
 
+fn elements_binder(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  pattern: syntax.Node[syntax.Pattern],
+  collection: core.Place,
+  written: source.NodeId,
+  is_proof: Bool,
+  body: mut type_checker.Body,
+) -> Result[core.Binder, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let origin = core.Origin.Desugared(construct: written, reason: core.Desugaring.Quantifier)
+  let Some(elements) = indexed_iteration(callees, mut cache, scope, collection, language.Mode.Read, origin, mut body)? else {
+    return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotIterableQuantifier(
+      origin: written, type_value: copy collection.value_type(),
+    )]))
+  }
+  let checked = bind_element(callees, mut cache, scope, pattern, elements, is_proof, core.TypeAnnotation.Inferred, mut body)?
+  Ok(core.Binder.OverElements(pattern: own checked, own elements))
+}
+
+internal fn executed_binder(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  written: syntax.Binder,
+  body: mut type_checker.Body,
+) -> Result[(core.Binder, Option[core.Statement]), type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  match written {
+    BinderIn(pattern, collection) if !(collection.syntax is Range(..)) => {
+      let iterable = type_checker.infer_expression(callees, mut cache, scope, collection, None, mut body)?
+      let (place, initializer): (core.Place, Option[core.Statement]) = if iterable.kind is Read(place) && needs_no_evaluation(place) { (copy place, None) } else {
+        let origin = core.Origin.Desugared(construct: collection.id, reason: core.Desugaring.Quantifier)
+        let bound, statement = bind_once(own iterable, origin, mutable: false, mut body)
+        (own bound, Some(own statement))
+      }
+      let elements = elements_binder(callees, mut cache, scope, pattern, place, collection.id, is_proof: false, mut body)?
+      Ok((own elements, own initializer))
+    }
+    _ => Ok((binder(callees, mut cache, scope, written, is_proof: false, mut body)?, None))
+  }
+}
+
 internal fn binder(
   callees: type_checker.Callees,
   cache: mut type_checker.Inputs,
@@ -536,14 +609,7 @@ internal fn binder(
     BinderIn(pattern, collection) if !(collection.syntax is Range(..)) => {
       let iterable = type_checker.infer_expression(callees, mut cache, scope, collection, None, mut body)?
       let place = type_checker.into_place(own iterable)
-      let origin = core.Origin.Desugared(construct: collection.id, reason: core.Desugaring.Quantifier)
-      let Some(elements) = indexed_iteration(callees, mut cache, scope, place, language.Mode.Read, origin, mut body)? else {
-        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.NotIterableQuantifier(
-          origin: collection.id, type_value: copy place.value_type(),
-        )]))
-      }
-      let checked = bind_element(callees, mut cache, scope, pattern, elements, is_proof, core.TypeAnnotation.Inferred, mut body)?
-      Ok(core.Binder.OverElements(pattern: own checked, own elements))
+      elements_binder(callees, mut cache, scope, pattern, place, collection.id, is_proof, mut body)
     }
     BinderIn(pattern, collection) => {
       let iteration = range(callees, mut cache, scope, collection, Some(inference.RangeOwner.RangeOfQuantifier), None, mut body)?
@@ -565,7 +631,10 @@ fn has_break(part: walk.Part) -> Bool
   }
   match part {
     Expression((kind: Break, ..)) => return true
-    Statement((kind: While(..) | For(..) | ForFields(..) | ForVariants(..), ..)) | Expression((kind: Lambda(..), ..)) =>
+    Statement((kind: While(condition, ..), ..)) => return has_break(walk.Part.Expression(condition))
+    Statement((kind: For(iteration: Range(start, stop, ..), ..), ..)) =>
+      return has_break(walk.Part.Expression(start)) || has_break(walk.Part.Expression(stop))
+    Statement((kind: For(..) | ForFields(..) | ForVariants(..), ..)) | Expression((kind: Lambda(..), ..)) =>
       return false
     Statement(statement) => walk.walk_statement_children(walk.Reach.Run, check, statement)
     Expression(value) => walk.walk_expression_children(walk.Reach.Run, check, value)

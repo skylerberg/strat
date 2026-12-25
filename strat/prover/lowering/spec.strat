@@ -108,6 +108,7 @@ internal type SpecEnv(
 
 internal fn SpecEnv.at(scope: analysis.TypeScope, valuation: store.Valuation) -> SpecEnv
   views scope, valuation
+  cost allocations == 0
 {
   SpecEnv(scope, entry: valuation, current: valuation)
 }
@@ -670,8 +671,7 @@ fn assume_spec_call_postconditions(
 )
   uses Panic, RunForever
 {
-  if analysis.is_definition_aborting(model.recursion, definition_id: resolved.id)
-    || model.recursion.cyclic_groups.same_component(resolved.primary.scope.home, resolved.id)
+  if model.recursion.cyclic_groups.same_component(resolved.primary.scope.home, resolved.id)
     || model.recursion.cyclic_groups.contains(resolved.id)
   {
     return
@@ -946,6 +946,12 @@ fn Denoter.match_pattern(
   self.match_with_bindings(mut symbols, mut builder, mut valuation, mut bindings, mut locals, scrutinee, pattern)
 }
 
+fn Denoter.holds_mut(self, value_type: types.Type) -> Bool
+  uses Panic
+{
+  type_properties.holds_mut(fn(id) { Some(self.model.core_definitions.types.get(id)?.facts) }, value_type)
+}
+
 fn Denoter.match_with_bindings(
   self,
   symbols: mut symbols_module.SymbolTable,
@@ -963,7 +969,7 @@ fn Denoter.match_with_bindings(
   match pattern.kind {
     Wildcard => logic.true_term()
     Bind(binding: (id: local, ..), mode, is_proof, ..) => {
-      mut locals.insert(copy local, places.PatternLocal.Variable(pattern.origin))
+      mut locals.insert(copy local, places.PatternLocal.Variable(origin: pattern.origin, stored_type: types.substitute(self.scope.substitution, pattern.type)))
       let bound_type = self.substitute(pattern.type)
       let bound_term = if types.erase_views(bound_type) is Mut(inner) && !(types.erase_views(matched.value_type) is Mut(_)) {
         let final_sort = encoding.sort_of(mut symbols.arena, copy inner)
@@ -974,8 +980,18 @@ fn Denoter.match_with_bindings(
         matched.term
       }
       mut valuation.bind_local(local, value_type: bound_type, term: bound_term)
-      if mode is Mut || (mode is Read && (bound_type is Mut(_))) {
-        mut bindings.push(places.PatternBinding(local: copy local, value_type: own bound_type, path: [], guard: logic.true_term(), is_proof))
+      let taking: places.PatternTaking = if !(mode is Own) {
+        places.PatternTaking.Borrow
+      } else if matched.value_type is Mut(_) {
+        places.PatternTaking.Reborrow
+      } else {
+        places.PatternTaking.Move
+      }
+      if mode is Mut || bound_type is Mut(_) || (mode is Own && self.holds_mut(bound_type)) {
+        let steps: List[terms_module.Step.Field] = if taking is Reborrow { [terms_module.deref_step(matched.value_type)] } else { [] }
+        mut bindings.push(places.PatternBinding(
+          local: copy local, value_type: own bound_type, path: own steps, guard: logic.true_term(), is_proof, taking,
+        ))
       }
       logic.true_term()
     }
@@ -1011,9 +1027,17 @@ fn Denoter.match_with_bindings(
       if tested == logic.false_term() {
         return logic.false_term()
       }
-      mut locals.insert(copy local, if mode is Read { places.PatternLocal.ReadProjection } else { places.PatternLocal.Variable(binding_origin) })
+      mut locals.insert(copy local, if mode is Read { places.PatternLocal.ReadProjection } else {
+        places.PatternLocal.Variable(origin: binding_origin, stored_type: types.substitute(self.scope.substitution, binding_type))
+      })
       let bound_type = self.substitute(binding_type)
       mut valuation.bind_local(local, value_type: bound_type, term: matched.term)
+      if mode is Own && self.holds_mut(bound_type) {
+        mut bindings.push(places.PatternBinding(
+          local: copy local, value_type: own bound_type, path: [], guard: logic.true_term(), is_proof: false,
+          taking: places.PatternTaking.Move,
+        ))
+      }
       tested
     }
     Record(fields) => {
@@ -1137,7 +1161,8 @@ internal fn BinderDomain.membership(self, arena: mut logic.Arena, bound_type: ty
   }
 }
 
-internal fn BinderDomain.count(self, arena: mut logic.Arena) -> Option[logic.Term] {
+internal fn BinderDomain.count(self, arena: mut logic.Arena) -> Option[logic.Term]
+{
   let Interval(low, high, is_inclusive) = self else { return None }
   let distance = logic.subtract(mut arena, left: high, right: low)
   let span = if is_inclusive { logic.add(mut arena, left: distance, right: logic.one_term()) } else { distance }
@@ -1436,7 +1461,7 @@ fn Denoter.denote_call_expr(
     }
     Capability(..) => []
   }
-  if analysis.call_writes(modes, operands) {
+  if analysis.call_writes(self.model.core_definitions, modes, operands) {
     return None
   }
   match call.callee {
@@ -1466,7 +1491,7 @@ fn Denoter.denote_call_expr(
         Model(StructuralTime(structural)) =>
           Some(costs.operation_time(mut symbols, self.model, self.scope, structural, operands))
         Model(_) => terms_module.eval_pure_intrinsic(mut symbols, operation, operands)
-        Runtime(_) => None
+        Runtime(_) | Vector(..) => None
       }
     }
     Capability(..) => Some(mut builder.fresh_value(mut symbols, label: "cap.result", value_type: result_type))
@@ -1623,6 +1648,7 @@ fn Denoter.denote_match_state(
       let body_formula = match self.denote_block_state(mut symbols, arm_valuation, arm.body) {
         Some((formula, after)) => {
           for binding in arm_bindings {
+            if !(binding.taking is Borrow) { continue }
             let before = arm_valuation.read_local(binding.local)?
             let updated = after.read_local(binding.local)?
             if before.term != updated.term { return None }
@@ -1824,12 +1850,12 @@ internal fn Denoter.denote_expr(
         Some(terms_module.refinement_value(mut symbols.arena, value_typed))
       } else if conversion is Widen && value_typed.value_type is Parameter(_) {
         None
-      } else if conversion is Refine
-        && type_properties.refinement_base(fn(id) { type_properties.program_type_shape(self.model.core_definitions, id) }, result_type) is Some(_)
-      {
+      } else if conversion is Refine {
         Some(terms_module.eval_construct(mut symbols.arena, result_type, None, [(types.FieldIndex(index: 0), value_typed.term)]))
       } else {
-        Some(terms_module.eval_conversion(conversion, value: value_typed.term))
+        Some(terms_module.eval_conversion(
+          mut symbols.arena, conversion, source: types.erase_views(value_typed.value_type), target: types.erase_views(result_type), value: value_typed.term,
+        ))
       }
     }
     CheckedConstruct(..) => None

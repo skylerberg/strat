@@ -1,0 +1,498 @@
+use backend.linker.layout
+use backend.linker.relocation
+use backend.object
+use backend.object.definitions
+use backend.object.libraries
+use backend.sites
+use backend.symbol
+use support.platform
+
+let entry: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 0)
+
+let base: UInt64 = 0x1_0000
+
+let distinct_number: UInt64 = 9
+
+let segment_padding_limit: UInt64 = 16
+
+fn item(number: UInt64) -> symbol.Symbol {
+  symbol.Symbol.Item(high: 0, low: number)
+}
+
+fn defined(number: UInt64) -> symbol.Referent {
+  symbol.Referent.Defined(item(number))
+}
+
+fn imported(name: String) -> symbol.Referent
+  requires !name.bytes().contains(0)
+{
+  symbol.Referent.Imported(symbol.Import(library: None, name: symbol.LinkName(copy name), version: None))
+}
+
+type Machine(architecture: platform.Architecture, rebases_pointers: Bool)
+
+let fixed_arm64: Machine = Machine(architecture: platform.Architecture.Arm64, rebases_pointers: false)
+
+let movable_arm64: Machine = Machine(architecture: platform.Architecture.Arm64, rebases_pointers: true)
+
+fn describe_space(limit: UInt64) -> layout.AddressSpace {
+  layout.AddressSpace(
+    base, page: 0x1000, limit, shares_pages: true,
+    segments: [
+      layout.SegmentPlan(header_length: 0x100, sections: [layout.Section.ReadOnly]),
+      layout.SegmentPlan(header_length: 0, sections: [layout.Section.Code]),
+      layout.SegmentPlan(header_length: 0, sections: [layout.Section.Relocated]),
+      layout.SegmentPlan(header_length: 0, sections: [layout.Section.Writable, layout.Section.Zeroed]),
+    ],
+  )
+}
+
+fn fragment(
+  number: UInt64, section: object.Section, bytes: own List[UInt8], references: own List[object.Reference],
+) -> object.Fragment
+  requires forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
+  requires section is ZeroedData(_) ==> bytes.is_empty() && references.is_empty()
+{
+  object.Fragment(
+    symbol: item(number), name: "f${number}", section, alignment: 8, own bytes, own references, lines: None,
+  )
+}
+
+fn leaf(number: UInt64, byte: UInt8) -> object.Fragment {
+  fragment(number, object.Section.Code, List.filled(byte, count: 16), references: [])
+}
+
+fn caller(number: UInt64, target: own symbol.Referent) -> object.Fragment {
+  fragment(
+    number, object.Section.Code, [0, 0, 0, 0x94],
+    references: [object.Reference(offset: 0, field: object.Field.Arm64Branch26, access: object.Access.Direct, own target, addend: 0)],
+  )
+}
+
+fn pointers(number: UInt64, section: object.Section, targets: List[symbol.Referent]) -> object.Fragment
+  requires targets.length() <= 64
+  requires !(section is ZeroedData(_))
+{
+  let bytes: List[UInt8] = List.filled(0, count: 8 * targets.length())
+  var references: List[object.Reference] = []
+  for index, target in targets.enumerate()
+    invariant forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
+  {
+    mut references.push(object.Reference(
+      offset: 8 * index, field: object.Field.Absolute64, access: object.Access.Direct, target: copy target, addend: 0,
+    ))
+  }
+  fragment(number, section, own bytes, own references)
+}
+
+type Additions(
+  aliases: Map[symbol.Symbol, object.Alias],
+  frames: Map[symbol.Symbol, List[sites.Frame]],
+  system: libraries.SystemLibraries,
+)
+
+let nothing_added: Additions = Additions(
+  aliases: [:], frames: [:], system: libraries.SystemLibraries.Unversioned(symbol.LinkName("libc.so.6")),
+)
+
+fn define(fragments: own List[object.Fragment], aliases: Map[symbol.Symbol, object.Alias]) -> definitions.Definitions
+  uses Panic
+{
+  var defined = definitions.Definitions.empty()
+  mut defined.define_all(own fragments).ok().expect("each symbol has one fragment")
+  for name, alias in aliases { mut defined.define_alias(name, copy alias).ok().expect("each symbol has one alias") }
+  own defined
+}
+
+fn link(fragments: own List[object.Fragment], machine: Machine) -> Result[Linked, LinkError]
+  uses Panic, RunForever
+{
+  link_with(own fragments, nothing_added, machine, describe_space(limit: 0x7F00_0000))
+}
+
+fn link_with(
+  fragments: own List[object.Fragment], additions: Additions, machine: Machine, space: layout.AddressSpace,
+) -> Result[Linked, LinkError]
+  uses Panic, RunForever
+{
+  let (aliases, frames, system) = copy additions
+  let input = Input(
+    definitions: define(own fragments, aliases), entry, distinct: [item(distinct_number)], own system,
+    files: ["main.strat"], own frames,
+  )
+  let folded = fold(own input, machine.architecture)?
+  (own folded).lay_out(machine.rebases_pointers).write(space)
+}
+
+fn link_listed(listed: List[symbol.Referent], fragments: own List[object.Fragment]) -> Linked
+  requires listed.length() <= 64
+  uses Panic, RunForever
+{
+  link_listed_with(listed, own fragments, nothing_added)
+}
+
+fn link_listed_with(
+  listed: List[symbol.Referent], fragments: own List[object.Fragment], additions: Additions,
+) -> Linked
+  requires listed.length() <= 64
+  uses Panic, RunForever
+{
+  var placed = [pointers(0, object.Section.Code, listed)]
+  mut placed.append(own fragments)
+  link_with(own placed, additions, fixed_arm64, describe_space(limit: 0x7F00_0000))
+    .ok().expect("the fragments link")
+}
+
+fn offset_of(linked: Linked, address: UInt64) -> UInt64
+  uses Panic
+{
+  let segment = linked.segments
+    .find(fn(segment) { segment.address <= address && address < segment.address + segment.file_length })
+    .expect("the address is in the file")
+  segment.offset + (address - segment.address)
+}
+
+fn word_at(linked: Linked, address: UInt64, width: UInt64) -> UInt64
+  requires width <= 8
+  uses Panic
+{
+  let offset = offset_of(linked, address)
+  if offset + width > linked.file.length() { Panic.crash("the word ends beyond the file") }
+  relocation.read_word(linked.file, offset, width)
+}
+
+fn listed_address(linked: Linked, index: UInt64) -> UInt64
+  uses Panic
+{
+  word_at(linked, linked.entry + 8 * index, width: 8)
+}
+
+fn find_address(linked: Linked, name: String) -> UInt64
+  uses Panic
+{
+  linked.functions.find(fn(function) { function.name == name }).expect("no function has the name").address
+}
+
+test "a branch reaches its callee directly" uses Panic, RunForever {
+  let linked = link_listed([defined(1), defined(2)], [leaf(1, byte: 7), caller(2, target: defined(1))])
+  let expected = relocation.encode_field(
+    object.Field.Arm64Branch26, unlinked: 0x9400_0000, address: listed_address(linked, 1),
+    destination: listed_address(linked, 0), addend: 0,
+  )
+  assert expected == Ok(word_at(linked, listed_address(linked, 1), width: 4))
+}
+
+test "a program below the reach of a branch has no stub of a function" uses Panic, RunForever {
+  let linked = link_listed([defined(1), defined(2)], [leaf(1, byte: 7), caller(2, target: defined(1))])
+  assert linked.functions.length() == 3
+}
+
+test "an arm64 branch to an import goes through a stub" uses Panic, RunForever {
+  let linked = link_listed([defined(1)], [caller(1, target: imported("malloc"))])
+  let expected = relocation.encode_field(
+    object.Field.Arm64Branch26, unlinked: 0x9400_0000, address: listed_address(linked, 0),
+    destination: find_address(linked, "malloc@stub"), addend: 0,
+  )
+  assert expected == Ok(word_at(linked, listed_address(linked, 0), width: 4))
+  assert linked.imports.length() == 1
+}
+
+test "calls of one import share a slot and a stub" uses Panic, RunForever {
+  let first = caller(1, target: imported("malloc"))
+  let second = caller(distinct_number, target: imported("malloc"))
+  let linked = link_listed([defined(1), defined(distinct_number)], [own first, own second])
+  assert linked.imports.length() == 1
+  assert linked.functions.count_where(fn(function) { function.name == "malloc@stub" }) == 1
+}
+
+test "the dynamic linker fills each pointer to an import in place" uses Panic, RunForever {
+  let table = pointers(1, object.Section.ReadOnlyData, [imported("malloc"), imported("free")])
+  let linked = link_listed([defined(1)], [own table])
+  let address = listed_address(linked, 0)
+  assert linked.imports.map(fn(slot) { slot.address }) == [address, address + 8]
+}
+
+fn count_loader_pointers(rebases_pointers: Bool) -> UInt64
+  uses Panic, RunForever
+{
+  let page = object.Reference(offset: 0, field: object.Field.Arm64PageHigh21, access: object.Access.Direct, target: defined(1), addend: 0)
+  let fragments = [
+    fragment(0, object.Section.Code, [0, 0, 0, 0x90], references: [own page]),
+    pointers(1, object.Section.ReadOnlyData, [defined(0)]),
+  ]
+  link(own fragments, if rebases_pointers { movable_arm64 } else { fixed_arm64 }).ok().expect("the fragments link")
+    .pointers.length()
+}
+
+test "a pointer is listed only where the loader moves the image" uses Panic, RunForever {
+  assert count_loader_pointers(rebases_pointers: true) == 1
+  assert count_loader_pointers(rebases_pointers: false) == 0
+}
+
+test "a data fragment can refer to its own bytes" uses Panic, RunForever {
+  let own_reference = object.Reference(offset: 4, field: object.Field.Relative32, access: object.Access.Direct, target: defined(1), addend: 8)
+  let table = fragment(1, object.Section.ReadOnlyData, List.filled(0, count: 8), references: [own own_reference])
+  let linked = link_listed([defined(1)], [own table])
+  assert word_at(linked, listed_address(linked, 0), width: 8) == 0x4_0000_0000
+}
+
+test "a reference to a missing symbol names the symbol and its referrer" uses Panic, RunForever {
+  assert link([caller(0, target: defined(2)), caller(2, target: defined(1))], fixed_arm64)
+    == Err(LinkError.Undefined(symbol: item(1), referrer: Some("f2")))
+}
+
+test "an image without its entry function is undefined" uses Panic, RunForever {
+  assert link([], fixed_arm64)
+    == Err(LinkError.Undefined(symbol: entry, referrer: None))
+}
+
+test "an image beyond the limit of its address space is too large" uses Panic, RunForever {
+  assert link_with([leaf(0, byte: 1)], nothing_added, fixed_arm64, describe_space(limit: 0x100)) == Err(LinkError.TooLarge)
+}
+
+test "a pointer that the loader changes is an error in code" uses Panic, RunForever {
+  assert link([pointers(0, object.Section.Code, [defined(0)])], movable_arm64)
+    == Err(LinkError.MisplacedPointer(symbol: entry, offset: 0))
+}
+
+test "a pointer that the loader changes is an error at an address that is not a multiple of eight"
+  uses Panic, RunForever
+{
+  let packed = fragment(
+    1, object.Section.ReadOnlyData, List.filled(0, count: 12),
+    references: [object.Reference(offset: 4, field: object.Field.Absolute64, access: object.Access.Direct, target: defined(0), addend: 0)],
+  )
+  let page = object.Reference(offset: 0, field: object.Field.Arm64PageHigh21, access: object.Access.Direct, target: defined(1), addend: 0)
+  let root = fragment(0, object.Section.Code, [0, 0, 0, 0x90], references: [own page])
+  assert link([own root, own packed], movable_arm64)
+    == Err(LinkError.MisplacedPointer(symbol: item(1), offset: 4))
+}
+
+test "a program that does not refer to the trace table has none" uses Panic, RunForever {
+  let far = describe_space(limit: 0x7F00_0000) with (base: 0x1_0000_0000)
+  assert link_with([leaf(0, byte: 1)], nothing_added, fixed_arm64, far) is Ok(_)
+}
+
+test "an unreachable function is absent" uses Panic, RunForever {
+  let linked = link_listed([defined(1)], [leaf(1, byte: 1), leaf(2, byte: 2)])
+  assert linked.functions.map(fn(function) { copy function.name }) == ["f0", "f1"]
+}
+
+test "data has no entry among the functions" uses Panic, RunForever {
+  let linked = link_listed([defined(1)], [fragment(1, object.Section.ReadOnlyData, [1, 2], references: [])])
+  assert linked.functions.map(fn(function) { copy function.name }) == ["f0"]
+}
+
+test "functions with equal code are one function that keeps both names" uses Panic, RunForever {
+  let linked = link_listed([defined(1), defined(2)], [leaf(1, byte: 7), leaf(2, byte: 7)])
+  assert listed_address(linked, 0) == listed_address(linked, 1)
+  assert find_address(linked, "f1") == find_address(linked, "f2")
+}
+
+test "functions that call equal functions are equal" uses Panic, RunForever {
+  let linked = link_listed(
+    [defined(3), defined(4)],
+    [leaf(1, byte: 7), leaf(2, byte: 7), caller(3, target: defined(1)), caller(4, target: defined(2))],
+  )
+  assert listed_address(linked, 0) == listed_address(linked, 1)
+}
+
+test "functions that differ only in their callee stay apart" uses Panic, RunForever {
+  let linked = link_listed(
+    [defined(3), defined(4)],
+    [leaf(1, byte: 7), leaf(2, byte: 8), caller(3, target: defined(1)), caller(4, target: defined(2))],
+  )
+  assert listed_address(linked, 0) != listed_address(linked, 1)
+}
+
+test "functions that differ only in the import that they call stay apart" uses Panic, RunForever {
+  let first = caller(1, target: imported("malloc"))
+  let second = caller(2, target: imported("free"))
+  let linked = link_listed([defined(1), defined(2)], [own first, own second])
+  assert listed_address(linked, 0) != listed_address(linked, 1)
+}
+
+test "a function whose address distinguishes it stays apart" uses Panic, RunForever {
+  let linked = link_listed([defined(1), defined(distinct_number)], [leaf(1, byte: 7), leaf(distinct_number, byte: 7)])
+  assert listed_address(linked, 0) != listed_address(linked, 1)
+}
+
+fn trace_line(line: UInt64) -> List[sites.Frame] {
+  [sites.Frame(return_offset: 8, position: sites.Position(file: 0, line, column: 1))]
+}
+
+fn link_traced(listed: List[symbol.Referent], first_line: UInt64, second_line: UInt64) -> Linked
+  requires listed.length() <= 64
+  uses Panic, RunForever
+{
+  var frames: Map[symbol.Symbol, List[sites.Frame]] = [item(1): trace_line(first_line)]
+  mut frames.insert(item(2), trace_line(second_line))
+  link_listed_with(listed, [leaf(1, byte: 7), leaf(2, byte: 7)], (copy nothing_added) with (frames: own frames))
+}
+
+test "functions with equal code and other call sites stay apart" uses Panic, RunForever {
+  let linked = link_traced([defined(1), defined(2)], first_line: 1, second_line: 2)
+  assert listed_address(linked, 0) != listed_address(linked, 1)
+}
+
+test "functions with equal code and the same call sites are one function" uses Panic, RunForever {
+  let linked = link_traced([defined(1), defined(2)], first_line: 1, second_line: 1)
+  assert listed_address(linked, 0) == listed_address(linked, 1)
+}
+
+type HeldRow(code: UInt64, trace: UInt64)
+
+fn read_rows(linked: Linked, table: UInt64) -> List[HeldRow]
+  uses Panic
+{
+  let count = word_at(linked, table + sites.row_count_offset, width: 4)
+  List.generate(count, fn(index) {
+    let row = table + sites.rows_offset + index * sites.row_size
+    HeldRow(
+      code: (table + word_at(linked, row + sites.row_code_offset, width: 4)) % 0x1_0000_0000,
+      trace: word_at(linked, row + sites.row_trace_offset, width: 4),
+    )
+  })
+}
+
+test "the table covers all code: untraced code, each traced function, and the end" uses Panic, RunForever {
+  let linked = link_traced(
+    [symbol.Referent.Defined(sites.trace_table_symbol()), defined(1), defined(2)], first_line: 1, second_line: 2,
+  )
+  let rows = read_rows(linked, listed_address(linked, 0))
+  var traced = [listed_address(linked, 1), listed_address(linked, 2)]
+  mut traced.sort()
+  assert rows.map(fn(row) { row.code }) == [linked.entry, traced[0], traced[1], traced[1] + 16]
+  assert rows[0].trace == sites.untraced_code && rows[3].trace == sites.outside_code
+  assert rows[1].trace > sites.untraced_code && rows[2].trace > sites.untraced_code
+}
+
+test "untraced functions beside each other share one row" uses Panic, RunForever {
+  let linked = link_listed(
+    [symbol.Referent.Defined(sites.trace_table_symbol()), defined(1), defined(2)], [leaf(1, byte: 1), leaf(2, byte: 2)],
+  )
+  assert read_rows(linked, listed_address(linked, 0)).length() == 2
+}
+
+test "writable data without a set bit takes no space in the file" uses Panic, RunForever {
+  let zeros = fragment(1, object.Section.WritableData, List.filled(0, count: 64), references: [])
+  let ones = fragment(2, object.Section.WritableData, List.filled(1, count: 8), references: [])
+  let linked = link_listed([defined(1), defined(2)], [own zeros, own ones])
+  let last = linked.segments.last().expect("a data segment")
+  assert last.file_length == 8 && last.memory_length == 72
+}
+
+test "segments share no page in memory and share pages of the file" uses Panic, RunForever {
+  let linked = link_listed([defined(1)], [fragment(1, object.Section.WritableData, [1, 2], references: [])])
+  for pair in linked.segments.windows(2) {
+    assert pair[1].address / 0x1000 > (pair[0].address + pair[0].memory_length - 1) / 0x1000
+    assert pair[1].offset - (pair[0].offset + pair[0].file_length) < segment_padding_limit && pair[1].offset % 16 == 0
+    assert pair[1].offset % 0x1000 == pair[1].address % 0x1000
+  }
+}
+
+test "a pointer to an import in code holds the address of the import's stub" uses Panic, RunForever {
+  let linked = link_listed([imported("read")], [])
+  assert listed_address(linked, 0) == find_address(linked, "read@stub") && linked.imports.length() == 1
+}
+
+test "a pointer into an import is filled with its offset" uses Panic, RunForever {
+  let field = object.Reference(
+    offset: 0, field: object.Field.Absolute64, access: object.Access.Direct, target: imported("environ"), addend: 16,
+  )
+  let pointer = fragment(1, object.Section.WritableData, List.filled(0, count: 8), references: [own field])
+  let linked = link_listed([defined(1)], [own pointer])
+  assert linked.imports.map(fn(slot) { slot.offset }) == [16]
+}
+
+test "a chained pointer holds an offset of at most one byte" uses Panic, RunForever {
+  let field = object.Reference(
+    offset: 0, field: object.Field.Absolute64, access: object.Access.Direct, target: imported("environ"), addend: 256,
+  )
+  let page = object.Reference(
+    offset: 0, field: object.Field.Arm64PageHigh21, access: object.Access.Direct, target: defined(1), addend: 0,
+  )
+  let root = fragment(0, object.Section.Code, [0, 0, 0, 0x90], references: [own page])
+  let pointer = fragment(1, object.Section.WritableData, List.filled(0, count: 8), references: [own field])
+  assert link([own root, own pointer], movable_arm64) is Err(DistantImport(..))
+}
+
+fn load_through_slot(number: UInt64, target: own symbol.Referent, target_offset: Int64) -> object.Fragment {
+  let access = object.Access.ThroughSlot(target_offset)
+  fragment(
+    number, object.Section.Code, List.filled(0, count: 4),
+    references: [object.Reference(offset: 0, field: object.Field.Relative32, own access, own target, addend: 0)],
+  )
+}
+
+fn read_slot(linked: Linked, reader: UInt64) -> UInt64
+  uses Panic
+{
+  word_at(linked, (reader + word_at(linked, reader, width: 4)) % 0x1_0000_0000, width: 8)
+}
+
+test "a reference through a slot reads the address of its target" uses Panic, RunForever {
+  let readers = [load_through_slot(1, defined(3), target_offset: 0), load_through_slot(2, defined(3), target_offset: 4)]
+  let target = fragment(3, object.Section.ReadOnlyData, [1, 2, 3, 4, 5, 6, 7, 8], references: [])
+  let linked = link_listed([defined(1), defined(2), defined(3)], [copy readers[0], copy readers[1], own target])
+  let address = listed_address(linked, 2)
+  assert read_slot(linked, listed_address(linked, 0)) == address
+  assert read_slot(linked, listed_address(linked, 1)) == address + 4
+}
+
+test "import stubs follow the functions of the program" uses Panic, RunForever {
+  let linked = link_listed([defined(1), defined(2)], [caller(1, target: imported("malloc")), leaf(2, byte: 7)])
+  assert linked.functions.last().map(fn(function) { copy function.name }) == Some("malloc@stub")
+}
+
+test "an alias has the address of its place in another fragment" uses Panic, RunForever {
+  let aliases: Map[symbol.Symbol, object.Alias] = [item(5): object.Alias(target: defined(1), offset: 4)]
+  let listed = pointers(0, object.Section.Code, [defined(5), defined(1)])
+  let machine = Machine(architecture: platform.Architecture.X8664, rebases_pointers: false)
+  let additions = (copy nothing_added) with (aliases: own aliases)
+  let linked = link_with([own listed, leaf(1, byte: 1)], additions, machine, describe_space(limit: 0x7F00_0000))
+    .ok().expect("the fragments link")
+  assert listed_address(linked, 0) == listed_address(linked, 1) + 4
+}
+
+fn make_library(name: symbol.LinkName, exports: own Map[String, libraries.Export]) -> libraries.SharedLibrary {
+  libraries.SharedLibrary(name: copy name, own exports, directory: None)
+}
+
+fn describe_versioned(version: symbol.LinkName) -> libraries.SystemLibraries {
+  libraries.SystemLibraries.Versioned(
+    c: make_library(symbol.LinkName("libc.so.6"), ["read": libraries.Export(version: Some(copy version), is_variable: false)]),
+    math: make_library(symbol.LinkName("libm.so.6"), [:]),
+  )
+}
+
+test "a function that Strat and C import has one slot" uses Panic, RunForever {
+  let version = symbol.LinkName("GLIBC_2.2.5")
+  let versioned = symbol.Import(
+    library: Some(symbol.Library.Named(symbol.LinkName("libc.so.6"))), name: symbol.LinkName("read"),
+    version: Some(copy version),
+  )
+  let aliases: Map[symbol.Symbol, object.Alias] =
+    [item(5): object.Alias(target: symbol.Referent.Imported(own versioned), offset: 0)]
+  let linked = link_listed_with(
+    [defined(1), defined(2)], [load_through_slot(1, imported("read"), target_offset: 0), caller(2, target: defined(5))],
+    Additions(own aliases, frames: [:], system: describe_versioned(version)),
+  )
+  assert linked.imports.map(fn(slot) { copy slot.symbol.version }) == [Some(own version)]
+}
+
+test "an import that its system library does not export names the import and its referrer" uses Panic, RunForever {
+  let additions = (copy nothing_added) with (system: describe_versioned(symbol.LinkName("GLIBC_2.2.5")))
+  let linked =
+    link_with([caller(0, target: imported("write"))], additions, fixed_arm64, describe_space(limit: 0x7F00_0000))
+  assert linked is Err(Unexported(symbol: import, referrer: "f0")) && import.name.text == "write"
+}
+
+test "a reference beyond the reach of its field is no program that is too large" uses Panic, RunForever {
+  let distant = object.Reference(
+    offset: 0, field: object.Field.Relative32, access: object.Access.Direct, target: defined(0), addend: 0x8000_0000,
+  )
+  let root = fragment(0, object.Section.Code, [0, 0, 0, 0], references: [own distant])
+  assert link([own root], fixed_arm64)
+    == Err(LinkError.Unencodable(cause: relocation.Unencodable.OutOfReach, target: defined(0), referrer: "f0"))
+}

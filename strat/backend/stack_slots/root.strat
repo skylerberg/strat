@@ -1,0 +1,170 @@
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.frame_size
+use backend.ssa.printing
+use backend.stack_slots.cells
+use backend.stack_slots.contents_liveness
+use backend.stack_slots.lifetimes
+use backend.stack_slots.live_ranges
+use backend.stack_slots.skyline
+use backend.stack_slots.timeline
+use standard.core
+use standard.ordering
+use support.rounding
+
+public type Placement(offsets: List[UInt64], bytes: UInt64)
+  invariant bytes <= ssa.greatest_stack_bytes
+  invariant forall i in 0..offsets.length() => offsets[i] <= bytes
+
+type Request(slot: UInt64, bytes: UInt64, alignment: UInt64, lifetime: timeline.Lifetime, duration: UInt64)
+  invariant 1 <= alignment && alignment <= 16
+
+fn compare_requests(first: Request, second: Request) -> Ordering {
+  let by_duration = ordering.compare(second.duration, first.duration)
+  let by_alignment = ordering.compare(second.alignment, first.alignment)
+  let by_size = ordering.compare(second.bytes, first.bytes)
+  by_duration.then(by_alignment).then(by_size)
+}
+
+transparent proof fn lie_within(requests: List[Request], slot_count: UInt64, length: UInt64) -> Bool {
+  forall i in 0..requests.length() =>
+    requests[i].slot < slot_count && timeline.ends_below(requests[i].lifetime, length)
+}
+
+fn list_requests(slots: List[ssa.Slot], by_slot: List[timeline.Lifetime], proof length: UInt64) -> List[Request]
+  requires slots.length() == by_slot.length() && timeline.end_below(by_slot, length)
+  ensures lie_within(result, slot_count: slots.length(), length)
+{
+  var requests: List[Request] = []
+  for slot in 0..slots.length()
+    invariant lie_within(requests, slot_count: slots.length(), length)
+  {
+    let lifetime = by_slot[slot]
+    if !lifetime.segments.is_empty() {
+      let (bytes, alignment) = slots[slot]
+      mut requests.push(Request(slot, bytes, alignment, lifetime: copy lifetime, duration: lifetime.duration()))
+    }
+  }
+  mut requests.sort_by_stable(compare_requests)
+  own requests
+}
+
+public transparent proof fn lies_in_frame(placement: Placement, slots: List[ssa.Slot]) -> Bool {
+  placement.offsets.length() == slots.length()
+    && (forall i in 0..slots.length() => placement.offsets[i] <= placement.bytes)
+}
+
+fn choose_offsets(
+  draft: ssa.Draft, by_slot: List[timeline.Lifetime], length: UInt64,
+) -> Result[Placement, frame_size.FrameTooLarge]
+  requires checker.names_known_parts(draft) && 1 <= length && length <= core.maximum_length
+  requires by_slot.length() == draft.header.slots.length() && timeline.end_below(by_slot, length)
+  ensures result is Ok(placement) ==> lies_in_frame(placement, draft.header.slots)
+{
+  let slot_count = draft.header.slots.length()
+  let requests = list_requests(draft.header.slots, by_slot, length)
+  var heights = skyline.Skyline.over(length)
+  var placed: List[cells.PlacedSlot] = []
+  for index in 0..requests.length()
+    invariant heights.width == length
+    invariant forall i in 0..placed.length() => placed[i].slot < slot_count
+  {
+    let (slot, bytes, alignment, lifetime, ..) = requests[index]
+    frame_size.require_fitting_frame(bytes)?
+    let lowest = heights.height_over(lifetime)
+    let offset = lowest + rounding.find_padding(lowest, alignment)
+    let end = offset + bytes
+    frame_size.require_fitting_frame(end)?
+    mut heights.raise(lifetime, height: end)
+    if bytes > 0 { mut placed.push(cells.PlacedSlot(offset, end, slot, alignment)) }
+  }
+  let packing = cells.pack_densest_first(placed, accesses: cells.list_slot_accesses(draft), slot_count)?
+  Ok(Placement(offsets: own packing.offsets, bytes: packing.bytes))
+}
+
+public fn place_slots(draft: ssa.Draft) -> Result[Placement, frame_size.FrameTooLarge]
+  uses Panic
+  requires checker.names_known_parts(draft)
+  ensures result is Ok(placement) ==> lies_in_frame(placement, draft.header.slots)
+{
+  if draft.header.slots.is_empty() { return Ok(Placement(offsets: [], bytes: 0)) }
+  let points = timeline.Timeline.over(draft.blocks)
+  let slot_lifetimes = lifetimes.find_lifetimes(draft, points)
+  let by_slot = live_ranges.find_live_ranges(draft, points, slot_lifetimes)
+  let placement = choose_offsets(draft, by_slot, length: points.length())?
+  if check_placement(draft, placement, points, slot_lifetimes) is Err(issue) {
+    let named = printing.print_symbol(draft.header.function.symbol)
+    Panic.crash("compiler bug: invalid stack slot placement in ${named}: ${issue.describe()}")
+  }
+  Ok(own placement)
+}
+
+type PlacementIssue =
+  | WrongSlotCount(expected: UInt64, actual: UInt64)
+  | Misaligned(slot: ssa.SlotId, offset: UInt64, alignment: UInt64)
+  | OutOfBounds(slot: ssa.SlotId, offset: UInt64, bytes: UInt64, total: UInt64)
+  | Overlap(slot: ssa.SlotId, offset: UInt64, occupied: UInt64)
+
+fn PlacementIssue.describe(self) -> String {
+  match self {
+    WrongSlotCount(expected, actual) => "expected ${expected} slot offsets, got ${actual}"
+    Misaligned(slot, offset, alignment) => "slot s${slot.index} at ${offset} is not aligned to ${alignment}"
+    OutOfBounds(slot, offset, bytes, total) => "slot s${slot.index} at ${offset}..+${bytes} exceeds frame size ${total}"
+    Overlap(slot, offset, occupied) =>
+      "slot s${slot.index} at ${offset} overlaps a live slot that ends at ${occupied}"
+  }
+}
+
+type LiveSlot(slot: UInt64, offset: UInt64, end: UInt64, lifetime: timeline.Lifetime)
+
+fn locate_slots(
+  slots: List[ssa.Slot], placement: Placement, by_slot: List[timeline.Lifetime], proof length: UInt64,
+) -> Result[List[LiveSlot], PlacementIssue]
+  requires slots.length() == by_slot.length() && timeline.end_below(by_slot, length)
+  ensures result is Ok(located) ==>
+    (forall i in 0..located.length() =>
+      located[i].end <= ssa.greatest_stack_bytes && timeline.ends_below(located[i].lifetime, length))
+{
+  if placement.offsets.length() != slots.length() {
+    return Err(PlacementIssue.WrongSlotCount(expected: slots.length(), actual: placement.offsets.length()))
+  }
+  var located: List[LiveSlot] = []
+  for index in 0..slots.length()
+    invariant forall i in 0..located.length() =>
+      located[i].end <= ssa.greatest_stack_bytes && timeline.ends_below(located[i].lifetime, length)
+  {
+    let (bytes, alignment) = slots[index]
+    let offset = placement.offsets[index]
+    let slot = ssa.SlotId(index)
+    let lifetime = by_slot[index]
+    if lifetime.segments.is_empty() { continue }
+    if offset % alignment != 0 { return Err(PlacementIssue.Misaligned(slot, offset, alignment)) }
+    if offset > placement.bytes || bytes > placement.bytes - offset {
+      return Err(PlacementIssue.OutOfBounds(slot, offset, bytes, total: placement.bytes))
+    }
+    if bytes > 0 { mut located.push(LiveSlot(slot: index, offset, end: offset + bytes, lifetime: copy lifetime)) }
+  }
+  mut located.sort_by_key_stable(fn(live) { live.offset })
+  Ok(own located)
+}
+
+fn check_placement(
+  draft: ssa.Draft, placement: Placement, points: timeline.Timeline, slot_lifetimes: lifetimes.Lifetimes,
+) -> Result[Unit, PlacementIssue]
+  requires checker.names_known_parts(draft) && points.numbers_steps_of(draft.blocks) && points.length() > 0
+  requires slot_lifetimes.of_ended_slots.length() == draft.header.slots.length()
+{
+  let by_region = contents_liveness.list_region_liveness(draft, points)
+  let by_slot = slot_lifetimes.gather_slots(draft, by_region, length: points.length())
+  let located = locate_slots(draft.header.slots, placement, by_slot, length: points.length())?
+  var heights = skyline.Skyline.over(points.length())
+  for index in 0..located.length()
+    invariant heights.width == points.length()
+  {
+    let (slot, offset, end, lifetime) = located[index]
+    let occupied = heights.height_over(lifetime)
+    if occupied > offset { return Err(PlacementIssue.Overlap(slot: ssa.SlotId(slot), offset, occupied)) }
+    mut heights.raise(lifetime, height: end)
+  }
+  Ok(Unit)
+}

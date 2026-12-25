@@ -36,13 +36,11 @@ The last column is the kind of the stored edge, if the database stores one.
 | Inference | References | The typed definition and its evidence refer to these declarations. | `Signature`, `Body` |
 | Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. | `Body` |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. | `Evaluation` |
-| Proof analysis | References and non-aborting calls | These direct graph edges support recursion, evaluation, cost and abort analysis. | `Reference`, `NonAbortingCall` |
+| Proof analysis | References | These direct graph edges support recursion, evaluation and cost analysis. | `Reference` |
 | Proof | Contracts | The proof relies on these specifications. | `ProofContract` |
 | Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. | `ProofBody` |
 | Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. | `ProofEvaluation` |
 | Proof | Cost roots | A change to a reachable cost input can change the bound. | `ProofCost` |
-| Proof | Non-aborting roots | A change to reachable run sites can invalidate a non-abortion assumption. | `ProofNonAbortion` |
-| Code generation | Fragment metadata | A fragment depends on its layouts, instantiations, links, source sites, the types of its owner and the definitions that its expansion read. | |
 
 The pipeline computes bindings from resolved targets and source positions.
 The database stores the binding edges. Resolved names, brackets and holes
@@ -52,7 +50,11 @@ ordinary type arguments. The body walk follows calls, evidence,
 substitutions, patterns and places. The frontend publishes the resulting
 references with the checked definitions.
 The evaluator receives the pattern constants from the same walk.
-Code generation supplies the inputs of each emitted fragment separately.
+Code generation publishes no dependency. A development build stores the
+machine code of each function beside the digest of its lowered body, and a
+later build uses the code only if it lowers the function to the same digest.
+A routine of the runtime belongs to the standard function that initializes the
+hash seed or, in a test program, to the one that runs the tests.
 
 The C files of a package are part of its source hash. After the check, the
 foreign pass compiles the C of each module and records a digest of the
@@ -114,7 +116,7 @@ on the executable body in all these cases.
 
 A change can affect several paths through a recursive group. The traversal
 visits each definition at most once per change kind (body or cost).
-Only body changes invalidate lowered artifacts, including when a proof
+Only body changes invalidate lowered code, including when a proof
 also depends on a changed contract.
 
 ## Boundaries

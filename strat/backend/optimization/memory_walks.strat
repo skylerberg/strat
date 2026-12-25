@@ -1,0 +1,288 @@
+use backend.meaning
+use backend.optimization.addresses
+use backend.scalar
+use backend.ssa
+use backend.ssa.block_states
+use backend.ssa.graph
+
+internal type Predecessor =
+  | Stored(access: addresses.Access, value: ssa.ValueId, input: ssa.ValueId, is_zero: Bool)
+  | Copied(
+      target: addresses.Address,
+      source: addresses.Address,
+      source_value: ssa.ValueId,
+      bytes: UInt64,
+      input: ssa.ValueId,
+      source_contents: ssa.ValueId,
+    )
+  | Moved(input: ssa.ValueId)
+  | Ended(slot: addresses.Address, bytes: UInt64, input: ssa.ValueId)
+
+internal type CopyOrigin(source: addresses.Address, base: ssa.ValueId, offset: UInt64, source_contents: ssa.ValueId)
+
+fn CopyOrigin.is_live(self, values: List[ssa.Value], live_contents: block_states.BlockStates) -> Bool {
+  ssa.find_region(values, self.source_contents) is Some(region)
+    && live_contents.get(region.index) == Some(self.source_contents)
+}
+
+internal fn CopyOrigin.is_readable(self, values: List[ssa.Value], live_contents: block_states.BlockStates) -> Bool {
+  !(self.source.origin is Slot(_)) && self.is_live(values, live_contents)
+}
+
+internal fn locate_slot(slot: ssa.SlotId, contents: ssa.Write) -> addresses.Address {
+  addresses.Address(root: contents.output, origin: addresses.RootOrigin.Slot(slot), indices: [], offset: 0)
+}
+
+internal fn count_slot_bytes(header: ssa.Header, slot: ssa.SlotId) -> UInt64 {
+  match header.slots.get(slot.index) {
+    Some(described) => described.bytes
+    None => 0
+  }
+}
+
+fn describe_ended(header: ssa.Header, slot: ssa.SlotId, contents: ssa.Write) -> Predecessor {
+  Predecessor.Ended(slot: locate_slot(slot, contents), bytes: count_slot_bytes(header, slot), input: contents.input)
+}
+
+type Overwrite(input: ssa.ValueId, is_disjoint: Bool)
+
+fn Predecessor.relate(self, address: addresses.Address, bytes: UInt64) -> Overwrite {
+  match self {
+    Stored(access, input, ..) =>
+      Overwrite(input, is_disjoint: address.relate(bytes, access.address, access.largest_size()) is Disjoint)
+    Copied(target, bytes: copied_bytes, input, ..) =>
+      Overwrite(input, is_disjoint: address.relate(bytes, target, copied_bytes) is Disjoint)
+    Ended(slot, bytes: slot_bytes, input) =>
+      Overwrite(input, is_disjoint: address.relate(bytes, slot, slot_bytes) is Disjoint)
+    Moved(input) => Overwrite(input, is_disjoint: true)
+  }
+}
+
+let max_crossed_writes: UInt64 = 256
+
+fn skip_disjoint_writes(
+  predecessors: Map[ssa.ValueId, Predecessor],
+  address: addresses.Address,
+  bytes: UInt64,
+  contents: ssa.ValueId,
+  barrier: Option[ssa.ValueId],
+  remaining: mut UInt64,
+) -> ssa.ValueId
+  ensures result.index <= contents.index && remaining <= old(remaining)
+{
+  var position = contents
+  while remaining > 0
+    invariant position.index <= contents.index && remaining <= old(remaining)
+    decreases remaining
+  {
+    remaining -= 1
+    if barrier == Some(position) { break }
+    let Some(predecessor) = predecessors.get(position) else { break }
+    let (input, is_disjoint) = predecessor.relate(address, bytes)
+    if !is_disjoint || input.index >= position.index { break }
+    position = input
+  }
+  position
+}
+
+internal fn find_copy_origin(
+  predecessors: Map[ssa.ValueId, Predecessor],
+  address: addresses.Address,
+  bytes: UInt64,
+  contents: ssa.ValueId,
+) -> Option[CopyOrigin] {
+  var remaining = max_crossed_writes
+  let written = skip_disjoint_writes(predecessors, address, bytes, contents, barrier: None, mut remaining)
+  let Copied(target, source, source_value, bytes: copied_bytes, source_contents, ..) = predecessors.get(written)? else {
+    return None
+  }
+  let Within(offset) = address.relate(bytes, target, copied_bytes) else { return None }
+  Some(CopyOrigin(source: source.displaced(offset), base: source_value, offset, source_contents))
+}
+
+internal fn inherit_contents(live_contents: mut block_states.BlockStates, flow: graph.Graph, block: ssa.BlockId)
+  requires live_contents.block_count() == block.index && block.index < flow.block_count()
+  ensures live_contents.block_count() == block.index
+{
+  if flow.forward_edges(block).first() is Some((source, ..)) && source.index < block.index {
+    mut live_contents.revisit(source.index)
+  }
+}
+
+fn end_contents(live_contents: mut block_states.BlockStates, values: List[ssa.Value], consumed: ssa.ValueId)
+  ensures live_contents.block_count() == old(live_contents.block_count())
+{
+  if ssa.find_region(values, consumed) is Some(region) { mut live_contents.set(region.index, None) }
+}
+
+internal fn record_live_contents(live_contents: mut block_states.BlockStates, values: List[ssa.Value], step: ssa.Step)
+  ensures live_contents.block_count() == old(live_contents.block_count())
+{
+  match step {
+    Free(contents, ..) | Adopt(contents, ..) | Discard(contents) => end_contents(mut live_contents, values, contents)
+    Call(effects, ..) => for consumed in effects.consumes
+      invariant live_contents.block_count() == old(live_contents.block_count())
+    {
+      end_contents(mut live_contents, values, consumed)
+    }
+    _ => {}
+  }
+  for contents_index in 0..step.defined_contents_count()
+    invariant live_contents.block_count() == old(live_contents.block_count())
+  {
+    let defined = step.defined_contents(contents_index)
+    if ssa.find_region(values, defined) is Some(region) {
+      mut live_contents.set(region.index, Some(defined))
+    }
+  }
+}
+
+internal type Read(access: addresses.Access, contents: ssa.ValueId)
+
+internal type LoadedValue =
+  | Known(value: ssa.ValueId)
+  | Bitcast(value: ssa.ValueId, conversion: meaning.Conversion)
+  | Subword(value: ssa.ValueId, source_width: scalar.Width, target_width: scalar.Width, byte_offset: UInt64)
+  | Zero(type: scalar.Scalar)
+  | HeldBy(read: Read, origin: Option[CopyOrigin])
+
+internal fn bitcast_conversion(source: scalar.Scalar, target: scalar.Scalar) -> Option[meaning.Conversion] {
+  match (source, target) {
+    (Float32, Integer(Bits32)) => Some(meaning.Conversion.FloatToBits(meaning.Precision.Single))
+    (Integer(Bits32), Float32) => Some(meaning.Conversion.BitsToFloat(meaning.Precision.Single))
+    (Float64, Integer(Bits64)) => Some(meaning.Conversion.FloatToBits(meaning.Precision.Double))
+    (Integer(Bits64), Float64) => Some(meaning.Conversion.BitsToFloat(meaning.Precision.Double))
+    (Pointer, Integer(Bits64)) => Some(meaning.Conversion.PointerToInteger)
+    (Integer(Bits64), Pointer) => Some(meaning.Conversion.IntegerToPointer)
+    _ => None
+  }
+}
+
+fn read_stored_value(
+  stored: addresses.Access, value: ssa.ValueId, is_zero: Bool, access: addresses.Access, offset: UInt64,
+) -> Option[LoadedValue] {
+  if is_zero { return Some(LoadedValue.Zero(access.type)) }
+  if offset == 0 && stored.largest_size() == access.largest_size() {
+    if bitcast_conversion(stored.type, access.type) is Some(conversion) {
+      return Some(LoadedValue.Bitcast(value, conversion))
+    }
+  }
+  if stored.type is Integer(source_width)
+    && access.type is Integer(target_width)
+    && target_width.bytes() < source_width.bytes()
+    && offset <= source_width.bytes() - target_width.bytes()
+  {
+    return Some(LoadedValue.Subword(value, source_width, target_width, byte_offset: offset))
+  }
+  None
+}
+
+fn is_zero(values: List[ssa.Value], value: ssa.ValueId) -> Bool {
+  match values.get(value.index) {
+    Some(Computed(Constant(bits, ..))) => bits == 0
+    Some(Computed(VectorConstant(bits, ..))) => bits == meaning.VectorBits.zero()
+    _ => false
+  }
+}
+
+internal fn find_loaded_value(
+  predecessors: Map[ssa.ValueId, Predecessor],
+  values: List[ssa.Value],
+  live_contents: block_states.BlockStates,
+  access: own addresses.Access,
+  contents: ssa.ValueId,
+) -> LoadedValue {
+  var sought = own access
+  var position = contents
+  var readable_origin: Option[CopyOrigin] = None
+  var remaining = max_crossed_writes
+  while remaining > 0
+    decreases remaining
+  {
+    remaining -= 1
+    let written = skip_disjoint_writes(
+      predecessors, sought.address, sought.largest_size(), contents: position, barrier: None, mut remaining,
+    )
+    position = written
+    let earlier = match predecessors.get(written) {
+      Some(Stored(access: stored, value, is_zero, ..)) => {
+        if stored == sought { return LoadedValue.Known(value) }
+        if sought.address.relate(sought.largest_size(), stored.address, stored.largest_size()) is Within(offset)
+          && read_stored_value(stored, value, is_zero, access: sought, offset) is Some(loaded)
+        {
+          return loaded
+        }
+        break
+      }
+      Some(Copied(target, source, source_value, bytes, source_contents, ..)) => {
+        let Within(offset) = sought.address.relate(sought.largest_size(), target, bytes) else { break }
+        if source_contents.index >= written.index { break }
+        let crossed = CopyOrigin(source: source.displaced(offset), base: source_value, offset, source_contents)
+        sought = addresses.Access(address: source.displaced(offset), type: sought.type)
+        if crossed.is_readable(values, live_contents) { readable_origin = Some(own crossed) }
+        source_contents
+      }
+      Some(Ended(input, ..)) => input
+      Some(Moved(_)) | None => break
+    }
+    if earlier.index >= written.index { break }
+    position = earlier
+  }
+  LoadedValue.HeldBy(read: Read(access: own sought, contents: position), origin: own readable_origin)
+}
+
+internal fn contents_equivalent_for_access(
+  predecessors: Map[ssa.ValueId, Predecessor],
+  access: addresses.Access,
+  target_contents: ssa.ValueId,
+  original_contents: ssa.ValueId,
+) -> Bool {
+  var remaining = max_crossed_writes
+  let reached = skip_disjoint_writes(
+    predecessors,
+    access.address,
+    bytes: access.largest_size(),
+    contents: target_contents,
+    barrier: Some(original_contents), mut remaining,
+  )
+  reached == original_contents
+}
+
+internal type DescribedWrite(output: ssa.ValueId, predecessor: Predecessor)
+
+internal fn describe_write(
+  header: ssa.Header, values: List[ssa.Value], step: ssa.Step,
+) -> Option[DescribedWrite] {
+  match step {
+    Store(address, value, contents) => Some(DescribedWrite(output: contents.output, predecessor: Predecessor.Stored(
+      access: addresses.Access(
+        address: addresses.locate(values, address), type: ssa.find_scalar_type(values, value)?,
+      ),
+      value, input: contents.input, is_zero: is_zero(values, value),
+    )))
+    Copy(target, source, bytes, contents, source_contents) =>
+      Some(DescribedWrite(output: contents.output, predecessor: Predecessor.Copied(
+        target: addresses.locate(values, address: target),
+        source: addresses.locate(values, address: source), source_value: source,
+        bytes: ssa.constant_of(values, bytes)?, input: contents.input, source_contents,
+      )))
+    Adopt(output, contents) => Some(DescribedWrite(output, predecessor: Predecessor.Moved(input: contents)))
+    Dead(slot, contents) =>
+      Some(DescribedWrite(output: contents.output, predecessor: describe_ended(header, slot, contents)))
+    _ => None
+  }
+}
+
+internal fn collect_predecessors(
+  draft: ssa.Draft,
+) -> Map[ssa.ValueId, Predecessor] {
+  var predecessors: Map[ssa.ValueId, Predecessor] = [:]
+  for block in draft.blocks {
+    for step in block.steps {
+      if describe_write(draft.header, draft.values, step) is Some(write) {
+        mut predecessors.insert(write.output, copy write.predecessor)
+      }
+    }
+  }
+  predecessors
+}

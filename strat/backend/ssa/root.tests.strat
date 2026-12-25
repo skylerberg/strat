@@ -1,0 +1,1982 @@
+use backend.examples
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa.checker
+use backend.ssa.compaction
+use backend.ssa.dominance
+use backend.ssa.drafting
+use backend.ssa.function_lowering
+use backend.ssa.graph
+use backend.ssa.graph_walks
+use backend.ssa.loop_nests
+use backend.ssa.lowered_forms
+use backend.ssa.printing
+use backend.ssa.slot_reach
+use backend.ssa.typed_values
+use backend.ssa.value_replacement
+use backend.symbol
+use standard.collections
+
+fn is_accepted(draft: own Draft) -> Bool {
+  checker.check(own draft) is Ok(_)
+}
+
+test "the functions lowered by hand are well formed" uses Panic {
+  assert is_accepted(examples.lower_list_push())
+  assert is_accepted(examples.lower_row_sum(loads_row_once: true))
+    && is_accepted(examples.lower_row_sum(loads_row_once: false))
+  assert is_accepted(examples.lower_locked_read(examples.LoadPlacement.InsideLock))
+  assert is_accepted(examples.lower_task_group(examples.ReadTime.AfterJoin))
+  assert is_accepted(examples.lower_guarded_division(divides_first: false))
+}
+
+test "a load after the unlock names stale contents" uses Panic {
+  assert checker.check(examples.lower_locked_read(examples.LoadPlacement.AfterUnlock)) is Err(StaleContents(..))
+}
+
+test "a load between the spawn and the join names stale contents" uses Panic {
+  assert checker.check(examples.lower_task_group(examples.ReadTime.BeforeJoin)) is Err(StaleContents(..))
+}
+
+let word: scalar.Scalar = meaning.word
+let entry: BlockId = BlockId(0)
+
+fn draft_of(
+  described: own signature.Signature,
+  regions: List[Region],
+  values: List[Value],
+  blocks: List[Block],
+) -> Draft {
+  Draft(
+    header: Header.create(examples.define(own described)),
+    regions: copy regions,
+    values: copy values,
+    blocks: copy blocks,
+  )
+}
+
+fn returning(parameters: List[ValueId], steps: List[Step], values: List[ValueId], contents: List[ValueId]) -> Block {
+  Block(
+    parameters: copy parameters,
+    steps: copy steps,
+    terminator: Terminator.Return(values: copy values, contents: copy contents),
+  )
+}
+
+fn jumping(parameters: List[ValueId], target: UInt64, arguments: List[ValueId]) -> Block {
+  Block(
+    parameters: copy parameters,
+    steps: [],
+    terminator: Terminator.Jump(Edge(target: BlockId(target), arguments: copy arguments)),
+  )
+}
+
+fn branching(parameters: List[ValueId], condition: ValueId, yes: UInt64, no: UInt64) -> Block {
+  Block(
+    parameters: copy parameters,
+    steps: [],
+    terminator: Terminator.Branch(
+      condition,
+      yes: Edge(target: BlockId(yes), arguments: []),
+      no: Edge(target: BlockId(no), arguments: []),
+    ),
+  )
+}
+
+fn number(bits: UInt64) -> Value
+  cost allocations == 0
+{
+  Value.Computed(Operation.Constant(type: word, bits))
+}
+
+fn violation_of(draft: own Draft) -> Option[Violation] {
+  match checker.check(own draft) {
+    Ok(_) => None
+    Err(violation) => Some(own violation)
+  }
+}
+
+fn nothing() -> signature.Signature {
+  examples.describe([], results: [])
+}
+
+test "a function has an entry block" {
+  assert violation_of(draft_of(nothing(), regions: [], values: [], blocks: [])) == Some(Violation.NoEntryBlock)
+}
+
+test "an edge targets a block after the entry block" {
+  assert violation_of(draft_of(nothing(), regions: [], values: [], blocks: [jumping([], target: 4, arguments: [])]))
+    == Some(Violation.UnknownTarget(source: entry))
+  assert violation_of(draft_of(nothing(), regions: [], values: [], blocks: [jumping([], target: 0, arguments: [])]))
+    == Some(Violation.EntryHasPredecessor(predecessor: entry))
+}
+
+test "every block follows a predecessor" {
+  let blocks = [returning([], steps: [], values: [], contents: []), returning([], steps: [], values: [], contents: [])]
+  assert violation_of(draft_of(nothing(), regions: [], values: [], blocks))
+    == Some(Violation.NoEarlierPredecessor(BlockId(1)))
+}
+
+test "a loop with two entries is irreducible" {
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    branching([], condition: ValueId(0), yes: 1, no: 2),
+    jumping([], target: 2, arguments: []),
+    jumping([], target: 1, arguments: []),
+  ]
+  assert violation_of(draft_of(nothing(), regions: [], values: [condition], blocks))
+    == Some(Violation.Irreducible(source: BlockId(2), target: BlockId(1)))
+}
+
+test "an operand precedes the operation that uses it" {
+  let complement = Value.Computed(
+    Operation.Unary(
+      operator: meaning.Unary.OnInteger(operator: meaning.IntegerUnary.Complement, width: scalar.Width.Bits64),
+      value: ValueId(1),
+    ),
+  )
+  assert violation_of(
+    draft_of(
+      nothing(),
+      regions: [],
+      values: [complement, number(1)],
+      blocks: [returning([], steps: [], values: [], contents: [])],
+    ),
+  )
+    == Some(Violation.OperandNotEarlier(ValueId(0)))
+}
+
+test "a value has one definition of its own kind" {
+  let parameter = Value.Parameter(ValueType.Scalar(word))
+  let twice = [returning([ValueId(0), ValueId(0)], steps: [], values: [], contents: [])]
+  assert violation_of(
+    draft_of(examples.describe([word, word], results: []), regions: [], values: [parameter], blocks: twice),
+  )
+    == Some(Violation.DefinedTwice(ValueId(0)))
+  let computed = [returning([ValueId(0)], steps: [], values: [], contents: [])]
+  assert violation_of(
+    draft_of(examples.describe([word], results: []), regions: [], values: [number(1)], blocks: computed),
+  )
+    == Some(Violation.WrongDefinition(ValueId(0)))
+}
+
+test "a block names only values of its function" {
+  let blocks = [returning([], steps: [], values: [ValueId(7)], contents: [])]
+  assert violation_of(draft_of(examples.describe([], results: [word]), regions: [], values: [], blocks))
+    == Some(Violation.UnknownReference(entry))
+}
+
+test "a use follows a definition on every path" {
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    branching([], condition: ValueId(0), yes: 1, no: 2),
+    Block(
+      parameters: [],
+      steps: [Step.Trap(output: ValueId(2), operation: divide(scalar.Signedness.Unsigned, left: 1, right: 1))],
+      terminator: Terminator.Jump(Edge(target: BlockId(2), arguments: [])),
+    ),
+    returning([], steps: [], values: [ValueId(2)], contents: []),
+  ]
+  let values = [condition, number(1), Value.Output(ValueType.Scalar(word))]
+  assert violation_of(draft_of(examples.describe([], results: [word]), regions: [], values, blocks))
+    == Some(Violation.NotDominated(value: ValueId(2), user: BlockId(2)))
+}
+
+test "a returned value has the type of its result" {
+  let byte = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [returning([], steps: [], values: [ValueId(0)], contents: [])]
+  assert violation_of(draft_of(examples.describe([], results: [word]), regions: [], values: [byte], blocks))
+    == Some(Violation.WrongType(ValueId(0)))
+  let none = [returning([], steps: [], values: [], contents: [])]
+  assert violation_of(draft_of(examples.describe([], results: [word]), regions: [], values: [], blocks: none))
+    == Some(Violation.WrongArity(entry))
+}
+
+test "a slot address names a slot of its function" {
+  let address = Value.Computed(Operation.SlotAddress(SlotId(0)))
+  let blocks = [returning([], steps: [], values: [], contents: [])]
+  assert violation_of(draft_of(nothing(), regions: [], values: [address], blocks))
+    == Some(Violation.UnknownSlot(SlotId(0)))
+}
+
+test "a constant fits its type" {
+  let wide = Value.Computed(Operation.Constant(type: meaning.truth, bits: 256))
+  assert violation_of(
+    draft_of(nothing(), regions: [], values: [wide], blocks: [returning([], steps: [], values: [], contents: [])]),
+  )
+    == Some(Violation.ConstantTooWide(ValueId(0)))
+}
+
+fn divide(signedness: scalar.Signedness, left: UInt64, right: UInt64) -> TrappingOperation {
+  TrappingOperation.Divide(signedness, width: scalar.Width.Bits64, dividend: ValueId(left), divisor: ValueId(right))
+}
+
+fn quotient_of(dividend: own Value, divisor: own Value, is_step: Bool) -> Draft {
+  let operation = divide(scalar.Signedness.Signed, left: 0, right: 1)
+  let quotient = if is_step { Value.Output(ValueType.Scalar(word)) } else { Value.Computed(operation.expression()) }
+  let parameters = if divisor is Parameter(_) { [ValueId(0), ValueId(1)] } else { [ValueId(0)] }
+  draft_of(
+    examples.describe(parameters.map(fn(_) { word }), results: [word]),
+    regions: [],
+    values: [copy dividend, copy divisor, own quotient],
+    blocks: [
+      returning(
+        parameters,
+        steps: if is_step { [Step.Trap(output: ValueId(2), operation)] } else { [] },
+        values: [ValueId(2)],
+        contents: [],
+      ),
+    ],
+  )
+}
+
+test "a division is a value only if a constant divisor defines it for every dividend" {
+  let parameter = Value.Parameter(ValueType.Scalar(word))
+  let trap = Some(Violation.UnpinnedTrap(ValueId(2)))
+  assert violation_of(quotient_of(copy parameter, copy parameter, is_step: false)) == trap
+  assert violation_of(quotient_of(copy parameter, number(0), is_step: false)) == trap
+  assert violation_of(quotient_of(copy parameter, number(UInt64.maximum), is_step: false)) == trap
+  assert violation_of(quotient_of(copy parameter, number(7), is_step: false)) == None
+}
+
+test "a trap takes operands of the types of its operation" {
+  let parameter = Value.Parameter(ValueType.Scalar(word))
+  let narrow = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  assert violation_of(quotient_of(copy parameter, copy parameter, is_step: true)) == None
+  assert violation_of(quotient_of(copy parameter, own narrow, is_step: true)) == Some(Violation.WrongType(ValueId(1)))
+}
+
+test "an assumption is about a pointer" {
+  let draft_with = fn(type: scalar.Scalar) {
+    draft_of(
+      examples.describe([type], results: []), regions: [], values: [Value.Parameter(ValueType.Scalar(type))],
+      blocks: [returning([ValueId(0)], steps: [examples.assume_readable(ValueId(0), 8)], values: [], contents: [])],
+    )
+  }
+  assert violation_of(draft_with(scalar.Scalar.Pointer)) == None
+  assert violation_of(draft_with(word)) == Some(Violation.WrongType(ValueId(0)))
+}
+
+fn parameter_bytes(offset: UInt64, length: UInt64) -> Region {
+  Region(
+    places: [
+      Place(
+        root: RegionRoot.ParameterMemory(0),
+        path: [signature.PathStep.Bytes(offset, length)],
+        extent: signature.Extent.Exact,
+      ),
+    ],
+  )
+}
+
+fn has_separate_regions(first: own Place, second: own Place) -> Bool {
+  let regions = [Region(places: [own first]), Region(places: [own second])]
+  let blocks = [returning([], steps: [], values: [], contents: [])]
+  violation_of(draft_of(nothing(), regions, values: [], blocks)) == None
+}
+
+fn place_at(path: List[signature.PathStep], extent: signature.Extent) -> Place {
+  Place(root: RegionRoot.ParameterMemory(0), path: copy path, extent)
+}
+
+test "distinct regions share no byte" {
+  let header = [signature.PathStep.Bytes(offset: 0, length: 24)]
+  let elements = [
+    signature.PathStep.Bytes(offset: 0, length: 8),
+    signature.PathStep.Pointee,
+    signature.PathStep.Elements,
+  ]
+  assert has_separate_regions(
+    place_at(header, extent: signature.Extent.Exact),
+    place_at(elements, extent: signature.Extent.Exact),
+  )
+  assert !has_separate_regions(
+    place_at(header, extent: signature.Extent.Reachable),
+    place_at(elements, extent: signature.Extent.Exact),
+  )
+  let nested = [signature.PathStep.Bytes(offset: 8, length: 8)]
+  assert !has_separate_regions(
+    place_at(header, extent: signature.Extent.Exact),
+    place_at(nested, extent: signature.Extent.Exact),
+  )
+  let following = [signature.PathStep.Bytes(offset: 24, length: 8)]
+  assert has_separate_regions(
+    place_at(header, extent: signature.Extent.Exact),
+    place_at(following, extent: signature.Extent.Exact),
+  )
+}
+
+test "paths that all consume a region join without its contents" {
+  let contents = ValueType.Contents(RegionId(0))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let discarding = Block(
+    parameters: [],
+    steps: [Step.Discard(ValueId(1))],
+    terminator: Terminator.Jump(Edge(target: BlockId(3), arguments: [])),
+  )
+  let blocks = [
+    branching([ValueId(1)], condition: ValueId(0), yes: 1, no: 2),
+    copy discarding,
+    copy discarding,
+    returning([], steps: [], values: [], contents: []),
+  ]
+  assert violation_of(
+    draft_of(
+      nothing(),
+      regions: [parameter_bytes(offset: 0, length: 8)],
+      values: [condition, Value.Parameter(contents)],
+      blocks,
+    ),
+  )
+    == None
+}
+
+fn store_word(returned: UInt64) -> Draft {
+  let contents = ValueType.Contents(RegionId(0))
+  draft_of(
+    examples.describe([scalar.Scalar.Pointer], results: []),
+    regions: [parameter_bytes(offset: 0, length: 8)],
+    values: [
+      Value.Parameter(ValueType.Scalar(scalar.Scalar.Pointer)),
+      Value.Parameter(contents),
+      Value.Output(contents),
+      number(5),
+    ],
+    blocks: [
+      returning(
+        [ValueId(0), ValueId(1)],
+        steps: [
+          Step.Store(address: ValueId(0), value: ValueId(3), contents: Write(input: ValueId(1), output: ValueId(2))),
+        ],
+        values: [],
+        contents: if returned == 0 { [] } else { [ValueId(returned)] },
+      ),
+    ],
+  )
+}
+
+test "a function returns the contents that it changed" {
+  assert violation_of(store_word(returned: 2)) == None
+  assert violation_of(store_word(returned: 0)) == Some(Violation.UnreturnedContents(region: RegionId(0), block: entry))
+  assert violation_of(store_word(returned: 1)) == Some(Violation.StaleContents(value: ValueId(1), user: entry))
+}
+
+fn box_word(listed: List[ValueId]) -> Draft {
+  let contents = ValueType.Contents(RegionId(0))
+  let pointer = scalar.Scalar.Pointer
+  draft_of(
+    examples.describe([], results: [pointer]),
+    regions: [Region(places: [Place(root: RegionRoot.Allocated(0), path: [], extent: signature.Extent.Exact)])],
+    values: [number(8), Value.Output(ValueType.Scalar(pointer)), Value.Output(contents), Value.Output(contents)],
+    blocks: [
+      returning(
+        [],
+        steps: [
+          Step.Allocate(address: ValueId(1), bytes: ValueId(0), contents: ValueId(2), site: None),
+          Step.Store(address: ValueId(1), value: ValueId(0), contents: Write(input: ValueId(2), output: ValueId(3))),
+        ],
+        values: [ValueId(1)],
+        contents: listed,
+      ),
+    ],
+  )
+}
+
+test "a function frees or returns the heap memory that it holds" {
+  assert violation_of(box_word(listed: [ValueId(3)])) == None
+  assert violation_of(box_word(listed: [])) == Some(Violation.UnreturnedContents(region: RegionId(0), block: entry))
+}
+
+test "contents are created only for a region that has none" {
+  let contents = ValueType.Contents(RegionId(0))
+  let blocks = [returning([ValueId(0)], steps: [Step.Absent(ValueId(1))], values: [], contents: [])]
+  assert violation_of(
+    draft_of(
+      nothing(),
+      regions: [parameter_bytes(offset: 0, length: 8)],
+      values: [Value.Parameter(contents), Value.Output(contents)],
+      blocks,
+    ),
+  )
+    == Some(Violation.ReplacedContents(value: ValueId(0), user: entry))
+}
+
+test "contents name a region of their function" {
+  let contents = Value.Output(ValueType.Contents(RegionId(1)))
+  assert violation_of(
+    draft_of(
+      nothing(),
+      regions: [parameter_bytes(offset: 0, length: 8)],
+      values: [own contents],
+      blocks: [returning([], steps: [], values: [], contents: [])],
+    ),
+  )
+    == Some(Violation.UnknownRegion(RegionId(1)))
+}
+
+test "paths that join agree on the contents of each region" {
+  let contents = ValueType.Contents(RegionId(0))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    branching([ValueId(1)], condition: ValueId(0), yes: 1, no: 2),
+    Block(
+      parameters: [],
+      steps: [Step.Discard(ValueId(1))],
+      terminator: Terminator.Jump(Edge(target: BlockId(2), arguments: [])),
+    ),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  assert violation_of(
+    draft_of(
+      nothing(),
+      regions: [parameter_bytes(offset: 0, length: 8)],
+      values: [condition, Value.Parameter(contents)],
+      blocks,
+    ),
+  )
+    == Some(Violation.DisagreeingContents(region: RegionId(0), source: BlockId(1), target: BlockId(2)))
+}
+
+test "the last of three paths that join agrees with the others" {
+  let contents = ValueType.Contents(RegionId(0))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let consuming = Block(
+    parameters: [],
+    steps: [Step.Discard(ValueId(1))],
+    terminator: Terminator.Jump(Edge(target: BlockId(5), arguments: [])),
+  )
+  let blocks = [
+    branching([ValueId(1)], condition: ValueId(0), yes: 1, no: 2),
+    copy consuming,
+    branching([], condition: ValueId(0), yes: 3, no: 4),
+    copy consuming,
+    jumping([], target: 5, arguments: []),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  assert violation_of(
+    draft_of(
+      nothing(),
+      regions: [parameter_bytes(offset: 0, length: 8)],
+      values: [condition, Value.Parameter(contents)],
+      blocks,
+    ),
+  )
+    == Some(Violation.DisagreeingContents(region: RegionId(0), source: BlockId(4), target: BlockId(5)))
+}
+
+test "a dominator lies on every path from the entry block" uses Panic {
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    branching([], condition: ValueId(0), yes: 1, no: 2),
+    jumping([], target: 3, arguments: []),
+    jumping([], target: 3, arguments: []),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  let Ok(function) = checker.check(draft_of(nothing(), regions: [], values: [condition], blocks)) else {
+    Panic.crash("the diamond is well formed")
+  }
+  let dominators = function.graph().dominators()
+  assert dominators.block_count() == 4 && dominators.immediate_dominator(BlockId(3)) == entry
+  assert dominators.dominates(entry, block: BlockId(3)) && !dominators.dominates(BlockId(1), block: BlockId(3))
+}
+
+test "a block dominates its descendants and not its siblings" uses Panic {
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    branching([], condition: ValueId(0), yes: 1, no: 2),
+    branching([], condition: ValueId(0), yes: 3, no: 4),
+    returning([], steps: [], values: [], contents: []),
+    returning([], steps: [], values: [], contents: []),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  let Ok(dominators) = dominance.find_dominators(graph.list_successors(blocks)) else {
+    Panic.crash("the tree is well formed")
+  }
+  let indices: List[UInt64] = [0, 1, 2, 3, 4]
+  let dominated = indices.map(fn(index) { dominators.dominates(BlockId(1), block: BlockId(index)) })
+  assert dominated == [false, true, false, true, true]
+  assert !dominators.dominates(BlockId(3), block: BlockId(1)) && !dominators.dominates(BlockId(3), block: BlockId(4))
+}
+
+fn call_with_word(parameter: scalar.Scalar) -> Draft {
+  let called = examples.define(examples.describe([parameter], results: []))
+  let call = Step.Call(
+    callee: Callee.Declared(FunctionId(0)),
+    arguments: [ValueId(0)],
+    results: [],
+    pointees: no_pointees(),
+    effects: MemoryEffects(reads: [], writes: [], consumes: [], creates: []),
+    site: None,
+  )
+  var draft = draft_of(
+    nothing(),
+    regions: [],
+    values: [number(1)],
+    blocks: [returning([], steps: [own call], values: [], contents: [])],
+  )
+  let _ = mut draft.header.functions.intern(own called)
+  draft
+}
+
+test "an argument has the type of the callee's parameter" {
+  assert violation_of(call_with_word(word)) == None
+  assert violation_of(call_with_word(scalar.Scalar.Float64)) == Some(Violation.WrongType(ValueId(0)))
+}
+
+test "a call names a function that the header declares" {
+  var draft = call_with_word(word)
+  draft.header.functions = collections.Interner.default()
+  assert violation_of(own draft) == Some(Violation.UnknownDeclaration(block: entry))
+}
+
+test "a site names the call that it was inlined at" uses Panic {
+  let origins = [Origin(sites: examples.entry_symbol, index: 4), Origin(sites: examples.entry_symbol, index: 9)]
+  var sites = Sites.empty()
+  let outer = mut sites.add(origins[1], caller: None)
+  let inner = mut sites.add(origins[0], caller: Some(outer))
+  assert sites.trace(inner) == origins && sites.trace(outer) == [origins[1]]
+}
+
+fn slot_region(slot: UInt64) -> Region {
+  Region(places: [Place(root: RegionRoot.SlotMemory(SlotId(slot)), path: [], extent: signature.Extent.Exact)])
+}
+
+fn load_from_first_slot(region: UInt64, values: List[Value], blocks: List[Block]) -> Option[Violation] {
+  var listed = [
+    Value.Output(ValueType.Contents(RegionId(region))),
+    Value.Computed(Operation.SlotAddress(SlotId(0))),
+    Value.Output(ValueType.Scalar(word)),
+  ]
+  mut listed.append_items(values)
+  var draft = draft_of(nothing(), regions: [slot_region(0), slot_region(1)], values: listed, blocks)
+  mut draft.header.slots.push(Slot(bytes: 8, alignment: 8))
+  mut draft.header.slots.push(Slot(bytes: 8, alignment: 8))
+  violation_of(own draft)
+}
+
+fn load_at(address: UInt64) -> List[Step] {
+  [Step.Absent(ValueId(0)), Step.Load(output: ValueId(2), address: ValueId(address), contents: ValueId(0))]
+}
+
+test "an access to a slot goes through a region that names it" {
+  let blocks = [returning([], steps: load_at(1), values: [], contents: [])]
+  assert load_from_first_slot(region: 0, values: [], blocks) == None
+  assert load_from_first_slot(region: 1, values: [], blocks)
+    == Some(Violation.SlotOutsideRegion(slot: SlotId(0), user: entry))
+}
+
+test "the address of an element of a slot is an address of the slot" {
+  let element = Operation.ElementAddress(base: ValueId(1), index: ValueId(3), stride: 1, offset: 0)
+  let blocks = [returning([], steps: load_at(4), values: [], contents: [])]
+  assert load_from_first_slot(region: 1, values: [number(0), Value.Computed(element)], blocks)
+    == Some(Violation.SlotOutsideRegion(slot: SlotId(0), user: entry))
+}
+
+test "a block parameter carries the slot of its argument" {
+  let address = Value.Parameter(ValueType.Scalar(scalar.Scalar.Pointer))
+  let blocks = [
+    jumping([], target: 1, arguments: [ValueId(1)]),
+    returning([ValueId(3)], steps: load_at(3), values: [], contents: []),
+  ]
+  assert load_from_first_slot(region: 1, values: [own address], blocks)
+    == Some(Violation.SlotOutsideRegion(slot: SlotId(0), user: BlockId(1)))
+}
+
+fn sum_of(left: UInt64, right: UInt64) -> Value {
+  let operator = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64)
+  Value.Computed(Operation.Binary(operator, left: ValueId(left), right: ValueId(right)))
+}
+
+test "a cycle stays ill formed when another value takes the number of its operand" {
+  let compacted = compaction.compact(
+    Code(
+      values: [number(1), number(2), number(3), sum_of(4, right: 4), sum_of(3, right: 3)],
+      blocks: [returning([], steps: [], values: [ValueId(0), ValueId(1), ValueId(2), ValueId(3)], contents: [])],
+    ),
+  )
+  let described = examples.describe([], results: [word, word, word, word])
+  assert violation_of(draft_of(own described, regions: [], compacted.values, compacted.blocks))
+    is Some(OperandNotEarlier(_))
+}
+
+test "compaction keeps the definition of a step whose output nothing uses" {
+  let parameter = Value.Parameter(ValueType.Scalar(word))
+  let quotient = Value.Output(ValueType.Scalar(word))
+  let step = Step.Trap(output: ValueId(2), operation: divide(scalar.Signedness.Unsigned, left: 0, right: 0))
+  let compacted = compaction.compact(
+    Code(
+      values: [own parameter, number(5), own quotient],
+      blocks: [returning([ValueId(0)], steps: [own step], values: [], contents: [])],
+    ),
+  )
+  let described = examples.describe([word], results: [])
+  assert compacted.values.length() == 2
+  assert is_accepted(draft_of(own described, regions: [], compacted.values, compacted.blocks))
+}
+
+test "a replaced parameter disappears with its arguments and its uses name the source" uses Panic {
+  let compacted = compaction.substitute(
+    Code(
+      values: [number(4), Value.Parameter(ValueType.Scalar(word)), sum_of(1, right: 1)],
+      blocks: [
+        jumping([], target: 1, arguments: [ValueId(0)]),
+        returning([ValueId(1)], steps: [], values: [ValueId(2)], contents: []),
+      ],
+    ),
+    value_replacement.find_replacements(link_sources(3, [ValueId(1): [ValueId(0)]])),
+  )
+  assert compacted.values == [number(4), sum_of(0, right: 0)]
+  assert compacted.blocks[1].parameters.is_empty()
+}
+
+test "a value with two sources is not replaced" {
+  let joined = ValueId(2)
+  let replacements = value_replacement.find_replacements(link_sources(3, [joined: [ValueId(0), ValueId(1), joined]]))
+  assert replacements.is_empty()
+}
+
+test "the indexed operands, definitions and inputs of a call follow its parts in order" {
+  let step = Step.Call(
+    callee: Callee.Address(address: ValueId(1), signature: SignatureId(0)),
+    arguments: [ValueId(2), ValueId(3)],
+    results: [ValueId(4)],
+    pointees: no_pointees(),
+    effects: MemoryEffects(
+      reads: [ValueId(5)],
+      writes: [Write(input: ValueId(6), output: ValueId(7))],
+      consumes: [ValueId(8)],
+      creates: [ValueId(9)],
+    ),
+    site: None,
+  )
+  assert List.generate(step.operand_count(), fn(index) { step.operand(index) }) == [ValueId(2), ValueId(3), ValueId(1)]
+  assert List.generate(step.defined_scalar_count(), fn(index) { step.defined_scalar(index) }) == [ValueId(4)]
+  assert List.generate(step.defined_contents_count(), fn(index) { step.defined_contents(index) }) == [ValueId(7), ValueId(9)]
+  assert List.generate(step.replaced_contents_count(), fn(index) { step.replaced_contents(index) }) == [ValueId(8), ValueId(6)]
+  assert List.generate(step.read_contents_count(), fn(index) { step.read_contents(index) }) == [ValueId(5)]
+}
+
+test "compaction removes unreachable blocks and keeps the order of the others" {
+  let blocks = [
+    jumping([], target: 2, arguments: []),
+    jumping([], target: 3, arguments: []),
+    jumping([], target: 3, arguments: []),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  let compacted = compaction.compact(Code(values: [], blocks: own blocks))
+  assert compacted.blocks
+    == [
+      jumping([], target: 1, arguments: []),
+      jumping([], target: 2, arguments: []),
+      returning([], steps: [], values: [], contents: []),
+    ]
+}
+
+test "compaction places each operand before the operation that uses it" {
+  let compacted = compaction.compact(
+    Code(
+      values: [sum_of(1, right: 1), number(4), number(9)],
+      blocks: [returning([], steps: [], values: [ValueId(0)], contents: [])],
+    ),
+  )
+  assert compacted.values == [number(4), sum_of(0, right: 0)]
+}
+
+test "compaction removes a parameter that only its own block passes" uses Panic {
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let looping = Block(
+    parameters: [ValueId(1)],
+    steps: [],
+    terminator: Terminator.Branch(
+      condition: ValueId(0),
+      yes: Edge(target: BlockId(1), arguments: [ValueId(1)]),
+      no: Edge(target: BlockId(2), arguments: []),
+    ),
+  )
+  let compacted = compaction.compact(
+    Code(
+      values: [condition, Value.Parameter(ValueType.Scalar(word)), number(3)],
+      blocks: [
+        jumping([], target: 1, arguments: [ValueId(2)]),
+        own looping,
+        returning([], steps: [], values: [], contents: []),
+      ],
+    ),
+  )
+  assert compacted.blocks[1].parameters.is_empty() && compacted.values.length() == 1
+  assert is_accepted(draft_of(nothing(), regions: [], compacted.values, compacted.blocks))
+}
+
+test "a cycle of operations stays ill formed after compaction" {
+  let compacted = compaction.compact(
+    Code(values: [sum_of(0, right: 0)], blocks: [returning([], steps: [], values: [ValueId(0)], contents: [])]),
+  )
+  let described = examples.describe([], results: [word])
+  assert compacted.values.length() == 1 && compacted.values[0] is Computed(_)
+  assert violation_of(draft_of(own described, regions: [], compacted.values, compacted.blocks))
+    == Some(Violation.OperandNotEarlier(ValueId(0)))
+}
+
+fn list_definitions(step: Step) -> List[ValueId] {
+  var definitions = List.generate(step.defined_scalar_count(), fn(position) { step.defined_scalar(position) })
+  for position in 0..step.defined_contents_count() { mut definitions.push(step.defined_contents(position)) }
+  own definitions
+}
+
+fn list_rows(rows: List[List[UInt64]]) -> graph_walks.Rows[UInt64]
+  ensures result.length() == rows.length()
+{
+  var listed: graph_walks.Rows[UInt64] = graph_walks.Rows.with_capacity(rows.length())
+  for index in 0..rows.length()
+    invariant listed.length() == index
+  {
+    for item in rows[index]
+      invariant listed.length() == index
+    {
+      mut listed.push(item)
+    }
+    mut listed.end_row()
+  }
+  own listed
+}
+
+fn link_sources(value_count: UInt64, listed: Map[ValueId, List[ValueId]]) -> graph_walks.Links[ValueId] {
+  var sources: graph_walks.Links[ValueId] = graph_walks.Links.over(value_count)
+  for key, value in listed {
+    for argument in value { if key.index < sources.owner_count() { mut sources.add(key.index, argument) } }
+  }
+  own sources
+}
+
+test "values that only pass each other are replaced by the value that enters them" {
+  let first = ValueId(1)
+  let second = ValueId(2)
+  let replacements = value_replacement.find_replacements(link_sources(3, [first: [ValueId(0), second], second: [first]]))
+  assert replacements.rename(first) == ValueId(0) && replacements.rename(second) == ValueId(0)
+}
+
+test "a block of an inner loop is in both loops" {
+  let nest = loop_nests.find_loop_nest(list_rows([[1], [2, 5], [3], [2, 4], [1], []]))
+  assert nest.depths() == [0, 1, 2, 2, 1, 0]
+  assert nest.list_headers(BlockId(3)) == [BlockId(2), BlockId(1)]
+  assert nest.encloses(header: BlockId(1), block: BlockId(3)) && !nest.encloses(header: BlockId(2), block: BlockId(4))
+}
+
+test "a block that is its own loop has depth one" {
+  let nest = loop_nests.find_loop_nest(list_rows([[1], [1, 2], []]))
+  assert nest.depths() == [0, 1, 0]
+  assert nest.list_headers(BlockId(1)) == [BlockId(1)] && nest.list_headers(BlockId(2)).is_empty()
+}
+
+fn lower_accepted(draft: own Draft) -> function_lowering.LoweredFunction
+  uses Panic
+{
+  match own checker.check(own draft) {
+    Ok(function) => function_lowering.lower(own function)
+    Err(_) => Panic.crash("the draft is not well formed")
+  }
+}
+
+test "a trap is lowered at its position and an assumption is not lowered" uses Panic {
+  let pointer = scalar.Scalar.Pointer
+  let lowered = lower_accepted(
+    draft_of(
+      examples.describe([word, word, pointer], results: [word]),
+      regions: [],
+      values: [
+        Value.Parameter(ValueType.Scalar(word)),
+        Value.Parameter(ValueType.Scalar(word)),
+        Value.Parameter(ValueType.Scalar(pointer)),
+        Value.Output(ValueType.Scalar(word)),
+      ],
+      blocks: [
+        returning(
+          [ValueId(0), ValueId(1), ValueId(2)],
+          steps: [
+            examples.assume_readable(ValueId(2), 8),
+            Step.Trap(output: ValueId(3), operation: divide(scalar.Signedness.Unsigned, left: 0, right: 1)),
+          ],
+          values: [ValueId(3)],
+          contents: [],
+        ),
+      ],
+    ),
+  )
+  let block = lowered.blocks()[0]
+  assert block.steps.length() == 1
+  assert block.steps[0] is Trap(output, operation: Divide(dividend: left, divisor: right, ..))
+    && left == block.parameters[0]
+    && right == block.parameters[1]
+    && block.terminator == Terminator.Return(values: [output], contents: [])
+}
+
+test "a division by a constant is no step" uses Panic {
+  let lowered = lower_accepted(
+    draft_of(
+      examples.describe([word], results: [word]),
+      regions: [],
+      values: [
+        Value.Parameter(ValueType.Scalar(word)), number(7),
+        Value.Computed(divide(scalar.Signedness.Unsigned, left: 0, right: 1).expression()),
+      ],
+      blocks: [returning([ValueId(0)], steps: [], values: [ValueId(2)], contents: [])],
+    ),
+  )
+  assert lowered.blocks()[0].steps.is_empty()
+}
+
+fn values_of(types: List[ValueType]) -> List[Value] {
+  types.map(fn(type) { Value.Output(type) })
+}
+
+test "a store is written with the contents that it replaces" {
+  let step = Step.Store(address: ValueId(1), value: ValueId(2), contents: Write(input: ValueId(3), output: ValueId(4)))
+  assert print_step([], step) == "store v1, v2 [v3 -> v4]"
+}
+
+test "a call is written with its callee, its results, its effects, and its site" {
+  let step = Step.Call(
+    callee: Callee.Declared(FunctionId(2)),
+    arguments: [ValueId(1), ValueId(1)],
+    results: [ValueId(0)],
+    pointees: no_pointees(),
+    effects: MemoryEffects(
+      reads: [ValueId(3)],
+      writes: [Write(input: ValueId(4), output: ValueId(5))],
+      consumes: [ValueId(6)],
+      creates: [],
+    ),
+    site: Some(SiteId(7)),
+  )
+  assert print_step(values_of([ValueType.Scalar(word)]), step)
+    == "v0: i64 = call c2 (v1, v1) [v3, v4 -> v5, v6 -> none] @7"
+}
+
+test "a call of an address is written with the signature that it is called with" {
+  let step = Step.Call(
+    callee: Callee.Address(address: ValueId(5), signature: SignatureId(1)),
+    arguments: [],
+    results: [],
+    pointees: no_pointees(),
+    effects: MemoryEffects(reads: [], writes: [], consumes: [], creates: []),
+    site: None,
+  )
+  assert print_step([], step) == "call v5 as t1 ()"
+}
+
+fn shift(value: ValueId) -> ValueId {
+  ValueId(value.index ^ 64)
+}
+
+fn retain(value: ValueId) -> ValueId {
+  value
+}
+
+test "renaming the uses of a step and of a block leaves what they define" {
+  let steps = [
+    Step.Allocate(address: ValueId(1), bytes: ValueId(2), contents: ValueId(3), site: None),
+    Step.Free(address: ValueId(1), bytes: ValueId(2), contents: ValueId(3), site: None),
+    Step.AtomicCompareExchange(
+      output: ValueId(4),
+      address: ValueId(1),
+      expected: ValueId(5),
+      desired: ValueId(6),
+      contents: Write(input: ValueId(3), output: ValueId(7)),
+    ),
+  ]
+  for step in steps {
+    var renamed = copy step
+    rename_step(mut renamed, rename_use: shift, rename_definition: retain)
+    assert list_definitions(renamed) == list_definitions(step)
+    for position in 0..renamed.operand_count() { assert renamed.operand(position).index >= 64 }
+  }
+  let block = Block(
+    parameters: [ValueId(0)],
+    steps: [],
+    terminator: Terminator.Return(values: [ValueId(0)], contents: []),
+  )
+  var renamed = copy block
+  rename_block(mut renamed, rename_use: shift, rename_definition: retain)
+  assert renamed.parameters == [ValueId(0)]
+  assert renamed.terminator == Terminator.Return(values: [ValueId(64)], contents: [])
+}
+
+fn unreachable_block() -> Block {
+  Block(parameters: [], steps: [], terminator: Terminator.Unreachable(contents: []))
+}
+
+test "lowering places an unreachable block after the hot continuation" uses Panic {
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    branching([], condition: ValueId(0), yes: 1, no: 2),
+    unreachable_block(),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  let lowered = lower_accepted(draft_of(nothing(), regions: [], values: [condition], blocks))
+  let lowered_blocks = lowered.blocks()
+  assert lowered_blocks.length() == 3
+  assert lowered_blocks[0].terminator is Branch(yes, no, ..) && yes.target == BlockId(2) && no.target == BlockId(1)
+  assert lowered_blocks[1].terminator is Return(..)
+  assert lowered_blocks[2].terminator is Unreachable(_)
+  let dominators = lowered.graph().dominators()
+  assert dominators.immediate_dominator(BlockId(1)) == entry
+  assert dominators.immediate_dominator(BlockId(2)) == entry
+}
+
+test "lowering places a cold subtree after hot blocks and remaps its dominators" uses Panic {
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    branching([], condition: ValueId(0), yes: 1, no: 4),
+    branching([], condition: ValueId(0), yes: 2, no: 3),
+    unreachable_block(),
+    unreachable_block(),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  let lowered = lower_accepted(draft_of(nothing(), regions: [], values: [condition], blocks))
+  let lowered_blocks = lowered.blocks()
+  assert lowered_blocks.length() == 5
+  assert lowered_blocks[0].terminator is Branch(yes, no, ..) && yes.target == BlockId(2) && no.target == BlockId(1)
+  assert lowered_blocks[1].terminator is Return(..)
+  assert lowered_blocks[2].terminator is Branch(yes, no, ..) && yes.target == BlockId(3) && no.target == BlockId(4)
+  assert lowered_blocks[3].terminator is Unreachable(_)
+  assert lowered_blocks[4].terminator is Unreachable(_)
+  let dominators = lowered.graph().dominators()
+  assert dominators.immediate_dominator(BlockId(1)) == entry
+  assert dominators.immediate_dominator(BlockId(2)) == entry
+  assert dominators.immediate_dominator(BlockId(3)) == BlockId(2)
+  assert dominators.immediate_dominator(BlockId(4)) == BlockId(2)
+  assert dominators.dominates(BlockId(2), block: BlockId(3))
+  assert dominators.dominates(BlockId(2), block: BlockId(4))
+  assert !dominators.dominates(BlockId(2), block: BlockId(1))
+}
+
+test "a tail call of a native function is accepted and printed" uses Panic {
+  var builder = drafting.Builder.create(examples.define(examples.describe([word], results: [word])))
+  let callee_symbol = symbol.Symbol.Item(high: 2, low: 1)
+  let callee = mut builder.declare(examples.define_function(callee_symbol, examples.describe([word], results: [word])))
+  let block = mut builder.add_block()
+  let argument = mut builder.add_parameter(block, ValueType.Scalar(word))
+  mut builder.finish_block(block, Terminator.TailCall(callee, arguments: [argument], pointees: no_pointees(), contents: [], site: None))
+  let draft = match own builder.into_draft() {
+    Ok(draft) => own draft
+    Err(_) => Panic.crash("the builder did not finish")
+  }
+  assert draft.print().contains("tail_call")
+  let lowered = lower_accepted(own draft)
+  assert lowered.blocks()[0].terminator is TailCall(..)
+}
+
+test "a tail call accepts a cold callee and rejects ineligible foreign callees" uses Panic {
+  let cold_symbol = symbol.Symbol.Item(high: 2, low: 2)
+  var cold_builder = drafting.Builder.create(examples.define(examples.describe([word], results: [word])))
+  let cold_callee = mut cold_builder.declare(
+    examples.define_function(cold_symbol, examples.describe_as(signature.Convention.Cold, [word], results: [word])),
+  )
+  let cold_block = mut cold_builder.add_block()
+  let cold_arg = mut cold_builder.add_parameter(cold_block, ValueType.Scalar(word))
+  mut cold_builder.finish_block(cold_block, Terminator.TailCall(callee: cold_callee, arguments: [cold_arg], pointees: no_pointees(), contents: [], site: None))
+  let Ok(cold_draft) = own cold_builder.into_draft() else {
+    Panic.crash("the builder did not finish")
+  }
+  assert violation_of(own cold_draft) is None
+
+  var foreign_builder = drafting.Builder.create(examples.define(examples.describe([word], results: [word])))
+  let foreign_callee = mut foreign_builder.declare(
+    examples.import_function("c_fn", examples.describe_as(signature.Convention.Foreign, [word], results: [word])),
+  )
+  let foreign_block = mut foreign_builder.add_block()
+  let foreign_arg = mut foreign_builder.add_parameter(foreign_block, ValueType.Scalar(word))
+  mut foreign_builder.finish_block(
+    foreign_block,
+    Terminator.TailCall(callee: foreign_callee, arguments: [foreign_arg], pointees: no_pointees(), contents: [], site: None),
+  )
+  let Ok(foreign_draft) = own foreign_builder.into_draft() else {
+    Panic.crash("the builder did not finish")
+  }
+  assert violation_of(own foreign_draft) is None
+
+  let byte = scalar.Scalar.Integer(scalar.Width.Bits8)
+  var narrow_foreign_builder = drafting.Builder.create(examples.define(examples.describe([byte], results: [byte])))
+  let narrow_foreign_callee = mut narrow_foreign_builder.declare(
+    examples.import_function("c_byte_fn", examples.describe_as(signature.Convention.Foreign, [byte], results: [byte])),
+  )
+  let narrow_foreign_block = mut narrow_foreign_builder.add_block()
+  let narrow_foreign_arg = mut narrow_foreign_builder.add_parameter(narrow_foreign_block, ValueType.Scalar(byte))
+  mut narrow_foreign_builder.finish_block(
+    narrow_foreign_block,
+    Terminator.TailCall(callee: narrow_foreign_callee, arguments: [narrow_foreign_arg], pointees: no_pointees(), contents: [], site: None),
+  )
+  let Ok(narrow_foreign_draft) = own narrow_foreign_builder.into_draft() else {
+    Panic.crash("the builder did not finish")
+  }
+  assert violation_of(own narrow_foreign_draft) == Some(Violation.InvalidTailCall(block: entry))
+}
+
+test "a tail call rejects passing a caller slot address" uses Panic {
+  var builder = drafting.Builder.create(examples.define(examples.describe([], results: [word])))
+  let slot = mut builder.add_slot(Slot(bytes: 8, alignment: 8))
+  let callee = mut builder.declare(
+    examples.define_function(
+      symbol.Symbol.Item(high: 2, low: 4),
+      examples.describe([scalar.Scalar.Pointer], results: [word]),
+    ),
+  )
+  let block = mut builder.add_block()
+  let address = mut builder.compute(Operation.SlotAddress(slot))
+  mut builder.finish_block(block, Terminator.TailCall(callee, arguments: [address], pointees: no_pointees(), contents: [], site: None))
+  let Ok(draft) = own builder.into_draft() else {
+    Panic.crash("the builder did not finish")
+  }
+  assert violation_of(own draft) == Some(Violation.SlotEscapesTailCall(slot, user: entry))
+}
+
+test "selects of one condition stand side by side though another condition decides between them" uses Panic {
+  let less_than = meaning.Comparison.OfIntegers(
+    comparison: meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), width: scalar.Width.Bits64,
+  )
+  let choose = fn(condition: UInt64, yes: UInt64, no: UInt64) {
+    Value.Computed(Operation.Select(type: word, condition: ValueId(condition), yes: ValueId(yes), no: ValueId(no)))
+  }
+  let values = [
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+    number(1),
+    number(2),
+    number(3),
+    Value.Computed(Operation.Compare(comparison: less_than, left: ValueId(1), right: ValueId(0))),
+    choose(6, 1, 0),
+    Value.Computed(Operation.Compare(comparison: less_than, left: ValueId(2), right: ValueId(7))),
+    choose(8, 2, 7),
+    choose(6, 4, 3),
+    choose(8, 5, 10),
+  ]
+  let blocks = [returning([ValueId(0), ValueId(1), ValueId(2)], steps: [], values: [ValueId(9), ValueId(11)], contents: [])]
+  let lowered = lower_accepted(
+    draft_of(examples.describe([word, word, word], results: [word, word]), regions: [], values, blocks),
+  )
+  var conditions: List[ValueId] = []
+  for value in lowered.values() {
+    if value is Computed(Select(condition, ..)) { mut conditions.push(condition) }
+  }
+  assert conditions.length() == 4 && conditions[0] == conditions[1] && conditions[2] == conditions[3]
+}
+
+test "lowering numbers a shallow latch increment after a deeper tree from a load" uses Panic {
+  let pointer = scalar.Scalar.Pointer
+  let contents = ValueType.Contents(RegionId(0))
+  let add = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64)
+  let less_than = meaning.Comparison.OfIntegers(
+    comparison: meaning.IntegerComparison.Less(scalar.Signedness.Unsigned),
+    width: scalar.Width.Bits64,
+  )
+  let values = [
+    Value.Parameter(ValueType.Scalar(pointer)),
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(contents),
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+    number(1),
+    number(64),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(3), right: ValueId(5))),
+    Value.Output(ValueType.Scalar(word)),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(8), right: ValueId(4))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(9), right: ValueId(8))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(10), right: ValueId(8))),
+    Value.Computed(Operation.Compare(comparison: less_than, left: ValueId(7), right: ValueId(6))),
+    Value.Parameter(ValueType.Scalar(word)),
+  ]
+  let blocks = [
+    jumping([ValueId(0), ValueId(1), ValueId(2)], target: 1, arguments: [ValueId(1), ValueId(1)]),
+    Block(
+      parameters: [ValueId(3), ValueId(4)],
+      steps: [Step.Load(output: ValueId(8), address: ValueId(0), contents: ValueId(2))],
+      terminator: Terminator.Branch(
+        condition: ValueId(12),
+        yes: Edge(target: BlockId(1), arguments: [ValueId(7), ValueId(11)]),
+        no: Edge(target: BlockId(2), arguments: [ValueId(11)]),
+      ),
+    ),
+    returning([ValueId(13)], steps: [], values: [ValueId(13)], contents: []),
+  ]
+  let lowered = lower_accepted(
+    draft_of(
+      examples.describe([pointer, word], results: [word]),
+      regions: [parameter_bytes(offset: 0, length: 8)],
+      values,
+      blocks,
+    ),
+  )
+  assert values_are_ordered(lowered.values())
+  assert lowered.blocks()[1].terminator is Branch(yes, ..)
+    && yes.arguments.length() == 2
+    && yes.arguments[1].index < yes.arguments[0].index
+}
+
+test "lowering numbers a value demanded at an earlier step before one demanded at the terminator" uses Panic {
+  let pointer = scalar.Scalar.Pointer
+  let contents = ValueType.Contents(RegionId(0))
+  let add = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64)
+  let values = [
+    Value.Parameter(ValueType.Scalar(pointer)),
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(contents),
+    Value.Output(contents),
+    number(1),
+    number(2),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(1), right: ValueId(4))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(1), right: ValueId(5))),
+  ]
+  let blocks = [
+    returning(
+      [ValueId(0), ValueId(1), ValueId(2)],
+      steps: [
+        Step.Store(address: ValueId(0), value: ValueId(7), contents: Write(input: ValueId(2), output: ValueId(3))),
+      ],
+      values: [ValueId(6)],
+      contents: [ValueId(3)],
+    ),
+  ]
+  let lowered = lower_accepted(
+    draft_of(
+      examples.describe([pointer, word], results: [word]),
+      regions: [parameter_bytes(offset: 0, length: 8)],
+      values,
+      blocks,
+    ),
+  )
+  assert values_are_ordered(lowered.values())
+  let block = lowered.blocks()[0]
+  assert block.steps.length() == 1
+    && block.steps[0] is Store(value: stored, ..)
+    && block.terminator is Return(values: returned, ..)
+    && returned.length() == 1
+    && stored.index < returned[0].index
+}
+
+test "lowering numbers a loop-invariant computation before a loop-variant computation" uses Panic {
+  let add = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64)
+  let less_than = meaning.Comparison.OfIntegers(
+    comparison: meaning.IntegerComparison.Less(scalar.Signedness.Unsigned),
+    width: scalar.Width.Bits64,
+  )
+  let values = [
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+    number(10),
+    number(64),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(0), right: ValueId(3))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(2), right: ValueId(5))),
+    Value.Computed(Operation.Compare(comparison: less_than, left: ValueId(6), right: ValueId(4))),
+    Value.Parameter(ValueType.Scalar(word)),
+  ]
+  let blocks = [
+    jumping([ValueId(0), ValueId(1)], target: 1, arguments: [ValueId(1)]),
+    Block(
+      parameters: [ValueId(2)],
+      steps: [],
+      terminator: Terminator.Branch(
+        condition: ValueId(7),
+        yes: Edge(target: BlockId(1), arguments: [ValueId(6)]),
+        no: Edge(target: BlockId(2), arguments: [ValueId(6)]),
+      ),
+    ),
+    returning([ValueId(8)], steps: [], values: [ValueId(8)], contents: []),
+  ]
+  let lowered = lower_accepted(
+    draft_of(examples.describe([word, word], results: [word]), regions: [], values, blocks),
+  )
+  assert values_are_ordered(lowered.values())
+  assert lowered.blocks()[1].terminator is Branch(yes, ..)
+    && yes.arguments.length() == 1
+    && lowered.values().get(yes.arguments[0].index) is Some(Computed(Binary(right: invariant_value, ..)))
+    && invariant_value.index < yes.arguments[0].index
+}
+
+test "vector load, store, unary, and binary operations pass SSA checking" uses Panic {
+  let pointer = scalar.Scalar.Pointer
+  let byte_scalar = scalar.Scalar.Integer(scalar.Width.Bits8)
+  let byte_lane = scalar.VectorLane.Unsigned8
+  let word32_lane = scalar.VectorLane.Unsigned32
+  let width = scalar.VectorWidth.Bits128
+  let byte_vector = scalar.Scalar.Vector(lane: byte_lane, width)
+  let word32_vector = scalar.Scalar.Vector(lane: word32_lane, width)
+  let contents = ValueType.Contents(RegionId(0))
+  let values = [
+    Value.Parameter(ValueType.Scalar(pointer)),
+    Value.Parameter(ValueType.Scalar(byte_scalar)),
+    Value.Parameter(contents),
+    Value.Output(ValueType.Scalar(byte_vector)),
+    Value.Computed(Operation.VectorUnary(operator: meaning.VectorUnary.Splat, lane: byte_lane, width, value: ValueId(1))),
+    Value.Computed(
+      Operation.VectorBinary(
+        operator: meaning.VectorBinary.CompareEqual,
+        lane: byte_lane,
+        width,
+        left: ValueId(3),
+        right: ValueId(4),
+      ),
+    ),
+    Value.Computed(
+      Operation.VectorUnary(operator: meaning.VectorUnary.MoveMask, lane: byte_lane, width, value: ValueId(5)),
+    ),
+    Value.Computed(Operation.VectorConstant(lane: word32_lane, width, bits: meaning.VectorBits(low: 1, high: 2))),
+    number(7),
+    Value.Computed(
+      Operation.VectorBinary(
+        operator: meaning.VectorBinary.RotateRight,
+        lane: word32_lane,
+        width,
+        left: ValueId(7),
+        right: ValueId(8),
+      ),
+    ),
+    Value.Output(contents),
+  ]
+  let blocks = [
+    returning(
+      [ValueId(0), ValueId(1), ValueId(2)],
+      steps: [
+        Step.Load(output: ValueId(3), address: ValueId(0), contents: ValueId(2)),
+        Step.Store(address: ValueId(0), value: ValueId(9), contents: Write(input: ValueId(2), output: ValueId(10))),
+      ],
+      values: [ValueId(6)],
+      contents: [ValueId(10)],
+    ),
+  ]
+  let draft = draft_of(
+    examples.describe([pointer, byte_scalar], results: [word]),
+    regions: [parameter_bytes(offset: 0, length: 16)],
+    values,
+    blocks,
+  )
+  assert is_accepted(own draft)
+  assert printing.print_scalar(word32_vector) == "v128_u32"
+  assert print_operation(Operation.VectorUnary(operator: meaning.VectorUnary.MoveMask, lane: byte_lane, width, value: ValueId(5)))
+    == "move_mask.v128_u8 v5"
+}
+
+test "vector operations reject mismatched operand types and scalar constants" {
+  let byte_lane = scalar.VectorLane.Unsigned8
+  let width = scalar.VectorWidth.Bits128
+  let byte_vector = scalar.Scalar.Vector(lane: byte_lane, width)
+  assert !typed_values.fits_type(byte_vector, bits: 0)
+  let wrong_splat = draft_of(
+    examples.describe([word], results: [word]),
+    regions: [],
+    values: [
+      Value.Parameter(ValueType.Scalar(word)),
+      Value.Computed(Operation.VectorUnary(operator: meaning.VectorUnary.Splat, lane: byte_lane, width, value: ValueId(0))),
+      Value.Computed(Operation.VectorUnary(operator: meaning.VectorUnary.MoveMask, lane: byte_lane, width, value: ValueId(1))),
+    ],
+    blocks: [returning([ValueId(0)], steps: [], values: [ValueId(2)], contents: [])],
+  )
+  assert violation_of(own wrong_splat) == Some(Violation.WrongType(ValueId(0)))
+}
+
+test "lowering keeps shared DAG intermediates in topological order so earlier intermediates retire promptly" uses Panic {
+  let add = meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64)
+  let values = [
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(0), right: ValueId(1))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(3), right: ValueId(2))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(3), right: ValueId(1))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(5), right: ValueId(2))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(5), right: ValueId(1))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(7), right: ValueId(2))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(8), right: ValueId(0))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(7), right: ValueId(9))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(4), right: ValueId(6))),
+    Value.Computed(Operation.Binary(operator: add, left: ValueId(11), right: ValueId(10))),
+  ]
+  let blocks = [
+    returning([ValueId(0), ValueId(1), ValueId(2)], steps: [], values: [ValueId(12)], contents: []),
+  ]
+  let lowered = lower_accepted(
+    draft_of(examples.describe([word, word, word], results: [word]), regions: [], values, blocks),
+  )
+  assert values_are_ordered(lowered.values())
+  let Return(values: returned, ..) = lowered.blocks()[0].terminator else {
+    assert false
+    return
+  }
+  assert returned.length() == 1
+  let Some(Computed(Binary(left: sum_early, right: tail_late, ..))) = lowered.values().get(
+    returned[0].index,
+  ) else {
+    assert false
+    return
+  }
+  let Some(Computed(Binary(left: t0, right: t1, ..))) = lowered.values().get(sum_early.index) else {
+    assert false
+    return
+  }
+  let Some(Computed(Binary(left: s1, ..))) = lowered.values().get(t1.index) else {
+    assert false
+    return
+  }
+  let Some(Computed(Binary(left: s2, ..))) = lowered.values().get(tail_late.index) else {
+    assert false
+    return
+  }
+  assert t0.index < s1.index && t1.index < s2.index
+}
+
+test "single-pass slot reachability tracks multiple slots through derived values and block parameters" {
+  let address_type = ValueType.Scalar(scalar.Scalar.Pointer)
+  let values = [
+    Value.Computed(Operation.SlotAddress(SlotId(0))),
+    Value.Computed(Operation.SlotAddress(SlotId(1))),
+    Value.Computed(Operation.ElementAddress(base: ValueId(0), index: ValueId(0), stride: 1, offset: 0)),
+    Value.Parameter(address_type),
+  ]
+  let blocks = [
+    jumping([], target: 1, arguments: [ValueId(2)]),
+    Block(
+      parameters: [ValueId(3)],
+      steps: [],
+      terminator: Terminator.Branch(
+        condition: ValueId(3),
+        yes: Edge(target: BlockId(1), arguments: [ValueId(1)]),
+        no: Edge(target: BlockId(2), arguments: []),
+      ),
+    ),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  var draft = draft_of(examples.describe([], results: []), regions: [], values, blocks)
+  mut draft.header.slots.push(Slot(bytes: 8, alignment: 8))
+  mut draft.header.slots.push(Slot(bytes: 8, alignment: 8))
+  assert forall i in 0..draft.blocks.length() => block_is_declared(draft.header, draft.blocks[i])
+  assert slot_addresses_name_slots(draft.values, count: draft.header.slots.length())
+  assert draft.values.enumerate().map(fn(entry) { copy slot_reach.find_slot_addresses(draft).slots_of(ValueId(entry.index)) })
+    == [[SlotId(0)], [SlotId(1)], [SlotId(0)], [SlotId(0), SlotId(1)]]
+}
+
+test "worklist find_replacements resolves transitive chains when operands collapse to one source" {
+  let target = ValueId(0)
+  let first = ValueId(1)
+  let second = ValueId(2)
+  let third = ValueId(3)
+  let fourth = ValueId(4)
+  let replacements = value_replacement.find_replacements(link_sources(5, [
+    first: [target, second],
+    second: [third],
+    third: [fourth],
+    fourth: [target],
+  ]))
+  assert replacements.rename(first) == target
+  assert replacements.rename(second) == target
+  assert replacements.rename(third) == target
+  assert replacements.rename(fourth) == target
+}
+
+test "dominators expose exact depths across a diamond control-flow graph" uses Panic {
+  let blocks = [
+    branching([], condition: ValueId(0), yes: 1, no: 2),
+    jumping([], target: 3, arguments: []),
+    jumping([], target: 3, arguments: []),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  let Ok(dominators) = dominance.find_dominators(graph.list_successors(blocks)) else {
+    Panic.crash("expected valid dominator tree")
+  }
+  assert dominators.depth(BlockId(0)) == 0
+  assert dominators.depth(BlockId(1)) == 1
+  assert dominators.depth(BlockId(2)) == 1
+  assert dominators.depth(BlockId(3)) == 1
+}
+
+test "compaction preserves a multi-value operation cycle as Computed instead of masking it as Output" {
+  let compacted = compaction.compact(
+    Code(
+      values: [sum_of(1, right: 1), sum_of(0, right: 0)],
+      blocks: [returning([], steps: [], values: [ValueId(0)], contents: [])],
+    ),
+  )
+  let described = examples.describe([], results: [word])
+  assert compacted.values.length() == 2
+  assert compacted.values[0] is Computed(_) && compacted.values[1] is Computed(_)
+  assert violation_of(draft_of(own described, regions: [], compacted.values, compacted.blocks))
+    == Some(Violation.OperandNotEarlier(ValueId(0)))
+}
+
+fn cold_call_step(callee: FunctionId) -> Step {
+  Step.Call(
+    callee: Callee.Declared(callee),
+    arguments: [],
+    results: [],
+    pointees: no_pointees(),
+    effects: MemoryEffects(reads: [], writes: [], consumes: [], creates: []),
+    site: None,
+  )
+}
+
+fn block_has_call(block: lowered_forms.LoweredBlock) -> Bool {
+  block.steps.any(fn(step) { step is Call(..) })
+}
+
+test "lowering keeps a cold call block inside a loop in the hot section" uses Panic {
+  let cold_symbol = symbol.Symbol.Item(high: 3, low: 1)
+  let cold_callee = examples.define_function(cold_symbol, examples.describe_as(signature.Convention.Cold, [], results: []))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    jumping([], target: 1, arguments: []),
+    branching([], condition: ValueId(0), yes: 2, no: 3),
+    Block(parameters: [], steps: [cold_call_step(FunctionId(0))], terminator: Terminator.Jump(Edge(target: BlockId(3), arguments: []))),
+    jumping([], target: 1, arguments: []),
+  ]
+  var draft = draft_of(nothing(), regions: [], values: [condition], blocks)
+  let _ = mut draft.header.functions.intern(own cold_callee)
+  let lowered = lower_accepted(own draft)
+  assert lowered.blocks().length() == 4
+  assert block_has_call(lowered.blocks()[2])
+  assert lowered.blocks()[1].terminator is Branch(yes, no, ..) && yes.target == BlockId(2) && no.target == BlockId(3)
+  assert lowered.blocks()[2].terminator is Jump(edge) && edge.target == BlockId(3)
+  assert lowered.blocks()[3].terminator is Jump(edge) && edge.target == BlockId(1)
+}
+
+test "a block runs ten times as often as the block before its loop and a cold block a hundred times less" uses Panic {
+  let cold_symbol = symbol.Symbol.Item(high: 3, low: 1)
+  let cold_callee = examples.define_function(cold_symbol, examples.describe_as(signature.Convention.Cold, [], results: []))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    jumping([], target: 1, arguments: []),
+    branching([], condition: ValueId(0), yes: 2, no: 3),
+    Block(parameters: [], steps: [cold_call_step(FunctionId(0))], terminator: Terminator.Jump(Edge(target: BlockId(3), arguments: []))),
+    jumping([], target: 1, arguments: []),
+  ]
+  var draft = draft_of(nothing(), regions: [], values: [condition], blocks)
+  let _ = mut draft.header.functions.intern(own cold_callee)
+  let lowered = lower_accepted(own draft)
+  let profile = lowered.profile()
+  assert profile.block_count() == 4
+  let frequencies = List.generate(4, fn(index) { profile.regions().frequency_of(profile.region_of_block(BlockId(index))) })
+  assert frequencies == [1.0, 10.0, 0.01 * 10.0, 10.0]
+}
+
+test "an edge between two loops of one loop runs as often as the loop around both" uses Panic {
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    jumping([], target: 1, arguments: []),
+    jumping([], target: 2, arguments: []),
+    branching([], condition: ValueId(0), yes: 2, no: 3),
+    branching([], condition: ValueId(0), yes: 3, no: 4),
+    branching([], condition: ValueId(0), yes: 1, no: 5),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  let lowered = lower_accepted(draft_of(nothing(), regions: [], values: [condition], blocks))
+  let profile = lowered.profile()
+  assert profile.block_count() == 6
+  let inner = profile.region_of_block(BlockId(2))
+  let around = profile.region_of_edge(BlockId(2), BlockId(3))
+  assert profile.regions().regions[inner.index].enclosing == Some(around)
+  assert profile.region_of_block(BlockId(1)) == around && profile.regions().frequency_of(around) == 10.0
+}
+
+test "lowering places an unreachable cold call block inside a loop after the hot loop body" uses Panic {
+  let cold_symbol = symbol.Symbol.Item(high: 3, low: 5)
+  let cold_callee = examples.define_function(cold_symbol, examples.describe_as(signature.Convention.Cold, [], results: []))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    jumping([], target: 1, arguments: []),
+    branching([], condition: ValueId(0), yes: 2, no: 3),
+    Block(parameters: [], steps: [cold_call_step(FunctionId(0))], terminator: Terminator.Unreachable(contents: [])),
+    jumping([], target: 1, arguments: []),
+  ]
+  var draft = draft_of(nothing(), regions: [], values: [condition], blocks)
+  let _ = mut draft.header.functions.intern(own cold_callee)
+  let lowered = lower_accepted(own draft)
+  assert lowered.blocks().length() == 4
+  assert !block_has_call(lowered.blocks()[2])
+  assert lowered.blocks()[2].terminator is Jump(edge) && edge.target == BlockId(1)
+  assert block_has_call(lowered.blocks()[3])
+  assert lowered.blocks()[3].terminator is Unreachable(_)
+}
+
+test "dense renaming maps inserted values and preserves unmapped values" {
+  var renaming = Renaming.empty()
+  mut renaming.insert(ValueId(4), ValueId(1))
+  mut renaming.insert(ValueId(0), ValueId(2))
+  assert renaming.contains(ValueId(4))
+  assert renaming.contains(ValueId(0))
+  assert !renaming.contains(ValueId(2))
+  assert !renaming.contains(ValueId(9))
+  assert renaming.rename(ValueId(4)) == ValueId(1)
+  assert renaming.rename(ValueId(0)) == ValueId(2)
+  assert renaming.rename(ValueId(2)) == ValueId(2)
+  assert renaming.rename(ValueId(9)) == ValueId(9)
+}
+
+test "reach and reach_beyond handle cycles and duplicate edges" {
+  let successors: Map[ValueId, List[ValueId]] = [
+    ValueId(0): [ValueId(1), ValueId(1), ValueId(0)],
+    ValueId(1): [ValueId(2), ValueId(0)],
+    ValueId(2): [ValueId(3)],
+  ]
+  let reached = graph_walks.reach([ValueId(0), ValueId(0)], successors)
+  assert reached.length() == 4
+  assert reached.contains(ValueId(0))
+  assert reached.contains(ValueId(1))
+  assert reached.contains(ValueId(2))
+  assert reached.contains(ValueId(3))
+
+  let stopped = graph_walks.reach_beyond([ValueId(0)], successors, barrier: ValueId(1))
+  assert stopped.length() == 2
+  assert stopped.contains(ValueId(0))
+  assert stopped.contains(ValueId(1))
+  assert !stopped.contains(ValueId(2))
+  assert !stopped.contains(ValueId(3))
+}
+
+test "lowering keeps an entry block calling a cold callee at index zero" uses Panic {
+  let cold_symbol = symbol.Symbol.Item(high: 3, low: 2)
+  let cold_callee = examples.define_function(cold_symbol, examples.describe_as(signature.Convention.Cold, [], results: []))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    Block(
+      parameters: [],
+      steps: [cold_call_step(FunctionId(0))],
+      terminator: Terminator.Branch(
+        condition: ValueId(0),
+        yes: Edge(target: BlockId(1), arguments: []),
+        no: Edge(target: BlockId(2), arguments: []),
+      ),
+    ),
+    returning([], steps: [], values: [], contents: []),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  var draft = draft_of(nothing(), regions: [], values: [condition], blocks)
+  let _ = mut draft.header.functions.intern(own cold_callee)
+  let lowered = lower_accepted(own draft)
+  assert lowered.blocks().length() == 3
+  assert block_has_call(lowered.blocks()[0])
+}
+
+fn lower_cold_arm() -> function_lowering.LoweredFunction
+  uses Panic
+{
+  let cold_symbol = symbol.Symbol.Item(high: 3, low: 3)
+  let cold_callee = examples.define_function(cold_symbol, examples.describe_as(signature.Convention.Cold, [], results: []))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    jumping([], target: 1, arguments: []),
+    branching([], condition: ValueId(0), yes: 2, no: 3),
+    Block(parameters: [], steps: [cold_call_step(FunctionId(0))], terminator: Terminator.Jump(Edge(target: BlockId(3), arguments: []))),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  var draft = draft_of(nothing(), regions: [], values: [condition], blocks)
+  let _ = mut draft.header.functions.intern(own cold_callee)
+  lower_accepted(own draft)
+}
+
+test "lowering keeps a hot branch block before a cold call block and its hot merge" uses Panic {
+  let lowered = lower_cold_arm()
+  assert lowered.blocks().length() == 4
+  assert lowered.blocks()[1].terminator is Branch(yes, no, ..) && yes.target == BlockId(3) && no.target == BlockId(2)
+  assert lowered.blocks()[2].terminator is Return(..)
+  assert block_has_call(lowered.blocks()[3])
+}
+
+test "a block that a cold block enters from behind heads no loop" uses Panic {
+  let lowered = lower_cold_arm()
+  assert lowered.blocks()[3].terminator is Jump(edge) && edge.target == BlockId(2)
+  assert !lowered.graph().loops().has_loops()
+}
+
+test "lowering keeps a loop header calling a cold callee in the hot section" uses Panic {
+  let cold_symbol = symbol.Symbol.Item(high: 3, low: 4)
+  let cold_callee = examples.define_function(cold_symbol, examples.describe_as(signature.Convention.Cold, [], results: []))
+  let condition = Value.Computed(Operation.Constant(type: meaning.truth, bits: 1))
+  let blocks = [
+    jumping([], target: 1, arguments: []),
+    Block(
+      parameters: [],
+      steps: [cold_call_step(FunctionId(0))],
+      terminator: Terminator.Branch(
+        condition: ValueId(0),
+        yes: Edge(target: BlockId(2), arguments: []),
+        no: Edge(target: BlockId(3), arguments: []),
+      ),
+    ),
+    jumping([], target: 1, arguments: []),
+    returning([], steps: [], values: [], contents: []),
+  ]
+  var draft = draft_of(nothing(), regions: [], values: [condition], blocks)
+  let _ = mut draft.header.functions.intern(own cold_callee)
+  let lowered = lower_accepted(own draft)
+  assert lowered.blocks().length() == 4
+  assert block_has_call(lowered.blocks()[1])
+}
+
+test "a region naming multiple slots covers each of them and rejects others" {
+  let both = Region(
+    places: [
+      Place(root: RegionRoot.SlotMemory(SlotId(0)), path: [], extent: signature.Extent.Exact),
+      Place(root: RegionRoot.SlotMemory(SlotId(1)), path: [], extent: signature.Extent.Exact),
+    ],
+  )
+  let values = [
+    Value.Computed(Operation.SlotAddress(SlotId(0))),
+    Value.Computed(Operation.SlotAddress(SlotId(1))),
+    Value.Computed(Operation.SlotAddress(SlotId(2))),
+    Value.Parameter(ValueType.Contents(RegionId(0))),
+    Value.Output(ValueType.Scalar(word)),
+    Value.Output(ValueType.Scalar(word)),
+  ]
+  let load_from = fn(address: UInt64) {
+    let steps = [Step.Load(output: ValueId(4), address: ValueId(address), contents: ValueId(3))]
+    var draft = draft_of(nothing(), regions: [copy both], values: copy values, blocks: [returning([ValueId(3)], steps, values: [], contents: [ValueId(3)])])
+    mut draft.header.slots.push(Slot(bytes: 8, alignment: 8))
+    mut draft.header.slots.push(Slot(bytes: 8, alignment: 8))
+    mut draft.header.slots.push(Slot(bytes: 8, alignment: 8))
+    violation_of(own draft)
+  }
+  assert load_from(0) == None
+  assert load_from(1) == None
+  assert load_from(2) == Some(Violation.SlotOutsideRegion(slot: SlotId(2), user: entry))
+}
+
+test "a call passing a slot address requires an effect region covering that slot" uses Panic {
+  var described = examples.describe([scalar.Scalar.Pointer], results: [])
+  mut described.add_effect(
+    signature.Effect(
+      place: signature.Place(root: signature.Root.Parameter(0), path: [], extent: signature.Extent.Exact),
+      access: signature.Access.Read,
+    ),
+  )
+  let build_call = fn(region: UInt64) {
+    var builder = drafting.Builder.create(examples.define(nothing()))
+    let slot_zero = mut builder.add_slot(Slot(bytes: 8, alignment: 8))
+    let _ = mut builder.add_slot(Slot(bytes: 8, alignment: 8))
+    let _ = mut builder.add_region(slot_region(0))
+    let _ = mut builder.add_region(slot_region(1))
+    let callee = mut builder.declare(examples.define_function(symbol.Symbol.Item(high: 4, low: 1), copy described))
+    let block = mut builder.add_block()
+    let address = mut builder.compute(Operation.SlotAddress(slot_zero))
+    let token = mut builder.add_parameter(block, ValueType.Contents(RegionId(region)))
+    mut builder.add_step(
+      block,
+      Step.Call(
+        callee,
+        arguments: [address],
+        results: [],
+        pointees: Pointees(arguments: [slot_region(0).places.map(fn(place) { Referent.Start(copy place) })], results: []),
+        effects: MemoryEffects(reads: [token], writes: [], consumes: [], creates: []),
+        site: None,
+      ),
+    )
+    mut builder.finish_block(block, Terminator.Return(values: [], contents: [token]))
+    let Ok(draft) = own builder.into_draft() else {
+      Panic.crash("the builder did not finish")
+    }
+    violation_of(own draft)
+  }
+  assert build_call(0) == None
+  assert build_call(1) == Some(Violation.SlotOutsideRegion(slot: SlotId(0), user: entry))
+}
+
+test "a switch checks argument types across cases and the default edge" {
+  let values = [
+    number(0),
+    Value.Computed(Operation.Constant(type: meaning.truth, bits: 1)),
+    Value.Parameter(ValueType.Scalar(word)),
+  ]
+  let blocks_with_default = fn(default_arg: UInt64) {
+    [
+      Block(
+        parameters: [],
+        steps: [],
+        terminator: Terminator.Switch(
+          value: ValueId(0),
+          cases: [SwitchCase(value: 0, edge: Edge(target: BlockId(1), arguments: [ValueId(0)]))],
+          otherwise: Edge(target: BlockId(1), arguments: [ValueId(default_arg)]),
+        ),
+      ),
+      returning([ValueId(2)], steps: [], values: [], contents: []),
+    ]
+  }
+  assert violation_of(draft_of(nothing(), regions: [], values: copy values, blocks: blocks_with_default(0))) == None
+  assert violation_of(draft_of(nothing(), regions: [], values: copy values, blocks: blocks_with_default(1)))
+    == Some(Violation.WrongType(ValueId(1)))
+}
+
+fn cold_call_with_argument(callee: FunctionId, argument: UInt64) -> Step {
+  Step.Call(
+    callee: Callee.Declared(callee),
+    arguments: [ValueId(argument)],
+    results: [],
+    pointees: no_pointees(),
+    effects: MemoryEffects(reads: [], writes: [], consumes: [], creates: []),
+    site: None,
+  )
+}
+
+fn first_call_argument(block: lowered_forms.LoweredBlock) -> Option[ValueId] {
+  for step in block.steps {
+    if step is Call(arguments, ..) && !arguments.is_empty() {
+      return Some(arguments[0])
+    }
+  }
+  None
+}
+
+type ColdCalls(lowered: function_lowering.LoweredFunction, first: ValueId, second: ValueId)
+
+fn lower_cold_calls(computed: List[Value], argument: UInt64, returned: List[ValueId]) -> ColdCalls
+  uses Panic
+{
+  let cold_symbol = symbol.Symbol.Item(high: 5, low: 1)
+  let cold_callee = examples.define_function(
+    cold_symbol, examples.describe_as(signature.Convention.Cold, [word], results: []),
+  )
+  let calls_cold = fn() {
+    Block(
+      parameters: [],
+      steps: [cold_call_with_argument(FunctionId(0), argument)],
+      terminator: Terminator.Jump(Edge(target: BlockId(1), arguments: [])),
+    )
+  }
+  let blocks = [
+    jumping([ValueId(0), ValueId(1), ValueId(2)], target: 1, arguments: []),
+    branching([], condition: ValueId(0), yes: 2, no: 3),
+    calls_cold(),
+    branching([], condition: ValueId(0), yes: 4, no: 5),
+    calls_cold(),
+    returning([], steps: [], values: returned, contents: []),
+  ]
+  var values = [
+    Value.Parameter(ValueType.Scalar(meaning.truth)),
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+  ]
+  mut values.append_items(computed)
+  var draft = draft_of(
+    examples.describe([meaning.truth, word, word], results: returned.map(fn(_) { word })), regions: [], values, blocks,
+  )
+  let _ = mut draft.header.functions.intern(own cold_callee)
+  let lowered = lower_accepted(own draft)
+  let Some(first) = first_call_argument(lowered.blocks()[2]) else { Panic.crash("no argument of the first cold call") }
+  let Some(second) = first_call_argument(lowered.blocks()[4]) else { Panic.crash("no argument of the second cold call") }
+  ColdCalls(own lowered, first, second)
+}
+
+fn combine_words(operator: meaning.IntegerBinary, left: UInt64, right: UInt64) -> Value {
+  Value.Computed(
+    Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator, width: scalar.Width.Bits64), left: ValueId(left), right: ValueId(right),
+    ),
+  )
+}
+
+fn first_operand(function: function_lowering.LoweredFunction, value: ValueId) -> ValueId uses Panic {
+  match function.values()[value.index] {
+    Computed(Binary(left, ..)) => left
+    _ => Panic.crash("the value is not a binary operation")
+  }
+}
+
+test "lowering clones a pure operation shared by two cold calls inside a loop" uses Panic {
+  let remaining = combine_words(meaning.IntegerBinary.Subtract, left: 1, right: 2)
+  let (lowered, first, second) = lower_cold_calls([remaining], argument: 3, returned: [])
+  assert first != second
+  assert first_operand(lowered, first) == first_operand(lowered, second)
+}
+
+test "lowering clones the operands of a pure operation that only cold calls read" uses Panic {
+  let doubled = combine_words(meaning.IntegerBinary.Add, left: 1, right: 1)
+  let needed = combine_words(meaning.IntegerBinary.Or, left: 3, right: 2)
+  let (lowered, first, second) = lower_cold_calls([doubled, needed], argument: 4, returned: [])
+  assert first != second
+  assert first_operand(lowered, first) != first_operand(lowered, second)
+}
+
+test "lowering shares an operand that a hot block reads between the clones of a cold operation" uses Panic {
+  let doubled = combine_words(meaning.IntegerBinary.Add, left: 1, right: 1)
+  let needed = combine_words(meaning.IntegerBinary.Or, left: 3, right: 2)
+  let (lowered, first, second) = lower_cold_calls([doubled, needed], argument: 4, returned: [ValueId(3)])
+  assert first != second
+  assert first_operand(lowered, first) == first_operand(lowered, second)
+}
+
+test "lowering does not clone a pure operation that is also used in a hot block" uses Panic {
+  let remaining = combine_words(meaning.IntegerBinary.Subtract, left: 1, right: 2)
+  let calls = lower_cold_calls([remaining], argument: 3, returned: [ValueId(3)])
+  assert calls.first == calls.second
+}
+
+fn place_of_slot(slot: SlotId) -> Place {
+  Place(root: RegionRoot.SlotMemory(slot), path: [], extent: signature.Extent.Exact)
+}
+
+fn call_with_slot(referent: fn(SlotId) -> Option[Place], beside: List[Place]) -> Result[checker.Function, Violation]
+  uses Panic
+{
+  let described = examples.with_effects(examples.describe([scalar.Scalar.Pointer], results: []), [
+    examples.effect_on(parameter: 0, path: [], signature.Access.Read),
+  ])
+  var builder = drafting.Builder.create(examples.define(examples.describe([], results: [])))
+  let callee = mut builder.declare(examples.define_function(symbol.Symbol.Item(high: 11, low: 1), own described))
+  let passed = mut builder.add_slot(Slot(bytes: 8, alignment: 8))
+  let _ = mut builder.add_slot(Slot(bytes: 8, alignment: 8))
+  var places = [place_of_slot(passed)]
+  mut places.append_items(beside)
+  let region = mut builder.add_region(Region(own places))
+  let block = mut builder.add_block()
+  let contents = mut builder.output(ValueType.Contents(region))
+  let address = mut builder.compute(Operation.SlotAddress(passed))
+  mut builder.add_step(block, Step.Absent(contents))
+  mut builder.add_step(block, Step.Call(
+    callee, arguments: [address], results: [],
+    pointees: match referent(passed) {
+      Some(place) => Pointees(arguments: [[Referent.Start(own place)]], results: [])
+      None => no_pointees()
+    },
+    effects: MemoryEffects(reads: [contents], writes: [], consumes: [], creates: []), site: None,
+  ))
+  mut builder.add_step(block, Step.Discard(contents))
+  mut builder.finish_block(block, Terminator.Return(values: [], contents: []))
+  match own builder.into_draft() {
+    Ok(draft) => checker.check(own draft)
+    Err(_) => Panic.crash("a block has no terminator")
+  }
+}
+
+test "the referents of an argument contain the slot that it points to" uses Panic {
+  assert call_with_slot(referent: fn(passed) { Some(place_of_slot(passed)) }, beside: []) is Ok(_)
+  assert call_with_slot(referent: fn(_) { Some(place_of_slot(SlotId(1))) }, beside: []) is Err(SlotOutsideRegion(..))
+}
+
+test "a call that passes a slot names memory for the argument" uses Panic {
+  assert call_with_slot(referent: fn(_) { None }, beside: []) is Err(SlotOutsideRegion(..))
+}
+
+test "a referent covers a slot whose region it shares" uses Panic {
+  let external = Place(root: RegionRoot.External, path: [], extent: signature.Extent.Exact)
+  assert call_with_slot(referent: fn(_) { Some(copy external) }, beside: [copy external]) is Ok(_)
+  assert call_with_slot(referent: fn(_) { Some(copy external) }, beside: []) is Err(SlotOutsideRegion(..))
+}
+
+test "lowering numbers a chain of any depth without recursion" uses Panic {
+  var values = [Value.Parameter(ValueType.Scalar(word))]
+  for index: UInt64 in 0..8_000 { mut values.push(sum_of(index, right: 0)) }
+  let blocks = [returning([ValueId(0)], steps: [], values: [ValueId(8_000)], contents: [])]
+  match checker.check(draft_of(examples.describe([word], results: [word]), regions: [], values, blocks)) {
+    Ok(function) => assert (function_lowering.lower(own function)).values().length() == 8_001
+    Err(violation) => Panic.crash(violation.print())
+  }
+}
+
+type Scan = ReadsPositionAfterward | ReadsPositionBefore
+
+fn updates_passed_by_arms(scan: Scan) -> List[ValueId]
+  uses Panic
+{
+  let condition = ValueId(0)
+  let position = ValueId(1)
+  let updated = ValueId(3)
+  let read_afterward: List[ValueId] = if scan is ReadsPositionAfterward { [position] } else { [condition] }
+  let values = [
+    Value.Parameter(ValueType.Scalar(word)),
+    Value.Parameter(ValueType.Scalar(word)),
+    number(1),
+    Value.Computed(
+      Operation.Binary(
+        operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64),
+        left: position,
+        right: ValueId(2),
+      ),
+    ),
+    Value.Parameter(ValueType.Scalar(meaning.truth)),
+  ]
+  let blocks = [
+    jumping([condition, ValueId(4)], target: 1, arguments: [condition]),
+    branching([position], condition: ValueId(4), yes: 2, no: 3),
+    jumping([], target: 1, arguments: [updated]),
+    branching([], condition: ValueId(4), yes: 4, no: 5),
+    jumping([], target: 1, arguments: [updated]),
+    returning([], steps: [], values: read_afterward, contents: []),
+  ]
+  let lowered = lower_accepted(
+    draft_of(examples.describe([word, meaning.truth], results: [word]), regions: [], values, blocks),
+  )
+  var passed: List[ValueId] = []
+  for block in lowered.blocks() {
+    if block.terminator is Jump(edge) && edge.arguments.first() is Some(argument) {
+      if lowered.values().get(argument.index) is Some(Computed(_)) {
+        mut passed.push(argument)
+      }
+    }
+  }
+  passed
+}
+
+test "lowering gives each jump its own update of a parameter that is read after the update" uses Panic {
+  let passed = updates_passed_by_arms(Scan.ReadsPositionAfterward)
+  assert passed.length() == 2 && passed[0] != passed[1]
+}
+
+test "lowering shares an update of a parameter that is not read after the update" uses Panic {
+  let passed = updates_passed_by_arms(Scan.ReadsPositionBefore)
+  assert passed.length() == 2 && passed[0] == passed[1]
+}
+
+fn build_sum(has_unused_value: Bool) -> checker.Function
+  uses Panic
+{
+  let described = examples.describe([word], results: [word])
+  var values = [Value.Parameter(ValueType.Scalar(word)), number(2), sum_of(0, right: 1)]
+  if has_unused_value { mut values.push(number(3)) }
+  let blocks = [returning([ValueId(0)], steps: [], values: [ValueId(2)], contents: [])]
+  match checker.check(draft_of(own described, regions: [], values, blocks)) {
+    Ok(checked) => own checked
+    Err(violation) => Panic.crash(violation.print())
+  }
+}
+
+test "substitution drops an unused value of a function" uses Panic {
+  match (build_sum(has_unused_value: true)).substitute(Renaming.empty()) {
+    Ok(substituted) => assert substituted.draft().values == build_sum(has_unused_value: false).draft().values
+    Err(violation) => Panic.crash(violation.print())
+  }
+}
+
+test "substitution returns a compact function as it is" uses Panic {
+  assert build_sum(has_unused_value: false).is_compact() && !build_sum(has_unused_value: true).is_compact()
+}
+
+fn rewrite_after_discard(function: own checker.Function) -> Result[checker.Function, Violation] {
+  let values = copy function.draft().values
+  let blocks = [returning([ValueId(0)], steps: [Step.Discard(ValueId(0))], values: [], contents: [ValueId(0)])]
+  (own function).rewrite(Code(own values, own blocks))
+}
+
+fn return_contents() -> checker.Function
+  uses Panic
+{
+  let contents = Value.Parameter(ValueType.Contents(RegionId(0)))
+  let blocks = [returning([ValueId(0)], steps: [], values: [], contents: [ValueId(0)])]
+  checker
+    .check(draft_of(nothing(), regions: [parameter_bytes(offset: 0, length: 8)], values: [contents], blocks))
+    .expect("the function is well formed")
+}
+
+test "a rewriting that returns stale contents is rejected at once" uses Panic {
+  assert rewrite_after_discard(return_contents()) is Err(StaleContents(..))
+}
+
+test "a deferred check rejects the contents that a rewriting made stale" uses Panic {
+  let rewritten = rewrite_after_discard(return_contents().defer_memory_checks()).expect("the check is deferred")
+  assert rewritten.check_deferred() is Err(StaleContents(..))
+}
+
+test "the incoming edges of a block follow the order of their sources and of the edges of one source" {
+  let incoming = graph.collect_incoming(list_rows([[2, 1, 2], [2], []]))
+  let edge = fn(source: UInt64, position: UInt64) { graph.IncomingEdge(source: BlockId(source), position) }
+  assert incoming[0].is_empty()
+  assert incoming[1] == [edge(0, 1)]
+  assert incoming[2] == [edge(0, 0), edge(0, 2), edge(1, 0)]
+}

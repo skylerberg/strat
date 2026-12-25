@@ -1,0 +1,168 @@
+use backend.callables.table as callable_table
+use backend.expansion
+use backend.lowering.generated
+use backend.lowering.operands
+use backend.lowering.places
+use backend.lowering.scalars
+use backend.numbers
+use backend.ssa
+use backend.type_layouts
+use backend.values
+use core.types
+use mir.mir
+use specialization
+use type_properties.program_types
+
+fn write_number(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  target: places.TypedLocation,
+  value: ssa.ValueId,
+)
+  uses Panic, RunForever
+{
+  let type = scalars.find_numeric(layouts.definitions(), target.type).scalar()
+  target.location.store(mut output.writer, type, values.make_number(value))
+}
+
+fn read_fields(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  constructed: types.Type,
+  variant: Option[types.VariantIndex],
+  fields: List[mir.ConstructField],
+) -> List[values.Component]
+  uses Panic, RunForever
+{
+  let count = program_types.list_field_types(layouts.definitions(), constructed, variant).length()
+  var components = List.filled(values.Component(value: values.Value.Nothing, is_moved: false), count)
+  for field in fields {
+    components[field.field.index] = operands.read_operand(mut layouts, mut output, locals, field.value)
+  }
+  own components
+}
+
+fn write_variant(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  target: places.TypedLocation,
+  constructed: types.Type,
+  variant: types.VariantIndex,
+  components: List[values.Component],
+  origin: ssa.Origin,
+)
+  uses Panic, RunForever
+{
+  let sum = mut layouts.find(constructed)
+  let Sum(payloads, ..) = values.read_parts(layouts.layouts(), sum) else {
+    Panic.crash("a variant is constructed for a type without variants")
+  }
+  if payloads[variant.index] is Boxed(_) {
+    let base = program_types.strip_refinements(layouts.definitions(), constructed)
+    let contents = mut layouts.find_box(type_layouts.BoxedVariant(sum: own base, variant))
+    let box = expansion.allocate_box_record(
+      layouts.layouts(), mut output.writer, contents, components, origin,
+    )
+    let pointer = values.Component(value: values.hold_pointer(own box), is_moved: true)
+    return values.write_variant(
+      layouts.layouts(), mut output.writer, target.location, sum, variant.index, components: [own pointer],
+    )
+  }
+  values.assign_variant(layouts.layouts(), mut output.writer, target.location, sum, variant.index, components)
+}
+
+fn is_empty_literal(operand: mir.Operand) -> Bool {
+  let Use(place, ..) | Borrow(place, ..) = operand else { return false }
+  if !place.projections.is_empty() { return false }
+  match place.root {
+    Literal(value: Text(text), ..) => text.is_empty()
+    Literal(value: Elements(elements), ..) => elements.is_empty()
+    _ => false
+  }
+}
+
+internal fn assign(
+  layouts: mut type_layouts.TypeLayouts,
+  callees: mut callable_table.CallableTable,
+  output: mut places.Output,
+  locals: places.Locals,
+  written: mir.Place,
+  value: mir.Rvalue,
+  origin: ssa.Origin,
+)
+  uses Panic, RunForever
+{
+  let target = places.locate(mut layouts, mut output, locals, written)
+  match value {
+    Operand(operand) => operands.write_operand(mut layouts, mut output, locals, operand, target)
+    Operation(expression) => {
+      let computed = scalars.evaluate(mut layouts, mut output, locals, expression, target.type, origin)
+      write_number(mut layouts, mut output, target, computed)
+    }
+    Compare(comparison, left, right) => {
+      let first = scalars.read_number(mut layouts, mut output, locals, left)
+      let second = scalars.read_number(mut layouts, mut output, locals, right)
+      let holds = scalars.compare(mut output, comparison, first, second)
+      write_number(mut layouts, mut output, target, holds)
+    }
+    Not(operand) => {
+      let condition = scalars.read_number(mut layouts, mut output, locals, operand)
+      let negated = numbers.negate_truth(mut output.writer, condition.value)
+      write_number(mut layouts, mut output, target, negated)
+    }
+    Construct(variant, fields, constructed_type) => {
+      let components = read_fields(mut layouts, mut output, locals, constructed_type, variant, fields)
+      if variant is Some(selected) {
+        return write_variant(mut layouts, mut output, target, constructed_type, selected, components, origin)
+      }
+      let produced = mut layouts.find(constructed_type)
+      if produced.size == 0 { return }
+      values.assign_record(layouts.layouts(), mut output.writer, target.location, produced, components)
+    }
+    Array(elements) | Tuple(elements) => write_elements(mut layouts, mut output, locals, elements, target)
+    ToView(operand) | ReadView(operand) => {
+      let source = operands.locate_operand(mut layouts, mut output, locals, operand)
+      operands.write_borrowed(mut layouts, mut callees, mut output, source, target)
+    }
+    Reborrow(operand) => {
+      let source = operands.locate_operand(mut layouts, mut output, locals, operand)
+      let pointer = places.point_to(mut layouts, mut output.writer, source)
+      values.write_value(layouts.layouts(), mut output.writer, target.location, pointer, is_move: false)
+    }
+    Copy(operand) if is_empty_literal(operand) => operands.write_operand(mut layouts, mut output, locals, operand, target)
+    Copy(operand) => {
+      let source = operands.locate_operand(mut layouts, mut output, locals, operand)
+      operands.copy_parts(mut layouts, mut callees, mut output, source, target)
+    }
+    FunctionValue(function, instantiation) => {
+      let Function(function_type) = target.type else {
+        Panic.crash("a function is assigned to a value that is no function")
+      }
+      let written = specialization.Instance(definition: function, arguments: copy instantiation)
+      let instance = specialization.canonicalize(layouts.definitions(), written)
+      let code = mut output.generate(generated.Generated.Adapter(own instance, function_type: copy function_type))
+      places.write_function(mut output.writer, target.location, code, words: [])
+    }
+    Lambda(body, captures) => {
+      if !captures.is_empty() { Panic.crash("a closure captures locals without storage for its environment") }
+      places.write_function(mut output.writer, target.location, places.lambda_symbol(output.root, body), words: [])
+    }
+  }
+}
+
+fn write_elements(
+  layouts: mut type_layouts.TypeLayouts,
+  output: mut places.Output,
+  locals: places.Locals,
+  elements: List[mir.Operand],
+  target: places.TypedLocation,
+)
+  uses Panic, RunForever
+{
+  var components: List[values.Component] = List.with_capacity(elements.length())
+  for element in elements { mut components.push(operands.read_operand(mut layouts, mut output, locals, element)) }
+  let produced = mut layouts.find(target.type)
+  if produced.size == 0 { return }
+  values.assign_record(layouts.layouts(), mut output.writer, target.location, produced, components)
+}

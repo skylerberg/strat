@@ -211,33 +211,31 @@ standard library only once a release states that fact.
 
 Before you push, run only these, from the root of the repository, with the
 installed release of `strat`. `strat` uses the standard library installed
-beside it unless `STRAT_STANDARD` names another, so each command names the
-standard library that CI gives it:
+beside it, unless the project is the standard library itself:
 
-1. For a change under `standard/`, `strat test --standard --skip-proofs`
-   with the test files of the modules that the change edits, and the
-   checkout's standard library:
-   `STRAT_STANDARD=standard strat test --standard --skip-proofs standard/json.tests.strat`
+1. For a change under `standard/`, `strat test --skip-proofs` of the package
+   with the test files of the modules that the change edits:
+   `strat test -C standard --skip-proofs json.tests.strat`
    for a change in `standard/json.strat`. It checks the standard library and runs
    the tests of those modules. The compiler proves the standard library only
    as a whole, so CI proves it.
 2. For a change under `strat/`, `strat test` of each package that the change
-   edits, with the release's standard library:
-   `STRAT_STANDARD="$HOME/.strat/share/strat/standard" strat test -C strat/lexer`
+   edits: `strat test -C strat/lexer`
    for a change in the lexer. `strat test` checks and proves the package,
    then builds and runs its tests.
-3. For a change to a tool, `strat test` of the tool, with the release's
-   standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
-   strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
+3. For a change to a tool, `strat test` of the tool:
+   `strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
 4. For a change to a `strat` block of a document,
    `strat run -C tools/strat-doctest -- *.md site/*.md` and then
-   `STRAT_STANDARD=standard strat test -C _build/doctest`. The first writes
+   `strat test -C _build/doctest`. The first writes
    each block as the `root.strat` of a package named after its document and
    the line of its opening fence. A diagnostic at line N of
    `guide_line_129/root.strat` is at line 129 + N of GUIDE.md.
 
-If the change needs a feature that the release lacks, build the compiler
-as [README.md](README.md) describes and run its tests with that compiler.
+If the change needs a feature that the release lacks, or a document's block
+needs a change to the standard library, build the compiler into
+`_build/toolchain` as [README.md](README.md) describes and run the tests with
+`_build/toolchain/bin/strat`.
 
 Then push. If CI reports a failure, fix it and push again.
 
@@ -259,7 +257,7 @@ Then push. If CI reports a failure, fix it and push again.
 
 On macOS, `/usr/bin/clang` is a shim that runs `xcrun` to find Xcode's
 compiler every time it starts, and a build starts one compiler for each unit
-that it compiles. Point `STRAT_CC` at Xcode's compiler, and pass the SDK that
+of foreign code that it compiles. Point `STRAT_CC` at Xcode's compiler, and pass the SDK that
 `xcrun` would have chosen:
 
 ```sh
@@ -267,10 +265,9 @@ export STRAT_CC="$(xcrun --find clang)"
 export STRAT_CFLAGS="-isysroot $(xcrun --show-sdk-path)"
 ```
 
-Both variables are part of the fingerprint that names a compiled object, so
-changing them never reuses a stale object. Do not set the SDK through
-`SDKROOT`: the fingerprint leaves it out, so an object compiled against
-another SDK is reused.
+Both variables are part of the fingerprint that names a compiled object, as are
+`SDKROOT` and the variables that name directories of headers, such as `CPATH`,
+so changing them never reuses a stale object.
 
 ## The code database
 
@@ -311,18 +308,18 @@ related issue. Always making a fresh database is just wasting system resources.
 
 ## The object cache
 
-`strat` keeps the objects that it compiles from C in one directory for each
+`strat` keeps the objects of foreign code in one directory for each
 user, `~/Library/Caches/strat/objects` on macOS and `strat/objects` under
-`$XDG_CACHE_HOME`, else under `~/.cache`, on Linux. `STRAT_OBJECTS` names
-another directory. An object is named after the digest of its C source, the C
-compiler, and the flags, so every checkout, worktree, and release shares it.
+`$XDG_CACHE_HOME`, else under `~/.cache`, on Linux. An object is
+named after the digest of its C source, the C compiler, and the flags, so every
+checkout, worktree, and release shares it. The object of a unit whose inline
+assembly reads a file is not kept, because the C compiler does not report that
+file.
 
 A command that builds marks each object that it reuses as used. At most once
 an hour it evicts the least recently used objects beyond the cache's
 capacity, and it never evicts an object used within the last hour. It also
-removes the directory of a link that was interrupted. The `thinlto` directory
-holds the linker's ThinLTO cache, which the linker prunes by the policy that
-`link_flags` passes it.
+removes the directory of a compilation that was interrupted.
 
 ## God objects
 

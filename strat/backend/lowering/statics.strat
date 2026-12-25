@@ -1,0 +1,425 @@
+use backend.data
+use backend.layout
+use backend.lowering.generated
+use backend.object
+use backend.records
+use backend.routines
+use backend.routines.tables
+use backend.scalar
+use backend.symbol
+use backend.type_layouts
+use backend.values
+use core.constant_value
+use core.identity
+use core.types
+use specialization
+use standard.binary
+use standard.numbers.integers
+use standard_library.intrinsic
+use support.language
+use type_properties.program_types
+
+type Address(offset: UInt64, target: symbol.Symbol)
+
+type Contents(bytes: List[UInt8], addresses: List[Address])
+  invariant forall i in 0..addresses.length() => addresses[i].offset + 8 <= bytes.length()
+
+type Statics(fragments: List[object.Fragment], generated: List[generated.Generated])
+
+public type RenderedStatic(fragments: List[object.Fragment], generated: List[generated.Generated])
+
+fn Contents.zeroed(length: UInt64) -> Contents
+  ensures result.bytes.length() == length
+{
+  Contents(bytes: List.filled(0, count: length), addresses: [])
+}
+
+fn Contents.write(mut self, offset: UInt64, bytes: List[UInt8])
+  uses Panic
+{
+  let length = self.bytes.length()
+  if offset > length || bytes.length() > length - offset { Panic.crash("a constant is written outside its fragment") }
+  for index in 0..bytes.length()
+    invariant self.bytes.length() == length
+  {
+    self.bytes[offset + index] = bytes[index]
+  }
+}
+
+fn Contents.write_word(mut self, offset: UInt64, word: UInt64)
+  uses Panic
+{
+  mut self.write(offset, word.to_little_endian_bytes().to_list())
+}
+
+fn Contents.write_number(mut self, start: UInt64, field: records.Field, number: UInt64)
+  uses Panic
+{
+  let length = self.bytes.length()
+  if start > length || field.offset() > length - start || field.width() > length - start - field.offset() {
+    Panic.crash("a number is written outside its fragment")
+  }
+  if !records.holds_number(field.width(), number) { Panic.crash("the number ${number} exceeds its field") }
+  field.write_number(mut self.bytes, start, number)
+}
+
+fn Contents.write_address(mut self, offset: UInt64, target: symbol.Symbol)
+  uses Panic
+{
+  if offset > self.bytes.length() || 8 > self.bytes.length() - offset {
+    Panic.crash("an address is written outside its fragment")
+  }
+  mut self.addresses.push(Address(offset, target: copy target))
+}
+
+fn Contents.into_fragment(own self, name: symbol.Symbol, alignment: UInt64) -> object.Fragment
+  requires alignment >= 1
+{
+  let references = self.addresses.map(fn(address) {
+    object.Reference(
+      offset: address.offset, field: object.Field.Absolute64, access: object.Access.Direct,
+      target: symbol.Referent.Defined(address.target), addend: 0,
+    )
+  })
+  object.Fragment(
+    symbol: name, name: "constant", section: object.Section.ReadOnlyData, alignment,
+    bytes: own self.bytes, own references, lines: None,
+  )
+}
+
+fn Statics.close(mut self, contents: own Contents, alignment: UInt64) -> symbol.Symbol
+  requires alignment >= 1
+{
+  let name = symbol.derive_symbol("static", symbol.digest_symbol(binary.encode(contents)), offset: alignment)
+  mut self.fragments.push(own contents.into_fragment(name, alignment))
+  name
+}
+
+fn encode_scalar(value: constant_value.ConstantValue) -> List[UInt8]
+  uses Panic
+{
+  match value {
+    Bool(truth) => [if truth { 1 } else { 0 }]
+    Integer(kind, value: number) => {
+      let bytes = kind.unsigned_bits(number).to_little_endian_bytes().to_list()
+      copy bytes[..kind.bits() / 8]
+    }
+    Float32(bits) | Character(code_point: bits) => bits.to_little_endian_bytes().to_list()
+    Float64(bits) => bits.to_little_endian_bytes().to_list()
+    Unit | Construct(..) | Function(..) | Array(_) | Storage(..) => Panic.crash("an aggregate is encoded as a scalar")
+  }
+}
+
+fn Statics.write_header(
+  mut self, contents: mut Contents, offset: UInt64, buffer: own Contents, alignment: UInt64, length: UInt64, capacity: UInt64,
+)
+  requires alignment >= 1
+  uses Panic
+{
+  let start = if buffer.bytes.is_empty() {
+    let nothing = data.render_text("")
+    let name = nothing.symbol
+    mut self.fragments.push(own nothing)
+    name
+  } else {
+    mut self.close(own buffer, alignment)
+  }
+  mut contents.write_address(offset + layout.header_offsets.address, start)
+  mut contents.write_word(offset + layout.header_offsets.length, length)
+  mut contents.write_word(offset + layout.header_offsets.capacity, capacity)
+}
+
+fn Statics.write_elements(
+  mut self,
+  layouts: mut type_layouts.TypeLayouts,
+  contents: mut Contents,
+  offset: UInt64,
+  element: types.Type,
+  elements: List[constant_value.ConstantValue],
+)
+  uses Panic, RunForever
+{
+  let stride = mut layouts.find(element).size
+  for index, value in elements.enumerate() {
+    mut self.write_constant(mut layouts, mut contents, offset + index * stride, element, value)
+  }
+}
+
+fn Statics.write_text(mut self, contents: mut Contents, offset: UInt64, text: String)
+  uses Panic
+{
+  let fragment = data.render_text(text)
+  mut contents.write_address(offset + layout.header_offsets.address, fragment.symbol)
+  mut contents.write_word(offset + layout.header_offsets.length, text.length())
+  mut contents.write_word(offset + layout.header_offsets.capacity, text.length())
+  mut self.fragments.push(own fragment)
+}
+
+fn Statics.write_fields(
+  mut self,
+  layouts: mut type_layouts.TypeLayouts,
+  contents: mut Contents,
+  offset: UInt64,
+  placed: List[layout.Field],
+  field_types: List[types.Type],
+  fields: List[constant_value.FieldValue],
+)
+  uses Panic, RunForever
+{
+  for field in fields {
+    let index = field.field.index
+    mut self.write_constant(
+      mut layouts, mut contents, offset + placed[index].offset, field_types[index], field.value,
+    )
+  }
+}
+
+fn Statics.write_variant(
+  mut self,
+  layouts: mut type_layouts.TypeLayouts,
+  contents: mut Contents,
+  offset: UInt64,
+  sum: types.Type,
+  variant: types.VariantIndex,
+  fields: List[constant_value.FieldValue],
+)
+  uses Panic, RunForever
+{
+  let field_types = program_types.list_field_types(layouts.definitions(), sum, Some(variant))
+  let held = mut layouts.find(sum)
+  let Sum(payloads, ..) = copy values.read_parts(layouts.layouts(), held) else {
+    Panic.crash("a constant selects a variant of a type without variants")
+  }
+  if values.locate_discriminant(layouts.layouts(), held, variant.index) is Some(discriminant) {
+    let bytes = discriminant.value.to_little_endian_bytes().to_list()
+    mut contents.write(offset + discriminant.offset, bytes[..discriminant.width.bytes()])
+  }
+  match payloads[variant.index] {
+    Inline(placed) => mut self.write_fields(mut layouts, mut contents, offset, placed, field_types, fields)
+    Boxed(pointer) => {
+      let boxed = type_layouts.BoxedVariant(sum: copy sum, variant)
+      let held_box = mut layouts.find_box(boxed)
+      let Record(placed) = copy values.read_parts(layouts.layouts(), held_box) else {
+        Panic.crash("a box holds no record")
+      }
+      var box = Contents.zeroed(held_box.size)
+      mut self.write_fields(mut layouts, mut box, 0, placed, field_types, fields)
+      let name = mut self.close(own box, held_box.alignment)
+      mut contents.write_address(offset + pointer.offset, name)
+    }
+  }
+}
+
+type Destination(type: types.Type, is_pointer: Bool)
+
+fn find_destination(layouts: type_layouts.TypeLayouts, written: types.Type) -> Destination
+  uses Panic, RunForever
+{
+  match program_types.strip_refinements(layouts.definitions(), written) {
+    View(viewed) => Destination(type: copy viewed, is_pointer: !layouts.is_header(viewed))
+    type => Destination(type: copy type, is_pointer: false)
+  }
+}
+
+fn Statics.write_literal(
+  mut self,
+  layouts: mut type_layouts.TypeLayouts,
+  contents: mut Contents,
+  offset: UInt64,
+  written: types.Type,
+  literal: language.Literal,
+)
+  uses Panic, RunForever
+{
+  let destination = find_destination(layouts, written)
+  if destination.is_pointer {
+    let held = mut layouts.find(destination.type)
+    var target = Contents.zeroed(held.size)
+    mut self.write_literal(mut layouts, mut target, 0, destination.type, literal)
+    mut contents.write_address(offset, mut self.close(own target, held.alignment))
+    return
+  }
+  let Storage(element) = destination.type else {
+    let fields = program_types.list_field_types(layouts.definitions(), destination.type, variant: None)
+    if fields.length() != 1 { Panic.crash("a literal is no record over one storage") }
+    return mut self.write_literal(mut layouts, mut contents, offset, fields[0], literal)
+  }
+  match literal {
+    Text(text) => mut self.write_text(mut contents, offset, text)
+    Elements(items) => {
+      let held = mut layouts.find(element)
+      var buffer = Contents.zeroed(held.size * items.length())
+      for index, item in items.enumerate() {
+        mut self.write_literal(mut layouts, mut buffer, index * held.size, element, item)
+      }
+      mut self.write_header(
+        mut contents, offset, own buffer, held.alignment, length: items.length(), capacity: items.length(),
+      )
+    }
+  }
+}
+
+fn Statics.write_constant(
+  mut self,
+  layouts: mut type_layouts.TypeLayouts,
+  contents: mut Contents,
+  offset: UInt64,
+  written: types.Type,
+  constant: constant_value.ConstantValue,
+)
+  uses Panic, RunForever
+{
+  let destination = find_destination(layouts, written)
+  let type = destination.type
+  let held = mut layouts.find(type)
+  if destination.is_pointer {
+    var target = Contents.zeroed(held.size)
+    mut self.write_constant(mut layouts, mut target, 0, type, constant)
+    mut contents.write_address(offset, mut self.close(own target, held.alignment))
+    return
+  }
+  if held.size == 0 { return }
+  match constant {
+    Unit => Panic.crash("a unit constant has a size")
+    Bool(_) | Integer(..) | Float32(_) | Float64(_) | Character(_) =>
+      mut contents.write(offset, encode_scalar(constant))
+    Function(definition, instantiation) => {
+      let Function(function_type) = type else { Panic.crash("a function constant has another type") }
+      let instance = specialization.canonicalize(
+        layouts.definitions(), specialization.Instance(definition, arguments: copy instantiation),
+      )
+      let adapter = generated.Generated.Adapter(own instance, function_type: copy function_type)
+      mut contents.write_address(offset, adapter.symbol())
+      mut self.generated.push(own adapter)
+    }
+    Array(elements) => {
+      let element = match type {
+        Array(element, ..) => copy element
+        Primitive(primitive) if intrinsic.find_vector_kind(primitive) is Some(kind) =>
+          types.Type.Primitive(kind.lane_primitive())
+        _ => Panic.crash("an array constant has another type")
+      }
+      return mut self.write_elements(mut layouts, mut contents, offset, element, elements)
+    }
+    Storage(elements, capacity) => {
+      let Storage(element) = type else { Panic.crash("a storage constant has another type") }
+      let element_layout = mut layouts.find(element)
+      var buffer = Contents.zeroed(element_layout.size * elements.length())
+      mut self.write_elements(mut layouts, mut buffer, 0, element, elements)
+      mut self.write_header(
+        mut contents, offset, own buffer, element_layout.alignment, length: elements.length(), capacity,
+      )
+    }
+    Construct(variant: Some(variant), fields) =>
+      return mut self.write_variant(mut layouts, mut contents, offset, type, variant, fields)
+    Construct(variant: None, fields) => {
+      let field_types = program_types.list_field_types(layouts.definitions(), type, variant: None)
+      let Record(placed) = copy values.read_parts(layouts.layouts(), held) else {
+        Panic.crash("a record constant has another type")
+      }
+      return mut self.write_fields(mut layouts, mut contents, offset, placed, field_types, fields)
+    }
+  }
+}
+
+fn Statics.finish(own self, contents: own Contents, name: symbol.Symbol, alignment: UInt64) -> RenderedStatic
+  requires alignment >= 1
+{
+  let (fragments: finished, generated: requested) = own self
+  var fragments = own finished
+  mut fragments.push(own contents.into_fragment(name, alignment))
+  RenderedStatic(own fragments, generated: own requested)
+}
+
+public fn render_constant(
+  layouts: mut type_layouts.TypeLayouts,
+  name: symbol.Symbol,
+  constant: identity.DefinitionId.Constant,
+  value: constant_value.ConstantValue,
+) -> RenderedStatic
+  uses Panic, RunForever
+{
+  let type = program_types.normalize(layouts.definitions(), layouts.definitions().constants[constant].type)
+  render_value(mut layouts, name, type, value)
+}
+
+public fn render_value(
+  layouts: mut type_layouts.TypeLayouts, name: symbol.Symbol, type: types.Type, value: constant_value.ConstantValue,
+) -> RenderedStatic
+  uses Panic, RunForever
+{
+  let held = mut layouts.find(type)
+  var statics = Statics(fragments: [], generated: [])
+  var contents = Contents.zeroed(held.size)
+  mut statics.write_constant(mut layouts, mut contents, 0, type, value)
+  (own statics).finish(own contents, name, held.alignment)
+}
+
+public fn render_literal(
+  layouts: mut type_layouts.TypeLayouts, name: symbol.Symbol, value: language.Literal, type: types.Type,
+) -> RenderedStatic
+  uses Panic, RunForever
+{
+  let held = mut layouts.find(type)
+  var statics = Statics(fragments: [], generated: [])
+  var contents = Contents.zeroed(held.size)
+  mut statics.write_literal(mut layouts, mut contents, 0, type, value)
+  (own statics).finish(own contents, name, held.alignment)
+}
+
+public fn render_table(name: symbol.Symbol, entries: List[Option[generated.Generated]]) -> object.Fragment
+  uses Panic
+{
+  var contents = Contents.zeroed(entries.length() * 8)
+  for index, entry in entries.enumerate() {
+    if entry is Some(method) { mut contents.write_address(index * 8, method.symbol()) }
+  }
+  own contents.into_fragment(name, alignment: 8)
+}
+
+public type TestRow(test: identity.DefinitionId.Test, name: String, providers: List[identity.DefinitionId.TestProvider])
+
+fn Statics.write_name(mut self, contents: mut Contents, offset: UInt64, name: String)
+  uses Panic
+{
+  var terminated = copy name
+  mut terminated.push_byte(0)
+  let fragment = data.render_text(terminated)
+  mut contents.write_address(offset, fragment.symbol)
+  mut self.fragments.push(own fragment)
+}
+
+fn Statics.request(mut self, contents: mut Contents, offset: UInt64, requested: own generated.Generated)
+  uses Panic
+{
+  mut contents.write_address(offset, requested.symbol())
+  mut self.generated.push(own requested)
+}
+
+public fn render_tests(rows: List[TestRow], time_limit: UInt32) -> RenderedStatic
+  uses Panic
+{
+  var statics = Statics(fragments: [], generated: [])
+  let groups = rows.map(fn(row) { copy row.providers }).distinct().filter(fn(providers) { !providers.is_empty() })
+  var tests = Contents.zeroed(rows.length() * tables.test_row.size)
+  for index, row in rows.enumerate() {
+    let start = index * tables.test_row.size
+    mut statics.request(mut tests, start + tables.test_row.entry.offset(), generated.Generated.TestEntry(row.test))
+    mut statics.write_name(mut tests, start + tables.test_row.name.offset(), row.name)
+    let number = match groups.find_index(fn(providers) { providers == row.providers }) {
+      Some(position) => position + 1
+      None => 0
+    }
+    mut tests.write_number(start, tables.test_row.group, number)
+  }
+  var entries = Contents.zeroed(groups.length() * 8)
+  for index, providers in groups.enumerate() {
+    mut statics.request(mut entries, index * 8, generated.Generated.GroupEntry(copy providers))
+  }
+  var table = Contents.zeroed(tables.test_table.size)
+  if !rows.is_empty() { mut table.write_address(tables.test_table.tests.offset(), mut statics.close(own tests, alignment: 8)) }
+  mut table.write_number(0, tables.test_table.test_count, rows.length())
+  if !groups.is_empty() { mut table.write_address(tables.test_table.groups.offset(), mut statics.close(own entries, alignment: 8)) }
+  mut table.write_number(0, tables.test_table.time_limit, integers.from_integer(time_limit))
+  (own statics).finish(own table, routines.test_table_symbol(), alignment: 8)
+}

@@ -43,7 +43,6 @@ type AnalysisChanges(
   body: Set[identity.StableKey],
   contract: Set[identity.StableKey],
   cost: Set[identity.StableKey],
-  run_sites: Set[identity.StableKey],
 )
 
 fn AnalysisChanges.all(self) -> Set[identity.StableKey] {
@@ -57,7 +56,6 @@ fn record_failures(failures: List[identity.DefinitionId]) -> Result[Unit, kv.Err
     let key = tables.definition_key(id.stable_key())
     let Some(stored) = tables.read_row[tables.AnalysisRow](tables.analysis, key)? else { continue }
     var analysis = own stored
-    analysis.instantiations = None
     analysis.evaluations = None
     tables.write_row(tables.analysis, key, analysis)?
     if tables.read_declaration(id.stable_key())? is Some(declaration) {
@@ -72,7 +70,7 @@ fn record_failures(failures: List[identity.DefinitionId]) -> Result[Unit, kv.Err
 fn store_analysis(writes: List[database.AnalysisWrite]) -> Result[AnalysisChanges, kv.Error]
   uses kv.Read, kv.Write
 {
-  var changes = AnalysisChanges(body: [], contract: [], cost: [], run_sites: [])
+  var changes = AnalysisChanges(body: [], contract: [], cost: [])
   for entry in writes {
     let key = entry.definition_id.stable_key()
     let encoded = tables.definition_key(key)
@@ -82,11 +80,10 @@ fn store_analysis(writes: List[database.AnalysisWrite]) -> Result[AnalysisChange
     let has_same_body = previous is Some(analysis)
       && analysis.body_hash == entry.body_hash && analysis.ownership_facts == entry.ownership_facts
     let has_same_contract = previous is Some(analysis) && analysis.contract == entry.contract
-    let has_same_run_sites = row.run_sites_hash == entry.run_sites_hash
     if !has_same_body { mut changes.body.insert(key) }
     if !has_same_contract { mut changes.contract.insert(key) }
     if !(has_same_body && has_same_contract) {
-      if entry.exports_body_cost || entry.run_sites_hash is None || !has_same_run_sites || !has_same_contract {
+      if entry.exports_body_cost || !has_same_contract {
         mut changes.cost.insert(key)
       }
       let _ = kv.Write.delete(tables.proofs, key: encoded)?
@@ -95,13 +92,8 @@ fn store_analysis(writes: List[database.AnalysisWrite]) -> Result[AnalysisChange
       body_hash: copy entry.body_hash,
       contract: copy entry.contract,
       ownership_facts: copy entry.ownership_facts,
-      instantiations: copy entry.instantiations,
       evaluations: copy entry.evaluations,
     ))?
-    if entry.run_sites_hash is Some(hash) {
-      if !has_same_run_sites { mut changes.run_sites.insert(key) }
-      row.run_sites_hash = Some(copy hash)
-    }
     if row.stage is Checked { row.stage = tables.Stage.Analyzed }
     tables.write_declaration(row)?
   }
@@ -131,23 +123,12 @@ fn invalidate_consumers(changes: AnalysisChanges, written: Set[identity.StableKe
   invalidation.clear_test_results(changes.body, filter: invalidation.TestFilter.All)?
   let body_callers = graph.reaching(changes.body, graph.Kinds.of([graph.Kind.Reference]))?
   let cost_callers = graph.reaching(changes.cost, graph.Kinds.of([graph.Kind.Reference]))?
-  var discarded = graph.dependents_of(changes.body, graph.Kinds.of([graph.Kind.ProofBody]))?
-  for key in graph.dependents_of(body_callers, graph.Kinds.of([graph.Kind.ProofEvaluation]))? { mut discarded.insert(key) }
-  var unproved = graph.dependents_of(changes.contract, graph.Kinds.of([graph.Kind.ProofContract, graph.Kind.ProofBody]))?
+  var unproved = graph.dependents_of(changes.body.union(changes.contract), graph.Kinds.of([graph.Kind.ProofBody]))?
+  for key in graph.dependents_of(changes.contract, graph.Kinds.of([graph.Kind.ProofContract]))? { mut unproved.insert(key) }
+  for key in graph.dependents_of(body_callers, graph.Kinds.of([graph.Kind.ProofEvaluation]))? { mut unproved.insert(key) }
   for key in graph.dependents_of(cost_callers, graph.Kinds.of([graph.Kind.ProofCost]))? { mut unproved.insert(key) }
-  invalidation.invalidate_proofs(unproved.union(discarded))?
-  invalidation.discard_code(changes.body.union(discarded))?
+  invalidation.invalidate_proofs(unproved)?
   for key in changed { graph.replace_dependencies(key, replaced: graph.Kinds.of([graph.Kind.Reference]), added: [])? }
-  Ok(Unit)
-}
-
-fn invalidate_runners(changed: Set[identity.StableKey]) -> Result[Unit, kv.Error]
-  uses kv.Read, kv.Write, RunForever
-{
-  if changed.is_empty() { return Ok(Unit) }
-  let runners = graph.reaching(changed, graph.Kinds.of([graph.Kind.NonAbortingCall]))?
-  invalidation.invalidate_proofs(graph.dependents_of(runners, graph.Kinds.of([graph.Kind.ProofNonAbortion]))?)?
-  for key in changed { graph.replace_dependencies(key, replaced: graph.Kinds.of([graph.Kind.NonAbortingCall]), added: [])? }
   Ok(Unit)
 }
 
@@ -168,7 +149,6 @@ internal fn write_analysis(
       )?
     }
   }
-  invalidate_runners(changes.run_sites)?
   let changed = changes.all()
   Ok(writes.filter_map(fn(entry) {
     if changed.contains(entry.definition_id.stable_key()) { Some(entry.definition_id) } else { None }
@@ -185,7 +165,7 @@ internal fn write_proofs(
     let key = entry.definition_id.stable_key()
     if tables.read_declaration(key)? is None { continue }
     graph.replace_dependencies(key, replaced: graph.Kinds.of([]), added: [
-      (graph.Kind.Reference, copy entry.references), (graph.Kind.NonAbortingCall, copy entry.non_aborting_calls),
+      (graph.Kind.Reference, copy entry.references),
     ])?
   }
   for entry in writes {
@@ -197,19 +177,20 @@ internal fn write_proofs(
       (graph.Kind.ProofBody, copy entry.bodies),
       (graph.Kind.ProofCost, copy entry.cost_roots),
       (graph.Kind.ProofEvaluation, copy entry.evaluation_roots),
-      (graph.Kind.ProofNonAbortion, copy entry.non_aborting_roots),
     ])?
   }
   Ok(Unit)
 }
 
-internal fn write_c_fragments(writes: List[database.CFragmentWrite]) -> Result[Unit, kv.Error]
+internal fn write_machine_code(writes: List[database.MachineCode]) -> Result[Unit, kv.Error]
   uses kv.Read, kv.Write
 {
   for entry in writes {
-    let key = entry.definition_id.stable_key()
-    if tables.read_declaration(key)? is None { continue }
-    tables.write_row(tables.c_fragments, key: tables.c_fragment_key(key, entry.linker_symbol_hash), row: entry.code)?
+    if tables.read_declaration(entry.owner)? is None { continue }
+    tables.write_row(
+      tables.machine_code, key: tables.machine_code_key(entry.owner, entry.symbol),
+      row: tables.MachineCodeRow(input_digest: copy entry.input_digest, fragment: copy entry.fragment),
+    )?
   }
   Ok(Unit)
 }
@@ -220,10 +201,9 @@ internal fn write_test_results(writes: List[database.TestResultWrite]) -> Result
   for entry in writes {
     let key = entry.definition_id.stable_key()
     if tables.read_declaration(key)? is None { continue }
-    var artifact = tables.read_artifact(key, entry.profile)?
-    artifact.test_result = Some(copy entry.test_result)
-    artifact.uses_positions = entry.uses_positions
-    tables.write_row(tables.artifacts, key: tables.artifact_key(key, entry.profile), artifact)?
+    tables.write_row(tables.test_results, key: tables.profile_key(key, entry.profile), row: tables.TestResultRow(
+      result: copy entry.test_result, uses_positions: entry.uses_positions,
+    ))?
   }
   Ok(Unit)
 }
@@ -238,11 +218,10 @@ internal fn write_foreign_digests(
   for entry in writes {
     let key = entry.definition_id.stable_key()
     if tables.read_declaration(key)? is None { continue }
-    var artifact = tables.read_artifact(key, build_profile)?
-    if artifact.foreign_digest != Some(copy entry.digest) {
+    let digest_key = tables.profile_key(key, build_profile)
+    if kv.get(tables.foreign_digests, key: digest_key)? != Some(copy entry.digest) {
       mut changed.insert(key)
-      artifact.foreign_digest = Some(copy entry.digest)
-      tables.write_row(tables.artifacts, key: tables.artifact_key(key, build_profile), artifact)?
+      kv.Write.put(tables.foreign_digests, key: digest_key, value: entry.digest)?
     }
   }
   invalidation.clear_test_results(changed, filter: invalidation.TestFilter.InProfile(profile: build_profile))
