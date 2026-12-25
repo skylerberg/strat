@@ -1,0 +1,411 @@
+use backend.data
+use backend.interpreter
+use backend.interpreter.faults
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.object
+use backend.routines
+use backend.runtime
+use backend.ssa
+use backend.symbol
+use backend.system_library
+use standard.numbers.integers
+use standard.ordering
+use support.platform
+
+internal let linux: platform.System = platform.System(os: platform.Os.Linux, architecture: platform.Architecture.X8664)
+
+internal let page_bytes: UInt64 = 4096
+
+internal let stack_bytes: UInt64 = 65_536
+
+let negative_one: UInt64 = 0xFFFF_FFFF
+
+let greatest_copy: UInt64 = 65_536
+
+internal fn lower(routine: routines.Routine, system: platform.System, counts_blocks: Bool) -> ssa.Function
+  uses Panic, RunForever
+{
+  match own runtime.lower_routine(routine, system, counts_blocks) {
+    Ok(function) => own function
+    Err(error) => {
+      let _ = echo error
+      Panic.crash("${routines.routine_name(routine)} has a defect")
+    }
+  }
+}
+
+internal fn list_referents(function: ssa.Function) -> List[symbol.Referent] {
+  function.nodes().entries().filter_map(fn(node) { if node.operator is SymbolAddress(referent, ..) { Some(copy referent) } else { None } })
+}
+
+internal type GuardMarkers = Supported | Unknown | Refused | Unchecked
+
+type Strand(code: symbol.Referent, record: UInt64)
+
+internal type System(
+  output: List[UInt8], frame: UInt64, thread: UInt64, exit_status: Option[UInt64], error_address: UInt64, interruptions: UInt64,
+  write_limit: UInt64, is_full: Bool, stack_limit: UInt64, page: UInt64, refused: List[String], object_count: UInt64, mapped_bytes: UInt64,
+  released_bytes: UInt64, held_locks: UInt64, guard_markers: GuardMarkers, marked_page: Option[UInt64], protected_page: Option[UInt64],
+  has_signal_stack: Bool, started: Option[Strand],
+)
+
+fn write_word(memory: mut objects.Memory, target: objects.Pointer, bits: UInt64, count: UInt64)
+  uses Panic
+{
+  (mut memory.write(target, bits.to_little_endian_bytes()[..count])).expect("the word is writable")
+}
+
+fn read_words(arguments: List[values.Value]) -> List[objects.Pointer]
+  uses Panic
+{
+  arguments.map(fn(argument) { if argument is Word(pointer) { pointer } else { Panic.crash("an argument is no word") } })
+}
+
+fn measure_text(memory: objects.Memory, start: objects.Pointer) -> UInt64
+  uses Panic
+{
+  for length: UInt64 in 0..4096 {
+    if memory.read(start with (address: start.address + length), count: 1) == Ok([0]) { return length }
+  }
+  Panic.crash("the text has no terminator")
+}
+
+fn give_word(bits: UInt64) -> interpreter.Answer { interpreter.Answer.Returned([values.word(bits)]) }
+
+fn System.place_zeroed(mut self, memory: mut objects.Memory, count: UInt64) -> UInt64
+  uses Panic
+{
+  self.object_count += 1
+  let name = symbol.Referent.Defined(symbol.Symbol.Item(high: 1, low: self.object_count))
+  let placed = mut memory.define_zeroed(name, count: count + self.page, is_writable: true)
+  (placed.address + self.page - 1) / self.page * self.page
+}
+
+fn System.map(mut self, memory: mut objects.Memory, bytes: UInt64) -> UInt64
+  uses Panic
+{
+  self.mapped_bytes += bytes
+  mut self.place_zeroed(mut memory, bytes)
+}
+
+fn System.write(mut self, memory: mut objects.Memory, source: objects.Pointer, count: UInt64) -> UInt64
+  uses Panic
+{
+  let error_address = objects.at_address(self.error_address)
+  if self.interruptions > 0 {
+    self.interruptions -= 1
+    write_word(mut memory, error_address, bits: 4, count: 4)
+    return UInt64.maximum
+  }
+  if self.is_full {
+    write_word(mut memory, error_address, bits: 11, count: 4)
+    return UInt64.maximum
+  }
+  let written = ordering.min(count, self.write_limit)
+  mut self.output.append(memory.read(source, written).expect("the output is written"))
+  written
+}
+
+fn advice(constant: system_library.Constant) -> UInt64
+  uses Panic
+{
+  system_library.evaluate_constant(constant, linux.os).to_unsigned_bits() % 0x1_0000_0000
+}
+
+fn System.accepts_advice(mut self, start: UInt64, count: UInt64, requested: UInt64) -> Bool
+  uses Panic
+{
+  if requested == advice(system_library.Constant.ReleasePages) {
+    if start % self.page != 0 || count % self.page != 0 { Panic.crash("the system releases a part of a page") }
+    self.released_bytes += count
+    return true
+  }
+  if self.guard_markers is Unchecked { return true }
+  if self.guard_markers is Unknown || requested == advice(system_library.Constant.UnknownAdvice) { return false }
+  if requested == advice(system_library.Constant.InstallGuard) && count > 0 {
+    if self.guard_markers is Refused { return false }
+    self.marked_page = Some(start)
+  }
+  true
+}
+
+fn System.answer_import(
+  mut self, name: String, passed: List[objects.Pointer], memory: mut objects.Memory,
+) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  if self.refused.contains(name) { return Ok(give_word(if name == "mmap" || name == "mremap" { UInt64.maximum } else { negative_one })) }
+  let result = match name {
+    "write" => mut self.write(mut memory, source: passed[1], count: passed[2].address)
+    "poll" => {
+      self.is_full = false
+      1
+    }
+    "memcpy" => {
+      mut memory.move_bytes(target: passed[0], source: passed[1], count: ordering.min(passed[2].address, greatest_copy))?
+      passed[0].address
+    }
+    "memset" => {
+      mut memory.write(passed[0], List.filled(integers.from_integer(passed[1].address % 256), count: passed[2].address))?
+      passed[0].address
+    }
+    "strlen" => measure_text(memory, passed[0])
+    "__errno_location" => self.error_address
+    "getpagesize" => self.page
+    "getrlimit" => {
+      write_word(mut memory, passed[1], bits: self.stack_limit, count: 8)
+      0
+    }
+    "mmap" => mut self.map(mut memory, bytes: passed[1].address)
+    "munmap" => {
+      self.mapped_bytes -= passed[1].address
+      0
+    }
+    "mremap" => {
+      let moved = mut self.map(mut memory, bytes: passed[2].address)
+      mut memory.move_bytes(target: objects.at_address(moved), source: passed[0], count: self.page)?
+      self.mapped_bytes -= passed[1].address
+      moved
+    }
+    "madvise" => if mut self.accepts_advice(start: passed[0].address, count: passed[1].address, requested: passed[2].address) { 0 } else { negative_one }
+    "mprotect" => {
+      self.protected_page = if passed[2].address == 0 { Some(passed[0].address) } else { None }
+      0
+    }
+    "sigaltstack" => {
+      let flags = passed[0].address + system_library.find_field(system_library.Field.SignalStackFlags, linux).offset()
+      let bits = values.decode_bits(memory.read(objects.at_address(flags), count: 4)?)
+      self.has_signal_stack = bits != advice(system_library.Constant.DisableSignalStack)
+      0
+    }
+    "pthread_mutex_lock" => {
+      self.held_locks += 1
+      0
+    }
+    "pthread_mutex_unlock" => {
+      self.held_locks -= 1
+      0
+    }
+    "pthread_mutex_destroy" | "pthread_setspecific" | "sigaction" => 0
+    "_exit" => {
+      self.exit_status = Some(passed[0].address)
+      return Ok(interpreter.Answer.Stopped)
+    }
+    other => Panic.crash("${other} is not simulated")
+  }
+  Ok(give_word(result))
+}
+
+fn System.answer_call(
+  mut self, callee: symbol.Referent, arguments: List[values.Value], memory: mut objects.Memory,
+) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  let passed = read_words(arguments)
+  match callee {
+    Imported(imported) => mut self.answer_import(imported.name.text, passed, mut memory)
+    Defined(Machine(ReadFramePointer)) => Ok(give_word(self.frame))
+    Defined(Machine(ReadThreadPointer)) => Ok(give_word(self.thread + runtime.thread_size))
+    Defined(Machine(StartStack)) => {
+      self.started = Some(Strand(code: memory.find_code(passed[1])?, record: passed[2].address))
+      Ok(give_word(passed[0].address))
+    }
+    Defined(_) => Panic.crash("the routine calls a function that is not simulated")
+  }
+}
+
+fn is_stack_switch(callee: symbol.Referent) -> Bool { callee is Defined(Machine(SwitchStack)) }
+
+fn System.run_strand(mut self, program: interpreter.Program, memory: mut objects.Memory) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  let started = own self.started
+  self.started = None
+  let Some((code: Defined(entry), record)) = started else { Panic.crash("the resumed strand is not a new one") }
+  let finished = interpreter.run(
+    program,
+    fn(callee, passed, reached) modifies self {
+      if is_stack_switch(callee) { Ok(interpreter.Answer.Stopped) } else { mut self.answer_call(callee, passed, mut reached) }
+    },
+    copy memory, entry, [values.word(record)], step_limit: 1_000_000,
+  )
+  memory = copy finished.memory
+  match finished.ending {
+    Stopped => Ok(if self.exit_status is Some(_) { interpreter.Answer.Stopped } else { interpreter.Answer.Returned([]) })
+    Faulted(fault, ..) => Err(copy fault)
+    Returned(_) | Unfinished => Panic.crash("the strand does not leave its stack")
+  }
+}
+
+fn System.answer(
+  mut self, program: interpreter.Program, callee: symbol.Referent, arguments: List[values.Value], memory: mut objects.Memory,
+) -> Result[interpreter.Answer, faults.Fault]
+  uses Panic
+{
+  if is_stack_switch(callee) { mut self.run_strand(program, mut memory) } else { mut self.answer_call(callee, arguments, mut memory) }
+}
+
+internal type Simulation(program: interpreter.Program, memory: objects.Memory, system: System)
+
+fn define_static(memory: mut objects.Memory, static_object: routines.StaticObject)
+  uses Panic
+{
+  let referent = symbol.Referent.Defined(routines.static_symbol(static_object))
+  let fragment = runtime.render_static_object(static_object, linux)
+  let _ = if fragment.section is ZeroedData(length) {
+    mut memory.define_zeroed(referent, count: length, is_writable: true)
+  } else {
+    mut memory.define(referent, fragment.bytes, is_writable: true)
+  }
+}
+
+internal fn Simulation.create() -> Simulation
+  uses Panic, RunForever
+{
+  var program = interpreter.Program.empty()
+  var memory = objects.Memory.empty()
+  for text in runtime.list_runtime_texts() {
+    let _ = mut memory.define(symbol.Referent.Defined(data.text_symbol(text)), text.bytes(), is_writable: false)
+  }
+  for static_object in routines.list_static_objects() { define_static(mut memory, static_object) }
+  for routine in routines.list_routines() {
+    let name = routines.routine_symbol(routine)
+    let _ = mut memory.define_code(symbol.Referent.Defined(name))
+    mut program.add(name, lower(routine, linux, counts_blocks: true))
+  }
+  let error = mut memory.define_zeroed(symbol.Referent.Defined(symbol.Symbol.Item(high: 1, low: 0)), count: 4, is_writable: true)
+  var simulation = Simulation(own program, own memory, system: System(
+    output: [], frame: 0, thread: 0, exit_status: None, error_address: error.address, interruptions: 0, write_limit: UInt64.maximum,
+    is_full: false, stack_limit: UInt64.maximum, page: page_bytes, refused: [], object_count: 0, mapped_bytes: 0, released_bytes: 0,
+    held_locks: 0, guard_markers: GuardMarkers.Supported, marked_page: None, protected_page: None, has_signal_stack: false, started: None,
+  ))
+  mut simulation.set_static(routines.StaticObject.StackBytes, stack_bytes)
+  mut simulation.set_static(routines.StaticObject.PageBytes, page_bytes)
+  let _ = mut simulation.enter_new_thread()
+  own simulation
+}
+
+internal fn Simulation.enter_new_thread(mut self) -> UInt64
+  uses Panic
+{
+  self.system.thread = mut self.hold_zeroed(runtime.thread_size)
+  self.system.thread
+}
+
+internal fn Simulation.hold_zeroed(mut self, count: UInt64) -> UInt64
+  uses Panic
+{
+  mut self.system.place_zeroed(mut self.memory, count)
+}
+
+internal fn Simulation.hold_bytes(mut self, bytes: List[UInt8]) -> UInt64
+  uses Panic
+{
+  let address = mut self.hold_zeroed(bytes.length())
+  (mut self.memory.write(objects.at_address(address), bytes)).expect("the bytes are writable")
+  address
+}
+
+internal fn Simulation.hold_words(mut self, words: List[UInt64]) -> UInt64
+  uses Panic
+{
+  mut self.hold_bytes(words.flat_map(fn(bits) { bits.to_little_endian_bytes().to_list() }))
+}
+
+internal fn Simulation.read_word(self, address: UInt64) -> UInt64
+  uses Panic
+{
+  values.decode_bits(self.memory.read(objects.at_address(address), count: 8).expect("the word is written"))
+}
+
+internal fn Simulation.write_word(mut self, address: UInt64, bits: UInt64)
+  uses Panic
+{
+  write_word(mut self.memory, objects.at_address(address), bits, count: 8)
+}
+
+internal fn Simulation.find_static(self, static_object: routines.StaticObject) -> UInt64
+  uses Panic
+{
+  self.memory.find_symbol(symbol.Referent.Defined(routines.static_symbol(static_object))).expect("the static object is simulated").address
+}
+
+internal fn Simulation.read_static(self, static_object: routines.StaticObject) -> UInt64
+  uses Panic
+{
+  self.read_word(self.find_static(static_object))
+}
+
+internal fn Simulation.set_static(mut self, static_object: routines.StaticObject, bits: UInt64)
+  uses Panic
+{
+  let count: UInt64 = if static_object is ReportDescriptor { 4 } else { 8 }
+  write_word(mut self.memory, objects.at_address(self.find_static(static_object)), bits, count)
+}
+
+internal fn Simulation.define_code(mut self, code: symbol.Symbol, function: own ssa.Function) -> UInt64
+  uses Panic
+{
+  mut self.program.add(code, own function)
+  (mut self.memory.define_code(symbol.Referent.Defined(code))).address
+}
+
+internal fn Simulation.run(mut self, routine: routines.Routine, arguments: List[UInt64]) -> Option[List[UInt64]]
+  uses Panic
+{
+  var system = copy self.system
+  let memory = own self.memory
+  self.memory = objects.Memory.empty()
+  let finished = interpreter.run(
+    self.program, fn(callee, passed, reached) modifies system { mut system.answer(self.program, callee, passed, mut reached) }, own memory,
+    routines.routine_symbol(routine), arguments.map(values.word), step_limit: 10_000_000,
+  )
+  self.system = own system
+  self.memory = copy finished.memory
+  match finished.ending {
+    Returned(results) => Some(read_words(results).map(fn(result) { result.address }))
+    Stopped => None
+    Faulted(fault, ..) => {
+      let _ = echo fault
+      Panic.crash("${routines.routine_name(routine)} faults")
+    }
+    Unfinished => Panic.crash("${routines.routine_name(routine)} does not end")
+  }
+}
+
+internal fn Simulation.complete(mut self, routine: routines.Routine, arguments: List[UInt64])
+  uses Panic
+{
+  if mut self.run(routine, arguments) != Some([]) { Panic.crash("${routines.routine_name(routine)} does not return") }
+}
+
+internal fn Simulation.call(mut self, routine: routines.Routine, arguments: List[UInt64]) -> UInt64
+  uses Panic
+{
+  let results = mut self.run(routine, arguments)
+  if own results is Some(returned) && returned.first() is Some(result) { result } else { Panic.crash("${routines.routine_name(routine)} returns nothing") }
+}
+
+internal fn Simulation.show_output(self) -> String
+  uses Panic
+{
+  String.from_utf8(copy self.system.output).ok().expect("the output is text")
+}
+
+internal fn Simulation.expect_exit(self, output: String, status: UInt64)
+  uses Panic
+{
+  if self.show_output() != output { Panic.crash("expected the output ${output}, got ${self.show_output()}") }
+  if self.system.exit_status != Some(status) {
+    let _ = echo self.system.exit_status
+    Panic.crash("expected the status ${status}")
+  }
+}
+
+internal fn Simulation.fail(mut self, routine: routines.Routine, arguments: List[UInt64], failure: routines.Failure)
+  uses Panic
+{
+  if mut self.run(routine, arguments) is Some(_) { Panic.crash("${routines.routine_name(routine)} returns") }
+  self.expect_exit("panic: ${failure.message()}\n", status: 101)
+}

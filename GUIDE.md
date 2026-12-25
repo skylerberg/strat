@@ -1509,7 +1509,9 @@ test "tagged templates" {
 - **Iteration:** `for key, value in map` unpacks `map.Entry` tuple types;
   `keys()` and `values()` iterate one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
-  is expected. `standard.collections` also provides `Deque`, `Heap`,
+  is expected. `Map` and `Set` do not implement `Equal`, `Ordered`, or `Hash`;
+  compare two `Map`s with `has_equal_entries` and two `Set`s with
+  `has_same_elements`. `standard.collections` also provides `Deque`, `Heap`,
   `SortedMap`, `SortedSet`, `BitSet`, and `LruCache`. Compare the elements of
   two `Deque`s with `has_same_elements`, and those of two `Heap`s through
   `to_sorted_list`, not with `==`.
@@ -1600,9 +1602,9 @@ Equal values always compare as `Ordering.Equal` and hash identically. To sort
 by a particular field, use `sort_by_key`.
 
 `==` compares the runtime fields of every record, including the fields of an
-opaque type, and no type can replace it. Two maps are equal when they have the
-same keys with equal values, and two sets when they have the same elements.
-Insertion order does not count.
+opaque type, and no type can replace it. `Map` and `Set` do not implement
+`Equal`, `Ordered`, or `Hash`; use `Map.has_equal_entries` and
+`Set.has_same_elements` to compare them by logical contents.
 
 Some types of the standard library have several representations of one value.
 For them, `==` compares the representations, and a method compares the values:
