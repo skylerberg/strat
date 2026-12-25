@@ -13,8 +13,8 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 `install.sh` downloads the latest release from GitHub, checks the archive
 against the release's `SHA256SUMS`, and installs the compiler as
 `~/.strat/bin/strat` and its standard library under
-`~/.strat/share/strat/standard`. Releases are built for Linux on x86-64 and
-macOS on ARM64. Put `~/.strat/bin` on `PATH`.
+`~/.strat/share/strat/standard`. Releases are built for Linux on x86-64,
+with glibc 2.34 or later, and macOS on ARM64. Put `~/.strat/bin` on `PATH`.
 
 | Option | Variable | Default |
 |---|---|---|
@@ -67,6 +67,10 @@ supply macOS runners, run `release.sh` on an Apple Silicon Mac:
 (dispatching it with `skip_macos=true` for a new tag or reusing and cancelling
 an existing run for an already-pushed tag), publishes the release via
 `tools/release/publish.sh`, and installs it with `install.sh`.
+
+`tools/release/check_glibc.sh` rejects a Linux compiler that requires a glibc
+newer than 2.34. CI runs it on each pull request, and `package.sh` runs it on
+each Linux release.
 
 Before publication, both paths run CI on `main` with the Linux archive
 and verify its checksum. CI saves the code databases for the stage1 build,
