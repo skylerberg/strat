@@ -1,4 +1,5 @@
 use backend.block_layout
+use backend.block_layout.equal_blocks
 use backend.object
 use backend.registers
 use backend.selection.frame_layout
@@ -173,24 +174,53 @@ fn emit_steps(
 
 type Ending =
   | Stop
-  | Leave
   | Jump(target: UInt64)
   | Branch(test: machine.FlagTest, yes: UInt64, no: UInt64)
   | BranchOrder(equal: UInt64, below: UInt64, above: UInt64)
+  | Table(targets: List[UInt64])
 
 transparent proof fn ends_below(ending: Ending, count: UInt64) -> Bool {
   match ending {
-    Stop | Leave => true
+    Stop => true
     Jump(target) => target < count
     Branch(yes, no, ..) => yes < count && no < count
     BranchOrder(equal, below, above) => equal < count && below < count && above < count
+    Table(targets) => forall i in 0..targets.length() => targets[i] < count
   }
 }
 
-theorem ending_stays_below(ending: Ending, count: UInt64, larger: UInt64)
-  requires ends_below(ending, count) && count <= larger
-  ensures ends_below(ending, count: larger)
-{}
+fn Ending.redirect(self, numbers: List[UInt64], proof count: UInt64) -> Ending
+  requires ends_below(self, count: numbers.length()) && (forall i in 0..numbers.length() => numbers[i] < count)
+  ensures ends_below(result, count)
+{
+  match self {
+    Stop => Ending.Stop
+    Jump(target) => Ending.Jump(numbers[target])
+    Branch(test, yes, no) => Ending.Branch(test, yes: numbers[yes], no: numbers[no])
+    BranchOrder(equal, below, above) => Ending.BranchOrder(equal: numbers[equal], below: numbers[below], above: numbers[above])
+    Table(targets) => {
+      var redirected: List[UInt64] = List.with_capacity(targets.length())
+      for index in 0..targets.length()
+        invariant forall i in 0..redirected.length() => redirected[i] < count
+      {
+        mut redirected.push(numbers[targets[index]])
+      }
+      Ending.Table(own redirected)
+    }
+  }
+}
+
+fn Ending.measure(self) -> UInt64
+  cost allocations == 0
+{
+  match self {
+    Stop => 0
+    Jump(_) => encoding.Jump.Always.long_length()
+    Branch(..) => encoding.short_jump_length
+    BranchOrder(..) => 2 * encoding.short_jump_length
+    Table(targets) => integers.saturating_multiply(targets.length(), 4)
+  }
+}
 
 fn emit_exit(
   selection: stack_frame.Selection,
@@ -198,13 +228,15 @@ fn emit_exit(
   frame: frame_layout.Frame,
   options: encoding.Options,
   block: UInt64,
+  leaving: Option[UInt64],
+  proof count: UInt64,
   flag: own Option[flag_states.FlagState],
   draft: mut rendering.Draft,
 ) -> Result[Ending, Failure]
   requires emission.is_allocated(selection, allocation, frame)
-  requires block < selection.blocks.length()
+  requires block < selection.blocks.length() && selection.blocks.length() <= count && (leaving is Some(added) ==> added < count)
   ensures rendering.extends(draft, old(draft))
-  ensures result is Ok(ending) ==> ends_below(ending, count: selection.blocks.length())
+  ensures result is Ok(ending) ==> ends_below(ending, count)
 {
   let (steps, exit) = selection.blocks[block]
   let point = registers.MovePoint(block, before_step: steps.length())
@@ -213,10 +245,10 @@ fn emit_exit(
     assert registers.continues_below(allocation.problem().blocks[block], count: selection.blocks.length())
   }
   match exit {
-    Stop => {
-      let leaves = allocation.frame_of(block).is_framed && steps.last() is Some(step) && step.stack is Returns
-      Ok(if leaves { Ending.Leave } else { Ending.Stop })
-    }
+    Stop => Ok(match leaving {
+      Some(added) => Ending.Jump(target: added)
+      None => Ending.Stop
+    })
     Jump(target) => Ok(Ending.Jump(target))
     Branch(check, test, yes, no) => {
       let compared = locate_check(allocation, frame, check, point)?
@@ -238,39 +270,21 @@ fn emit_exit(
       }
       Ok(Ending.BranchOrder(equal, below, above))
     }
-    JumpThroughTable(_) => {
+    JumpThroughTable(entries) => {
+      let successors = selection.problem.blocks[block].successors
+      var targets: List[UInt64] = List.with_capacity(entries.length())
+      for index in 0..entries.length()
+        invariant forall i in 0..targets.length() => targets[i] < count
+      {
+        mut targets.push(successors[entries[index]].block)
+      }
       let address = stack_frame.register_from(allocation.locate(point).registers[0])
       var code = encoding.Code.empty()
       mut code.encode(encoding.jump_indirect(encoding.Place.InRegister(address)))
       mut draft.add_code(own code)
-      Ok(Ending.Stop)
+      Ok(Ending.Table(own targets))
     }
   }
-}
-
-fn list_table(
-  selection: stack_frame.Selection, positions: List[UInt64], block: UInt64, proof label_count: UInt64,
-) -> List[UInt64]
-  requires selection.blocks.length() <= positions.length()
-  requires registers.has_targets(selection.problem)
-  requires forall i in 0..positions.length() => positions[i] < label_count
-  ensures forall i in 0..result.length() => result[i] < label_count
-{
-  if block >= selection.blocks.length() { return [] }
-  let successors = selection.problem.blocks[block].successors
-  var targets: List[UInt64] = []
-  proof {
-    assert stack_frame.describes(selection.problem.blocks[block], selection.blocks[block])
-    assert registers.continues_below(selection.problem.blocks[block], count: selection.blocks.length())
-  }
-  if selection.blocks[block].exit is JumpThroughTable(entries) {
-    for index in 0..entries.length()
-      invariant forall i in 0..targets.length() => targets[i] < label_count
-    {
-      mut targets.push(positions[successors[entries[index]].block])
-    }
-  }
-  targets
 }
 
 theorem a_label_at_the_end_stays_inside(before: List[UInt64], after: List[UInt64], end: UInt64, later_end: UInt64)
@@ -285,17 +299,25 @@ theorem a_label_at_the_end_stays_inside(before: List[UInt64], after: List[UInt64
     }
 }
 
-type Body(code: rendering.Draft, ending: Ending)
+type Body(code: rendering.Draft, ending: Ending, is_framed: Bool)
   invariant code.label_count == 1
+
+fn Body.redirect(self, numbers: List[UInt64], proof count: UInt64) -> Body
+  requires ends_below(self.ending, count: numbers.length()) && (forall i in 0..numbers.length() => numbers[i] < count)
+  ensures ends_below(result.ending, count)
+{
+  Body(code: copy self.code, ending: self.ending.redirect(numbers, count), is_framed: self.is_framed)
+}
 
 fn emit_body(
   selection: stack_frame.Selection, allocation: registers.Allocation, frame: frame_layout.Frame, options: encoding.Options, block: UInt64,
+  leaving: Option[UInt64], proof count: UInt64,
 ) -> Result[Body, Failure]
   requires emission.is_allocated(selection, allocation, frame)
-  requires block < selection.blocks.length()
-  ensures result is Ok(body) ==> ends_below(body.ending, count: selection.blocks.length())
+  requires block < selection.blocks.length() && selection.blocks.length() <= count && (leaving is Some(added) ==> added < count)
+  ensures result is Ok(body) ==> ends_below(body.ending, count)
 {
-  let (at_start, at_end, ..) = allocation.frame_of(block)
+  let (is_framed, at_start, at_end, ..) = allocation.frame_of(block)
   var draft = rendering.Draft.of_body()
   mut draft.add_code(stack_frame.cross_boundary(frame, at_start))
   let readers = list_flag_readers(selection.blocks[block])
@@ -306,58 +328,75 @@ fn emit_body(
   let boundary = stack_frame.cross_boundary(frame, at_end)
   let exit_flag: Option[flag_states.FlagState] = if boundary.length() > 0 { None } else { own after_moves }
   mut draft.add_code(own boundary)
-  let ending = emit_exit(selection, allocation, frame, options, block, own exit_flag, mut draft)?
-  Ok(Body(code: own draft, ending))
+  let ending = emit_exit(selection, allocation, frame, options, block, leaving, count, own exit_flag, mut draft)?
+  Ok(Body(code: own draft, own ending, is_framed))
 }
 
-fn body_of(code: own encoding.Code) -> rendering.Draft
-  ensures result.label_count == 1
+fn leave_frame(frame: frame_layout.Frame) -> Body
+  ensures result.ending is Stop
 {
-  var body = rendering.Draft.of_body()
-  mut body.add_code(own code)
-  body
+  var draft = rendering.Draft.of_body()
+  mut draft.add_code(stack_frame.return_from(frame))
+  Body(code: own draft, ending: Ending.Stop, is_framed: true)
 }
 
 fn emit_bodies(
   selection: stack_frame.Selection, allocation: registers.Allocation, frame: frame_layout.Frame, options: encoding.Options,
+  leaving: block_layout.LeavingBlocks,
 ) -> Result[List[Body], Failure]
-  requires emission.is_allocated(selection, allocation, frame)
-  ensures result is Ok(bodies) ==> bodies.length() == selection.blocks.length()
+  requires emission.is_allocated(selection, allocation, frame) && leaving.block_count == selection.blocks.length()
+  ensures result is Ok(bodies) ==> bodies.length() == selection.blocks.length() + leaving.returns.length()
   ensures result is Ok(bodies) ==> forall i in 0..bodies.length() => ends_below(bodies[i].ending, count: bodies.length())
 {
-  let count = selection.blocks.length()
+  let count = selection.blocks.length() + leaving.returns.length()
   var bodies: List[Body] = List.with_capacity(count)
-  for block in 0..count
+  for block in 0..selection.blocks.length()
     invariant bodies.length() == block && forall i in 0..bodies.length() => ends_below(bodies[i].ending, count)
   {
-    mut bodies.push(emit_body(selection, allocation, frame, options, block)?)
+    mut bodies.push(emit_body(selection, allocation, frame, options, block, leaving.of_returns[block], count)?)
+  }
+  for position in 0..leaving.returns.length()
+    invariant bodies.length() == selection.blocks.length() + position
+    invariant forall i in 0..bodies.length() => ends_below(bodies[i].ending, count)
+  {
+    mut bodies.push(leave_frame(frame))
   }
   Ok(own bodies)
 }
 
 fn end_block(
-  draft: mut rendering.Draft, ending: Ending, block: UInt64, position: UInt64, layout: block_layout.Layout, flow: block_layout.Flow,
-  epilogue: rendering.Draft,
+  draft: mut rendering.Draft, ending: Ending, position: UInt64, proof block_count: UInt64,
+  is_colder: (fn(first: UInt64, second: UInt64) -> Bool requires first < block_count && second < block_count),
 )
-  requires block < flow.blocks.length() && layout.positions.length() == flow.blocks.length()
-  requires ends_below(ending, count: flow.blocks.length()) && epilogue.label_count == 1
-  requires position < layout.order.length() && layout.order.length() <= draft.label_count
+  requires ends_below(ending, count: block_count) && position < block_count && block_count <= draft.label_count
   ensures rendering.extends(draft, old(draft))
 {
-  let positions = layout.positions
   let next = position + 1
-  let is_colder = fn(first: UInt64, second: UInt64) { layout.is_colder(flow.blocks[block], first, second) }
   match ending {
-    Stop => {}
-    Leave => match flow.shares_epilogue(block) {
-      Some(shared) => if positions[shared] != next { mut draft.jump(encoding.Jump.Always, target: positions[shared]) }
-      None => mut draft.add_body(epilogue, table: position)
-    }
-    Jump(target) => if positions[target] != next { mut draft.jump(encoding.Jump.Always, target: positions[target]) }
-    Branch(test, yes, no) => mut draft.branch(layout.order.length(), test, yes: positions[yes], no: positions[no], next, is_colder)
-    BranchOrder(equal, below, above) =>
-      mut draft.branch_order(layout.order.length(), equal: positions[equal], below: positions[below], above: positions[above], next, is_colder)
+    Stop | Table(_) => {}
+    Jump(target) => if target != next { mut draft.jump(encoding.Jump.Always, target) }
+    Branch(test, yes, no) => mut draft.branch(block_count, test, yes, no, next, is_colder)
+    BranchOrder(equal, below, above) => mut draft.branch_order(block_count, equal, below, above, next, is_colder)
   }
+}
+
+fn lay_out_blocks(allocation: registers.Allocation, bodies: List[Body], leaving: block_layout.LeavingBlocks) -> List[block_layout.Block]
+  requires leaving.block_count == allocation.problem().blocks.length()
+  requires bodies.length() == allocation.problem().blocks.length() + leaving.returns.length()
+  requires forall i in 0..bodies.length() => ends_below(bodies[i].ending, count: bodies.length())
+  ensures result.length() == bodies.length() && block_layout.are_connected(result)
+{
+  let described = block_layout.describe_blocks(
+    allocation, leaving, only_jumps: fn(block) { bodies[block].ending is Jump(_) && bodies[block].code.pieces.is_empty() },
+    jumps_indirectly: fn(block) { bodies[block].ending is Table(_) },
+  )
+  equal_blocks.join(
+    own described, describe: fn(block, classes) { bodies[block].redirect(classes, count: bodies.length()) },
+    bytes_beyond_jump: fn(block) {
+      let bytes = integers.saturating_add(bodies[block].code.measure(), bodies[block].ending.measure())
+      integers.to_float64(bytes) - integers.to_float64(encoding.Jump.Always.long_length())
+    },
+  )
 }
 
 internal fn emit_blocks(
@@ -368,15 +407,12 @@ internal fn emit_blocks(
 ) -> Result[rendering.Program, Failure]
   requires emission.is_allocated(selection, allocation, frame)
 {
-  let bodies = emit_bodies(selection, allocation, frame, options)?
-  let leaving = stack_frame.return_from(frame)
-  let bytes_beyond_jump = integers.to_float64(leaving.length()) - integers.to_float64(encoding.Jump.Always.long_length())
-  let epilogue = body_of(own leaving)
-  let flow = block_layout.describe_flow(
-    allocation, jumps_indirectly: fn(block) { selection.blocks[block].exit is JumpThroughTable(_) },
-    returns: fn(block) { bodies[block].ending is Leave }, bytes_beyond_jump,
+  let leaving = block_layout.add_leaving_blocks(
+    allocation, returns: fn(block) { selection.blocks[block].steps.last() is Some(step) && step.stack is Returns },
   )
-  let layout = block_layout.arrange(flow.blocks)
+  let bodies = emit_bodies(selection, allocation, frame, options, leaving)?
+  let blocks = lay_out_blocks(allocation, bodies, leaving)
+  let layout = block_layout.arrange(blocks)
   let order = layout.order
   let count = order.length()
   var draft = rendering.Draft(pieces: [], label_count: 2 * count)
@@ -389,13 +425,9 @@ internal fn emit_blocks(
     proof let before = labels
     proof let start = draft.pieces.length()
     mut labels.push(draft.pieces.length())
-    if block < bodies.length() {
-      proof { ending_stays_below(bodies[block].ending, count: bodies.length(), larger: flow.blocks.length()) }
-      mut draft.add_body(bodies[block].code, table: count + position)
-      end_block(mut draft, bodies[block].ending, block, position, layout, flow, epilogue)
-    } else {
-      mut draft.add_body(epilogue, table: count + position)
-    }
+    mut draft.add_body(bodies[block].code, table: count + position)
+    let ending = bodies[block].ending.redirect(layout.positions, count)
+    end_block(mut draft, ending, position, block_count: count, is_colder: fn(first, second) { layout.is_colder(blocks[block], first, second) })
     proof { a_label_at_the_end_stays_inside(before, labels, start, draft.pieces.length()) }
   }
   for position in 0..count
@@ -405,8 +437,9 @@ internal fn emit_blocks(
     proof let before = labels
     proof let start = draft.pieces.length()
     mut labels.push(draft.pieces.length())
-    let targets = list_table(selection, layout.positions, order[position], draft.label_count)
-    if !targets.is_empty() { mut draft.add_offsets(base: count + position, own targets) }
+    if bodies[order[position]].ending.redirect(layout.positions, count) is Table(targets) {
+      mut draft.add_offsets(base: count + position, copy targets)
+    }
     proof { a_label_at_the_end_stays_inside(before, labels, start, draft.pieces.length()) }
   }
   Ok((own draft).finish(own labels))
