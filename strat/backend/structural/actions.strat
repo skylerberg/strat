@@ -1,0 +1,177 @@
+use backend.callables.callee
+use backend.numbers
+use backend.shapes
+use core.identity
+use core.types
+use specialization
+use standard_library.well_known
+use support.tables
+use type_properties
+
+internal type Action =
+  | Nothing
+  | Calls(callee: callee.Callee)
+  | Retains
+  | Releases(last: callee.Callee)
+  | Relates(numeric: numbers.Numeric)
+  | Divides
+
+internal type Piece(offset: UInt64, size: UInt64, shape: tables.Id[shapes.Shape], action: Action)
+
+internal let misapplied: String = "an operation is applied to a value that does not support it"
+
+let outlined_variant_count: UInt64 = 3
+let outlined_field_count: UInt64 = 4
+
+fn relates_values(operation: callee.Operation) -> Bool
+  cost allocations == 0
+{
+  operation is Equal | Compare | Hash
+}
+
+fn call_routine(operation: callee.Operation, part: own callee.Part) -> callee.Callee {
+  callee.Callee.Structural(callee.Routine(operation, own part))
+}
+
+internal fn is_list_cursor(type: types.Type) -> Bool {
+  type is Named(_) && type_properties.known_type(type) is Some(ListCursor)
+}
+
+fn is_outlined(shape: shapes.Shape) -> Bool {
+  if shape.is_plain { return false }
+  if is_list_cursor(shape.type) { return true }
+  match shape.form {
+    Record(parts) => parts.length() >= outlined_field_count
+    Sum(variants, ..) => variants.length() >= outlined_variant_count
+    _ => false
+  }
+}
+
+fn find_action(shapes: shapes.Shapes, operation: callee.Operation, subject: tables.Id[shapes.Shape]) -> Action
+  uses Panic, RunForever
+{
+  let shape = shapes.read(subject)
+  if operation is Equal && shape.type is Named(applied) && type_properties.known_type(shape.type) is Some(Map) {
+    return Action.Calls(callee.Callee.Function(specialization.instantiate(
+      definition: identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.MapHasEqualEntries)),
+      arguments: applied.substitution(),
+    )))
+  }
+  if is_outlined(shape) { return Action.Calls(call_routine(operation, callee.Part.Value(copy shape.type))) }
+  find_inline_action(shapes, operation, subject)
+}
+
+fn find_inline_action(shapes: shapes.Shapes, operation: callee.Operation, subject: tables.Id[shapes.Shape]) -> Action
+  uses Panic, RunForever
+{
+  let (type, form, is_plain, ..) = shapes.read(subject)
+  if is_plain && !relates_values(operation) { return Action.Nothing }
+  match form {
+    Number(numeric) => Action.Relates(numeric)
+    Header(_) => {
+      let Storage(element) = type else { Panic.crash(misapplied) }
+      Action.Calls(call_routine(operation, callee.Part.Buffer(copy element)))
+    }
+    Pointer(..) => find_pointer_action(operation, type)
+    Resource(_) if operation is Drop => Action.Calls(call_routine(operation, callee.Part.Value(copy type)))
+    Function if !relates_values(operation) => Action.Nothing
+    Record(parts) => if do_nothing(shapes, operation, parts) { Action.Nothing } else { Action.Divides }
+    Array(element, ..) => if describe_piece(shapes, operation, element).action is Nothing { Action.Nothing } else { Action.Divides }
+    Sum(variants, ..) => {
+      let is_idle = !relates_values(operation) && variants.all(fn(variant) {
+        variant is Inline(parts) && do_nothing(shapes, operation, parts)
+      })
+      if variants.is_empty() || is_idle { Action.Nothing } else { Action.Divides }
+    }
+    Vector(_) | Resource(_) | Function => Panic.crash(misapplied)
+  }
+}
+
+fn do_nothing(shapes: shapes.Shapes, operation: callee.Operation, parts: List[shapes.Part]) -> Bool
+  uses Panic, RunForever
+{
+  parts.all(fn(part) { describe_piece(shapes, operation, part.shape).action is Nothing })
+}
+
+fn find_pointer_action(operation: callee.Operation, pointer: types.Type) -> Action
+  uses Panic
+{
+  match pointer, operation {
+    View(viewed), Equal | Compare | Hash => Action.Calls(call_routine(operation, callee.Part.View(copy viewed)))
+    Mut(_), Drop => Action.Nothing
+    Shared(_), Copy => Action.Retains
+    Shared(contents), Drop => Action.Releases(last: call_routine(operation, callee.Part.Shared(copy contents)))
+    _, _ => Panic.crash(misapplied)
+  }
+}
+
+internal fn describe_piece(shapes: shapes.Shapes, operation: callee.Operation, shape: tables.Id[shapes.Shape]) -> Piece
+  uses Panic, RunForever
+{
+  let operand = if relates_values(operation) { shapes.forget_borrow(shape) } else { shape }
+  Piece(offset: 0, size: shapes.read(operand).layout.size, shape: operand, action: find_action(shapes, operation, operand))
+}
+
+internal fn describe_inline_piece(shapes: shapes.Shapes, operation: callee.Operation, shape: tables.Id[shapes.Shape]) -> Piece
+  uses Panic, RunForever
+{
+  Piece(offset: 0, size: shapes.read(shape).layout.size, shape, action: find_inline_action(shapes, operation, shape))
+}
+
+internal fn list_pieces(shapes: shapes.Shapes, operation: callee.Operation, parts: List[shapes.Part]) -> List[Piece]
+  uses Panic, RunForever
+{
+  var pieces: List[Piece] = []
+  for (offset, shape) in parts {
+    let piece = describe_piece(shapes, operation, shape)
+    if !(piece.action is Nothing) { mut pieces.push((own piece) with (offset: offset)) }
+  }
+  own pieces
+}
+
+internal fn list_variant_pieces(
+  shapes: shapes.Shapes, operation: callee.Operation, sum: types.Type, variants: List[shapes.Variant],
+) -> List[List[Piece]]
+  uses Panic, RunForever
+{
+  variants.enumerate().map(fn((index, variant)) {
+    match variant {
+      Inline(parts) => list_pieces(shapes, operation, parts)
+      Boxed(pointer, contents) => {
+        let boxed = callee.BoxedVariant(sum: copy sum, variant: types.VariantIndex(index))
+        let action = Action.Calls(call_routine(operation, callee.Part.Box(own boxed)))
+        [Piece(offset: pointer.offset, size: pointer.layout.size, shape: contents, own action)]
+      }
+    }
+  })
+}
+
+internal fn have_same_actions(shapes: shapes.Shapes, operation: callee.Operation, first: List[Piece], second: List[Piece]) -> Bool
+  uses Panic, RunForever
+{
+  first.length() == second.length() && first.zip(second).all(fn((left, right)) {
+    left.offset == right.offset && left.size == right.size && acts_alike(shapes, operation, left, right)
+  })
+}
+
+fn acts_alike(shapes: shapes.Shapes, operation: callee.Operation, first: Piece, second: Piece) -> Bool
+  uses Panic, RunForever
+{
+  if first.action != second.action { return false }
+  if !(first.action is Divides) || first.shape == second.shape { return true }
+  let left = shapes.read(first.shape)
+  let right = shapes.read(second.shape)
+  match left.form, right.form {
+    Record(parts), Record(parts: others) =>
+      have_same_actions(shapes, operation, list_pieces(shapes, operation, parts), list_pieces(shapes, operation, others))
+    Array(element, count), Array(element: other, count: other_count) => count == other_count
+      && acts_alike(shapes, operation, describe_piece(shapes, operation, element), describe_piece(shapes, operation, other))
+    Sum(encoding, variants), Sum(encoding: other_encoding, variants: others) => {
+      let listed = list_variant_pieces(shapes, operation, left.type, variants)
+      let compared = list_variant_pieces(shapes, operation, right.type, others)
+      encoding == other_encoding && listed.length() == compared.length()
+        && listed.zip(compared).all(fn((pieces, other)) { have_same_actions(shapes, operation, pieces, other) })
+    }
+    _, _ => false
+  }
+}
