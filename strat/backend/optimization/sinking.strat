@@ -1,94 +1,52 @@
 use backend.ssa
 use backend.ssa.checking
-use backend.ssa.graph
+use backend.ssa.exposure
+use backend.ssa.latest_changes
 use backend.ssa.meeting_blocks
 use backend.ssa.memory
-use backend.ssa.stretches
+use backend.ssa.uses
 use support.tables
 
-type Load(node: tables.Id[ssa.Node], block: UInt64, position: UInt64, area: memory.Area)
-
-fn list_loads(function: ssa.Function) -> List[Load]
-  ensures forall i in 0..result.length() => result[i].block < function.blocks().length()
-{
-  let blocks = function.blocks()
-  var loads: List[Load] = []
-  for block in 0..blocks.length()
-    invariant forall i in 0..loads.length() => loads[i].block < blocks.length()
-  {
-    for position, node in blocks.at(blocks.key(block)).effects.enumerate()
-      invariant forall i in 0..loads.length() => loads[i].block < blocks.length()
-    {
-      if !function.nodes().has(node) || !(function.nodes().at(node).operator is Load(..)) { continue }
-      for (kind: _, area) in memory.list_accesses(function, node)
-        invariant forall i in 0..loads.length() => loads[i].block < blocks.length()
-      {
-        mut loads.push(Load(node, block, position, area: copy area))
-      }
-    }
-  }
-  own loads
-}
-
-fn changes(function: ssa.Function, effects: List[tables.Id[ssa.Node]], area: memory.Area) -> Bool {
-  effects.any(fn(node) {
-    !function.nodes().has(node)
-      || memory.list_accesses(function, node).any(fn(access) { !(access.kind is Read) && memory.may_meet(access.area, area) })
-  })
-}
-
-fn is_worth_moving(flow: graph.Graph, source: UInt64, target: UInt64) -> Bool
-  requires source < flow.block_count() && target < flow.block_count()
-{
-  let headers = flow.loops().list_headers(tables.Id(source))
-  source != target && flow.dominators().dominates(tables.Id(source), block: tables.Id(target))
-    && flow.loops().list_headers(tables.Id(target)).all(fn(header) { headers.contains(header) })
-}
-
-fn is_unchanged_until(function: ssa.Function, flow: graph.Graph, load: Load, target: UInt64) -> Bool
-  requires load.block < function.blocks().length()
-{
-  let blocks = function.blocks()
-  let effects = blocks.at(blocks.key(load.block)).effects
-  load.position < effects.length() && !changes(function, effects[load.position..], load.area)
-    && stretches.list_blocks_between(flow, source: load.block, target).all(fn(between) {
-      between < blocks.length() && !changes(function, blocks.at(blocks.key(between)).effects, load.area)
-    })
-}
-
-type Move(node: tables.Id[ssa.Node], target: UInt64)
-
-fn find_moves(function: ssa.Function) -> List[Move]
-  uses Panic
-{
+fn repeats_no_more(function: ssa.Function, source: tables.Id[ssa.Block], target: tables.Id[ssa.Block]) -> Bool {
   let flow = function.flow()
-  let loads = list_loads(function)
-  if loads.is_empty() { return [] }
-  let meeting = meeting_blocks.find_meeting_blocks(function, flow)
-  loads.filter_map(fn(load) {
-    if !meeting.has(load.node) { return None }
-    let target = (copy meeting.at(load.node))?.index
-    if target < flow.block_count() && load.block < flow.block_count() && is_worth_moving(flow, source: load.block, target)
-      && is_unchanged_until(function, flow, load, target)
-    {
-      Some(Move(node: load.node, target))
-    } else {
-      None
-    }
-  })
+  if source.index >= flow.block_count() || target.index >= flow.block_count() || !flow.dominators().dominates(source, block: target) {
+    return false
+  }
+  let headers = flow.loops().list_headers(source)
+  flow.loops().list_headers(target).all(fn(header) { headers.contains(header) })
+}
+
+fn reads_the_same(
+  function: ssa.Function, changes: latest_changes.LatestChanges, load: tables.Id[ssa.Node], target: tables.Id[ssa.Block],
+) -> Bool {
+  if !function.nodes().has(load) || !(function.nodes().at(load).operator is Load(..)) { return false }
+  let accesses = memory.list_accesses(function, load)
+  accesses.first() is Some((area, ..)) && changes.before(load, area) == changes.at_start(target, area)
 }
 
 public fn sink_loads(function: own ssa.Function) -> Result[ssa.Function, checking.Defect]
   uses Panic
 {
-  let moves = find_moves(function)
-  if moves.is_empty() { return Ok(own function) }
-  var draft = (own function).edit()
-  mut draft.remove_effects(Set.from_elements(moves.map(fn(move) { move.node })))
-  var entering: Map[tables.Id[ssa.Block], List[tables.Id[ssa.Node]]] = [:]
-  for (node, target) in moves { mut entering.get_or_insert(tables.Id(target), []).push(node) }
-  for (key: block, value: nodes) in entering {
-    if draft.blocks.has(block) { mut draft.begin_block_with(block, copy nodes) }
+  let placed = meeting_blocks.place_effects(function)
+  let exposures = exposure.find_exposures(function, readers: uses.Uses.of(function))
+  let changes = latest_changes.find_latest_changes(function, own exposures, counts: fn(kind) { !(kind is Read) })
+  let moves = fn(node: tables.Id[ssa.Node], target: tables.Id[ssa.Block]) {
+    placed.has(node) && copy placed.at(node) is Some(source) && source != target
+      && repeats_no_more(function, source, target) && reads_the_same(function, changes, load: node, target)
   }
+  let meeting = meeting_blocks.find_meeting_blocks_after(function, moves)
+  var moved: Set[tables.Id[ssa.Node]] = []
+  var entering: Map[tables.Id[ssa.Block], List[tables.Id[ssa.Node]]] = [:]
+  for index, target in meeting.entries().enumerate() {
+    let node: tables.Id[ssa.Node] = tables.Id(index)
+    if target is Some(block) && moves(node, block) {
+      mut moved.insert(node)
+      mut entering.get_or_insert(block, default: []).push(node)
+    }
+  }
+  if moved.is_empty() { return Ok(own function) }
+  var draft = (own function).edit()
+  mut draft.remove_effects(moved)
+  for (key: block, value: loads) in entering { if draft.blocks.has(block) { mut draft.begin_block_with(block, copy loads) } }
   (own draft).finish()
 }
