@@ -1,0 +1,510 @@
+use backend.interpreter
+use backend.interpreter.comparison
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.meaning
+use backend.optimization.rewriting
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.operators
+use backend.ssa.sites
+use backend.symbol
+use standard.list
+use support.tables
+
+let word: scalar.Width = scalar.Width.Bits64
+let half: scalar.Width = scalar.Width.Bits32
+let byte: scalar.Width = scalar.Width.Bits8
+let unsigned: scalar.Signedness = scalar.Signedness.Unsigned
+let signed: scalar.Signedness = scalar.Signedness.Signed
+let double: meaning.Precision = meaning.Precision.Double
+let entry: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 1)
+
+fn node(operator: own ssa.Operator, operands: List[UInt64]) -> ssa.Node {
+  ssa.Node(own operator, operands: operands.map(fn(index) { tables.Id(index) }))
+}
+
+fn constant(width: scalar.Width, bits: UInt64) -> ssa.Node {
+  node(ssa.Operator.Constant(type: scalar.Scalar.Integer(width), bits), [])
+}
+
+fn number(bits: UInt64) -> ssa.Node { constant(word, bits) }
+
+fn integers(operator: meaning.IntegerBinary, width: scalar.Width, left: UInt64, right: UInt64) -> ssa.Node {
+  node(ssa.Operator.Binary(meaning.Binary.OnIntegers(operator, width)), [left, right])
+}
+
+fn words(operator: meaning.IntegerBinary, left: UInt64, right: UInt64) -> ssa.Node { integers(operator, word, left, right) }
+
+fn compare(comparison: meaning.IntegerComparison, width: scalar.Width, left: UInt64, right: UInt64) -> ssa.Node {
+  node(ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison, width)), [left, right])
+}
+
+fn convert(conversion: meaning.Conversion, value: UInt64) -> ssa.Node { node(ssa.Operator.Convert(conversion), [value]) }
+
+fn select(width: scalar.Width, condition: UInt64, yes: UInt64, no: UInt64) -> ssa.Node {
+  node(ssa.Operator.Select(scalar.Scalar.Integer(width)), [condition, yes, no])
+}
+
+fn returning(nodes: List[ssa.Node]) -> ssa.Function
+  uses Panic
+{
+  let integer = scalar.Scalar.Integer(word)
+  var all = [
+    node(ssa.Operator.Argument(position: 0, type: integer), []), node(ssa.Operator.Argument(position: 1, type: integer), []),
+  ]
+  mut all.append(copy nodes)
+  let returned: tables.Id[ssa.Node] = tables.Id(all.length() - 1)
+  let type = operators.result_type_of(all[returned.index].operator).expect("the last node has a value")
+  let effects = List.generate(all.length(), fn(index) { index }).filter(fn(index) {
+    index > 1 && operators.stands_in_block(tables.Table.from(copy all), all[index])
+  })
+  let has_slot = all.any(fn(entry) { entry.operator is SlotAddress(_) })
+  let slots = if has_slot { [ssa.Slot(bytes: 64, alignment: 8)] } else { [] }
+  let block = ssa.Block(
+    parameters: [], effects: effects.map(fn(index) { tables.Id(index) }),
+    exit: ssa.Exit(kind: ssa.ExitKind.Return, operands: [returned], edges: []),
+  )
+  let described = signature.Signature.create(
+    signature.Convention.Native, [integer, integer], signature.Outcome.Returns([signature.ScalarResult.Plain(type)]),
+  )
+  ssa.Function.create(
+    own described, slots: tables.Table.from(own slots), sites: sites.Sites.empty(), nodes: tables.Table.from(own all),
+    blocks: tables.Table.from([own block]),
+  ).expect("the function is well formed")
+}
+
+fn execute(function: ssa.Function, first: UInt64, second: UInt64) -> interpreter.Run
+  uses Panic
+{
+  var program = interpreter.Program.empty()
+  mut program.add(entry, copy function)
+  interpreter.run(
+    program, fn(_, _, _) { Ok(interpreter.Answer.Stopped) }, objects.Memory.empty(), entry, [first, second].map(values.word), step_limit: 10,
+  )
+}
+
+fn name_integers(operator: meaning.IntegerBinary) -> String {
+  match operator {
+    Add => "+"
+    Subtract => "-"
+    Multiply => "*"
+    MultiplyHigh(signedness) => if signedness is Signed { "*high signed" } else { "*high" }
+    Divide(signedness) => if signedness is Signed { "/signed" } else { "/" }
+    Remainder(signedness) => if signedness is Signed { "%signed" } else { "%" }
+    And => "&"
+    Or => "|"
+    ExclusiveOr => "^"
+    ShiftLeft => "<<"
+    ShiftRight(signedness) => if signedness is Signed { ">>signed" } else { ">>" }
+    RotateLeft => "rotated"
+  }
+}
+
+fn name_comparison(comparison: meaning.Comparison) -> String {
+  match comparison {
+    OfIntegers(comparison: Equal, ..) | OfPointers(true) | OfFloats(comparison: Equal, ..) => "=="
+    OfIntegers(comparison: NotEqual, ..) | OfPointers(false) | OfFloats(comparison: NotEqual, ..) => "!="
+    OfIntegers(comparison: Less(Unsigned), ..) | OfFloats(comparison: Less, ..) => "<"
+    OfIntegers(comparison: Less(Signed), ..) => "<signed"
+    OfIntegers(comparison: LessOrEqual(Unsigned), ..) | OfFloats(comparison: LessOrEqual, ..) => "<="
+    OfIntegers(comparison: LessOrEqual(Signed), ..) => "<=signed"
+    OfFloats(comparison: NotLess, ..) => "!<"
+    OfFloats(comparison: NotLessOrEqual, ..) => "!<="
+    SignedOverflow(..) => "overflows"
+  }
+}
+
+fn name_floats(operator: meaning.FloatBinary) -> String {
+  match operator {
+    Add => "+"
+    Subtract => "-"
+    Multiply => "*"
+    Divide => "/"
+    Remainder => "%"
+    CopySign => "signed as"
+    And => "&"
+    Or => "|"
+    ExclusiveOr => "^"
+  }
+}
+
+fn name_conversion(conversion: meaning.Conversion) -> String {
+  match conversion {
+    ZeroExtend(source, target) => "zext${8 * source.bytes()}to${8 * target.bytes()}"
+    SignExtend(source, target) => "sext${8 * source.bytes()}to${8 * target.bytes()}"
+    TruncateInteger(target, ..) => "trunc${8 * target.bytes()}"
+    IntegerToFloat(signedness, ..) => if signedness is Signed { "signed_to_float" } else { "to_float" }
+    FloatToInteger(..) => "to_integer"
+    FloatToFloat(..) => "to_precision"
+    FloatToBits(_) => "bits"
+    BitsToFloat(_) => "float"
+    PointerToInteger => "number"
+    IntegerToPointer => "pointer"
+  }
+}
+
+fn describe(function: ssa.Function, described: tables.Id[ssa.Node]) -> String
+  uses Panic
+  decreases described.index
+{
+  let (operator, operands) = function.nodes().entries()[described.index]
+  var parts: List[String] = []
+  for operand in operands { if operand.index < described.index { mut parts.push(describe(function, operand)) } }
+  match operator {
+    Argument(position, ..) => if position == 0 { "a" } else { "b" }
+    Constant(bits, ..) => "${bits}"
+    Binary(OnIntegers(operator: binary, ..)) => "(${parts[0]} ${name_integers(binary)} ${parts[1]})"
+    Binary(OnFloats(operator: binary, ..)) => "(${parts[0]} ${name_floats(binary)} ${parts[1]})"
+    Compare(comparison) => "(${parts[0]} ${name_comparison(comparison)} ${parts[1]})"
+    Convert(conversion) => "${name_conversion(conversion)}(${parts[0]})"
+    Select(_) => "(${parts[0]} ? ${parts[1]} : ${parts[2]})"
+    Unary(OnInteger(operator: Complement, ..)) => "~${parts[0]}"
+    SlotAddress(_) => "slot"
+    ElementAddress(stride) => "${parts[0]}[${parts[1]} * ${stride}]"
+    FieldAddress(offset) => "${parts[0]}.${offset}"
+    VectorConstant(bits, ..) => "vector ${bits.low}"
+    _ => "other(${list.join(parts, ", ")})"
+  }
+}
+
+let samples: List[UInt64] = [
+  0, 1, 2, 3, 5, 7, 8, 9, 10, 48, 57, 63, 64, 65, 127, 128, 255, 256, 65_535, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x1_0000_0000,
+  0x4045_0000_0000_0000, 0x7FF8_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, 0xC045_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFF6,
+  0xFFFF_FFFF_FFFF_FFFF,
+]
+
+fn simplify_returned(nodes: List[ssa.Node]) -> String
+  uses Panic
+{
+  let original = returning(nodes)
+  let simplified = rewriting.rewrite_nodes(copy original, fn(_, _) { None }).expect("the function stays well formed")
+  let text = describe(simplified, simplified.blocks().entries()[0].exit.operands[0])
+  for first in samples {
+    for second in samples {
+      let expected = execute(original, first, second)
+      if expected.ending is Faulted(..) { continue }
+      if comparison.find_difference(expected, execute(simplified, first, second)) is Some(_) {
+        Panic.crash("${text} is another value for ${first} and ${second}")
+      }
+    }
+  }
+  text
+}
+
+fn expect(nodes: List[ssa.Node], expected: String)
+  uses Panic
+{
+  let text = simplify_returned(nodes)
+  if text != expected { Panic.crash("expected ${expected}, not ${text}") }
+}
+
+let add: meaning.IntegerBinary = meaning.IntegerBinary.Add
+let subtract: meaning.IntegerBinary = meaning.IntegerBinary.Subtract
+let multiply: meaning.IntegerBinary = meaning.IntegerBinary.Multiply
+let conjoin: meaning.IntegerBinary = meaning.IntegerBinary.And
+let disjoin: meaning.IntegerBinary = meaning.IntegerBinary.Or
+let differ: meaning.IntegerBinary = meaning.IntegerBinary.ExclusiveOr
+let shift_left: meaning.IntegerBinary = meaning.IntegerBinary.ShiftLeft
+let shift_right: meaning.IntegerBinary = meaning.IntegerBinary.ShiftRight(unsigned)
+let equal: meaning.IntegerComparison = meaning.IntegerComparison.Equal
+let unequal: meaning.IntegerComparison = meaning.IntegerComparison.NotEqual
+let below: meaning.IntegerComparison = meaning.IntegerComparison.Less(unsigned)
+let at_most: meaning.IntegerComparison = meaning.IntegerComparison.LessOrEqual(unsigned)
+let below_signed: meaning.IntegerComparison = meaning.IntegerComparison.Less(signed)
+
+test "a commutative operation has one value for both orders of its operands" uses Panic {
+  expect([words(add, 0, 1), words(add, 1, 0), words(subtract, 2, 3)], "0")
+}
+
+test "the constants of nested additions combine" uses Panic {
+  expect([number(1), number(2), words(add, 0, 2), words(add, 3, 4)], "(a + 3)")
+}
+
+test "a sum of two sums adds its constants once" uses Panic {
+  expect([number(1), number(2), words(add, 0, 2), words(add, 1, 3), words(add, 4, 5)], "((a + b) + 3)")
+}
+
+test "a difference and a sum with one operand cancel" uses Panic {
+  expect([words(add, 0, 1), words(subtract, 2, 0)], "b")
+  expect([words(subtract, 0, 1), words(add, 2, 1)], "a")
+  expect([words(subtract, 0, 1), words(subtract, 0, 2)], "b")
+}
+
+test "a difference of a constant taken from another constant is a sum with one constant" uses Panic {
+  expect([number(10), number(3), words(subtract, 3, 0), words(subtract, 2, 4)], "(a + 7)")
+}
+
+test "a negative constant is added as a difference" uses Panic {
+  expect([number(2), number(5), words(add, 0, 2), words(subtract, 4, 3)], "(a - 3)")
+}
+
+test "nested multiplications combine their constants" uses Panic {
+  expect([number(3), number(5), words(multiply, 0, 2), words(multiply, 4, 3)], "(a * 15)")
+}
+
+test "chained shifts combine while the sum of their amounts stays below the width" uses Panic {
+  expect([number(3), number(4), words(shift_left, 0, 2), words(shift_left, 4, 3)], "(a << 7)")
+  expect([number(40), words(shift_left, 0, 2), words(shift_left, 3, 2)], "0")
+}
+
+test "a shift reads its amount modulo the width" uses Panic {
+  expect([number(63), words(conjoin, 1, 2), words(shift_left, 0, 3)], "(a << b)")
+  expect([number(64), words(subtract, 2, 1), words(shift_right, 0, 3)], "(a >> (0 - b))")
+}
+
+test "a conjunction with a mask narrower than the width stays in a shift" uses Panic {
+  expect([number(31), words(conjoin, 1, 2), words(shift_left, 0, 3)], "(a << (b & 31))")
+}
+
+test "bitwise operations with constants join when one operation does the same" uses Panic {
+  expect([number(12), number(10), words(conjoin, 0, 2), words(conjoin, 4, 3)], "(a & 8)")
+  expect([number(12), words(disjoin, 0, 2), words(differ, 3, 2)], "(a & 18446744073709551603)")
+  expect([number(12), number(3), words(conjoin, 0, 2), words(disjoin, 4, 3)], "((a & 12) | 3)")
+}
+
+test "a mask that holds every value of its operand is the operand" uses Panic {
+  expect([number(56), words(shift_right, 0, 2), number(255), words(conjoin, 3, 4)], "(a >> 56)")
+}
+
+test "each form of the majority of three words takes one conjunction" uses Panic {
+  let third = words(add, 0, 1)
+  expect(
+    [copy third, words(conjoin, 0, 1), words(conjoin, 0, 2), words(conjoin, 1, 2), words(disjoin, 3, 4), words(disjoin, 6, 5)],
+    "((a + b) ^ ((b ^ (a + b)) & (a ^ (a + b))))",
+  )
+  expect(
+    [copy third, words(conjoin, 0, 1), words(differ, 0, 1), words(conjoin, 2, 4), words(disjoin, 3, 5)],
+    "(b ^ ((a ^ b) & (b ^ (a + b))))",
+  )
+}
+
+test "a division of unsigned numbers by a power of two is a shift, and its remainder a mask" uses Panic {
+  expect([number(8), words(meaning.IntegerBinary.Divide(unsigned), 0, 2)], "(a >> 3)")
+  expect([number(8), words(meaning.IntegerBinary.Remainder(unsigned), 0, 2)], "(a & 7)")
+}
+
+test "a signed division of a number that is not negative is a shift" uses Panic {
+  let nodes = [number(1), words(shift_right, 0, 2), number(8), words(meaning.IntegerBinary.Divide(signed), 3, 4)]
+  expect(nodes, "(a >> 4)")
+}
+
+test "a division by another constant stays one division" uses Panic {
+  expect([number(10), words(meaning.IntegerBinary.Divide(unsigned), 0, 2)], "(a / 10)")
+}
+
+test "a dividend below twice its constant divisor needs one subtraction" uses Panic {
+  let nodes = [number(15), words(conjoin, 0, 2), number(10), words(meaning.IntegerBinary.Remainder(unsigned), 3, 4)]
+  expect(nodes, "(((a & 15) <= 9) ? (a & 15) : ((a & 15) - 10))")
+}
+
+test "a division by zero stays" uses Panic {
+  let divide = words(meaning.IntegerBinary.Divide(unsigned), 0, 2)
+  assert simplify_returned([number(0), own divide]) == "(a / 0)"
+}
+
+test "a comparison with a constant has one form" uses Panic {
+  expect([number(1), compare(below, word, 0, 2)], "(a == 0)")
+  expect([number(10), compare(below, word, 0, 2)], "(a <= 9)")
+  expect([number(0), compare(below, word, 2, 0)], "(a != 0)")
+}
+
+test "a test of a comparison against zero negates the comparison" uses Panic {
+  expect([compare(below_signed, word, 0, 1), constant(byte, 0), compare(equal, byte, 2, 3)], "(b <=signed a)")
+}
+
+test "a masked bit that equals its mask is a bit that is not zero" uses Panic {
+  expect([number(8), words(conjoin, 0, 2), compare(equal, word, 3, 2)], "((a & 8) != 0)")
+}
+
+test "a widened order is tested by its comparison" uses Panic {
+  let wide = convert(meaning.Conversion.ZeroExtend(source: byte, target: word), 2)
+  expect([compare(below, word, 0, 1), own wide, number(1), compare(equal, word, 3, 4)], "(a < b)")
+}
+
+test "a selection that gives back each case of an order is the order" uses Panic {
+  let nodes = [
+    compare(below, word, 0, 1), compare(equal, word, 0, 1), number(0), number(1), number(2), select(word, 3, 5, 6), select(word, 2, 4, 7),
+    number(2), compare(equal, word, 8, 9),
+  ]
+  expect(nodes, "(b < a)")
+}
+
+test "a lower and an upper bound are one comparison" uses Panic {
+  let nodes = [
+    number(48), number(57), compare(at_most, word, 2, 0), compare(at_most, word, 0, 3), integers(conjoin, byte, 4, 5),
+  ]
+  expect(nodes, "((a - 48) <= 9)")
+}
+
+test "a chain of equalities with neighbors in any order is one comparison" uses Panic {
+  let nodes = [
+    number(3), number(5), number(4), compare(equal, word, 0, 2), compare(equal, word, 0, 3), compare(equal, word, 0, 4),
+    integers(disjoin, byte, 5, 6), integers(disjoin, byte, 8, 7),
+  ]
+  expect(nodes, "((a - 3) <= 2)")
+}
+
+test "equalities with a gap between them stay two comparisons" uses Panic {
+  let nodes = [number(3), number(5), compare(equal, word, 0, 2), compare(equal, word, 0, 3), integers(disjoin, byte, 4, 5)]
+  expect(nodes, "((a == 3) | (a == 5))")
+}
+
+test "the test whether a number fits in a narrower width is one comparison" uses Panic {
+  let least = number(0xFFFF_FFFF_FFFF_FF80)
+  let nodes = [
+    own least, number(127), compare(meaning.IntegerComparison.LessOrEqual(signed), word, 2, 0),
+    compare(meaning.IntegerComparison.LessOrEqual(signed), word, 0, 3), integers(conjoin, byte, 4, 5),
+  ]
+  expect(nodes, "(a == sext8to64(trunc8(a)))")
+}
+
+test "a selection of one and zero is its condition" uses Panic {
+  expect([compare(below, word, 0, 1), number(1), number(0), select(word, 2, 3, 4)], "zext8to64((a < b))")
+  expect([compare(below, word, 0, 1), constant(byte, 0), constant(byte, 1), select(byte, 2, 3, 4)], "(b <= a)")
+}
+
+test "a selection inside another needs no test that the outer one decided" uses Panic {
+  let nodes = [
+    number(10), number(20), compare(below, word, 0, 2), compare(below, word, 0, 3), select(word, 5, 1, 3), select(word, 4, 6, 0),
+  ]
+  expect(nodes, "((a <= 9) ? b : a)")
+}
+
+test "a clamped number lies between the ends of its clamp" uses Panic {
+  let nodes = [
+    number(10), number(20), compare(below, word, 0, 2), select(word, 4, 2, 0), compare(below, word, 3, 5), select(word, 6, 3, 5),
+    number(21), compare(below, word, 7, 8),
+  ]
+  expect(nodes, "1")
+}
+
+test "chained extensions and truncations are one conversion" uses Panic {
+  let truncate = meaning.Conversion.TruncateInteger(source: word, target: byte)
+  let extend = meaning.Conversion.SignExtend(source: byte, target: half)
+  let widen = meaning.Conversion.SignExtend(source: half, target: word)
+  expect([convert(truncate, 0), convert(extend, 2), convert(widen, 3)], "sext8to64(trunc8(a))")
+  let shorten = meaning.Conversion.TruncateInteger(source: half, target: byte)
+  expect([convert(truncate, 0), convert(extend, 2), convert(shorten, 3)], "trunc8(a)")
+}
+
+test "a word that is taken apart and put together is the word" uses Panic {
+  let truncate = meaning.Conversion.TruncateInteger(source: word, target: half)
+  let extend = meaning.Conversion.ZeroExtend(source: half, target: word)
+  let nodes = [
+    convert(truncate, 0), convert(extend, 2), number(32), words(shift_right, 0, 4), words(shift_left, 5, 4), words(disjoin, 3, 6),
+  ]
+  expect(nodes, "a")
+}
+
+test "the middle part of three packed parts is taken from its source" uses Panic {
+  let truncate = meaning.Conversion.TruncateInteger(source: word, target: byte)
+  let extend = meaning.Conversion.ZeroExtend(source: byte, target: word)
+  let nodes = [
+    convert(truncate, 0), convert(extend, 2), convert(truncate, 1), convert(extend, 4), number(8), words(shift_left, 5, 6),
+    words(disjoin, 3, 7), words(shift_right, 8, 6), convert(truncate, 9),
+  ]
+  expect(nodes, "trunc8(b)")
+}
+
+test "a word whose highest bit is clear converts to a float as a signed integer" uses Panic {
+  let conversion = meaning.Conversion.IntegerToFloat(signedness: unsigned, source: word, target: double)
+  expect([number(1), words(shift_right, 0, 2), convert(conversion, 3)], "signed_to_float((a >> 1))")
+  expect([convert(conversion, 0)], "to_float(a)")
+}
+
+fn floats(operator: meaning.FloatBinary, left: UInt64, right: UInt64) -> ssa.Node {
+  node(ssa.Operator.Binary(meaning.Binary.OnFloats(operator, precision: double)), [left, right])
+}
+
+fn float(value: Float64) -> ssa.Node { node(ssa.Operator.Constant(type: scalar.Scalar.Float64, bits: value.to_bits()), []) }
+
+fn mask(bits: UInt64) -> ssa.Node { node(ssa.Operator.Constant(type: scalar.Scalar.Float64, bits), []) }
+
+let as_float: meaning.Conversion = meaning.Conversion.BitsToFloat(double)
+
+let sign: UInt64 = 0x8000_0000_0000_0000
+
+test "adding zero to a float is not an identity" uses Panic {
+  expect([convert(as_float, 0), float(0.0), floats(meaning.FloatBinary.Add, 2, 3)], "(float(a) + 0)")
+}
+
+test "a float operation folds only to a number" uses Panic {
+  expect([float(1.5), float(2.0), floats(meaning.FloatBinary.Add, 2, 3)], "${3.5.to_bits()}")
+  expect([float(0.0), floats(meaning.FloatBinary.Divide, 2, 2)], "(0 / 0)")
+}
+
+test "the negation of an absolute value sets the sign, and the negation of a set sign clears it" uses Panic {
+  let clear = floats(meaning.FloatBinary.And, 2, 3)
+  let nodes = [convert(as_float, 0), mask(sign - 1), own clear, mask(sign), floats(meaning.FloatBinary.ExclusiveOr, 4, 5)]
+  expect(nodes, "(float(a) | ${sign})")
+  let set = [
+    convert(as_float, 0), mask(sign), floats(meaning.FloatBinary.Or, 2, 3), floats(meaning.FloatBinary.ExclusiveOr, 4, 3),
+  ]
+  expect(set, "(float(a) & ${sign - 1})")
+}
+
+test "a constant sign is one operation on the bits of a float" uses Panic {
+  expect([convert(as_float, 0), float(-1.0), floats(meaning.FloatBinary.CopySign, 2, 3)], "(float(a) | ${sign})")
+}
+
+fn compare_floats(comparison: meaning.FloatComparison, left: UInt64, right: UInt64) -> ssa.Node {
+  node(ssa.Operator.Compare(meaning.Comparison.OfFloats(comparison, precision: double)), [left, right])
+}
+
+test "the order of a value and a constant is one comparison" uses Panic {
+  let nodes = [
+    convert(as_float, 0), float(2.0), compare_floats(meaning.FloatComparison.Equal, 2, 2),
+    compare_floats(meaning.FloatComparison.NotLessOrEqual, 2, 3), integers(conjoin, byte, 4, 5),
+  ]
+  expect(nodes, "(${2.0.to_bits()} < float(a))")
+}
+
+test "the order of two unknown values keeps both comparisons" uses Panic {
+  let nodes = [
+    convert(as_float, 0), convert(as_float, 1), compare_floats(meaning.FloatComparison.Equal, 2, 2),
+    compare_floats(meaning.FloatComparison.NotLessOrEqual, 2, 3), integers(conjoin, byte, 4, 5),
+  ]
+  expect(nodes, "((float(a) == float(a)) & (float(a) !<= float(b)))")
+}
+
+let as_pointer: meaning.Conversion = meaning.Conversion.IntegerToPointer
+
+fn element(base: UInt64, index: UInt64, stride: UInt64) -> ssa.Node { node(ssa.Operator.ElementAddress(stride), [base, index]) }
+
+fn field(base: UInt64, offset: Int64) -> ssa.Node { node(ssa.Operator.FieldAddress(offset), [base]) }
+
+fn number_of(address: UInt64) -> ssa.Node { convert(meaning.Conversion.PointerToInteger, address) }
+
+test "an address is an object, its indices and one offset" uses Panic {
+  let nodes = [convert(as_pointer, 0), field(2, 16), number(3), words(add, 1, 4), element(3, 5, 8), field(6, 4), number_of(7)]
+  expect(nodes, "number(pointer(a)[b * 8].44)")
+}
+
+test "an element at a constant index is a field" uses Panic {
+  expect([convert(as_pointer, 0), number(5), element(2, 3, 24), number_of(4)], "number(pointer(a).120)")
+}
+
+test "a scaled index keeps its factor and gives its constant to the offset" uses Panic {
+  let nodes = [convert(as_pointer, 0), number(1), words(add, 1, 3), number(3), words(multiply, 4, 5), element(2, 6, 8), number_of(7)]
+  expect(nodes, "number(pointer(a)[(b * 3) * 8].24)")
+}
+
+test "the indices of an address stand in one order" uses Panic {
+  let nodes = [
+    convert(as_pointer, 0), words(multiply, 0, 1), element(2, 1, 8), element(4, 3, 4), element(2, 3, 4), element(6, 1, 8), number_of(5),
+    number_of(7), compare(equal, word, 8, 9),
+  ]
+  expect(nodes, "1")
+}
+
+test "an integer plus a constant points to a field behind the integer's address" uses Panic {
+  expect([number(8), words(add, 0, 2), convert(as_pointer, 3), number_of(4)], "number(pointer(a).8)")
+}
+
+test "the integer of a pointer plus an index points to an element behind the pointer" uses Panic {
+  let slot = node(ssa.Operator.SlotAddress(tables.Id(0)), [])
+  let nodes = [own slot, number_of(2), number(8), words(add, 1, 3), words(add, 5, 4), convert(as_pointer, 6), number_of(7)]
+  expect(nodes, "number(slot[b * 1].8)")
+}
