@@ -1,0 +1,295 @@
+use backend.meaning
+use backend.optimization.loop_programs as programs
+use backend.scalar
+use backend.ssa
+use backend.ssa.addressing
+use backend.ssa.drafts
+use support.tables
+
+let any_scale: addressing.Addressing = addressing.Addressing.AnyScale
+
+let scale_of_access: addressing.Addressing = addressing.Addressing.ScaleOfAccess
+
+fn formed(original: ssa.Function, machine: addressing.Addressing, samples: List[List[UInt64]]) -> ssa.Function
+  uses Panic
+{
+  let changed = programs.change(original, fn(function) { form_addresses(own function, machine) })
+  for words in samples { if !programs.agrees(original, changed, words) { Panic.crash("the results differ for ${words[0]}") } }
+  own changed
+}
+
+fn list_strides(function: ssa.Function) -> List[UInt64] {
+  function.nodes().entries().filter_map(fn(node) { if node.operator is ElementAddress(stride) { Some(stride) } else { None } })
+}
+
+fn count_binary(function: ssa.Function, sought: meaning.IntegerBinary) -> UInt64 {
+  function.nodes().entries().count_where(fn(node) { node.operator is Binary(OnIntegers(operator, ..)) && operator == sought })
+}
+
+fn count_pointer_parameters(function: ssa.Function) -> UInt64 {
+  function.nodes().entries().count_where(fn(node) { node.operator is Parameter(Pointer) })
+}
+
+fn element(draft: mut drafts.Draft, base: tables.Id[ssa.Node], index: tables.Id[ssa.Node], stride: UInt64) -> tables.Id[ssa.Node] {
+  mut draft.compute(ssa.Operator.ElementAddress(stride), [base, index])
+}
+
+fn number_words(draft: mut drafts.Draft, target: tables.Id[ssa.Node]) -> List[tables.Id[ssa.Node]]
+  uses Panic
+{
+  var stores: List[tables.Id[ssa.Node]] = []
+  for position: Int64 in 0..8 {
+    let word = programs.number(mut draft, 100 + 7 * position.to_unsigned_bits())
+    let address = programs.field(mut draft, target, 8 * position)
+    mut stores.push(programs.store(mut draft, address, word))
+  }
+  own stores
+}
+
+fn has_operand(function: ssa.Function, node: ssa.Node, position: UInt64, holds: fn(ssa.Operator) -> Bool) -> Bool {
+  node.operands.get(position) is Some(operand) && function.nodes().has(operand) && holds(function.nodes().at(operand).operator)
+}
+
+type Walked(first: UInt64, limit: UInt64, step: UInt64)
+
+let twice: Walked = Walked(first: 0, limit: 2, step: 1)
+
+type Visit(address: tables.Id[ssa.Node], also_read: Option[tables.Id[ssa.Node]])
+
+fn sum_loop(
+  walked: Walked, visit: (fn(mut drafts.Draft, tables.Id[ssa.Node], tables.Id[ssa.Node]) -> List[Visit] uses Panic),
+) -> ssa.Function
+  uses Panic
+{
+  var draft = programs.start(2)
+  let target = programs.target(mut draft)
+  let first = programs.number(mut draft, walked.first)
+  let zero = programs.number(mut draft, 0)
+  let index = programs.receive(mut draft)
+  let total = programs.receive(mut draft)
+  var effects: List[tables.Id[ssa.Node]] = []
+  var sum = total
+  for (address, also_read) in visit(mut draft, target, index) {
+    let loaded = programs.load(mut draft, address)
+    mut effects.push(loaded)
+    sum = programs.add(mut draft, sum, loaded)
+    if also_read is Some(value) { sum = programs.combine(mut draft, meaning.IntegerBinary.ExclusiveOr, sum, value) }
+  }
+  let next = programs.add(mut draft, index, programs.number(mut draft, walked.step))
+  let ends = programs.compare(mut draft, meaning.IntegerComparison.Equal, next, programs.number(mut draft, walked.limit))
+  programs.add_block(mut draft, [], number_words(mut draft, target), programs.jump(1, [first, zero]))
+  programs.add_block(mut draft, [index, total], effects, programs.choose(ends, programs.edge(2, []), programs.edge(1, [next, sum])))
+  programs.add_block(mut draft, [], [], programs.give(sum))
+  programs.close(own draft)
+}
+
+let offsets: List[List[UInt64]] = [[0, 0], [1, 2], [3, 1]]
+
+fn visit_sum(also_reads_sum: Bool) -> ssa.Function
+  uses Panic
+{
+  sum_loop(twice, fn(draft, target, index) {
+    let position = programs.add(mut draft, index, programs.argument(mut draft, 0))
+    [Visit(address: element(mut draft, target, position, stride: 8), also_read: if also_reads_sum { Some(position) } else { None })]
+  })
+}
+
+test "the part of an index that a loop does not change joins the base" uses Panic {
+  for machine in [any_scale, scale_of_access] {
+    let original = visit_sum(also_reads_sum: false)
+    let changed = formed(original, machine, offsets)
+    assert count_binary(changed, meaning.IntegerBinary.Add) == count_binary(original, meaning.IntegerBinary.Add) - 1
+    assert list_strides(changed) == [8, 8]
+  }
+}
+
+test "a sum that the loop computes anyway stays the index" uses Panic {
+  assert list_strides(formed(visit_sum(also_reads_sum: true), any_scale, offsets)) == [8]
+}
+
+fn visit_elements(walked: Walked, stride: UInt64, offset: Int64) -> ssa.Function
+  uses Panic
+{
+  sum_loop(walked, fn(draft, target, index) {
+    [Visit(address: programs.field(mut draft, element(mut draft, target, index, stride), offset), also_read: None)]
+  })
+}
+
+test "an element of three words is addressed by a multiple of its index where each access can scale" uses Panic {
+  let changed = formed(visit_elements(twice, stride: 24, offset: 8), any_scale, [[0, 0]])
+  assert list_strides(changed) == [8] && count_binary(changed, meaning.IntegerBinary.Multiply) == 1
+  assert count_pointer_parameters(changed) == 0
+}
+
+test "a pointer moves over elements whose scale no access can hold" uses Panic {
+  let changed = formed(visit_elements(twice, stride: 24, offset: 8), scale_of_access, [[0, 0]])
+  assert list_strides(changed).is_empty() && count_pointer_parameters(changed) == 1
+}
+
+test "a moving pointer starts at the first element of a loop that counts down" uses Panic {
+  let falling = Walked(first: 1, limit: UInt64.maximum, step: UInt64.maximum)
+  let changed = formed(visit_elements(falling, stride: 56, offset: 0), any_scale, [[0, 0]])
+  assert list_strides(changed).is_empty() && count_pointer_parameters(changed) == 1
+}
+
+test "an index that is subtracted moves its pointer down" uses Panic {
+  let original = sum_loop(twice, fn(draft, target, index) {
+    let position = programs.combine(mut draft, meaning.IntegerBinary.Subtract, programs.argument(mut draft, 0), index)
+    [Visit(address: element(mut draft, target, position, stride: 56), also_read: None)]
+  })
+  assert count_pointer_parameters(formed(original, any_scale, [[1, 0]])) == 1
+}
+
+test "a pointer that moves through a loop has its last value behind the loop" uses Panic {
+  var draft = programs.start(1)
+  let target = programs.target(mut draft)
+  let index = programs.receive(mut draft)
+  let address = element(mut draft, target, index, stride: 56)
+  let loaded = programs.load(mut draft, address)
+  let next = programs.add(mut draft, index, programs.number(mut draft, 1))
+  let ends = programs.compare(mut draft, meaning.IntegerComparison.Equal, next, programs.number(mut draft, 2))
+  let last = programs.load(mut draft, address)
+  let stored = programs.store(mut draft, target, loaded)
+  programs.add_block(mut draft, [], number_words(mut draft, target), programs.jump(1, [programs.number(mut draft, 0)]))
+  programs.add_block(mut draft, [index], [loaded, stored], programs.choose(ends, programs.edge(2, []), programs.edge(1, [next])))
+  programs.add_block(mut draft, [], [last], programs.give(last))
+  assert count_pointer_parameters(formed(programs.close(own draft), any_scale, [[0]])) == 1
+}
+
+test "a loop holds at most four pointers for its addresses" uses Panic {
+  let original = sum_loop(twice, fn(draft, target, index) {
+    let parts = [programs.argument(mut draft, 0), programs.argument(mut draft, 1)]
+    var starts = copy parts
+    mut starts.push(programs.combine(mut draft, meaning.IntegerBinary.ExclusiveOr, parts[0], parts[1]))
+    mut starts.push(programs.combine(mut draft, meaning.IntegerBinary.And, parts[0], parts[1]))
+    mut starts.push(programs.combine(mut draft, meaning.IntegerBinary.Or, parts[0], parts[1]))
+    var visits: List[Visit] = []
+    for start in starts {
+      let position = programs.add(mut draft, index, start)
+      mut visits.push(Visit(address: element(mut draft, target, position, stride: 8), also_read: None))
+    }
+    own visits
+  })
+  let changed = formed(original, any_scale, offsets)
+  assert count_binary(original, meaning.IntegerBinary.Add) - count_binary(changed, meaning.IntegerBinary.Add) == 4
+}
+
+test "parts that change in the same loop stay one index" uses Panic {
+  let original = sum_loop(twice, fn(draft, target, index) {
+    let loaded = programs.combine(mut draft, meaning.IntegerBinary.ExclusiveOr, index, programs.argument(mut draft, 0))
+    [Visit(address: element(mut draft, target, programs.add(mut draft, index, loaded), stride: 8), also_read: None)]
+  })
+  assert list_strides(formed(original, any_scale, [[0, 0], [1, 0]])) == [8]
+}
+
+let once: Walked = Walked(first: 0, limit: 1, step: 1)
+
+test "an address for which no pointer is left keeps its form when a new one saves nothing" uses Panic {
+  let original = sum_loop(once, fn(draft, target, index) {
+    let position = programs.combine(mut draft, meaning.IntegerBinary.Subtract, programs.argument(mut draft, 0), index)
+    var visits: List[Visit] = []
+    for offset: Int64 in [0, 8, 16, 24, 32] {
+      let item = element(mut draft, programs.field(mut draft, target, offset), position, stride: 24)
+      mut visits.push(Visit(address: programs.field(mut draft, item, 8), also_read: None))
+    }
+    own visits
+  })
+  let changed = formed(original, scale_of_access, [[0, 0]])
+  assert count_pointer_parameters(changed) == 4 && list_strides(changed).length() == 5
+}
+
+test "a difference whose split saves nothing stays the index" uses Panic {
+  let original = sum_loop(twice, fn(draft, target, index) {
+    let position = programs.combine(mut draft, meaning.IntegerBinary.Subtract, programs.argument(mut draft, 0), index)
+    [Visit(address: element(mut draft, target, position, stride: 8), also_read: None)]
+  })
+  assert list_strides(formed(original, any_scale, [[1, 0], [4, 0]])) == [8]
+}
+
+test "a constant in an index is a displacement of the address" uses Panic {
+  let original = sum_loop(twice, fn(draft, target, index) {
+    let displaced = programs.add(mut draft, index, programs.number(mut draft, 2))
+    [Visit(address: element(mut draft, target, programs.add(mut draft, displaced, programs.argument(mut draft, 0)), stride: 8), also_read: None)]
+  })
+  assert count_binary(original, meaning.IntegerBinary.Add) - count_binary(formed(original, any_scale, offsets), meaning.IntegerBinary.Add) == 2
+}
+
+test "a constant in the index of a moving pointer is a displacement behind it" uses Panic {
+  let original = sum_loop(Walked(first: 1, limit: 3, step: 1), fn(draft, target, index) {
+    let position = programs.combine(mut draft, meaning.IntegerBinary.Subtract, index, programs.number(mut draft, 1))
+    [Visit(address: element(mut draft, target, position, stride: 56), also_read: None)]
+  })
+  assert count_pointer_parameters(formed(original, any_scale, [[0, 0]])) == 1
+}
+
+test "a difference outside of the loop joins the base" uses Panic {
+  let original = sum_loop(twice, fn(draft, target, index) {
+    let raised = programs.add(mut draft, index, programs.argument(mut draft, 0))
+    let position = programs.combine(mut draft, meaning.IntegerBinary.Subtract, raised, programs.argument(mut draft, 1))
+    [Visit(address: element(mut draft, target, position, stride: 8), also_read: None)]
+  })
+  assert list_strides(formed(original, any_scale, [[3, 1], [1, 1]])) == [8, 8]
+}
+
+test "a pointer does not move from a base that the loop changes" uses Panic {
+  let original = sum_loop(once, fn(draft, target, index) {
+    let base = element(mut draft, target, index, stride: 8)
+    [Visit(address: base, also_read: None), Visit(address: element(mut draft, base, index, stride: 56), also_read: None)]
+  })
+  assert count_pointer_parameters(formed(original, any_scale, [[0, 0]])) == 0
+}
+
+test "an address that is stored takes a register, so its pointer moves" uses Panic {
+  var draft = programs.start(1)
+  let target = programs.target(mut draft)
+  let index = programs.receive(mut draft)
+  let item = element(mut draft, target, index, stride: 24)
+  let loaded = programs.load(mut draft, item)
+  let kept = mut draft.compute(ssa.Operator.Store(scalar.Scalar.Pointer), [programs.field(mut draft, target, 56), item])
+  let next = programs.add(mut draft, index, programs.number(mut draft, 1))
+  let ends = programs.compare(mut draft, meaning.IntegerComparison.Equal, next, programs.number(mut draft, 2))
+  programs.add_block(mut draft, [], number_words(mut draft, target), programs.jump(1, [programs.number(mut draft, 0)]))
+  programs.add_block(mut draft, [index], [loaded, kept], programs.choose(ends, programs.edge(2, []), programs.edge(1, [next])))
+  programs.add_block(mut draft, [], [], programs.give(loaded))
+  assert count_pointer_parameters(formed(programs.close(own draft), any_scale, [[0]])) == 1
+}
+
+test "an index of more than eight parts keeps a part of its sum" uses Panic {
+  let original = sum_loop(twice, fn(draft, target, index) {
+    var position = index
+    for part: UInt64 in 1..10 {
+      let start = programs.combine(mut draft, meaning.IntegerBinary.And, programs.argument(mut draft, 0), programs.number(mut draft, part))
+      position = programs.add(mut draft, position, start)
+    }
+    [Visit(address: element(mut draft, target, position, stride: 8), also_read: None)]
+  })
+  let changed = formed(original, any_scale, [[0, 0]])
+  assert changed.nodes().entries().any(fn(node) {
+    node.operator is ElementAddress(_) && has_operand(changed, node, 1, fn(index) { index is Binary(OnIntegers(operator: Add, ..)) })
+      && has_operand(changed, node, 0, fn(base) { base is ElementAddress(_) })
+  })
+}
+
+test "the part of an outer loop is added behind the part of no loop" uses Panic {
+  var draft = programs.start(1)
+  let (target, received) = (programs.target(mut draft), programs.argument(mut draft, 0))
+  let (row, outer_total) = (programs.receive(mut draft), programs.receive(mut draft))
+  let (column, total) = (programs.receive(mut draft), programs.receive(mut draft))
+  let (zero, one, two) = (programs.number(mut draft, 0), programs.number(mut draft, 1), programs.number(mut draft, 2))
+  let position = programs.add(mut draft, programs.add(mut draft, row, column), received)
+  let loaded = programs.load(mut draft, element(mut draft, target, position, stride: 8))
+  let sum = programs.add(mut draft, total, loaded)
+  let (next_row, next_column) = (programs.add(mut draft, row, one), programs.add(mut draft, column, one))
+  let ends_row = programs.compare(mut draft, meaning.IntegerComparison.Equal, next_column, two)
+  let ends = programs.compare(mut draft, meaning.IntegerComparison.Equal, next_row, two)
+  programs.add_block(mut draft, [], number_words(mut draft, target), programs.jump(1, [zero, zero]))
+  programs.add_block(mut draft, [row, outer_total], [], programs.jump(2, [zero, outer_total]))
+  programs.add_block(mut draft, [column, total], [loaded], programs.choose(ends_row, programs.edge(3, []), programs.edge(2, [next_column, sum])))
+  programs.add_block(mut draft, [], [], programs.choose(ends, programs.edge(4, []), programs.edge(1, [next_row, sum])))
+  programs.add_block(mut draft, [], [], programs.give(sum))
+  let changed = formed(programs.close(own draft), any_scale, [[0], [4]])
+  assert changed.nodes().entries().any(fn(node) {
+    node.operator is ElementAddress(_) && has_operand(changed, node, 0, fn(base) { base is Argument(..) })
+      && has_operand(changed, node, 1, fn(index) { index is Argument(..) })
+  })
+}
