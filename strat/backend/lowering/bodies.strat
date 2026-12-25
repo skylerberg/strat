@@ -2,7 +2,6 @@ use backend.callables
 use backend.callables.table as callable_table
 use backend.emission
 use backend.expansion
-use backend.layout
 use backend.lowering.assignments
 use backend.lowering.calls
 use backend.lowering.capabilities as capabilities_module
@@ -25,7 +24,9 @@ use backend.lowering.vacancies as vacancies_module
 use backend.routines
 use backend.scalar
 use backend.shapes
+use backend.ssa
 use backend.ssa.sites
+use backend.ssa.switches
 use backend.symbol
 use backend.values
 use backend.values.calls as value_calls
@@ -71,7 +72,7 @@ type Source(
   body: view mir.Body[mir.Executable],
   local_shapes: view List[tables.Id[shapes.Shape]],
   root: symbol.Symbol,
-  storage: shared_storage.SharedStorage,
+  residents: Map[UInt64, shared_storage.Position],
   regions: storage_regions.StorageRegions,
   vacancies: vacancies_module.Plan,
   entry_locals: List[UInt64],
@@ -81,8 +82,8 @@ type Source(
 type Function(
   name: symbol.Symbol,
   task: Option[tasks.Entered],
-  returned: Option[layout.Layout],
-  result_memory: Option[values.Location],
+  returns: Bool,
+  result_address: Option[tables.Id[ssa.Node]],
 )
 
 type OutlinedTask(work: tasks.Work, visible: List[capabilities_module.Record])
@@ -124,17 +125,21 @@ fn Flow.end_iteration(self, builder: mut emission.Builder, body: mir.Body[mir.Ex
 }
 
 fn bind_residents(
-  locals: mut places.Locals, residents: Map[UInt64, shared_storage.Position], result_memory: Option[values.Location], owned: List[UInt64],
+  locals: mut places.Locals, residents: Map[UInt64, shared_storage.Position], result_address: Option[tables.Id[ssa.Node]], owned: List[UInt64],
 )
   uses Panic
 {
   for local in owned {
     if residents.get(local) is Some((storage, offset)) {
-      let whole = match storage {
-        Local(holder) => locals.find_storage(holder)
-        Result => (copy result_memory).expect("a local resides in a result without memory")
+      let shape = locals.local_shapes[local]
+      let place = match storage {
+        Local(holder) => {
+          let Some(At(whole) | Behind(whole)) = locals.bindings.get(holder) else { Panic.crash("a local resides in one without storage") }
+          whole.at_offset(offset, shape)
+        }
+        Result => values.at(result_address.expect("a local resides in a result without memory"), shape).at_offset(offset, shape)
       }
-      mut locals.bindings.insert(local, places.Binding.At(whole.field(offset)))
+      mut locals.bindings.insert(local, places.Binding.At(place))
     }
   }
 }
@@ -159,13 +164,14 @@ fn reserve_locals(
         ))
       }
       Value | Constant => {
-        let contents = shapes.layout_of(locals.local_shapes[local])
-        let location = if contents.size > 0 {
+        let shape = locals.local_shapes[local]
+        let contents = shapes.layout_of(shape)
+        let address = if contents.size > 0 {
           mut locals.reserve(mut builder, local, contents)
         } else {
-          values.locate(mut builder.constant(scalar.Scalar.Pointer, bits: contents.alignment))
+          mut builder.constant(scalar.Scalar.Pointer, bits: contents.alignment)
         }
-        mut locals.bindings.insert(local, places.Binding.At(own location))
+        mut locals.bindings.insert(local, places.Binding.At(values.at(address, shape)))
       }
     }
   }
@@ -183,7 +189,7 @@ fn bind_viewed(
   uses Panic, RunForever
 {
   let located = places.locate(shapes, mut builder, mut requests, mut reports, locals, source)
-  mut locals.bindings.insert(local, places.Binding.Viewed(own located))
+  mut locals.bindings.insert(local, places.Binding.Viewed(located))
 }
 
 fn bind(
@@ -203,11 +209,8 @@ fn bind(
     )
   }
   let located = places.locate(shapes, mut builder, mut requests, mut reports, locals, source)
-  if locals.bindings.get(local) is Some(Through(pointer)) {
-    let address = located.location.address(mut builder)
-    return pointer.store(mut builder, address)
-  }
-  mut locals.bindings.insert(local, places.Binding.At(own located.location))
+  if locals.bindings.get(local) is Some(Through(holder)) { return mut builder.store(holder, located.address(mut builder)) }
+  mut locals.bindings.insert(local, places.Binding.At(located))
 }
 
 fn lower_instruction(
@@ -246,9 +249,8 @@ fn lower_instruction(
     }
     Echo(text) => {
       let located = operands.locate_operand(shapes, mut builder, mut requests, mut reports, locals, text)
-      let stored = places.hold_sequence(shapes, located)
       let site = mut reports.enter(origin)
-      expansion.echo_text(shapes.layouts(), mut builder, stored, site)
+      expansion.echo_text(shapes, mut builder, located, site)
     }
     ProvideStart(
       provided, ..,
@@ -295,16 +297,13 @@ fn lower_statement(
       let bound = places.locate(shapes, mut builder, mut requests, mut reports, locals, mir.Place.local(environment))
       for index, capture in captures.enumerate() {
         let captured = places.locate(shapes, mut builder, mut requests, mut reports, locals, capture.place)
-        let word: values.Value = match capture.form {
-          Value => places.hold(shapes, captured)
-          Address => captured.point(mut builder)
-        }
-        values.write_value(shapes.layouts(), mut builder, places.locate_field(shapes, bound, index).location, word)
+        let field = bound.locate_field(shapes, index)
+        values.write(shapes, mut builder, field, match capture.form {
+          Value => values.read(shapes, mut builder, captured)
+          Address => places.point_to(shapes, mut builder, captured, pointer: field.shape())
+        })
       }
-      let words = bound.point(mut builder)
-      places.write_function_words(
-        mut builder, closed.location, places.lambda_symbol(root, body), environment: words.scalar(),
-      )
+      places.write_function_words(mut builder, closed, places.lambda_symbol(root, body), environment: bound.address(mut builder))
     }
     Added(ReturnRanges(value, storage: lent, headers)) => {
       let returned = places.locate(shapes, mut builder, mut requests, mut reports, locals, value)
@@ -342,7 +341,7 @@ fn count_iterations(
   mut builder.resume(arms.yes)
   locals.begin_storage(mut builder, begun)
   let part = locals.locate(shapes, mut builder, head.part)
-  part.store(mut builder, position)
+  part.store_word(mut builder, offset: 0, position)
   mut flow.jump(mut builder, head.body.entry)
 }
 
@@ -375,11 +374,8 @@ fn pull_iterations(
   mut builder.resume(arms.element)
   locals.begin_storage(mut builder, begun)
   let element = iterations.locate_element(shapes, mut builder, pulled)
-  let value = operands.read_located(shapes, mut builder, element)
-  if !(value is Nothing) {
-    let part = locals.locate(shapes, mut builder, head.part)
-    values.write_value(shapes.layouts(), mut builder, part, value)
-  }
+  let part = locals.locate(shapes, mut builder, head.part)
+  values.write(shapes, mut builder, part, values.read(shapes, mut builder, element))
   mut flow.jump(mut builder, head.body.entry)
 }
 
@@ -402,7 +398,7 @@ fn switch_variant(
   uses Panic, RunForever
 {
   let sum = places.locate(shapes, mut builder, mut requests, mut reports, locals, choice.subject)
-  let (form, layout: contents, ..) = shapes.read(sum.shape)
+  let (form, ..) = shapes.read(sum.shape())
   let Sum(variants: listed, ..) = form else {
     Panic.crash("a switch selects a variant of a type without variants")
   }
@@ -414,7 +410,7 @@ fn switch_variant(
       None => rest
     })
   }
-  let discriminated = variants.read_encoding(shapes.layouts(), contents).load(mut builder, sum.location)
+  let discriminated = variants.load_discriminant(shapes, mut builder, sum)
   mut builder.end_statement()
   let arms = discriminated.switch(mut builder, targets)
   for arm in arms {
@@ -439,15 +435,14 @@ fn return_operand(
   uses Panic, RunForever
 {
   vacancies.release_all(mut builder)
-  let Some(contents) = function.returned else {
-    mut builder.end_unreachable()
-    return
+  if !function.returns { return mut builder.end_unreachable() }
+  match returned {
+    Some(operand) => {
+      let value = operands.read_operand(shapes, mut builder, mut requests, mut reports, locals, operand)
+      value_calls.return_value(shapes, mut builder, function.result_address, value)
+    }
+    None => mut builder.return_values([])
   }
-  let value = match returned {
-    Some(operand) => operands.read_operand(shapes, mut builder, mut requests, mut reports, locals, operand).value
-    None => values.Value.Nothing
-  }
-  value_calls.return_value(shapes.layouts(), mut builder, function.result_memory, contents, value)
 }
 
 fn end_task(
@@ -456,8 +451,7 @@ fn end_task(
   uses Panic
 {
   vacancies.release_all(mut builder)
-  let contents = function.returned.expect("a task never ends")
-  value_calls.return_value(shapes.layouts(), mut builder, function.result_memory, contents, values.Value.Nothing)
+  mut builder.return_values([])
 }
 
 fn run_group(
@@ -484,9 +478,9 @@ fn run_group(
   for work in own works { mut outlined.push(OutlinedTask(own work, visible: capabilities.list_visible())) }
   let Some(resumed) = resumption else { return mut flow.leave(mut builder, next) }
   let type = scalars.find_numeric(program.shapes, locals.local_shapes[resumed.winner]).scalar()
-  let winner = locals.locate(program.shapes, mut builder, resumed.winner).load(mut builder, type)
+  let winner = locals.locate(program.shapes, mut builder, resumed.winner).load_word(mut builder, offset: 0, ssa.Loaded.plain(type))
   let Integer(width) = type else { Panic.crash("a group numbers its exits by floats") }
-  let cases = resumed.exits.enumerate().map(fn((index, exit)) { emission.Case(value: index + 1, arm: exit.resume) })
+  let cases = resumed.exits.enumerate().map(fn((index, exit)) { emission.Case(range: switches.only(index + 1), arm: exit.resume) })
   let selection = mut builder.switch(winner, width, own cases)
   for (point, arm) in selection.arms {
     mut builder.resume(point)
@@ -595,12 +589,12 @@ fn end_block(
     Todo(Some(constant)) => {
       let code = mut requests.generate(generated.Generated.UnfinishedConstant(constant))
       let origin = mut reports.enter(basic.terminator_origin)
-      let _ = value_calls.call(shapes.layouts(), mut builder, value_calls.CallTarget.Defined(code), entries.describe_unfinished_constant(), [], origin)
+      let _ = value_calls.call(mut builder, value_calls.CallTarget.Defined(code), entries.describe_unfinished_constant().signature, [], origin)
     }
     Todo(None) => {
       let origin = mut reports.enter(basic.terminator_origin)
       let message = expansion.define_text(mut builder, mut reports.texts, "todo reached")
-      expansion.report(shapes.layouts(), mut builder, routines.Routine.ReachTodo, own message, origin)
+      expansion.report(mut builder, routines.Routine.ReachTodo, message, origin)
     }
   }
 }
@@ -636,7 +630,7 @@ fn lower_block(
     mut builder.end_statement()
     if completion is Diverges { return }
     if statement.kind is Added(EndStorage(ended)) {
-      locals.end_storage(mut builder, source.storage.list_ended(block: index, index: step, ended))
+      locals.end_storage(mut builder, source.regions.list_ended(shared_storage.Step(block: index, index: step), ended))
     }
   }
   end_block(
@@ -654,18 +648,15 @@ fn receive(
 )
   uses Panic, RunForever
 {
-  if value is Stored(location, ..) {
-    mut locals.bindings.insert(local, places.Binding.At(copy location))
-    return
-  }
+  if value is Stored(place) { return mut locals.bindings.insert(local, places.Binding.At(place)) }
   let shape = locals.local_shapes[local]
   if shapes.layout_of(shape).size == 0 { return }
   let stored = places.store(shapes, mut builder, value, shape)
-  mut locals.bindings.insert(local, places.Binding.At(own stored.location))
+  mut locals.bindings.insert(local, places.Binding.At(stored))
 }
 
 fn receive_captures(
-  shapes: shapes.Shapes, builder: mut emission.Builder, locals: mut places.Locals, environment: values.Value, captures: List[UInt64],
+  shapes: shapes.Shapes, builder: mut emission.Builder, locals: mut places.Locals, environment: tables.Id[ssa.Node], captures: List[UInt64],
 )
   uses Panic, RunForever
 {
@@ -676,14 +667,16 @@ fn receive_captures(
     mir.CapturedVariable(form, type)
   })
   let shape = shapes.find(mir.type_environment(captured))
-  let held = places.TypedLocation(location: values.locate_object(environment.scalar(), shapes.layout_of(shape)), shape)
+  let held = values.behind(shapes, mut builder, environment, shape)
   for position, local in captures.enumerate() {
-    let word = places.locate_field(shapes, held, position).location
-    let location = match captured[position].form {
-      Value => own word
-      Address => values.locate_object(word.load(mut builder, scalar.Scalar.Pointer), shapes.layout_of(locals.local_shapes[local]))
-    }
-    mut locals.bindings.insert(local, places.Binding.At(own location))
+    let field = held.locate_field(shapes, position)
+    mut locals.bindings.insert(local, match captured[position].form {
+      Value => places.Binding.At(field)
+      Address => {
+        let address = field.load_word(mut builder, offset: 0, ssa.Loaded.plain(scalar.Scalar.Pointer))
+        places.Binding.Behind(values.at(address, locals.local_shapes[local]))
+      }
+    })
   }
 }
 
@@ -732,10 +725,6 @@ public fn lower_graph(
   own functions
 }
 
-fn find_returned(callable: callables.Callable) -> Option[layout.Layout] {
-  if callable.returned is Some(result) { Some(result.layout) } else { None }
-}
-
 fn lower_body(
   program: Program,
   root: symbol.Symbol,
@@ -747,7 +736,7 @@ fn lower_body(
 {
   let shapes = program.shapes
   let signature = entry.signature
-  let (builder: opened, parameters, result_memory) = own value_calls.open_function(entry.callable)
+  let (builder: opened, parameters, result_address) = own value_calls.open_function(entry.callable)
   var builder = own opened
   var requests = lowered.Requests.none()
   var reports = lowered.Reports.of_function(entry.name, entry.are_checked)
@@ -756,29 +745,31 @@ fn lower_body(
   var entry_locals = copy body.parameters
   var next_parameter: UInt64 = 0
   if entry.captures is Some(captured) {
-    receive_captures(shapes, mut builder, mut locals, parameters[0], captured)
+    receive_captures(shapes, mut builder, mut locals, parameters[0][0], captured)
     mut entry_locals.append_items(captured)
     next_parameter = 1
   }
   for local, parameter in body.parameters.zip(signature.parameters) {
     if parameter.is_proof { continue }
-    receive(shapes, mut builder, mut locals, local, parameters[next_parameter])
+    let passing = entry.callable.parameters[next_parameter].passing
+    let value = value_calls.receive_value(shapes, mut builder, passing, parameters[next_parameter], locals.local_shapes[local])
+    receive(shapes, mut builder, mut locals, local, value)
     next_parameter += 1
   }
   let hidden = parameters[next_parameter..]
   let records = if entry.captures is Some(_) {
     let origin = sites.Origin(sites: reports.site_table, index: 0)
-    capabilities_module.find_records(shapes.layouts(), mut builder, hidden[0], signature.uses, origin)
+    capabilities_module.find_records(mut builder, hidden[0][0], signature.uses, origin)
   } else {
     capabilities_module.receive_records(hidden, signature.uses)
   }
-  let returned = if result_memory is Some(_) { Some(shapes.find(signature.output)) } else { None }
-  let storage = shared_storage.share_storage(shapes, body, dependencies, returned)
+  let returned = if result_address is Some(_) { Some(shapes.find(signature.output)) } else { None }
+  let residents = shared_storage.share_storage(shapes, body, dependencies, returned)
   let every_local = List.generate(body.locals.length(), fn(local) { local })
-  let regions = storage_regions.find(body, storage.residents)
-  reserve_locals(shapes, mut builder, mut locals, storage.residents, every_local)
+  let regions = storage_regions.find(body, residents)
+  reserve_locals(shapes, mut builder, mut locals, residents, every_local)
   locals.begin_storage(mut builder, regions.list_begun(mir.entry_block))
-  bind_residents(mut locals, storage.residents, result_memory, every_local)
+  bind_residents(mut locals, residents, result_address, every_local)
   var capabilities = capabilities_module.Capabilities.receive(program.dispatch, own records)
   if entry.implemented is Some(provision) {
     let receiver = places.locate(
@@ -787,8 +778,8 @@ fn lower_body(
     mut capabilities.bind_receiver(shapes, mut builder, mut requests, own receiver, provision)
   }
   let vacancies = vacancies_module.plan(shapes, body)
-  let source = Source(body, local_shapes, root, own storage, own regions, own vacancies, own entry_locals, are_checked: entry.are_checked)
-  let function = Function(name: entry.name, task: None, returned: find_returned(entry.callable), result_memory)
+  let source = Source(body, local_shapes, root, own residents, own regions, own vacancies, own entry_locals, are_checked: entry.are_checked)
+  let function = Function(name: entry.name, task: None, returns: entry.callable.returned is Some(_), result_address)
   lower_blocks(
     program, source, function, own builder, own requests, own reports, own locals, own capabilities, entry: 0,
   )
@@ -801,19 +792,19 @@ fn lower_task(program: Program, source: Source, name: symbol.Symbol, task: Outli
   let body = source.body
   let (work, visible) = task
   let entered = program.callees.find_closure(learning.find_work_type(shapes.definitions))
-  let (builder: opened, parameters, result_memory) = own value_calls.open_function(entered.callable)
+  let (builder: opened, parameters, result_address) = own value_calls.open_function(entered.callable)
   var builder = own opened
   var locals = places.Locals.create(body, source.local_shapes)
-  let received = tasks.receive_environment(shapes, mut builder, mut locals, visible, parameters[0].scalar(), work)
-  reserve_locals(shapes, mut builder, mut locals, source.storage.residents, work.owned)
+  let received = tasks.receive_environment(shapes, mut builder, mut locals, visible, parameters[0][0], work)
+  reserve_locals(shapes, mut builder, mut locals, source.residents, work.owned)
   locals.begin_storage(mut builder, source.regions.list_begun(work.entry))
-  bind_residents(mut locals, source.storage.residents, result_memory: None, work.owned)
+  bind_residents(mut locals, source.residents, result_address: None, work.owned)
   if work.loop_block is Some(block) {
     let head = mir.read_loop_head(body, block)
-    if work.owned.contains(head.part) { tasks.receive_item(shapes, mut builder, locals, head, parameters[1]) }
+    if work.owned.contains(head.part) { tasks.receive_item(shapes, mut builder, locals, head, parameters[1][0]) }
   }
   let function = Function(
-    name, task: Some(tasks.Entered(task: copy work.task, group: received.group)), returned: find_returned(entered.callable), result_memory,
+    name, task: Some(tasks.Entered(task: copy work.task, group: received.group)), returns: entered.callable.returned is Some(_), result_address,
   )
   lower_blocks(
     program, source, function, own builder, lowered.Requests.none(), lowered.Reports.of_function(
@@ -872,6 +863,6 @@ fn lower_blocks(
   for task in outlined {
     mut functions.append(lower_task(program, source, tasks.task_symbol(function.name, task.work.entry), task))
   }
-  mut functions.push(lowered.complete(program.shapes.layouts(), own builder, function.name, own requests, own reports))
+  mut functions.push(lowered.complete(own builder, function.name, own requests, own reports))
   own functions
 }
