@@ -2,7 +2,6 @@ use database
 use driver.codegen_pass
 use driver.shown_path
 use kv
-use kv_stores.backend
 use kv_stores.file_pages
 use packages.manifest
 use packages.project
@@ -12,39 +11,26 @@ use standard.cryptography
 use standard.environment
 use standard.files
 use standard.hex
+use standard.ordering
 use support.format
 
-internal fn resolve_compiler_version() -> Result[String, String]
+internal fn locate_compiler() -> Result[files.Path, String]
+  uses Environment, FileRead
+{
+  let Some(executable) = Environment.location(environment.Location.Executable) else {
+    return Err("could not determine compiler executable path")
+  }
+  Ok(shown_path.resolve_real_path(executable))
+}
+
+internal fn resolve_compiler_version(compiler: files.Path) -> Result[String, String]
   uses Environment, FileRead
 {
   if codegen_pass.read_nonempty_variable("STRAT_COMPILER_VERSION") is Some(written) {
     return Ok(own written)
   }
-  let Some(executable) = Environment.location(environment.Location.Executable) else {
-    return Err("could not determine compiler executable path")
-  }
-  let resolved = shown_path.resolve_real_path(executable)
-  let metadata = FileRead.metadata(resolved).map_error(fn(error) { "could not inspect compiler executable ${format.path(resolved)}: ${format.system_error(error)}" })?
-  Ok("${manifest.strat_version()}:${format.path(resolved)}:${metadata.length}:${metadata.modified.unix_nanoseconds()}")
-}
-
-internal type Workspace(root: String, compiler_version: String, standard: String, format_version: UInt64, backend: String)
-
-fn name_directory(encoded: List[UInt8]) -> String {
-  let digest = cryptography.sha256(encoded)
-  hex.encode(digest[..16])
-}
-
-fn Workspace.directory_name(self) -> String {
-  name_directory(binary.encode(self))
-}
-
-fn Workspace.project_directory_name(self, packages: List[project.Package]) -> String {
-  var names: List[String] = packages.map(fn(package) { package.name.to_string() })
-  mut names.sort()
-  var encoded = binary.encode((copy self) with (root: ""))
-  mut encoded.append(binary.encode(names))
-  name_directory(encoded)
+  let metadata = FileRead.metadata(compiler).map_error(fn(error) { "could not inspect compiler executable ${format.path(compiler)}: ${format.system_error(error)}" })?
+  Ok("${manifest.strat_version()}:${format.path(compiler)}:${metadata.length}:${metadata.modified.unix_nanoseconds()}")
 }
 
 fn identify_standard(archive: Option[files.Path]) -> Result[String, String]
@@ -57,49 +43,82 @@ fn identify_standard(archive: Option[files.Path]) -> Result[String, String]
   Ok("${format.path(path)}:${metadata.length}:${metadata.modified.unix_nanoseconds()}")
 }
 
-internal fn resolve_database_directory(working_directory: files.Path) -> Option[files.Path]
+internal type Target(
+  project_root: files.Path,
+  workspace_root: files.Path,
+  packages: List[project.Package],
+  standard_archive: Option[files.Path],
+)
+
+internal type Directories(databases: files.Path, pointers: files.Path)
+
+internal fn resolve_directories(working_directory: files.Path, project_root: files.Path) -> Option[Directories]
   uses Environment
 {
-  if codegen_pass.read_nonempty_variable("STRAT_DATABASE") is Some(directory) {
-    return Some(shown_path.place_path(working_directory, directory).normalized())
+  if codegen_pass.read_nonempty_variable("STRAT_DATABASE") is Some(written) {
+    let directory = shown_path.place_path(working_directory, written).normalized()
+    return Some(Directories(databases: copy directory, pointers: directory.join("pointers")))
   }
-  Environment.location(environment.Location.Data).map(fn(data_root) { data_root.join("strat").join("workspaces") })
+  let data_root = Environment.location(environment.Location.Data)?
+  Some(Directories(
+    databases: project_root.join("_build").join("database"),
+    pointers: data_root.join("strat").join("pointers"),
+  ))
 }
 
-fn describe_path(directory: files.Path) -> files.Path {
-  directory.join("workspace")
+fn digest_name(parts: List[String]) -> String {
+  let digest = cryptography.sha256(binary.encode(parts))
+  hex.encode(digest[..16])
 }
 
 fn database_path(directory: files.Path) -> files.Path {
   directory.join("code.db")
 }
 
-fn write_description(directory: files.Path, workspace: Workspace) -> Result[Unit, String]
-  uses Environment, FileRead, FileWrite, RunForever
+type Pointer(path: files.Path, modified_nanoseconds: Int64)
+
+fn list_latest_pointers(project_pointers: files.Path) -> List[Pointer]
+  uses FileRead
 {
-  let draft = directory.join("workspace-${Environment.platform().process_identifier}")
-  files.create_directories(directory)
-    .and_then(fn(_) { FileWrite.write(draft, contents: binary.encode(workspace)) })
-    .and_then(fn(_) { FileWrite.rename(from: draft, to: describe_path(directory)) })
-    .map_error(fn(error) { "could not describe the workspace in ${format.path(directory)}: ${format.system_error(error)}" })
+  let Ok(entries) = FileRead.list(project_pointers) else { return [] }
+  var pointers: List[Pointer] = entries.filter_map(fn(entry) {
+    let path = project_pointers.join(entry.name)
+    let metadata = FileRead.metadata(path).ok()?
+    Some(Pointer(own path, modified_nanoseconds: metadata.modified.unix_nanoseconds()))
+  })
+  mut pointers.sort_by(fn(left, right) { ordering.compare(right.modified_nanoseconds, left.modified_nanoseconds) })
+  pointers
 }
 
-internal type Target(workspace_root: files.Path, packages: List[project.Package], standard_archive: Option[files.Path])
+fn read_pointer(pointer: files.Path) -> Option[files.Path]
+  uses FileRead
+{
+  files.Path.from_bytes(FileRead.read(pointer).ok()?)
+}
 
-fn clone_latest(root: files.Path, project_directory: files.Path, destination: files.Path) -> Bool
+fn write_pointer(project_pointers: files.Path, database: files.Path)
+  uses FileRead, FileWrite
+{
+  let _ = files.create_directories(project_pointers)
+  let _ = FileWrite.write(project_pointers.join(digest_name([format.path(database)])), contents: database.bytes())
+}
+
+fn clone_latest(project_pointers: files.Path, destination: files.Path) -> Bool
   uses Environment, FileRead, FileWrite, Handles, RunForever, capabilities.System
 {
-  let Ok(bytes) = FileRead.read(describe_path(project_directory)) else { return false }
-  let Ok(latest) = binary.decode[Workspace](bytes) else { return false }
-  let path = database_path(root.join(latest.directory_name()))
-  if !files.is_present(path) { return false }
-  match own database.Store.open(path, access: kv.Access.ReadWrite) {
-    Ok(opened) => {
-      var store = own opened
-      mut store.write_clone(destination) is Ok(_)
+  for pointer in list_latest_pointers(project_pointers) {
+    if read_pointer(pointer.path) is Some(source) && files.is_present(source) {
+      return match own database.Store.open(source, access: kv.Access.ReadWrite) {
+        Ok(opened) => {
+          var store = own opened
+          mut store.write_clone(destination) is Ok(_)
+        }
+        Err(_) => false
+      }
     }
-    Err(_) => false
+    let _ = FileWrite.remove(pointer.path)
   }
+  false
 }
 
 fn describe_foreign_archive(archive: files.Path) -> kv.Error {
@@ -109,7 +128,7 @@ fn describe_foreign_archive(archive: files.Path) -> kv.Error {
   )
 }
 
-fn create_database(root: files.Path, directory: files.Path, project_directory: files.Path, target: Target) -> Result[Unit, kv.Error]
+fn create_database(directory: files.Path, project_pointers: files.Path, standard_archive: Option[files.Path]) -> Result[Unit, kv.Error]
   uses Environment, FileRead, FileWrite, Handles, RunForever, capabilities.System
 {
   let draft_name = "draft-${Environment.platform().process_identifier}.db"
@@ -119,14 +138,14 @@ fn create_database(root: files.Path, directory: files.Path, project_directory: f
     let _ = FileWrite.remove(directory.join("${draft_name}-lock"))
   }
   remove_draft()
-  if !clone_latest(root, project_directory, destination: draft) && target.standard_archive is Some(archive) {
+  if !clone_latest(project_pointers, destination: draft) && standard_archive is Some(archive) {
     file_pages.clone_file(archive, destination: draft)?
   }
   match own database.Store.open(draft, access: kv.Access.ReadWrite) {
     Ok(_) => {}
     Err(error) => {
       remove_draft()
-      return Err(match error.kind, target.standard_archive {
+      return Err(match error.kind, standard_archive {
         FormatMismatch, Some(archive) => describe_foreign_archive(archive)
         _, _ => own error
       })
@@ -140,7 +159,17 @@ fn create_database(root: files.Path, directory: files.Path, project_directory: f
   }
 }
 
-fn open_or_create(root: files.Path, directory: files.Path, project_directory: files.Path, target: Target) -> Result[database.Store, kv.Error]
+fn remove_other_versions(directory: files.Path)
+  uses FileRead, FileWrite, RunForever
+{
+  let Some(versions) = directory.parent() else { return }
+  let Ok(entries) = FileRead.list(versions) else { return }
+  for entry in entries {
+    if Some(entry.name) != directory.file_name() { let _ = files.remove_all(versions.join(entry.name)) }
+  }
+}
+
+fn open_or_create(directory: files.Path, project_pointers: files.Path, standard_archive: Option[files.Path]) -> Result[database.Store, kv.Error]
   uses Environment, FileRead, FileWrite, Handles, RunForever, capabilities.System
 {
   let path = database_path(directory)
@@ -150,7 +179,9 @@ fn open_or_create(root: files.Path, directory: files.Path, project_directory: fi
       outcome => return own outcome
     }
   }
-  create_database(root, directory, project_directory, target)?
+  files.create_directories(directory).map_error(fn(error) { kv.Error.from_system(error, path: directory) })?
+  create_database(directory, project_pointers, standard_archive)?
+  remove_other_versions(directory)
   database.Store.open(path, access: kv.Access.ReadWrite)
 }
 
@@ -160,23 +191,23 @@ internal fn open_workspace(
 ) -> Result[database.Store, String]
   uses Environment, FileRead, FileWrite, Handles, RunForever, capabilities.System
 {
-  let Some(root) = resolve_database_directory(working_directory) else {
+  let Some(directories) = resolve_directories(working_directory, target.project_root) else {
     return Err("could not determine code database path")
   }
-  let workspace = Workspace(
-    root: format.path(target.workspace_root),
-    compiler_version: resolve_compiler_version()?,
-    standard: identify_standard(target.standard_archive)?,
-    format_version: database.format_version(),
-    backend: (codegen_pass.read_nonempty_variable(backend.backend_variable)).unwrap_or(""),
-  )
-  let directory = root.join(workspace.directory_name())
-  let project_directory = root.join(workspace.project_directory_name(target.packages))
-  write_description(directory, workspace)?
-  let store = open_or_create(root, directory, project_directory, target).map_error(fn(error) {
-    "could not open code database ${format.path(database_path(directory))}: ${error.message}"
+  let compiler = locate_compiler()?
+  let versions = digest_name([resolve_compiler_version(compiler)?, identify_standard(target.standard_archive)?])
+  let directory = directories.databases
+    .join(digest_name([format.path(compiler), format.path(target.workspace_root)]))
+    .join(versions)
+  var project_key: List[String] = target.packages.map(fn(package) { package.name.to_string() })
+  mut project_key.sort()
+  mut project_key.push(own versions)
+  let project_pointers = directories.pointers.join(digest_name(project_key))
+  let path = database_path(directory)
+  let store = open_or_create(directory, project_pointers, target.standard_archive).map_error(fn(error) {
+    "could not open code database ${format.path(path)}: ${error.message}"
   })?
-  write_description(project_directory, workspace)?
+  write_pointer(project_pointers, path)
   Ok(own store)
 }
 
