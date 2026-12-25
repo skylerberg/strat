@@ -3,36 +3,41 @@ use backend.optimization.entrances
 use backend.optimization.exits
 use backend.optimization.facts
 use backend.optimization.induction_ranges
-use backend.optimization.passed
 use backend.optimization.rewriting
 use backend.optimization.statics
 use backend.ssa
 use backend.ssa.checking
 use backend.ssa.definitions
+use backend.ssa.drafts
 use backend.ssa.graph
 use backend.ssa.meeting_blocks
 use backend.ssa.operators
+use backend.ssa.switches
 use support.tables
 
-fn refine(rewriting: mut rewriting.Rewriting, assumed: facts.Facts, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+fn refine(rewriting: mut rewriting.Rewriting, assumed: mut facts.Facts, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  if rewriting.known.constant_of(node) is Some(_) || !assumed.has_learned_since_refining(node) { return node }
   match assumed.refine(rewriting.known, node) {
     Some(formula) => mut rewriting.known.write(formula)
-    None => node
+    None => {
+      mut assumed.note_unrefined(node)
+      node
+    }
   }
 }
 
-fn use_all(rewriting: mut rewriting.Rewriting, assumed: facts.Facts, nodes: List[tables.Id[ssa.Node]]) -> List[tables.Id[ssa.Node]] {
+fn use_all(rewriting: mut rewriting.Rewriting, assumed: mut facts.Facts, nodes: List[tables.Id[ssa.Node]]) -> List[tables.Id[ssa.Node]] {
   var used: List[tables.Id[ssa.Node]] = List.with_capacity(nodes.length())
   for node in nodes {
     let name = rewriting.name_of(node)
-    mut used.push(refine(mut rewriting, assumed, name))
+    mut used.push(refine(mut rewriting, mut assumed, name))
   }
   own used
 }
 
 fn assume_entrance(rewriting: rewriting.Rewriting, assumed: mut facts.Facts, edges: List[graph.IncomingEdge]) {
   let Some(first) = edges.first() else { return }
-  let blocks = rewriting.known.draft.blocks
+  let blocks = rewriting.known.draft.blocks()
   if edges.any(fn(edge) { edge.source != first.source }) || !blocks.has(first.source) { return }
   mut assumed.assume_one_of_edges(rewriting.known, blocks.at(first.source).exit, edges.map(fn(edge) { edge.position }))
 }
@@ -51,7 +56,7 @@ fn enter_parameters(rewriting: mut rewriting.Rewriting, parameters: List[tables.
 {
   for parameter, arrival in parameters.zip(arrivals) {
     if arrival.values.first() is Some(value) {
-      mut rewriting.known.draft.replaced.insert(parameter, value)
+      mut rewriting.known.draft.replace(parameter, value)
       mut rewriting.define(parameter, value)
     } else if arrival.range is Some(joined) {
       mut rewriting.known.narrow(parameter, joined)
@@ -70,7 +75,9 @@ fn enter_loop(
   }
 }
 
-fn list_nodes_by_block(function: ssa.Function) -> tables.Rows[ssa.Block, tables.Id[ssa.Node]]
+type Visit(node: tables.Id[ssa.Node], point: Option[definitions.Point])
+
+fn list_visits(function: ssa.Function) -> tables.Rows[ssa.Block, Visit]
   uses Panic
 {
   let nodes = function.nodes()
@@ -82,22 +89,44 @@ fn list_nodes_by_block(function: ssa.Function) -> tables.Rows[ssa.Block, tables.
   tables.group_values(
     function.blocks().length(), standing,
     key: fn(index) { (copy placed.entries()[index]).or(copy meeting.entries()[index]).expect("the node stands in a block").index },
-    value: fn(index) { tables.Id(index) },
+    value: fn(index) {
+      let node: tables.Id[ssa.Node] = tables.Id(index)
+      let is_placed = placed.has(node) && placed.at(node) is Some(_) && function.nodes().has(node)
+      let point = if is_placed && function.definition(node) is From(defined) { Some(defined) } else { None }
+      Visit(node, point)
+    },
   )
+}
+
+fn rename_operands(rewriting: mut rewriting.Rewriting, assumed: mut facts.Facts, node: tables.Id[ssa.Node]) -> Option[ssa.Node] {
+  var renamed: Option[ssa.Node] = None
+  for position in 0..rewriting.known.find(node)?.operands.length() {
+    let operand = copy rewriting.known.find(node)?.operands.get(position)?
+    let name = refine(mut rewriting, mut assumed, rewriting.name_of(operand))
+    if name == operand { continue }
+    if renamed is None { renamed = Some(copy rewriting.known.find(node)?) }
+    if mut renamed is Some(written) && position < written.operands.length() { written.operands[position] = name }
+  }
+  own renamed
 }
 
 fn simplify_node(
   rewriting: mut rewriting.Rewriting, assumed: mut facts.Facts, constants: statics.Statics, flow: graph.Graph, original: tables.Id[ssa.Node],
   point: Option[definitions.Point],
 ) -> Option[tables.Id[ssa.Node]] {
-  let (operator, operands) = own (copy rewriting.known.find(original)?)
-  let node = ssa.Node(own operator, operands: use_all(mut rewriting, assumed, operands))
-  if node.operator.has_effect() { return effects.simplify_effect(mut rewriting, constants, original, node) }
-  if operators.stands_in_block(rewriting.known.nodes(), node) && point is Some(stands) {
-    return effects.simplify_undefinable(mut rewriting, mut assumed, flow, original, node, stands)
+  let renamed = rename_operands(mut rewriting, mut assumed, original)
+  if rewriting.known.find(original)?.operator.has_effect() { return effects.simplify_effect(mut rewriting, constants, original, own renamed) }
+  if point is Some(stands) {
+    let node = (copy renamed).unwrap_or(copy rewriting.known.find(original)?)
+    if operators.stands_in_block(rewriting.known.nodes(), node) {
+      return effects.simplify_undefinable(mut rewriting, mut assumed, flow, original, node, stands)
+    }
   }
-  let name = mut rewriting.known.compute(own node)
-  let refined = refine(mut rewriting, assumed, name)
+  let name = match own renamed {
+    Some(node) => mut rewriting.known.compute(own node)
+    None => mut rewriting.known.compute_again(original)
+  }
+  let refined = refine(mut rewriting, mut assumed, name)
   mut rewriting.define(original, refined)
   None
 }
@@ -109,25 +138,24 @@ fn find_divisor(node: ssa.Node) -> Option[tables.Id[ssa.Node]]
 }
 
 fn simplify_effects(
-  rewriting: mut rewriting.Rewriting, assumed: mut facts.Facts, constants: statics.Statics, flow: graph.Graph, block: UInt64,
-  effects: List[tables.Id[ssa.Node]], nodes: List[tables.Id[ssa.Node]],
+  rewriting: mut rewriting.Rewriting, assumed: mut facts.Facts, constants: statics.Statics, flow: graph.Graph, effect_count: UInt64,
+  visits: List[Visit],
 ) -> List[tables.Id[ssa.Node]] {
-  var points: Map[tables.Id[ssa.Node], definitions.Point] = Map.with_capacity(effects.length())
-  for position, effect in effects.enumerate() { mut points.insert(effect, definitions.Point(block, position)) }
-  var written: Map[tables.Id[ssa.Node], tables.Id[ssa.Node]] = Map.with_capacity(effects.length())
-  for node in nodes {
-    if simplify_node(mut rewriting, mut assumed, constants, flow, node, copy points.get(node)) is Some(stands) { mut written.insert(node, stands) }
+  var written: List[Option[tables.Id[ssa.Node]]] = List.filled(None, count: effect_count)
+  for (node, point) in visits {
+    let stands = simplify_node(mut rewriting, mut assumed, constants, flow, node, point)
+    if point is Some((position, ..)) && position > 0 && position <= effect_count { written[position - 1] = stands }
   }
-  var retained: List[tables.Id[ssa.Node]] = List.with_capacity(effects.length())
-  for effect in effects {
-    let Some(stands) = copy written.get(effect) else { continue }
+  var retained: List[tables.Id[ssa.Node]] = List.with_capacity(effect_count)
+  for effect in written {
+    let Some(stands) = effect else { continue }
     let Some((operator, operands)) = rewriting.known.find(stands) else { continue }
     if operator is Assume(claim) && operands.first() is Some(address) && !mut assumed.learn_readable(address, claim.readable_bytes()) { continue }
     mut retained.push(stands)
   }
   for effect in retained {
     let Some(divisor) = rewriting.known.find(effect).and_then(fn(node) { find_divisor(node) }) else { continue }
-    mut assumed.exclude(rewriting.known, divisor, 0)
+    mut assumed.exclude(rewriting.known, divisor, switches.only(0))
   }
   own retained
 }
@@ -135,16 +163,17 @@ fn simplify_effects(
 fn pass_arguments(
   rewriting: mut rewriting.Rewriting, assumed: mut facts.Facts, exit: ssa.Exit, positions: List[UInt64], arguments: List[tables.Id[ssa.Node]],
 ) -> List[entrances.Arrival] {
+  if arguments.is_empty() { return [] }
   let scope = assumed.open_scope()
   mut assumed.assume_one_of_edges(rewriting.known, exit, positions)
   var arrivals: List[entrances.Arrival] = List.with_capacity(arguments.length())
   for argument in arguments {
     let name = rewriting.name_of(argument)
-    let refined = refine(mut rewriting, assumed, name)
+    let refined = refine(mut rewriting, mut assumed, name)
     var values = [refined]
     if name != refined { mut values.push(name) }
     if exit.kind is Switch(..) && exit.operands.first() is Some(tested) && !values.contains(tested)
-      && rewriting.known.type_of(tested) == rewriting.known.type_of(refined) && refine(mut rewriting, assumed, tested) == refined
+      && rewriting.known.type_of(tested) == rewriting.known.type_of(refined) && refine(mut rewriting, mut assumed, tested) == refined
     {
       mut values.push(tested)
     }
@@ -161,7 +190,7 @@ fn leave_block(
   uses Panic
 {
   let (kind: written, operands: read, edges: ways) = own exit
-  let named = ssa.Exit(kind: own written, operands: use_all(mut rewriting, assumed, read), edges: own ways)
+  let named = ssa.Exit(kind: own written, operands: use_all(mut rewriting, mut assumed, read), edges: own ways)
   let decided = exits.decide_exit(rewriting.known, mut assumed, dead_ends, own named)
   var edges = copy decided.edges
   for positions in group_equal_edges(decided) {
@@ -177,11 +206,11 @@ fn leave_block(
   ssa.Exit(own kind, own operands, own edges)
 }
 
-public fn simplify(function: own ssa.Function, constants: statics.Statics) -> Result[passed.Passed, checking.Defect]
+public fn simplify(function: own ssa.Function, constants: statics.Statics) -> Result[drafts.Edited, checking.Defect]
   uses Panic
 {
   let flow = copy function.flow()
-  let nodes_of = list_nodes_by_block(function)
+  let visits = list_visits(function)
   let inductions_of = induction_ranges.list_guarded_inductions(function)
   let dead_ends = exits.DeadEnds.of(function)
   let block_count = function.blocks().length()
@@ -194,24 +223,24 @@ public fn simplify(function: own ssa.Function, constants: statics.Statics) -> Re
     if block.index != 0 && edges.is_empty() { continue }
     while scopes.length() > flow.dominators().depth(block) { mut assumed.close_scope(mut scopes.pop()) }
     mut scopes.push(assumed.open_scope())
-    let (parameters, effects, exit) = own (copy rewritten.known.draft.blocks.entries()[block.index])
+    let (parameters, effects, exit) = own (copy rewritten.known.draft.blocks().entries()[block.index])
     assume_entrance(rewritten, mut assumed, edges)
     if flow.back_edges(block).is_empty() {
       enter_parameters(mut rewritten, parameters, arrivals)
     } else {
       enter_loop(mut rewritten, mut assumed, parameters, arrivals, copy inductions_of.get(block).unwrap_or([]))
     }
-    let retained = simplify_effects(mut rewritten, mut assumed, constants, flow, block.index, effects, nodes_of.row(block.index))
+    let retained = simplify_effects(mut rewritten, mut assumed, constants, flow, effects.length(), visits.row(block.index))
     let left = leave_block(mut rewritten, mut assumed, mut entered, block, dead_ends, own exit)
-    if !rewritten.known.draft.blocks.has(block) { continue }
-    mut rewritten.known.draft.blocks.set(block, ssa.Block(own parameters, effects: own retained, exit: own left))
+    if !rewritten.known.draft.blocks().has(block) { continue }
+    mut rewritten.known.draft.set_block(block, ssa.Block(own parameters, effects: own retained, exit: own left))
   }
   var draft = own rewritten.known.draft
   for index in 0..block_count {
     let block: tables.Id[ssa.Block] = tables.Id(index)
-    if !draft.blocks.has(block) { continue }
-    let joined = exits.join_equal_edges(draft, draft.blocks.at(block).exit)
-    if own joined is Some(exit) { (mut draft.blocks.at_mut(block)).exit = own exit }
+    if !draft.blocks().has(block) { continue }
+    let joined = exits.join_equal_edges(draft, draft.blocks().at(block).exit)
+    if own joined is Some(exit) { (mut draft.edit_block(block)).exit = own exit }
   }
-  passed.changed((own draft).finish())
+  (own draft).finish()
 }

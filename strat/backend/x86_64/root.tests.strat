@@ -7,6 +7,7 @@ use backend.signature
 use backend.ssa
 use backend.ssa.addressing
 use backend.ssa.sites
+use backend.ssa.switches
 use backend.symbol
 use backend.x86_64.assembly
 use backend.x86_64.conventions
@@ -160,7 +161,7 @@ fn assemble(selected: stack_frame.Selection) -> object.Fragment
   let allocation = registers.allocate(selected.problem).expect("the allocation succeeds")
   let frame = stack_frame.arrange_frame(selected.slots_end, allocation).expect("the frame is arranged")
   let options = encoding.Options(use_vex: false, has_fixed_addresses: false)
-  match assembly.assemble(tested, "f", selected, allocation, frame, options) {
+  match assembly.assemble(tested, "f", alignment: 16, selected, allocation, frame, options) {
     Ok(generated) => copy generated.fragment
     Err(failure) => Panic.crash(failure.describe())
   }
@@ -444,6 +445,26 @@ test "a comparison is the test of its branch, and a division stays behind it" us
   assert selected.blocks[0].steps.length() == 1 && selected.blocks[0].exit is Branch(..)
 }
 
+fn test_size(bits: UInt64, is_limit_first: Bool) -> machine.CodeExit
+  uses Panic
+{
+  var draft = begin([word], [])
+  let (size, limit) = (argument(mut draft, 0), constant(mut draft, bits))
+  let condition = if is_limit_first { is_below(mut draft, limit, size) } else { is_below(mut draft, size, limit) }
+  add_block(mut draft, [], [], branching(condition, yes: 1, no: 2))
+  add_block(mut draft, [], [], returning([]))
+  add_block(mut draft, [], [], returning([]))
+  let selected = select_draft(own draft, v1)
+  if selected.blocks[0].steps.length() != 1 { Panic.crash("the comparison needs a step of its own") }
+  copy selected.blocks[0].exit
+}
+
+test "a size beyond the greatest signed number is found by its sign, without a constant" uses Panic {
+  let greatest = UInt64.maximum / 2
+  assert test_size(greatest, is_limit_first: true) is Branch(check: (comparison: WithImmediate(right: 0, ..), ..), test: When(Less), ..)
+  assert test_size(greatest + 1, is_limit_first: false) is Branch(check: (comparison: WithImmediate(right: 0, ..), ..), test: When(GreaterOrEqual), ..)
+}
+
 test "a loop that tests its exit first repeats through one conditional jump" uses Panic {
   var draft = begin([word], [word])
   let limit = argument(mut draft, 0)
@@ -555,6 +576,108 @@ test "an operation whose flags are lost before the branch on its overflow is rep
   assert !assemble(selected).bytes.is_empty()
 }
 
+fn compares(step: machine.Instruction) -> Bool {
+  machine.sets_flags(step) && step.templates.any(fn(template) { template is SetIf(..) | MoveIf(..) })
+}
+
+test "the flags of a sum pass a store to the branch on its carry" uses Panic {
+  var draft = begin([word, word, pointer], [])
+  let (left, right, address) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let sum = add(mut draft, left, right)
+  let stored = store(mut draft, word, address, sum)
+  add_block(mut draft, [], [stored], branching(is_below(mut draft, sum, left), yes: 1, no: 2))
+  for _ in 0..2 { add_block(mut draft, [], [], returning([])) }
+  let selected = select_draft(own draft, v1)
+  assert count(selected, leaves_flags) == 1 && count(selected, is_sum) == 0
+  assert selected.blocks[0].exit is Branch(check, test: When(Below), ..) && check.comparison is ByArithmetic
+  assert !assemble(selected).bytes.is_empty()
+}
+
+test "a sum is compared for its carry behind a call and behind a carry chain" uses Panic {
+  for calls in [false, true] {
+    var draft = begin([word, word, pointer], [])
+    let (left, right, address) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+    let sum = add(mut draft, left, right)
+    let stored = store(mut draft, word, address, sum)
+    let last = if calls {
+      call(mut draft, callee_symbol, signature.Convention.Native, [left], [])
+    } else {
+      let low = add(mut draft, sum, right)
+      store(mut draft, word, field(mut draft, address, offset: 8), add(mut draft, right, carry_of(mut draft, low, sum)))
+    }
+    add_block(mut draft, [], [stored, last], branching(is_below(mut draft, sum, left), yes: 1, no: 2))
+    for _ in 0..2 { add_block(mut draft, [], [], returning([])) }
+    let selected = select_draft(own draft, v1)
+    let comparison = instructions.compare(wide, some_register, machine.Source.From(some_place))
+    assert count_like(selected, comparison) == 1 && count(selected, adds_carry) == (if calls { 0 } else { 1 })
+    assert !assemble(selected).bytes.is_empty()
+  }
+}
+
+fn test_two_sums(reads_first_sum_last: Bool, reads_overflow: Bool) -> stack_frame.Selection
+  uses Panic
+{
+  var draft = begin([word, word, word, pointer], [])
+  let (left, right) = (argument(mut draft, 0), argument(mut draft, 1))
+  let (other, address) = (argument(mut draft, 2), argument(mut draft, 3))
+  let first = add(mut draft, left, right)
+  let second = add(mut draft, left, other)
+  let first_stored = store(mut draft, word, address, first)
+  let second_stored = store(mut draft, word, field(mut draft, address, offset: 8), second)
+  let first_carry = is_below(mut draft, first, left)
+  let second_carry = is_below(mut draft, second, left)
+  let (early, late) = if reads_first_sum_last { (second_carry, first_carry) } else { (first_carry, second_carry) }
+  let early_stored = store(mut draft, scalar.Scalar.Integer(scalar.Width.Bits8), field(mut draft, address, offset: 16), early)
+  let overflow = meaning.Comparison.SignedOverflow(operator: meaning.CheckedOperator.Add, width: wide)
+  let added_last = if reads_first_sum_last { [left, right] } else { [left, other] }
+  let tested = if reads_overflow { mut draft.compute(ssa.Operator.Compare(overflow), own added_last) } else { late }
+  add_block(mut draft, [], [first_stored, second_stored, early_stored], branching(tested, yes: 1, no: 2))
+  for _ in 0..2 { add_block(mut draft, [], [], returning([])) }
+  select_draft(own draft, v1)
+}
+
+test "the flags of two sums are read in either order" uses Panic {
+  for reads_first_sum_last in [false, true] {
+    for reads_overflow in [false, true] {
+      let selected = test_two_sums(reads_first_sum_last, reads_overflow)
+      assert count(selected, compares) == 0
+      assert !assemble(selected).bytes.is_empty()
+    }
+  }
+}
+
+test "a sum whose carry and overflow are read behind an instruction that sets flags is repeated once" uses Panic {
+  var draft = begin([word, word, pointer], [])
+  let (left, right, address) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let sum = add(mut draft, left, right)
+  let mixed = store(mut draft, word, address, combine(mut draft, meaning.IntegerBinary.ExclusiveOr, sum, left))
+  let byte = scalar.Scalar.Integer(scalar.Width.Bits8)
+  let carry = store(mut draft, byte, field(mut draft, address, offset: 8), is_below(mut draft, sum, left))
+  let overflow = meaning.Comparison.SignedOverflow(operator: meaning.CheckedOperator.Add, width: wide)
+  let overflows = mut draft.compute(ssa.Operator.Compare(overflow), [left, right])
+  add_block(mut draft, [], [mixed, carry], branching(overflows, yes: 1, no: 2))
+  for _ in 0..2 { add_block(mut draft, [], [], returning([])) }
+  let selected = select_draft(own draft, v1)
+  assert count(selected, leaves_flags) == 1 && count(selected, is_sum) == 1 && count(selected, compares) == 0
+  assert !assemble(selected).bytes.is_empty()
+}
+
+test "a sum is compared for its carry behind another comparison" uses Panic {
+  var draft = begin([word, word, pointer], [])
+  let (left, right, address) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let sum = add(mut draft, left, right)
+  let stored = store(mut draft, word, address, sum)
+  let is_other = is_below(mut draft, right, left)
+  let byte = scalar.Scalar.Integer(scalar.Width.Bits8)
+  let compared = store(mut draft, byte, field(mut draft, address, offset: 8), is_other)
+  add_block(mut draft, [], [stored, compared], branching(is_below(mut draft, sum, left), yes: 1, no: 2))
+  for _ in 0..2 { add_block(mut draft, [], [], returning([])) }
+  let selected = select_draft(own draft, v1)
+  let comparison = instructions.compare(wide, some_register, machine.Source.From(some_place))
+  assert count(selected, compares) == 1 && count_like(selected, comparison) == 1 && count(selected, leaves_flags) == 1
+  assert !assemble(selected).bytes.is_empty()
+}
+
 test "a difference and the branch on the order of its operands are one instruction" uses Panic {
   for is_reversed in [false, true] {
     var draft = begin([word, word], [word])
@@ -610,9 +733,23 @@ fn add_words(limb_count: UInt64, adds_carry_first: Bool) -> stack_frame.Selectio
 test "a sum of four words is one add and three adc" uses Panic {
   for adds_carry_first in [false, true] {
     let selected = add_words(4, adds_carry_first)
-    assert count(selected, fn(step) { step.flags is Carry }) == 1 && count(selected, adds_carry) == 3
+    assert count(selected, leaves_flags) == 1 && count(selected, adds_carry) == 3
     assert count(selected, fn(step) { is_set(step) || is_sum(step) }) == 0
   }
+}
+
+test "a branch on the carry out of a sum of two words reads the flags of the adc" uses Panic {
+  var draft = begin([word, word, word], [word])
+  let (left, right, high) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let high_sum = add(mut draft, high, carry_of(mut draft, add(mut draft, left, right), left))
+  let carries = is_below(mut draft, high_sum, high)
+  add_block(mut draft, [], [], branching(carries, yes: 1, no: 2))
+  add_block(mut draft, [], [], returning([left]))
+  add_block(mut draft, [], [], returning([high_sum]))
+  let selected = select_draft(own draft, v1)
+  assert count(selected, leaves_flags) == 1 && count(selected, adds_carry) == 1 && count(selected, is_set) == 0
+  assert selected.blocks[0].exit is Branch(check, test: When(Below), ..) && check.comparison is ByArithmetic
+  assert !assemble(selected).bytes.is_empty()
 }
 
 test "a carry chain keeps its flags where its registers are spilled" uses Panic {
@@ -662,7 +799,7 @@ test "a low sum that another block reads is added once" uses Panic {
   add_block(mut draft, [], [], returning([high]))
   add_block(mut draft, [], [], returning([sum]))
   let selected = select_draft(own draft, v1)
-  assert count(selected, fn(step) { is_sum(step) || step.flags is Carry }) == 1
+  assert count(selected, fn(step) { is_sum(step) || leaves_flags(step) }) == 1
 }
 
 test "the sum of two carries takes the later one with adc in either order" uses Panic {
@@ -973,6 +1110,20 @@ test "a call defines its result although a conversion that renames the result fo
   assert calls.length() == 1 && calls[0].fixed.any(fn(binding) { binding.operand.output() is Some(_) })
 }
 
+test "blocks that only return share one epilogue" uses Panic {
+  var draft = begin([word, word], [])
+  let conditions = [is_zero(mut draft, argument(mut draft, 0)), is_zero(mut draft, argument(mut draft, 1))]
+  let called = call(mut draft, callee_symbol, signature.Convention.Native, [], [])
+  add_block(mut draft, [], [called], branching(conditions[0], yes: 1, no: 2))
+  add_block(mut draft, [], [], returning([]))
+  add_block(mut draft, [], [], branching(conditions[1], yes: 3, no: 4))
+  let repeated = call(mut draft, callee_symbol, signature.Convention.Native, [argument(mut draft, 0)], [])
+  add_block(mut draft, [], [repeated], returning([]))
+  add_block(mut draft, [], [], returning([]))
+  let bytes = assemble(select_draft(own draft, v1)).bytes
+  assert bytes.filter(fn(byte) { byte == 0xC3 }).length() == 1
+}
+
 test "a cold call preserves the general registers and loses the vector registers" uses Panic {
   let calls = list_calls(call_around(signature.Convention.Cold, word))
   assert calls.length() == 1 && (calls[0].clobbers & conventions.general_registers) == 0
@@ -1099,14 +1250,22 @@ test "a tail call through a pointer jumps to r10" uses Panic {
 fn switch_on(values: List[UInt64]) -> stack_frame.Selection
   uses Panic
 {
-  var draft = begin([word], [word])
+  switch_on_integer(wide, values)
+}
+
+fn switch_on_integer(width: scalar.Width, values: List[UInt64]) -> stack_frame.Selection
+  uses Panic
+{
+  let type = scalar.Scalar.Integer(width)
+  var draft = begin([type], [word])
   let scrutinee = argument(mut draft, 0)
-  var edges = List.generate(values.length(), fn(index) { edge(index + 1, []) })
-  mut edges.push(edge(values.length() + 1, []))
-  add_block(mut draft, [], [], ssa.Exit(kind: ssa.ExitKind.Switch(values: copy values, width: wide), operands: [scrutinee], own edges))
+  let cases = values.enumerate().map(fn((index, value)) { switches.Case(range: switches.only(value), edge: edge(index + 1, [])) })
+  add_block(mut draft, [], [], switches.dispatch(scrutinee, width, cases, otherwise: edge(values.length() + 1, [])))
   for value in values { add_block(mut draft, [], [], returning([constant(mut draft, value + 100)])) }
-  add_block(mut draft, [], [], returning([scrutinee]))
-  select_draft(own draft, v1)
+  add_block(mut draft, [], [], returning([constant(mut draft, 99)]))
+  let selected = select_draft(own draft, v1)
+  let _ = assemble(selected)
+  selected
 }
 
 fn follow_switch(selected: stack_frame.Selection, value: UInt64) -> Option[UInt64] {
@@ -1146,14 +1305,17 @@ test "a switch of few cases compares its way to each of them and to the default"
   let values: List[UInt64] = [0, 1, 2, 3]
   let selected = switch_on(values)
   for value in values { assert follow_switch(selected, value) == Some(value + 100) }
-  assert follow_switch(selected, 4) == None && !assemble(selected).bytes.is_empty()
+  assert follow_switch(selected, 4) == Some(99)
 }
 
 fn has_table(selected: stack_frame.Selection) -> Bool { selected.blocks.any(fn(block) { block.exit is JumpThroughTable(_) }) }
 
 test "a switch jumps through a table only when its cases are dense" uses Panic {
   assert has_table(switch_on([10, 11, 12, 13, 14, 16])) && !has_table(switch_on([10, 1000, 2000, 30_000, 400_000, 5_000_000]))
-  assert !assemble(switch_on([10, 11, 12, 13, 14, 16])).bytes.is_empty()
+}
+
+test "a table that needs no check of its range computes the position that it reads" uses Panic {
+  assert has_table(switch_on_integer(scalar.Width.Bits8, [0, 1, 2, 3, 4, 5, 6, 60, 120, 180, 240]))
 }
 
 fn use_constant(bits: UInt64, reads: UInt64) -> UInt64

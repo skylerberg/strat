@@ -7,6 +7,7 @@ use backend.selection.arithmetic
 use backend.selection.computations
 use backend.selection.demand
 use backend.selection.flag_uses
+use backend.selection.sign_tests
 use backend.ssa
 use standard.numbers.integers
 use support.tables
@@ -129,39 +130,26 @@ fn can_read(point: computations.Point, used: flag_uses.FlagUse) -> Bool
   let (operator, width, left, ..) = used.operation
   let is_narrow = arithmetic.is_narrow(width)
   match used.flag {
-    Carry(_) => !is_narrow
+    Carry(..) => !is_narrow
     SignedOverflow => !is_narrow && !(operator is Multiply)
     Difference(comparison: order, ..) => !(is_narrow && machine.is_signed(order)) && point.constant(left) != Some(0)
   }
 }
 
-fn may_add_carry(point: computations.Point, node: tables.Id[ssa.Node]) -> Bool
+fn read_flags(
+  point: computations.Point, demand: mut demand.Demand, code: List[machine.Instruction], comparison: tables.Id[ssa.Node],
+) -> Option[machine.Condition]
   uses Panic
 {
-  let is_comparison = fn(operand: tables.Id[ssa.Node]) { point.node(operand).operator is Compare(_) }
-  let (operator, operands: added) = point.node(node)
-  operator is Binary(operator: OnIntegers(operator: Add, ..)) && added.any(fn(operand) {
-    is_comparison(operand) || (point.integer_operation(operand) is Some((operator: Add, left, right, ..)) && (is_comparison(left) || is_comparison(right)))
-  })
+  if code.any(fn(instruction) { instruction.sets_flags() }) { return None }
+  let used = flag_uses.find_flag_use(point, comparison, can_read)?
+  demand.awaited_flags = Some(used)
+  Some(condition_of(used.flag))
 }
-
-fn predicts_kept_flags(point: computations.Point, node: tables.Id[ssa.Node]) -> Bool
-  uses Panic
-{
-  match point.node(node).operator {
-    SymbolAddress(..) | ElementAddress(_) | FieldAddress(_) | Unary(_) | VectorUnary(..) | VectorBinary(..) | FusedMultiplyAdd(_) | Convert(_)
-    | Store(_) | Exchange(_) => true
-    Binary(operator: OnIntegers(..)) => !may_add_carry(point, node)
-    Binary(operator: OnFloats(operator, ..)) => !(operator is Remainder)
-    _ => false
-  }
-}
-
-let flag_rules: flag_uses.FlagRules = flag_uses.FlagRules(can_read, predicts_kept_flags)
 
 fn condition_of(flag: flag_uses.Flag) -> machine.Condition {
   match flag {
-    Carry(is_set) => if is_set { machine.unsigned_higher_or_same } else { machine.unsigned_lower }
+    Carry(is_set, ..) => if is_set { machine.unsigned_higher_or_same } else { machine.unsigned_lower }
     SignedOverflow => machine.overflow
     Difference(comparison, is_reversed) => machine.choose_condition(comparison, is_reversed)
   }
@@ -211,6 +199,11 @@ fn select_integer_comparison(
       let differs = compare_with_represented(mut code, source, size, exact)
       return if comparison is Equal { differs.inverted() } else { differs }
     }
+  }
+  if !arithmetic.is_narrow(width) && sign_tests.find_sign_test(point, comparison, width, left, right) is Some((value, is_negative)) {
+    let register = operands.use_value(point, mut demand, mut code, value)
+    compare_with_constant(mut demand, mut code, register, constant: 0, size)
+    return if is_negative { machine.signed_less } else { machine.signed_greater_or_equal }
   }
   let shifts_left_only = operands.find_shifted_operand(point, width, left) is Some(_) && operands.find_shifted_operand(point, width, right) is None
   let is_reversed = point.constant(right) is None && (point.constant(left) is Some(_) || shifts_left_only)
@@ -447,7 +440,7 @@ internal fn select_condition(
 ) -> machine.Condition
   uses Panic
 {
-  if flag_rules.read_flags(point, mut demand, condition) is Some(flag) { return condition_of(flag) }
+  if read_flags(point, mut demand, code, comparison: condition) is Some(tested) { return tested }
   if point.node(condition).operator is Compare(comparison) && repeats_comparison(point, condition) {
     if match_zero_test(point, condition) is Some(tested) && select_joined_tests(point, mut demand, mut code, node: tested.value) is Some(joined) {
       return if tested.is_zero { joined.inverted() } else { joined }
@@ -466,8 +459,8 @@ internal fn select_truth(
 )
   uses Panic
 {
-  let condition = match flag_rules.read_flags(point, mut demand, comparison: node) {
-    Some(flag) => condition_of(flag)
+  let condition = match read_flags(point, mut demand, code, comparison: node) {
+    Some(tested) => tested
     None => select_comparison(point, mut demand, mut code, node, comparison)
   }
   mut code.push(machine.encode_sequence(destination, [machine.set_condition | (condition.inverted().code << 12)]))
@@ -495,32 +488,30 @@ fn select_zero_test(
   machine.Test.OnZero(register: operands.use_value(point, mut demand, mut code, value), size: machine.operand_size(width), is_zero)
 }
 
-type SignTest(value: tables.Id[ssa.Node], width: scalar.Width, is_negative: Bool)
-
-fn match_sign_test(point: computations.Point, node: tables.Id[ssa.Node]) -> Option[SignTest]
+fn select_sign_test(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], comparison: ssa.Node,
+) -> Option[machine.Test[registers.VirtualRegister]]
   uses Panic
 {
-  let (operator, operands: compared) = point.node(node)
-  match operator {
-    Compare(comparison: OfIntegers(comparison: Less(Signed), width)) if point.constant(compared[1]) == Some(0) =>
-      Some(SignTest(value: compared[0], width, is_negative: true))
-    Compare(comparison: OfIntegers(comparison: LessOrEqual(Signed), width)) if point.constant(compared[1]) == Some(meaning.maximum_of(width)) =>
-      Some(SignTest(value: compared[0], width, is_negative: true))
-    Compare(comparison: OfIntegers(comparison: LessOrEqual(Signed), width)) if point.constant(compared[0]) == Some(0) =>
-      Some(SignTest(value: compared[1], width, is_negative: false))
-    _ => None
-  }
+  let (operator, operands: compared) = comparison
+  let Compare(comparison: OfIntegers(comparison: order, width)) = operator else { return None }
+  let (value, is_negative) = sign_tests.find_sign_test(point, order, width, compared[0], compared[1])?
+  let register = operands.use_value(point, mut demand, mut code, value)
+  let bit = integers.from_integer[UInt32, UInt64](arithmetic.bit_count(width) - 1)
+  Some(machine.Test.OnBit(register, bit, is_set: is_negative))
 }
 
 type NarrowCarry(sum: tables.Id[ssa.Node], operation: computations.IntegerOperation, is_set: Bool)
   invariant operation.width is Bits8 | Bits16
 
+let most_nodes_from_sum_to_test: UInt64 = 16
+
 fn match_narrow_carry(point: computations.Point, condition: tables.Id[ssa.Node]) -> Option[NarrowCarry]
   uses Panic
 {
-  let (sum, operation, is_set) = flag_uses.find_carry(point, comparison: condition)?
+  let (sum, operation, is_set, ..) = flag_uses.find_carry(point, comparison: condition)?
   let position = point.find_position(sum)?
-  if position >= point.position || point.position - position > flag_uses.most_nodes_between { return None }
+  if position >= point.position || point.position - position > most_nodes_from_sum_to_test { return None }
   let is_read_between = point.list_between(position).any(fn(node) {
     !point.computations.is_renamed(node) && !point.is_same(node, condition)
       && point.node(node).operands.any(fn(operand) { point.is_same(operand, sum) || point.is_same(operand, condition) })
@@ -549,16 +540,12 @@ internal fn select_test(
 ) -> machine.Test[registers.VirtualRegister]
   uses Panic
 {
-  if flag_rules.read_flags(point, mut demand, condition) is Some(flag) { return machine.Test.OnFlags(condition_of(flag)) }
+  if read_flags(point, mut demand, code, comparison: condition) is Some(tested) { return machine.Test.OnFlags(tested) }
   let is_comparison = point.node(condition).operator is Compare(_)
   if is_comparison && repeats_comparison(point, condition) {
     if match_narrow_carry(point, condition) is Some(carry) { return select_narrow_carry(point, mut demand, mut code, carry) }
     if match_zero_test(point, condition) is Some(tested) { return select_zero_test(point, mut demand, mut code, tested) }
-    if match_sign_test(point, condition) is Some((value, width, is_negative)) {
-      let register = operands.use_value(point, mut demand, mut code, value)
-      let bit = integers.from_integer[UInt32, UInt64](arithmetic.bit_count(width) - 1)
-      return machine.Test.OnBit(register, bit, is_set: is_negative)
-    }
+    if select_sign_test(point, mut demand, mut code, point.node(condition)) is Some(tested) { return tested }
     return machine.Test.OnFlags(select_condition(point, mut demand, mut code, condition))
   }
   if !is_comparison && select_joined_tests(point, mut demand, mut code, node: condition) is Some(joined) { return machine.Test.OnFlags(joined) }
@@ -606,4 +593,12 @@ internal fn select_flag_source(
     return
   }
   set_flags_by(point, mut demand, mut code, is_subtraction, width, left, right, destination)
+}
+
+internal fn repeat_flags(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], used: flag_uses.FlagUse,
+)
+  uses Panic
+{
+  select_flag_source(point, mut demand, mut code, used.operation, destination: None)
 }
