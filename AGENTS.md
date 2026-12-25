@@ -283,9 +283,12 @@ The directory of a workspace holds `workspace`, which describes it, and
 each definition's path, and an edit changes it in place. The check of an edit
 invalidates only the declarations that depend on the edit.
 
-A new workspace starts from a clone of the workspace that shares the most files
-with it. Without such a workspace, it starts from a clone of `standard.db`,
-which a release installs beside the standard library, and else it starts empty.
+A new workspace starts from a clone of the latest workspace of its project. A
+project is a set of package names, so the worktrees of a repository share one.
+The directory of a project holds a copy of the `workspace` of its latest
+workspace, which each command replaces. Without a latest workspace, a new
+workspace starts from a clone of `standard.db`, which a release installs beside
+the standard library, and else it starts empty.
 A clone shares its blocks with its source on a file system that supports
 copy-on-write, such as APFS, so a new worktree reuses the results of its
 siblings without copying them. No two workspaces share a lock.
