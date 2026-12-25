@@ -1,0 +1,137 @@
+use backend.program_optimization.arguments
+use backend.program_optimization.direct_calls
+use backend.program_optimization.malformed
+use backend.program_optimization.price
+use backend.program_optimization.splicing
+use backend.program_optimization.times
+use backend.signature
+use backend.ssa
+use backend.ssa.bills
+use backend.ssa.copy_price
+use backend.ssa.frame_size
+use backend.ssa.frequencies
+use backend.ssa.known_values
+use backend.symbol
+use standard.ordering
+use standard.tasks
+use support.tables
+
+public type Candidate(
+  function: ssa.Function, bill: bills.Bill, passes_on: List[Bool], frame_bytes: UInt64, is_recursive: Bool,
+)
+
+public fn can_stand_in_caller(own_symbol: symbol.Symbol, function: ssa.Function) -> Bool {
+  !(function.signature().convention() is Cold | Variadic(_)) && !direct_calls.calls_any(function, fn(target) {
+    target == own_symbol || target == symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer)
+  })
+}
+
+fn describe_copy(function: ssa.Function, estimate: bills.Estimate, steps_of_filling: Float64) -> price.Copy
+  cost allocations == 0
+{
+  price.Copy.in_place_of_call(function.signature(), bytes: estimate.bytes, saved_steps: estimate.saved_steps + steps_of_filling)
+}
+
+public fn make_candidate(
+  own_symbol: symbol.Symbol, function: ssa.Function, bill: bills.Bill, is_in_cycle: Bool,
+) -> Option[tasks.Shared[Candidate]]
+  uses Panic
+{
+  if !can_stand_in_caller(own_symbol, function) { return None }
+  let frame_bytes = frame_size.measure_slots(function)?
+  Some(tasks.Shared.new(Candidate(
+    function: copy function, bill: copy bill, passes_on: arguments.list_parameters_passed_on(function, bill), frame_bytes,
+    is_recursive: is_in_cycle,
+  )))
+}
+
+type Offer(call: tables.Id[ssa.Node], callee: symbol.Symbol, bytes: Float64, surplus: Float64)
+
+
+fn Candidate.weigh(
+  self, call: tables.Id[ssa.Node], callee: symbol.Symbol, operands: List[tables.Id[ssa.Node]], place: price.Place, known: List[known_values.Known],
+  slots: arguments.PassedSlots, records: known_values.Records,
+) -> Option[Offer]
+  uses Panic
+{
+  var passed: List[known_values.Known] = List.with_capacity(operands.length())
+  var steps_of_filling: Float64 = 0.0
+  for position, operand in operands.enumerate() {
+    let is_passed_on = self.passes_on[position]
+    let described = slots.describe(known[operand.index])
+    mut passed.push(if is_passed_on && described is Record(record, offset, ..) {
+      known_values.Known.Record(record, offset, is_private: false)
+    } else {
+      own described
+    })
+    if !is_passed_on { steps_of_filling += slots.steps_of_filling(known[operand.index]) }
+  }
+  let estimate = self.bill.estimate(self.function, passed, records)
+  let copied = describe_copy(self.function, estimate, steps_of_filling: steps_of_filling / place.occurrence.runs())
+  Some(Offer(call, callee, bytes: estimate.bytes, surplus: copied.measure_surplus(copied.measure_worth(place))?))
+}
+
+fn list_offers(
+  caller: ssa.Function, own_symbol: symbol.Symbol, candidates: Map[symbol.Symbol, tasks.Shared[Candidate]], takes_in_partners: Bool,
+  bill: bills.Bill, time_of: fn(symbol.Symbol) -> Float64,
+) -> List[Offer]
+  uses Panic
+{
+  let direct = direct_calls.list_calls(caller).filter(fn(entry) {
+    entry.callee != own_symbol && candidates.get(entry.callee) is Some(candidate) && (takes_in_partners || !candidate.value().is_recursive)
+  })
+  if direct.is_empty() { return [] }
+  let measured = times.measure_times(bill, caller, time_of)
+  var records = known_values.Records.empty()
+  let known = bill.evaluated.values
+  let slots = arguments.describe_slots(caller, bill, known, mut records)
+  var offers: List[Offer] = []
+  for (call, callee, block) in direct {
+    let Some(occurrence) = times.find_occurrence(bill, caller, block) else { continue }
+    let candidate = candidates[callee].value()
+    let (operator, operands) = caller.nodes().entries()[call.index]
+    if !(operator is Call(callee: named, ..) && direct_calls.takes_the_same(named.signature(), candidate.function.signature())) { continue }
+    let place = price.Place(occurrence, share_of_step: measured.share_of_step[block.index])
+    if candidate.weigh(call, callee, operands, place, known, slots, records) is Some(offer) { mut offers.push(offer) }
+  }
+  mut offers.sort_by_stable(fn(first, second) { ordering.compare(second.surplus, first.surplus) })
+  own offers
+}
+
+public type Finished(function: ssa.Function, bill: bills.Bill)
+
+public fn optimize_caller(
+  caller: own ssa.Function, own_symbol: symbol.Symbol, candidates: Map[symbol.Symbol, tasks.Shared[Candidate]], may_recur: Bool,
+  time_of: fn(symbol.Symbol) -> Float64,
+  optimize: (fn(own ssa.Function) -> Result[ssa.Function, malformed.Failure] uses Panic),
+) -> Result[Finished, malformed.Failure]
+  uses Panic, RunForever
+{
+  var current = own caller
+  var bill = bills.draw_up(current, frequencies.measure_blocks(current, own_symbol))
+  var growth = copy_price.limit_growth(bill.bytes)
+  var takes_in_partners = true
+  var is_optimized = false
+  while true {
+    var copies: Map[tables.Id[ssa.Node], view ssa.Function] = [:]
+    var room = frame_size.find_room(current, may_recur)
+    for (call, callee, bytes, ..) in list_offers(current, own_symbol, candidates, takes_in_partners, bill, time_of) {
+      let candidate = candidates[callee].value()
+      if candidate.frame_bytes > room || bytes > growth { continue }
+      room -= candidate.frame_bytes
+      growth -= bytes
+      mut copies.insert(call, candidate.function)
+    }
+    if copies.is_empty() {
+      if is_optimized { break }
+      current = optimize(own current)?
+      is_optimized = true
+    } else {
+      current = malformed.at_step(malformed.Step.InlineCalls, splicing.splice(own current, splicing.Bodies.OfCalls(own copies)))?
+      is_optimized = false
+      takes_in_partners = false
+    }
+    bill = bills.draw_up(current, frequencies.measure_blocks(current, own_symbol))
+  }
+  Ok(Finished(function: own current, own bill))
+}

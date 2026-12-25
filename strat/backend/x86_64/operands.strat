@@ -1,0 +1,215 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.selection.calls
+use backend.selection.computations
+use backend.selection.demand
+use backend.ssa
+use backend.x86_64.address_plans
+use backend.x86_64.encoding
+use backend.x86_64.instructions
+use backend.x86_64.machine
+use standard.core
+use standard.numbers.integers
+use support.tables
+
+internal fn fits_immediate(width: scalar.Width, bits: UInt64) -> Option[Int32] {
+  let converted: Result[Int32, core.ConversionError] = integers.try_from_integer(meaning.to_signed(width, bits))
+  converted.ok()
+}
+
+internal fn fits_negated_immediate(width: scalar.Width, bits: UInt64) -> Option[Int32] {
+  let converted: Result[Int32, core.ConversionError] = integers.try_from_integer(integers.wrapping_subtract(0, meaning.to_signed(width, bits)))
+  converted.ok()
+}
+
+internal fn register_width(width: scalar.Width) -> scalar.Width
+  cost allocations == 0
+{
+  if width is Bits64 { width } else { scalar.Width.Bits32 }
+}
+
+internal fn add_general(demand: mut demand.Demand) -> registers.VirtualRegister {
+  mut demand.add_register(registers.RegisterClass.General)
+}
+
+internal fn add_vector(demand: mut demand.Demand) -> registers.VirtualRegister {
+  mut demand.add_register(registers.RegisterClass.FloatingPoint)
+}
+
+internal fn copy_register(source: registers.VirtualRegister, target: registers.VirtualRegister) -> machine.Instruction {
+  instructions.rename(machine.TiedRegisters(input: source, output: target))
+}
+
+internal fn plain_address(base: machine.AddressBase) -> machine.Address
+  ensures result.base == base
+  cost allocations == 0
+{
+  machine.Address(base, displacement: machine.Displacement(0))
+}
+
+fn needs_wide_immediate(bits: UInt64) -> Bool
+  cost allocations == 0
+{
+  bits > 0xFFFF_FFFF && bits < 0xFFFF_FFFF_8000_0000
+}
+
+fn shares_constant(point: computations.Point, node: tables.Id[ssa.Node], bits: UInt64) -> Bool
+  uses Panic
+{
+  if !needs_wide_immediate(bits) { return false }
+  let depths = point.computations.function().flow().loop_depths()
+  point.is_read_again(node) || (depths.get(point.block.index) is Some(depth) && depth > 0)
+}
+
+internal fn constant_of(point: computations.Point, operator: ssa.Operator) -> Option[instructions.Constant]
+  uses Panic
+{
+  match operator {
+    Constant(type: Integer(_) | Pointer, bits) => Some(instructions.Constant.Integer(bits))
+    Constant(type: Float32 | Float64, bits: 0) => Some(instructions.Constant.VectorZero)
+    VectorConstant(bits, ..) if bits == meaning.VectorBits.zero() => Some(instructions.Constant.VectorZero)
+    VectorConstant(bits, ..) if bits.low == UInt64.maximum && bits.high == UInt64.maximum => Some(instructions.Constant.VectorAllOnes)
+    SlotAddress(slot) =>
+      Some(instructions.Constant.Address(plain_address(machine.AddressBase.SlotBase(offset: point.slot_offset(slot), index: None))))
+    SymbolAddress(referent, offset) => match referent {
+      Defined(symbol) => {
+        let displacement = machine.offset_by(machine.Displacement(0), offset)?
+        Some(instructions.Constant.Address(machine.Address(base: machine.AddressBase.SymbolBase(symbol, index: None), displacement)))
+      }
+      Imported(symbol) => if offset == 0 { Some(instructions.Constant.Import(copy symbol)) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn find_fresh_constant(point: computations.Point, node: tables.Id[ssa.Node]) -> Option[instructions.Constant]
+  uses Panic
+{
+  let constant = constant_of(point, point.node(node).operator)?
+  if constant is Integer(bits) && shares_constant(point, node, bits) { None } else { Some(own constant) }
+}
+
+internal fn ends_here(point: computations.Point, demand: demand.Demand, node: tables.Id[ssa.Node]) -> Bool
+  uses Panic
+{
+  if find_fresh_constant(point, node) is Some(_) { return true }
+  let computation = point.see(node)
+  let computations = point.computations
+  let home = computations.schedule().block_of(computation)
+  !demand.is_demanded(computation) && computations.function().flow().loops().is_in_all_loops_of(home, other: point.block)
+}
+
+internal type Commuted(tied: tables.Id[ssa.Node], other: tables.Id[ssa.Node])
+
+internal fn choose_tied(
+  point: computations.Point, demand: demand.Demand, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+  can_fold: (fn(tables.Id[ssa.Node]) -> Bool uses Panic),
+) -> Commuted
+  uses Panic
+{
+  let straight = Commuted(tied: left, other: right)
+  let swapped = Commuted(tied: right, other: left)
+  if point.constant(right) is Some(_) { return straight }
+  if point.constant(left) is Some(_) { return swapped }
+  if can_fold(right) { return straight }
+  if can_fold(left) { return swapped }
+  if ends_here(point, demand, right) && !ends_here(point, demand, left) { swapped } else { straight }
+}
+
+internal fn use_value(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], node: tables.Id[ssa.Node],
+) -> registers.VirtualRegister
+  uses Panic
+{
+  let class = calls.class_of(point.type_of(node))
+  if find_fresh_constant(point, node) is Some(constant) {
+    let register = mut demand.add_register(class)
+    mut code.push(instructions.load_constant(constant, target: register))
+    return register
+  }
+  mut demand.register_of(point.see(node), class)
+}
+
+internal fn fold_load(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], node: tables.Id[ssa.Node], least_bytes: UInt64,
+) -> Option[machine.Operand]
+  uses Panic
+  ensures result is Some(folded) ==> folded is Loaded(_)
+{
+  if !can_fold_load(point, node, least_bytes) { return None }
+  let (operator, operands) = point.node(node)
+  if operator is Result(..) { return Some(machine.Operand.Loaded(plain_address(machine.AddressBase.ThreadBase(None)))) }
+  Some(machine.Operand.Loaded(address_plans.use_address(point, mut demand, mut code, operands[0])))
+}
+
+internal fn can_fold_load(point: computations.Point, node: tables.Id[ssa.Node], least_bytes: UInt64) -> Bool
+  uses Panic
+{
+  match point.node(node).operator {
+    Load(loaded) => loaded.scalar().bytes() >= least_bytes && point.folds_read(node)
+    Result(..) => point.names_current_thread(node) && point.folds_read(node)
+    _ => false
+  }
+}
+
+internal fn use_place(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], node: tables.Id[ssa.Node], least_bytes: UInt64,
+) -> machine.Operand
+  uses Panic
+  ensures result is Loaded(_) | Located(_)
+{
+  match fold_load(point, mut demand, mut code, node, least_bytes) {
+    Some(loaded) => loaded
+    None => machine.Operand.Located(use_value(point, mut demand, mut code, node))
+  }
+}
+
+internal fn use_source(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width, node: tables.Id[ssa.Node],
+  least_bytes: UInt64,
+) -> machine.Source[machine.Operand]
+  uses Panic
+  ensures result is From(operand) ==> operand is Loaded(_) | Located(_)
+{
+  if point.constant(node) is Some(bits) && fits_immediate(width, bits) is Some(immediate) { return machine.Source.Immediate(immediate) }
+  machine.Source.From(use_place(point, mut demand, mut code, node, least_bytes))
+}
+
+internal fn load_integer(demand: mut demand.Demand, code: mut List[machine.Instruction], bits: UInt64) -> registers.VirtualRegister {
+  let constant = add_general(mut demand)
+  mut code.push(instructions.load_constant(instructions.Constant.Integer(bits), target: constant))
+  constant
+}
+
+internal fn extend_into(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], signedness: scalar.Signedness, width: scalar.Width,
+  node: tables.Id[ssa.Node], output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let source = use_place(point, mut demand, mut code, node, least_bytes: width.bytes())
+  mut code.push(instructions.extend(signedness, width, source, target: output))
+}
+
+internal fn extend(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], signedness: scalar.Signedness, width: scalar.Width,
+  node: tables.Id[ssa.Node],
+) -> registers.VirtualRegister
+  uses Panic
+{
+  let extended = add_general(mut demand)
+  extend_into(point, mut demand, mut code, signedness, width, node, output: extended)
+  extended
+}
+
+internal fn mask_register(
+  demand: mut demand.Demand, code: mut List[machine.Instruction], value: registers.VirtualRegister, mask: Int32,
+) -> registers.VirtualRegister {
+  let masked = add_general(mut demand)
+  mut code.push(instructions.combine(
+    operator: encoding.Arithmetic.And, width: scalar.Width.Bits32, left: machine.TiedRegisters(input: value, output: masked),
+    right: machine.Source.Immediate(mask),
+  ))
+  masked
+}

@@ -1,0 +1,225 @@
+use backend.optimization.copy_removal
+use backend.optimization.slot_joining
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.definitions
+use backend.ssa.drafts
+use backend.ssa.exposure
+use backend.ssa.graph
+use backend.ssa.latest_changes
+use backend.ssa.memory
+use backend.ssa.stretches
+use standard.ordering
+use support.tables
+
+type SlotCopy(node: tables.Id[ssa.Node], at: definitions.Point, slot: tables.Id[ssa.Slot], target: tables.Id[ssa.Node], written: memory.Address, count: UInt64)
+
+type Touch(node: tables.Id[ssa.Node], at: definitions.Point, access: memory.Access)
+
+type SlotReader(node: tables.Id[ssa.Node], at: definitions.Point)
+
+type SlotUses(touches: List[Touch], readers: List[SlotReader], claims: List[tables.Id[ssa.Node]])
+
+fn list_slot_uses(function: ssa.Function) -> Map[tables.Id[ssa.Slot], SlotUses] {
+  let addressed = exposure.find_addressed_slots(function)
+  var uses_of: Map[tables.Id[ssa.Slot], SlotUses] = [:]
+  for block in 0..function.blocks().length() {
+    for position, node in function.blocks().at(function.blocks().key(block)).effects.enumerate() {
+      if !function.nodes().has(node) { continue }
+      let at = definitions.Point(block, position)
+      let (operator, operands) = function.nodes().at(node)
+      for operand in operands {
+        let Some(slot) = (if addressed.has(operand) { copy addressed.at(operand) } else { None }) else { continue }
+        let used = mut uses_of.get_or_insert(slot, SlotUses(touches: [], readers: [], claims: []))
+        if operator is Assume(_) { mut used.claims.push(node) } else { mut used.readers.push(SlotReader(node, at)) }
+      }
+      for access in memory.list_accesses(function, node) {
+        if access.kind is Begin | End && operands.is_empty() { continue }
+        if access.area.object() is Slot(slot) {
+          let used = mut uses_of.get_or_insert(slot, SlotUses(touches: [], readers: [], claims: []))
+          mut used.touches.push(Touch(node, at, access: copy access))
+        }
+      }
+    }
+  }
+  own uses_of
+}
+
+fn describe_copy(function: ssa.Function, reader: SlotReader) -> Option[SlotCopy] {
+  let nodes = function.nodes()
+  if !nodes.has(reader.node) { return None }
+  let (operator, operands) = function.node(reader.node)
+  if !(operator is Copy) { return None }
+  let (object, element, offset) = function.describe_address(operands[1])
+  let Slot(slot) = object else { return None }
+  let accesses = memory.list_accesses(function, reader.node)
+  let (area, ..) = accesses.find(fn(access) { access.kind is Write })?
+  let Bytes(address: written, count) = area else { return None }
+  if element is Some(_) || offset != 0 { return None }
+  Some(SlotCopy(node: reader.node, at: reader.at, slot, target: operands[0], written: copy written, count))
+}
+
+fn is_before(first: definitions.Point, second: definitions.Point) -> Bool
+  cost allocations == 0
+{
+  first.block != second.block || first.position < second.position
+}
+
+fn find_first_touch(function: ssa.Function, touches: List[definitions.Point], copied: definitions.Point) -> Option[definitions.Point]
+{
+  let flow = function.flow()
+  if copied.block >= flow.block_count() { return None }
+  var block: tables.Id[ssa.Block] = tables.Id(copied.block)
+  for touched in touches
+    invariant block.index < flow.block_count()
+  {
+    if touched.block >= flow.block_count() { return None }
+    block = flow.dominators().join(block, tables.Id(touched.block))
+  }
+  let blocks = function.blocks()
+  let end = blocks.at(blocks.key(block.index)).effects.length()
+  let position = touches.fold(end, fn(earliest, touched) { if touched.block == block.index { ordering.min(earliest, touched.position) } else { earliest } })
+  Some(definitions.Point(block: block.index, position))
+}
+
+fn is_direct(access: memory.Access) -> Bool
+  cost allocations == 0
+{
+  !(access.area is Beneath(_))
+}
+
+fn SlotCopy.takes_all_of(self, function: ssa.Function, area: memory.Area) -> Bool {
+  let slots = function.slots()
+  if slots.has(self.slot) && slots.at(self.slot).bytes == self.count { return true }
+  area is Bytes(address, count) && address.element is None && address.offset <= self.count && count <= self.count - address.offset
+}
+
+fn SlotCopy.has_aligned_target(self, function: ssa.Function) -> Bool {
+  let slots = function.slots()
+  if !slots.has(self.slot) { return false }
+  let alignment = slots.at(self.slot).alignment
+  let is_base_aligned = match self.written.object {
+    Slot(target) => slots.has(target) && slots.at(target).alignment >= alignment
+    _ => true
+  }
+  alignment > 0 && is_base_aligned && self.written.offset % alignment == 0
+}
+
+fn SlotCopy.has_reserved_target(self, function: ssa.Function) -> Bool {
+  if self.written.element is Some(_) { return false }
+  match self.written.object {
+    Slot(target) => {
+      let slots = function.slots()
+      slots.has(target) && self.count <= slots.at(target).bytes && self.written.offset <= slots.at(target).bytes - self.count
+    }
+    ResultMemory => true
+    _ => false
+  }
+}
+
+fn leaves_target_alone(
+  function: ssa.Function, touched: latest_changes.LatestChanges, copied: SlotCopy, first: definitions.Point,
+) -> Bool {
+  let target = memory.Area.Bytes(address: copy copied.written, count: copied.count)
+  touched.before(copied.node, target) is Some(change) && change.known_since(function) is Some(point) && point.precedes(function.flow(), first)
+}
+
+fn list_beginnings(function: ssa.Function) -> Map[tables.Id[ssa.Slot], List[definitions.Point]] {
+  var beginnings: Map[tables.Id[ssa.Slot], List[definitions.Point]] = [:]
+  for block in 0..function.blocks().length() {
+    for position, node in function.blocks().at(function.blocks().key(block)).effects.enumerate() {
+      if function.nodes().has(node) && function.nodes().at(node).operator is Begin(slot) {
+        mut beginnings.get_or_insert(slot, default: []).push(definitions.Point(block, position))
+      }
+    }
+  }
+  own beginnings
+}
+
+fn starts_empty(flow: graph.Graph, beginnings: List[definitions.Point], stretch: stretches.Stretch) -> Bool {
+  flow.loops().innermost_loop(tables.Id(stretch.last.block)) is None
+    || beginnings.any(fn(point) { stretch.starts_after_each_time(flow, point) })
+}
+
+fn can_build_in_target(
+  function: ssa.Function, touched: latest_changes.LatestChanges, copied: SlotCopy, used: SlotUses, beginnings: List[definitions.Point],
+) -> Bool {
+  let touches = used.touches.filter(fn(touch) { touch.node != copied.node })
+  let fits = touches.all(fn(touch) {
+    is_direct(touch.access) && is_before(touch.at, copied.at) && copied.takes_all_of(function, touch.access.area)
+  })
+  if !fits || !touches.any(fn(touch) { touch.access.kind is Write }) || copied.written.object == memory.Object.Slot(copied.slot) {
+    return false
+  }
+  let flow = function.flow()
+  let Some(first) = find_first_touch(function, touches.map(fn(touch) { touch.at }), copied.at) else { return false }
+  if !leaves_target_alone(function, touched, copied, first) || !copied.has_aligned_target(function) { return false }
+  let Some(stretch) = stretches.find_closed_stretch(function, flow, first, last: copied.at) else { return false }
+  function.nodes().has(copied.target) && function.definition(copied.target).reaches(flow, stretch.first)
+    && used.readers.all(fn((node, ..)) { node == copied.node || (function.nodes().has(node) && stretch.contains(function.definition(node))) })
+    && starts_empty(flow, beginnings, stretch)
+    && (copied.has_reserved_target(function) || stretch.always_ends(function, flow))
+}
+
+type Building(copied: SlotCopy, claims: List[tables.Id[ssa.Node]])
+
+fn is_left_to_joining(function: ssa.Function, exposures: exposure.Exposures, copied: tables.Id[ssa.Node]) -> Bool {
+  slot_joining.find_whole_copy(function, copied) is Some((target, source)) && slot_joining.is_private(exposures, target)
+    && slot_joining.is_private(exposures, source)
+}
+
+fn find_buildings(function: ssa.Function) -> List[Building]
+  uses Panic
+{
+  let uses_of = list_slot_uses(function)
+  let beginnings = list_beginnings(function)
+  let exposures = exposure.Exposures.of(function)
+  let touched = latest_changes.find_latest_changes(function, copy exposures, counts: fn(_) { true })
+  var involved: Set[memory.Object] = []
+  var buildings: List[Building] = []
+  for index in 0..function.slots().length() {
+    let slot: tables.Id[ssa.Slot] = tables.Id(index)
+    let Some(used) = uses_of.get(slot) else { continue }
+    if !exposures.of_slots.has(slot) || exposures.of_slots.at(slot) is Known || involved.contains(memory.Object.Slot(slot)) { continue }
+    let begins = beginnings.get(slot).unwrap_or([])
+    for reader in used.readers {
+      let Some(copied) = describe_copy(function, reader) else { continue }
+      if copied.slot != slot || is_left_to_joining(function, exposures, copied.node) || involved.contains(copied.written.object) || !can_build_in_target(function, touched, copied, used, begins) { continue }
+      mut involved.insert(memory.Object.Slot(slot))
+      if copied.written.object is Slot(_) { mut involved.insert(copy copied.written.object) }
+      mut buildings.push(Building(own copied, claims: copy used.claims))
+      break
+    }
+  }
+  own buildings
+}
+
+fn build_once(function: own ssa.Function, buildings: List[Building]) -> Result[drafts.Edited, checking.Defect] {
+  var targets: Map[tables.Id[ssa.Slot], tables.Id[ssa.Node]] = [:]
+  var removed: Set[tables.Id[ssa.Node]] = []
+  for (copied, claims) in buildings {
+    mut targets.insert(copied.slot, copied.target)
+    mut removed.insert(copied.node)
+    for claim in claims { mut removed.insert(claim) }
+  }
+  var draft = (own function).edit()
+  mut draft.remove_effects(removed)
+  let count = draft.nodes().length()
+  for position in 0..count
+    invariant draft.nodes().length() == count
+  {
+    let node = draft.nodes().key(position)
+    if draft.nodes().at(node).operator is SlotAddress(slot) && targets.get(slot) is Some(target) { mut draft.replace(node, copy target) }
+  }
+  (own draft).finish()
+}
+
+public fn build_in_target(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
+  uses Panic
+{
+  copy_removal.repeat_while_copies_decrease(own function, fn(current) {
+    let buildings = find_buildings(current)
+    if buildings.is_empty() { return Ok(drafts.Edited.Unchanged(own current)) }
+    build_once(own current, buildings)
+  })
+}

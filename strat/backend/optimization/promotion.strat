@@ -1,381 +1,256 @@
-use backend.optimization.addresses
-use backend.optimization.borrow_costs
-use backend.optimization.cell_flow
-use backend.optimization.escapes
-use backend.optimization.expressions
-use backend.optimization.rewriting
+use backend.meaning
+use backend.optimization.bit_parts
+use backend.optimization.slot_accesses
 use backend.optimization.slot_cells
-use backend.optimization.step_flags
-use backend.signature
+use backend.scalar
 use backend.ssa
-use backend.ssa.checker
-use backend.ssa.compaction
-use backend.ssa.footprints
-use backend.ssa.graph_walks
-use backend.ssa.value_replacement
-use backend.ssa.value_table
+use backend.ssa.checking
+use backend.ssa.drafts
+use backend.ssa.graph
+use backend.ssa.meetings
 use backend.symbol
 use standard.numbers.integers
+use support.tables
 
-let access_sizes: List[UInt64] = [16, 8, 4, 2, 1]
+type Definition(value: tables.Id[ssa.Node], block: tables.Id[ssa.Block])
 
-fn find_access_bytes(draft: ssa.Draft, step: ssa.Step) -> Option[UInt64] {
-  let Single(Read(memory, ..) | Write(memory, ..)) = footprints.trace(step) else {
-    return None
-  }
-  addresses.count_bytes(draft.values, memory)
-}
+type Meeting(cell: slot_accesses.Cell, parameter: tables.Id[ssa.Node])
 
-fn only_writes_slot(draft: ssa.Draft, effects: ssa.MemoryEffects, slot: ssa.SlotId) -> Bool {
-  let holds_slot = fn(contents: ssa.ValueId) {
-    ssa.find_region(draft.values, contents) is Some(region)
-      && draft.regions.get(region.index) is Some(described)
-      && described.places.any(fn(place) { place.slot() == Some(slot) })
-  }
-  effects.writes.any(fn(write) { holds_slot(write.input) })
-    && ![effects.reads, effects.consumes, effects.creates].any(fn(listed) { listed.any(holds_slot) })
-}
-
-fn mark_slots_used_beyond_writes(draft: ssa.Draft, is_marked: mut List[Bool]) {
-  for block in draft.blocks {
-    for step in block.steps {
-      let Call(arguments, effects, ..) = step else { continue }
-      for argument in arguments {
-        if escapes.find_slot(draft.values, addresses.locate(draft.values, address: argument)) is Some(slot)
-          && !only_writes_slot(draft, effects, slot)
-        {
-          let _ = step_flags.mark_flag(mut is_marked, slot.index)
-        }
-      }
-    }
-  }
-}
-
-fn find_slot_cells(
-  function: checker.Function, least_work: Map[symbol.Symbol, UInt64],
-) -> Option[slot_cells.SlotCells] {
-  let draft = function.draft()
-  var vacant_places: UInt64 = 0
-  for slot in draft.header.slots {
-    vacant_places = integers.checked_add(vacant_places, slot.bytes)?
-  }
-  let known = escapes.find_address_holders(function)
-  var slot_stays_in_memory = known.list_escaping_slots(tolerates: fn(holder) { holder is Borrower })
-  mark_slots_used_beyond_writes(draft, mut slot_stays_in_memory)
-  let is_held = known.list_escaping_slots(tolerates: fn(_) { false })
-  let is_borrowed = is_held.enumerate().map(fn(entry) {
-    let (index, held) = entry
-    held && slot_stays_in_memory.get(index) == Some(false)
-  })
-  var cells = slot_cells.SlotCells(
-    table: slot_cells.CellTable(cells: [], by_slot: [:], by_region: [:], vacant_places),
-    copies: [:],
-    boundary_copies: [:],
-    region_stays_in_memory: draft.regions.map(fn(region) {
-      region.places.any(fn(place) { !(place.root is SlotMemory(_)) || place.path.contains(signature.PathStep.Pointee) })
-    }),
-    own slot_stays_in_memory,
-    own is_borrowed,
-  )
-  var copies: List[ssa.Step] = []
-  var accesses: List[ssa.Step] = []
-  for block in draft.blocks {
-    for step in block.steps {
-      match step {
-        Copy(..) => mut copies.push(copy step)
-        Load(..) | Store(..) => mut accesses.push(copy step)
-        _ => mut cells.include(function, step)
-      }
-    }
-    for contents in block.terminator.contents() {
-      mut cells.leave_region_in_memory(ssa.find_region(draft.values, contents))
-    }
-  }
-  for step in copies {
-    mut cells.include(function, step)
-  }
-  for bytes in access_sizes {
-    let first = cells.table.cells.length()
-    for step in accesses {
-      if find_access_bytes(draft, step) == Some(bytes) {
-        mut cells.include(function, step)
-      }
-    }
-    mut cells.add_copied_cells(first)
-  }
-  for slot in cells.list_split_slots() {
-    mut cells.leave_slot_in_memory(slot)
-  }
-  var unpartitioned: List[ssa.SlotId] = []
-  for _, boundary in cells.boundary_copies {
-    if cells.partition_boundary_copy(boundary) is None {
-      mut unpartitioned.push(boundary.source.slot)
-    }
-  }
-  for slot in unpartitioned {
-    mut cells.leave_slot_in_memory(slot)
-  }
-  for slot in cells.list_slots_with_unseen_writes() {
-    mut cells.leave_slot_in_memory(slot)
-  }
-  for slot in borrow_costs.list_unprofitable_borrows(function, cells, least_work) {
-    mut cells.leave_slot_in_memory(slot)
-  }
-  for slot in find_slots_in_memory(cells) {
-    mut cells.leave_slot_in_memory(slot)
-  }
-  Some(own cells)
-}
-
-fn find_slots_in_memory(cells: slot_cells.SlotCells) -> Set[ssa.SlotId] {
-  var copied: Map[ssa.SlotId, List[ssa.SlotId]] = [:]
-  var roots: List[ssa.SlotId] = []
-  for index, stays in cells.slot_stays_in_memory.enumerate() {
-    if stays {
-      mut roots.push(ssa.SlotId(index))
-    }
-  }
-  for _, copy_info in cells.copies {
-    graph_walks.link(mut copied, copy_info.target.slot, copy_info.source.slot)
-    graph_walks.link(mut copied, copy_info.source.slot, copy_info.target.slot)
-  }
-  graph_walks.reach(roots, copied)
-}
-
-type Promoted(cells: slot_cells.SlotCells, flow: cell_flow.CellFlow, needed: graph_walks.Walk)
-
-fn Promoted.is_replaced(self, held: cell_flow.HeldValue) -> Bool {
-  self.needed.has_entered(held.value.index)
-    && self.cells.table.cells.get(held.cell.index) is Some(described)
-    && self.cells.is_slot_promoted(described.place.slot)
-}
-
-fn Promoted.mark_replaced(self, held_values: List[cell_flow.HeldValue], is_replaced: mut List[Bool]) {
-  for held in held_values {
-    if held.value.index < is_replaced.length() && self.is_replaced(held) { is_replaced[held.value.index] = true }
-  }
-}
-
-fn Promoted.list_derivations(self, value_count: UInt64) -> List[rewriting.Derivation] {
-  var is_replaced: List[Bool] = List.filled(false, count: value_count)
-  self.mark_replaced(self.flow.loads, mut is_replaced)
-  for added in self.flow.parameters { self.mark_replaced(added, mut is_replaced) }
-  self.flow.derivations.filter(fn(derivation) { is_replaced.get(derivation.value.index) == Some(true) })
-}
-
-fn find_needed(
-  roots: List[ssa.ValueId], sources: graph_walks.Links[ssa.ValueId], values: List[ssa.Value], first_added: UInt64,
-) -> graph_walks.Walk {
-  var needed = graph_walks.Walk.over(sources.owner_count())
-  for root in roots { mut needed.enter(root.index) }
-  while mut needed.advance() is Some(value)
-    decreases needed.remaining()
-  {
-    if value >= sources.owner_count() { continue }
-    proof let remaining = needed.remaining()
-    var cursor = sources.first(value)
-    while cursor > 0
-      invariant cursor <= sources.link_count() && needed.remaining() == remaining
-      decreases cursor
-    {
-      let link = sources.at(cursor)
-      mut needed.enter(link.item.index)
-      cursor = link.next
-    }
-    if value >= first_added && values.get(value) is Some(Computed(operation)) {
-      for position in 0..operation.operand_count()
-        invariant needed.remaining() == remaining
-      {
-        mut needed.enter(operation.operand(position).index)
-      }
-    }
-  }
-  own needed
-}
-
-fn Promoted.removes(
-  self,
-  draft: ssa.Draft,
-  step: ssa.Step,
-) -> Bool {
-  match step {
-    Load(address, ..) | Store(address, ..) =>
-      slot_cells.locate_place(draft, address) is Some(place) && self.cells.is_slot_promoted(place.slot)
-    Copy(contents: (output: contents, ..), ..) =>
-      self.cells.copies.get(contents) is Some(copied) && self.cells.is_slot_promoted(copied.target.slot)
-    Absent(contents) | Discard(contents) =>
-      ssa.find_region(draft.values, contents) is Some(region) && self.cells.is_region_promoted(draft, region)
-    Dead(slot, contents) =>
-      self.cells.is_slot_promoted(slot)
-        || (ssa.find_region(draft.values, contents.output) is Some(region) && self.cells.is_region_promoted(draft, region))
-    _ => false
-  }
-}
-
-fn emit_boundary_stores(
-  simplifier: mut expressions.Simplifier,
-  steps: mut List[ssa.Step],
-  target: ssa.ValueId,
-  target_region: ssa.RegionId,
-  contents: ssa.Write,
-  boundary_stores: List[cell_flow.BoundaryStore],
+type Promotion(
+  draft: drafts.Draft,
+  cells: slot_cells.SlotCells,
+  definitions: Map[slot_accesses.Cell, List[Definition]],
+  meetings: Map[tables.Id[ssa.Block], List[Meeting]],
 )
-  requires !boundary_stores.is_empty()
-{
-  var current_contents = contents.input
-  let last_index = boundary_stores.length() - 1
-  for index, entry in boundary_stores.enumerate() {
-    let store_address = mut simplifier.displace(target, entry.offset)
-    let next_contents = if index < last_index {
-      mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Contents(target_region)))
-    } else {
-      contents.output
-    }
-    mut steps.push(
-      ssa.Step.Store(
-        address: store_address,
-        value: entry.value,
-        contents: ssa.Write(input: current_contents, output: next_contents),
-      ),
-    )
-    current_contents = next_contents
-  }
+
+type SlotAccesses(described: tables.Table[ssa.Node, Option[slot_accesses.SlotAccess]])
+
+fn SlotAccesses.of_effect(self, effect: tables.Id[ssa.Node]) -> Option[slot_accesses.SlotAccess] {
+  if self.described.has(effect) { copy self.described.at(effect) } else { None }
 }
 
-fn address_cell(
-  simplifier: mut expressions.Simplifier,
-  place: slot_cells.Place,
-) -> ssa.ValueId {
-  let base = mut simplifier.values.compute(ssa.Operation.SlotAddress(place.slot))
-  mut simplifier.displace(base, place.offset)
-}
-
-fn emit_borrowing_call(
-  simplifier: mut expressions.Simplifier,
-  steps: mut List[ssa.Step],
-  promoted: Promoted,
-  step: ssa.Step,
-) {
-  var call = copy step
-  var reloads: List[ssa.Step] = []
-  if mut call is Call(effects, ..) {
-    for write in mut effects.writes {
-      for (cell, stored, reloaded) in promoted.flow.transfers.get(write.output).unwrap_or([]) {
-        let Some((region, place, ..)) = promoted.cells.table.cells.get(cell.index) else { continue }
-        let address = address_cell(mut simplifier, place)
-        if stored is Some(value) {
-          let output = mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Contents(region)))
-          mut steps.push(ssa.Step.Store(address, value, contents: ssa.Write(input: write.input, output)))
-          write.input = output
-        }
-        mut reloads.push(ssa.Step.Load(output: reloaded, address, contents: write.output))
-      }
-    }
-  }
-  mut steps.push(own call)
-  mut steps.append(own reloads)
-}
-
-internal type Promotion(code: ssa.Code, replacements: ssa.Renaming)
-
-internal fn promote(function: checker.Function, least_work: Map[symbol.Symbol, UInt64]) -> Option[Promotion] {
-  let draft = function.draft()
-  if draft.header.slots.is_empty() { return None }
-  let cells = own find_slot_cells(function, least_work)?
-  if cells.slot_stays_in_memory.all(fn(stays) { stays }) { return None }
-  var simplifier = expressions.Simplifier.over(value_table.ValueTable.describe(copy draft.values))
-  let flow = cell_flow.trace_cells(function, cells, mut simplifier)
-  let value_count = simplifier.defined().length()
-  var roots = flow.loads.map(fn(load) { load.value })
-  for _, stores in flow.boundary_stores {
-    for entry in stores {
-      mut roots.push(entry.value)
-    }
-  }
-  for _, transfers in flow.transfers {
-    for transfer in transfers { if transfer.stored is Some(value) { mut roots.push(value) } }
-  }
-  let needed = find_needed(
-    roots, rewriting.link_derivations(flow.derivations, value_count), simplifier.defined(),
-    first_added: draft.values.length(),
+fn Promotion.undefined(mut self, type: scalar.Scalar) -> tables.Id[ssa.Node] {
+  mut self.draft.compute(
+    match type {
+      Vector(lane, width) => ssa.Operator.VectorConstant(lane, width, bits: meaning.VectorBits.zero())
+      _ => ssa.Operator.Constant(type, bits: 0)
+    },
+    [],
   )
-  let promoted = Promoted(own cells, own flow, own needed)
-  var derivations = promoted.list_derivations(value_count)
-  for block in draft.blocks {
-    for step in block.steps {
-      if !promoted.removes(draft, step) { continue }
-      let footprint = footprints.trace(step)
-      for position in 0..footprint.length() {
-        if footprint.access(position).replaced() is Some((input, output))
-          && ssa.find_region(draft.values, output) is Some(region)
-          && !promoted.cells.is_region_promoted(draft, region)
-        {
-          mut derivations.push(rewriting.Derivation(value: output, source: input))
-        }
-      }
-    }
-  }
-  let replacements = value_replacement.find_replacements(rewriting.link_derivations(derivations, value_count))
-  let list_added = fn(block: ssa.BlockId) {
-    promoted.flow.list_parameters(block).filter(fn(added) {
-      promoted.is_replaced(added) && !replacements.contains(added.value)
-    })
-  }
-  var retained = copy draft.blocks
-  compaction.drop_parameters(mut retained, is_dropped: fn(value) {
-    ssa.find_region(draft.values, value) is Some(region) && promoted.cells.is_region_promoted(draft, region)
-  })
-  var blocks: List[ssa.Block] = []
-  for index, block in retained.enumerate() {
-    let source = ssa.BlockId(index)
-    var parameters = copy block.parameters
-    mut parameters.append(list_added(source).map(fn(added) { added.value }))
-    var steps: List[ssa.Step] = []
-    for step in block.steps {
-      if promoted.removes(draft, step) {
-        continue
-      }
-      if step is Call(effects, ..) && effects.writes.any(fn(write) { promoted.flow.transfers.contains_key(write.output) }) {
-        emit_borrowing_call(mut simplifier, mut steps, promoted, step)
-        continue
-      }
-      if step is Copy(target, contents, ..)
-        && promoted.cells.boundary_copies.get(contents.output) is Some(boundary)
-        && promoted.cells.is_slot_promoted(boundary.source.slot)
-        && promoted.flow.boundary_stores.get(contents.output) is Some(boundary_stores)
-        && !boundary_stores.is_empty()
-      {
-        emit_boundary_stores(
-          mut simplifier,
-          mut steps,
-          target,
-          target_region: boundary.target_region,
-          contents,
-          boundary_stores,
-        )
-        continue
-      }
-      mut steps.push(copy step)
-    }
-    let terminator = ssa.map_edges(block.terminator, change: fn(edge) {
-      var arguments = copy edge.arguments
-      for added in list_added(edge.target) {
-        if promoted.flow.arguments.get(cell_flow.Passing(source, parameter: added.value)) is Some(argument) {
-          mut arguments.push(argument)
-        }
-      }
-      ssa.Edge(target: edge.target, own arguments)
-    })
-    mut blocks.push(ssa.Block(own parameters, own steps, own terminator))
-  }
-  Some(Promotion(code: ssa.Code(values: (own simplifier).into_values(), own blocks), own replacements))
 }
 
-internal fn promote_slots(
-  function: own checker.Function, least_work: Map[symbol.Symbol, UInt64],
-) -> Result[checker.Function, ssa.Violation] {
-  match own promote(function, least_work) {
-    Some((code, replacements)) => (own function).rewrite(compaction.substitute(own code, replacements))
-    None => Ok(own function)
+fn Promotion.value_at(mut self, flow: graph.Graph, cell: slot_accesses.Cell, block: tables.Id[ssa.Block]) -> tables.Id[ssa.Node] {
+  if mut self.definitions.get_mut(cell) is Some(open) && block.index < flow.block_count() {
+    while open.last() is Some(latest) && !flow.dominators().dominates(latest.block, block)
+      decreases open.length()
+    {
+      let _ = mut open.pop()
+    }
+    if open.last() is Some(latest) { return latest.value }
   }
+  mut self.undefined(cell.type)
+}
+
+fn Promotion.define(mut self, cell: slot_accesses.Cell, value: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) {
+  mut self.definitions.get_or_insert(cell, default: []).push(Definition(value, block))
+}
+
+fn list_written(cells: slot_cells.SlotCells, access: slot_accesses.SlotAccess) -> List[slot_accesses.Cell] {
+  match access {
+    Writes(part, ..) => if cells.find(part) is Some((cell, ..)) { [cell] } else { [] }
+    Copies((target: OfSlot(place), count, ..)) => cells.list_cells(place, count)
+    Begins(slot) => cells.list_all(slot)
+    Borrows(borrows) => borrows.flat_map(fn((slot, is_changed, ..)) { if is_changed { cells.list_all(slot) } else { [] } })
+    Reads(_) | Copies(_) | Claims(_) | Unclear(_) => []
+  }
+}
+
+fn list_defining_blocks(function: ssa.Function, cells: slot_cells.SlotCells, accesses: SlotAccesses) -> Map[slot_accesses.Cell, List[UInt64]] {
+  var defining: Map[slot_accesses.Cell, List[UInt64]] = [:]
+  for index, block in function.blocks().entries().enumerate() {
+    for effect in block.effects {
+      let Some(access) = accesses.of_effect(effect) else { continue }
+      for cell in list_written(cells, access) {
+        let blocks = mut defining.get_or_insert(cell, default: [])
+        if blocks.last() != Some(index) { mut blocks.push(index) }
+      }
+    }
+  }
+  own defining
+}
+
+fn Promotion.place_meetings(mut self, flow: graph.Graph, defining: Map[slot_accesses.Cell, List[UInt64]]) {
+  var is_defining: List[Bool] = List.filled(false, count: flow.block_count())
+  for blocks in defining.values()
+    invariant is_defining.length() == flow.block_count()
+  {
+    for index in blocks
+      invariant is_defining.length() == flow.block_count()
+    {
+      if mut is_defining.get_mut(index) is Some(flag) { flag = true }
+    }
+  }
+  var search = meetings.MeetingSearch.over(flow, meetings.find_last_changes(flow, is_defining))
+  for (key: cell, value: blocks) in defining {
+    for index in mut search.find(blocks) {
+      let parameter = mut self.draft.compute(ssa.Operator.Parameter(cell.type), [])
+      mut self.meetings.get_or_insert(tables.Id(index), default: []).push(Meeting(cell, parameter))
+    }
+  }
+}
+
+fn Promotion.displace(mut self, address: tables.Id[ssa.Node], distance: UInt64) -> tables.Id[ssa.Node] {
+  if distance == 0 { address } else { mut self.draft.compute(ssa.Operator.FieldAddress(distance.to_signed_bits()), [address]) }
+}
+
+fn Promotion.load(mut self, address: tables.Id[ssa.Node], distance: UInt64, type: scalar.Scalar) -> tables.Id[ssa.Node] {
+  let start = mut self.displace(address, distance)
+  mut self.draft.compute(ssa.Operator.Load(ssa.Loaded.weakest(type)), [start])
+}
+
+fn Promotion.store(mut self, address: tables.Id[ssa.Node], distance: UInt64, held: bit_parts.Held) -> tables.Id[ssa.Node] {
+  let start = mut self.displace(address, distance)
+  mut self.draft.compute(ssa.Operator.Store(held.type), [start, held.value])
+}
+
+fn Promotion.read(
+  mut self, flow: graph.Graph, part: slot_accesses.Cell, block: tables.Id[ssa.Block],
+) -> Option[tables.Id[ssa.Node]] {
+  let (cell, distance) = self.cells.find(part)?
+  let held = bit_parts.Held(value: mut self.value_at(flow, cell, block), type: cell.type)
+  Some(bit_parts.extract(mut self.draft, held, distance, part.type))
+}
+
+fn Promotion.write(mut self, flow: graph.Graph, part: slot_accesses.Cell, value: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) {
+  let Some((cell, distance)) = self.cells.find(part) else { return }
+  let written = bit_parts.Held(value, type: part.type)
+  let held = bit_parts.Held(value: mut self.value_at(flow, cell, block), type: cell.type)
+  mut self.define(cell, bit_parts.insert(mut self.draft, held, distance, written), block)
+}
+
+fn Promotion.address_of(self, effect: tables.Id[ssa.Node], position: UInt64) -> Option[tables.Id[ssa.Node]] {
+  if self.draft.nodes().has(effect) { copy self.draft.nodes().at(effect).operands.get(position) } else { None }
+}
+
+fn Promotion.load_cells(
+  mut self, target: slot_accesses.Place, count: UInt64, source: tables.Id[ssa.Node], block: tables.Id[ssa.Block], written: mut List[tables.Id[ssa.Node]],
+) {
+  for cell in self.cells.list_cells(target, count) {
+    let loaded = mut self.load(source, distance: integers.wrapping_subtract(cell.place.offset, target.offset), cell.type)
+    mut written.push(loaded)
+    mut self.define(cell, loaded, block)
+  }
+}
+
+fn Promotion.store_cells(
+  mut self, flow: graph.Graph, source: slot_accesses.Place, count: UInt64, target: tables.Id[ssa.Node], block: tables.Id[ssa.Block],
+  written: mut List[tables.Id[ssa.Node]],
+) {
+  for cell in self.cells.list_cells(source, count) {
+    let held = bit_parts.Held(value: mut self.value_at(flow, cell, block), type: cell.type)
+    mut written.push(mut self.store(target, distance: integers.wrapping_subtract(cell.place.offset, source.offset), held))
+  }
+}
+
+fn Promotion.move_cells(
+  mut self, flow: graph.Graph, target: slot_accesses.Place, source: slot_accesses.Place, count: UInt64, block: tables.Id[ssa.Block],
+) {
+  for cell in self.cells.list_cells(target, count) {
+    let distance = integers.wrapping_subtract(cell.place.offset, target.offset)
+    let part = slot_accesses.Cell(place: source.displaced(distance), type: cell.type)
+    if mut self.read(flow, part, block) is Some(value) { mut self.define(cell, value, block) }
+  }
+}
+
+fn Promotion.rewrite_copy(
+  mut self, flow: graph.Graph, effect: tables.Id[ssa.Node], copied: slot_accesses.SlotCopy, block: tables.Id[ssa.Block],
+  written: mut List[tables.Id[ssa.Node]],
+) {
+  let into = copied.target.place().filter(fn(place) { self.cells.is_promoted(place.slot) })
+  let from = copied.source.place().filter(fn(place) { self.cells.is_promoted(place.slot) })
+  match (into, from) {
+    (Some(target), Some(source)) => mut self.move_cells(flow, target, source, copied.count, block)
+    (Some(target), None) => if self.address_of(effect, position: 1) is Some(source) {
+      mut self.load_cells(target, copied.count, source, block, mut written)
+    }
+    (None, Some(source)) => if self.address_of(effect, position: 0) is Some(target) {
+      mut self.store_cells(flow, source, copied.count, target, block, mut written)
+    }
+    (None, None) => mut written.push(effect)
+  }
+}
+
+fn Promotion.rewrite_borrows(
+  mut self, flow: graph.Graph, call: tables.Id[ssa.Node], borrows: List[slot_accesses.Borrow], block: tables.Id[ssa.Block],
+  written: mut List[tables.Id[ssa.Node]],
+) {
+  let lent = borrows.filter(fn(borrow) { self.cells.is_promoted(borrow.slot) })
+  for (slot, is_read, ..) in lent {
+    let address = mut self.draft.compute(ssa.Operator.SlotAddress(slot), [])
+    if is_read { mut self.store_cells(flow, slot_accesses.Place(slot, offset: 0), UInt64.maximum, address, block, mut written) }
+  }
+  mut written.push(call)
+  for (slot, is_changed, ..) in lent {
+    let address = mut self.draft.compute(ssa.Operator.SlotAddress(slot), [])
+    if is_changed { mut self.load_cells(slot_accesses.Place(slot, offset: 0), UInt64.maximum, address, block, mut written) }
+  }
+}
+
+fn Promotion.rewrite_effect(
+  mut self, flow: graph.Graph, accesses: SlotAccesses, effect: tables.Id[ssa.Node], block: tables.Id[ssa.Block],
+  written: mut List[tables.Id[ssa.Node]],
+) {
+  match accesses.of_effect(effect) {
+    Some(Reads(part)) if self.cells.is_promoted(part.place.slot) => {
+      if mut self.read(flow, part, block) is Some(value) { mut self.draft.replace(effect, value) }
+    }
+    Some(Writes(part, value)) if self.cells.is_promoted(part.place.slot) => mut self.write(flow, part, value, block)
+    Some(Claims(slot)) if self.cells.is_promoted(slot) => {}
+    Some(Copies(copied)) => mut self.rewrite_copy(flow, effect, copied, block, mut written)
+    Some(Borrows(borrows)) => mut self.rewrite_borrows(flow, effect, borrows, block, mut written)
+    Some(Begins(slot)) => {
+      mut written.push(effect)
+      for cell in self.cells.list_all(slot) { mut self.define(cell, mut self.undefined(cell.type), block) }
+    }
+    Some(Reads(_) | Writes(..) | Claims(_) | Unclear(_)) | None => mut written.push(effect)
+  }
+}
+
+fn Promotion.promote_block(mut self, flow: graph.Graph, accesses: SlotAccesses, block: tables.Id[ssa.Block]) {
+  if !self.draft.blocks().has(block) { return }
+  let written = copy self.draft.blocks().at(block).effects
+  let targets = self.draft.blocks().at(block).exit.edges.map(fn(edge) { edge.target })
+  let entered = copy self.meetings.get(block).unwrap_or([])
+  for (cell, parameter) in entered { mut self.define(cell, parameter, block) }
+  var effects: List[tables.Id[ssa.Node]] = []
+  for effect in written { mut self.rewrite_effect(flow, accesses, effect, block, mut effects) }
+  for position, target in targets.enumerate() {
+    let passed = copy self.meetings.get(target).unwrap_or([])
+    for (cell, ..) in passed {
+      let value = mut self.value_at(flow, cell, block)
+      if !self.draft.blocks().has(block) { continue }
+      let left = mut self.draft.edit_block(block)
+      if mut left.exit.edges.get_mut(position) is Some(leaving) { mut leaving.arguments.push(value) }
+    }
+  }
+  if self.draft.blocks().has(block) {
+    let rewritten = mut self.draft.edit_block(block)
+    rewritten.effects = own effects
+    for (parameter, ..) in entered { mut rewritten.parameters.push(parameter) }
+  }
+}
+
+public fn promote_slots(function: own ssa.Function, own_symbol: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
+  uses Panic
+{
+  if function.slots().length() == 0 { return Ok(drafts.Edited.Unchanged(own function)) }
+  let accesses = SlotAccesses(described: slot_accesses.describe_accesses(function))
+  let cells = slot_cells.find_slot_cells(function, accesses.described, own_symbol)
+  if !cells.promotes_any() { return Ok(drafts.Edited.Unchanged(own function)) }
+  let defining = list_defining_blocks(function, cells, accesses)
+  let flow = copy function.flow()
+  var promotion = Promotion(draft: (own function).edit(), own cells, definitions: [:], meetings: [:])
+  mut promotion.place_meetings(flow, defining)
+  for block in flow.dominators().list_in_preorder() { mut promotion.promote_block(flow, accesses, block) }
+  (own promotion.draft).finish()
 }

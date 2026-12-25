@@ -1,0 +1,453 @@
+use backend.callables
+use backend.callables.arrangement
+use backend.callables.called_routines
+use backend.callables.callee
+use backend.emission
+use backend.layout
+use backend.meaning
+use backend.numbers
+use backend.routines as runtime
+use backend.scalar
+use backend.shapes
+use backend.ssa
+use backend.structural
+use backend.structural.actions
+use backend.structural.hashes
+use backend.structural.relations
+use backend.values
+use core.identity
+use core.types
+use specialization
+use standard.core
+use standard.ordering
+use standard_library.well_known
+use support.language
+use support.tables
+
+public let cursor_storage_index: UInt64 = 0
+public let cursor_position_index: UInt64 = 1
+
+type Cursor(position: UInt64, element: tables.Id[shapes.Shape], stride: UInt64)
+
+type Subject =
+  | Buffer(element: tables.Id[shapes.Shape])
+  | Box(contents: tables.Id[shapes.Shape])
+  | View(viewed: tables.Id[shapes.Shape])
+  | Value(shape: tables.Id[shapes.Shape])
+  | Cursor(shape: tables.Id[shapes.Shape], cursor: Cursor)
+
+fn find_cursor(shapes: shapes.Shapes, holder: tables.Id[shapes.Shape]) -> Cursor
+  uses Panic
+{
+  let Record(parts) = shapes.read(holder).form else { Panic.crash("a cursor over a list is no record") }
+  let (offset: start, shape: storage) = parts[cursor_storage_index]
+  let (offset: position, shape: counted) = parts[cursor_position_index]
+  let Header(element) = shapes.read(storage).form else { Panic.crash("a cursor over a list holds no storage") }
+  if parts.length() != 2 || start != 0 || shapes.read(counted).type != types.Type.Primitive(language.Primitive.UInt64) {
+    Panic.crash("the declaration of ListCursor is no storage followed by a position")
+  }
+  Cursor(position, element, stride: shapes.read(element).layout.size)
+}
+
+fn find_box(shapes: shapes.Shapes, boxed: callee.BoxedVariant) -> tables.Id[shapes.Shape]
+  uses Panic
+{
+  let Sum(variants, ..) = shapes.read(shapes.find(boxed.sum)).form else { Panic.crash("a box belongs to no sum") }
+  let Boxed(contents, ..) = variants[boxed.variant.index] else { Panic.crash("a box belongs to no indirect variant") }
+  contents
+}
+
+fn find_subject(shapes: shapes.Shapes, part: callee.Part.Buffer | callee.Part.Box | callee.Part.View | callee.Part.Value) -> Subject
+  uses Panic
+{
+  match part {
+    Buffer(element) => Subject.Buffer(shapes.find(element))
+    Box(boxed) => Subject.Box(find_box(shapes, boxed))
+    View(viewed) => Subject.View(shapes.find(viewed))
+    Value(type) => {
+      let shape = shapes.find(type)
+      if actions.is_list_cursor(type) { Subject.Cursor(shape, cursor: find_cursor(shapes, shape)) } else { Subject.Value(shape) }
+    }
+  }
+}
+
+fn describe_contents(shapes: shapes.Shapes, operation: callee.Operation, subject: Subject) -> actions.Piece
+  uses Panic, RunForever
+{
+  match subject {
+    View(viewed) => actions.describe_piece(shapes, operation, viewed)
+    Buffer(element) => actions.describe_piece(shapes, operation, element)
+    Box(contents: shape) | Value(shape) | Cursor(shape, ..) => actions.describe_inline_piece(shapes, operation, shape)
+  }
+}
+
+type Received(registers: List[tables.Id[ssa.Node]], arranged: view List[arrangement.Parameter])
+
+fn Received.address_of(self, index: UInt64) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  self.registers[self.arranged[index].first]
+}
+
+fn Received.last(self) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  self.registers[self.registers.length() - 1]
+}
+
+fn Received.store_value(self, builder: mut emission.Builder, index: UInt64, value: layout.Layout) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  let (first, passing, ..) = self.arranged[index]
+  match passing {
+    ByAddress => self.registers[first]
+    Erased => mut builder.begin(mut builder.reserve(values.describe_slot(value)))
+    InRegisters(parts) => {
+      let slot = mut builder.begin(mut builder.reserve(values.describe_slot(value)))
+      values.store_registers(mut builder, slot, parts, self.registers[first..first + parts.length()])
+      slot
+    }
+  }
+}
+
+fn Received.header(self, index: UInt64) -> layout.Header[tables.Id[ssa.Node]]
+  uses Panic
+{
+  let (first, passing, ..) = self.arranged[index]
+  if !(passing is InRegisters(_)) { Panic.crash(structural.undeclared) }
+  layout.Header(
+    address: self.registers[first + layout.header_registers.address],
+    length: self.registers[first + layout.header_registers.length],
+    capacity: self.registers[first + layout.header_registers.capacity],
+  )
+}
+
+fn Received.position(self, index: UInt64, cursor: Cursor) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  let (first, passing, ..) = self.arranged[index]
+  let InRegisters(parts) = passing else { Panic.crash(structural.undeclared) }
+  let register = parts.find_index(fn(part) { part.offset == cursor.position }).expect("a cursor is passed without its position")
+  self.registers[first + register]
+}
+
+fn Received.lend_rest(self, builder: mut emission.Builder, index: UInt64, cursor: Cursor, contents: layout.Layout) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  let header = self.header(index)
+  let position = self.position(index, cursor)
+  let count = numbers.subtract_words(mut builder, left: header.length, right: position)
+  let rest = mut builder.element(header.address, position, cursor.stride)
+  let lent = mut builder.begin(mut builder.reserve(values.describe_slot(contents)))
+  values.write_header(mut builder, lent, layout.Header(address: rest, length: count, capacity: count))
+  mut builder.store(mut builder.offset(lent, cursor.position), mut builder.word(0))
+  lent
+}
+
+fn Received.locate_subject(
+  self, shapes: shapes.Shapes, builder: mut emission.Builder, index: UInt64, subject: Subject,
+) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  match subject {
+    Box(_) | View(_) => self.address_of(index)
+    Value(shape) => self.store_value(mut builder, index, shapes.read(shape).layout)
+    Cursor(shape, cursor) => self.lend_rest(mut builder, index, cursor, shapes.read(shape).layout)
+    Buffer(_) => Panic.crash(structural.undeclared)
+  }
+}
+
+fn branch_if_allocated(builder: mut emission.Builder, capacity: tables.Id[ssa.Node]) -> emission.Arms {
+  let zero = mut builder.word(0)
+  mut builder.branch(numbers.compare_words(mut builder, meaning.IntegerComparison.NotEqual, left: capacity, right: zero))
+}
+
+type DroppedBox(address: tables.Id[ssa.Node], bytes: UInt64)
+
+fn DroppedBox.free(self, builder: mut emission.Builder) {
+  mut builder.free(self.address, bytes: mut builder.word(self.bytes), origin: None)
+}
+
+fn drop_pieces_of_box(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  pieces: List[actions.Piece], subject: tables.Id[ssa.Node], box: DroppedBox,
+)
+  uses Panic, RunForever
+{
+  let count = pieces.length()
+  if count == 0 {
+    box.free(mut builder)
+    return mut builder.return_values([])
+  }
+  structural.drop_pieces(shapes, mut builder, mut routines, pieces[..count - 1], subject)
+  let last = pieces[count - 1]
+  drop_contents_of_box(shapes, mut builder, mut routines, last, mut builder.offset(subject, last.offset), box)
+}
+
+fn drop_contents_of_box(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, piece: actions.Piece,
+  subject: tables.Id[ssa.Node], box: DroppedBox,
+)
+  uses Panic, RunForever
+{
+  let dropping = callee.Operation.Drop
+  if piece.action is Nothing { return drop_pieces_of_box(shapes, mut builder, mut routines, [], subject, box) }
+  if piece.action is Calls(called) {
+    let declared = structural.refer(shapes, mut routines, called)
+    let passing = declared.callable.parameters[0].passing
+    if passing is InRegisters(_) {
+      let arguments = structural.pass(mut builder, passing, subject)
+      box.free(mut builder)
+      let _ = structural.call_declared(mut builder, declared, own arguments)
+      return mut builder.return_values([])
+    }
+  }
+  if piece.action is Divides {
+    let (type, form, ..) = shapes.read(piece.shape)
+    if form is Record(parts) {
+      let pieces = actions.list_pieces(shapes, dropping, parts)
+      return drop_pieces_of_box(shapes, mut builder, mut routines, pieces, subject, box)
+    }
+    if form is Sum(encoding, variants: listed) {
+      let sum = structural.load_discriminant(mut builder, encoding, listed.length(), subject)
+      for (point, pieces) in structural.switch_variant(shapes, mut builder, dropping, sum, type, listed) {
+        mut builder.resume(point)
+        drop_pieces_of_box(shapes, mut builder, mut routines, pieces, subject, box)
+      }
+      return
+    }
+  }
+  structural.drop_piece(shapes, mut builder, mut routines, piece, subject)
+  box.free(mut builder)
+  mut builder.return_values([])
+}
+
+fn drop_buffer(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  element: tables.Id[shapes.Shape], header: layout.Header[tables.Id[ssa.Node]], start: tables.Id[ssa.Node],
+)
+  uses Panic, RunForever
+{
+  let stride = shapes.read(element).layout.size
+  structural.drop_elements(shapes, mut builder, mut routines, element, elements: header.address, start, stop: header.length)
+  let arms = branch_if_allocated(mut builder, header.capacity)
+  mut builder.resume(arms.yes)
+  mut builder.free(header.address, bytes: structural.measure_elements(mut builder, header.capacity, stride), origin: None)
+  mut builder.return_values([])
+  mut builder.resume(arms.no)
+  mut builder.return_values([])
+}
+
+fn drop_subject(shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, subject: Subject, received: Received)
+  uses Panic, RunForever
+{
+  match subject {
+    Buffer(element) =>
+      drop_buffer(shapes, mut builder, mut routines, element, header: received.header(0), start: mut builder.word(0))
+    Cursor(cursor, ..) => drop_buffer(
+      shapes, mut builder, mut routines, cursor.element, header: received.header(0), start: received.position(0, cursor),
+    )
+    Box(_) | View(_) => {
+      let piece = describe_contents(shapes, callee.Operation.Drop, subject)
+      let address = received.address_of(0)
+      let box = DroppedBox(address, bytes: piece.size)
+      drop_contents_of_box(shapes, mut builder, mut routines, piece, subject: address, box)
+    }
+    Value(shape) => {
+      let piece = describe_contents(shapes, callee.Operation.Drop, subject)
+      let address = received.store_value(mut builder, index: 0, shapes.read(shape).layout)
+      structural.drop_piece(shapes, mut builder, mut routines, piece, address)
+      mut builder.return_values([])
+    }
+  }
+}
+
+fn measure_requested_elements(
+  builder: mut emission.Builder, capacity: tables.Id[ssa.Node], stride: UInt64,
+) -> tables.Id[ssa.Node] {
+  let limit = mut builder.word(core.maximum_length / ordering.max(stride, 1))
+  let exceeds_memory = structural.is_less(mut builder, left: limit, right: capacity)
+  let bytes = structural.measure_elements(mut builder, count: capacity, stride)
+  numbers.select(mut builder, meaning.word, exceeds_memory, yes: mut builder.word(UInt64.maximum), no: bytes)
+}
+
+fn return_header(
+  builder: mut emission.Builder, returned: arrangement.Passing, received: Received, words: own layout.Header[tables.Id[ssa.Node]],
+)
+  uses Panic
+{
+  if returned is ByAddress {
+    values.write_header(mut builder, received.registers[0], words)
+    mut builder.return_values([])
+  } else {
+    mut builder.return_values((own words).in_registers())
+  }
+}
+
+fn copy_buffer(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  element: tables.Id[shapes.Shape], returned: arrangement.Passing, received: Received,
+)
+  uses Panic, RunForever
+{
+  let contents = shapes.read(element).layout
+  let source = received.header(0)
+  let arms = branch_if_allocated(mut builder, source.capacity)
+  mut builder.resume(arms.no)
+  let unallocated = mut builder.constant(scalar.Scalar.Pointer, bits: contents.alignment)
+  return_header(mut builder, returned, received, source with (address: unallocated))
+  mut builder.resume(arms.yes)
+  let fresh = mut builder.allocate(measure_requested_elements(mut builder, source.capacity, contents.size), origin: None)
+  structural.copy_elements(shapes, mut builder, mut routines, element, source.address, target: fresh, count: source.length)
+  return_header(mut builder, returned, received, source with (address: fresh))
+}
+
+fn copy_value(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, piece: actions.Piece,
+  contents: layout.Layout, returned: arrangement.Passing, received: Received, source: tables.Id[ssa.Node],
+)
+  uses Panic, RunForever
+{
+  match returned {
+    Erased => mut builder.return_values([])
+    ByAddress => {
+      structural.copy_piece(shapes, mut builder, mut routines, piece, source, target: received.registers[0])
+      mut builder.return_values([])
+    }
+    InRegisters(parts) => {
+      var copied = source
+      if !(piece.action is Nothing) {
+        copied = mut builder.begin(mut builder.reserve(values.describe_slot(contents)))
+        structural.copy_piece(shapes, mut builder, mut routines, piece, source, target: copied)
+      }
+      mut builder.return_values(values.load_registers(mut builder, copied, parts))
+    }
+  }
+}
+
+fn copy_subject(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, subject: Subject,
+  returned: arrangement.Passing, received: Received,
+)
+  uses Panic, RunForever
+{
+  if subject is Buffer(element) { return copy_buffer(shapes, mut builder, mut routines, element, returned, received) }
+  let piece = describe_contents(shapes, callee.Operation.Copy, subject)
+  if subject is Box(_) | View(_) {
+    let fresh = mut builder.allocate(mut builder.word(piece.size), origin: None)
+    structural.copy_piece(shapes, mut builder, mut routines, piece, source: received.address_of(0), target: fresh)
+    return mut builder.return_values([fresh])
+  }
+  let source = received.locate_subject(shapes, mut builder, index: 0, subject)
+  copy_value(shapes, mut builder, mut routines, piece, shapes.read(piece.shape).layout, returned, received, source)
+}
+
+fn relate_subjects(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, relation: relations.Relation,
+  subject: Subject, received: Received,
+)
+  uses Panic, RunForever
+{
+  let Buffer(element) = subject else {
+    let left = received.locate_subject(shapes, mut builder, index: 0, subject)
+    let right = received.locate_subject(shapes, mut builder, index: 1, subject)
+    let piece = describe_contents(shapes, relation.operation(), subject)
+    return mut builder.return_values([relations.relate_piece(shapes, mut builder, mut routines, relation, piece, left, right)])
+  }
+  var differences = relations.Differences.none(relation)
+  let first = received.header(0)
+  let second = received.header(1)
+  let lengths = relations.Operands(left: first.length, right: second.length)
+  let elements = relations.Operands(left: first.address, right: second.address)
+  if relation is Equality {
+    mut differences.compare_words(mut builder, lengths)
+    mut differences.compare_elements(shapes, mut builder, mut routines, element, elements, count: second.length)
+  } else {
+    let is_shorter = structural.is_less(mut builder, first.length, second.length)
+    let common = numbers.select(mut builder, meaning.word, is_shorter, yes: first.length, no: second.length)
+    mut differences.compare_elements(shapes, mut builder, mut routines, element, elements, count: common)
+    mut differences.compare_words(mut builder, lengths)
+  }
+  mut builder.return_values([(own differences).join(mut builder)])
+}
+
+fn hash_subject(shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, subject: Subject, received: Received)
+  uses Panic, RunForever
+{
+  let state = received.last()
+  let hashed = if subject is Buffer(element) {
+    let header = received.header(0)
+    let with_length = hashes.hash_word(shapes, mut builder, mut routines, state, header.length)
+    hashes.hash_elements(
+      shapes, mut builder, mut routines, element, elements: header.address, count: header.length, state: with_length,
+    )
+  } else {
+    let address = received.locate_subject(shapes, mut builder, index: 0, subject)
+    let piece = describe_contents(shapes, callee.Operation.Hash, subject)
+    hashes.hash_piece(shapes, mut builder, mut routines, piece, address, state)
+  }
+  mut builder.return_values([hashed])
+}
+
+fn hash_bytes(shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, received: Received)
+  uses Panic, RunForever
+{
+  let bytes_writer = structural.refer(shapes, mut routines, callee.Callee.Function(specialization.root(
+    identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.HasherWriteStorage)),
+  )))
+  let (first, passing, ..) = received.arranged[0]
+  var arguments = [received.last()]
+  mut arguments.append(match passing {
+    ByAddress => structural.pass(mut builder, bytes_writer.callable.parameters[1].passing, received.registers[first])
+    InRegisters(parts) => copy received.registers[first..first + parts.length()]
+    Erased => Panic.crash(structural.undeclared)
+  })
+  mut builder.return_values([structural.call_for_scalar(mut builder, bytes_writer, own arguments)])
+}
+
+fn drop_last(shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, contents: tables.Id[shapes.Shape], received: Received)
+  uses Panic, RunForever
+{
+  let subject = received.address_of(0)
+  structural.write_drop(shapes, mut builder, mut routines, contents, subject)
+  let free = structural.refer(shapes, mut routines, callee.Callee.Runtime(runtime.Routine.FreeShared))
+  let _ = structural.call_declared(mut builder, free, [subject, mut builder.word(shapes.read(contents).layout.size)])
+  mut builder.return_values([])
+}
+
+type Opened(builder: emission.Builder, received: Received)
+
+fn open(function: callables.Function) -> Opened
+  views function
+{
+  var builder = emission.Builder.enter(copy function.callable.signature)
+  let registers = mut builder.receive_arguments()
+  Opened(own builder, received: Received(own registers, arranged: function.callable.parameters))
+}
+
+public fn lower_routine(
+  shapes: shapes.Shapes, routines: mut called_routines.CalledRoutines, function: callables.Function, routine: callee.Routine,
+) -> Result[ssa.Function, emission.Defect]
+  uses Panic, RunForever
+{
+  let (builder: opened, received) = own open(function)
+  var builder = own opened
+  match routine.part {
+    Buffer(Primitive(UInt8)) if routine.operation is Hash => hash_bytes(shapes, mut builder, mut routines, received)
+    Shared(contents) => {
+      if !(routine.operation is Drop) { Panic.crash("a shared value is copied or compared by a routine") }
+      drop_last(shapes, mut builder, mut routines, shapes.find(contents), received)
+    }
+    part => {
+      let subject = find_subject(shapes, part)
+      match routine.operation {
+        Drop => drop_subject(shapes, mut builder, mut routines, subject, received)
+        Copy => copy_subject(shapes, mut builder, mut routines, subject, returned: structural.find_returned(function), received)
+        Equal => relate_subjects(shapes, mut builder, mut routines, relations.Relation.Equality, subject, received)
+        Compare => relate_subjects(shapes, mut builder, mut routines, relations.Relation.Order, subject, received)
+        Hash => hash_subject(shapes, mut builder, mut routines, subject, received)
+      }
+    }
+  }
+  (own builder).finish(function.symbol)
+}

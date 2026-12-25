@@ -1,0 +1,98 @@
+use backend.program_optimization
+use backend.program_optimization.direct_calls
+use backend.program_optimization.inlining
+use backend.program_optimization.malformed
+use backend.program_optimization.price
+use backend.program_optimization.reentrancy
+use backend.program_optimization.splicing
+use backend.ssa
+use backend.ssa.frame_size
+use backend.ssa.frequencies
+use backend.symbol
+
+type Movable(callees: Map[symbol.Symbol, List[symbol.Symbol]], names: Set[symbol.Symbol])
+
+fn find_movable(
+  functions: Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand], reentered: reentrancy.ReenteredByStrat,
+) -> Movable
+  uses Panic
+{
+  var movable = Movable(callees: [:], names: [])
+  for caller, (function: body, ..) in functions {
+    let called_once = direct_calls.list_calls(body).filter(fn(entry) {
+      demands.get(entry.callee) is Some(demand) && demand.has_only_call() && !reentered.may_reenter(entry.callee)
+        && functions.get(entry.callee) is Some((function, ..)) && inlining.can_stand_in_caller(entry.callee, function)
+        && body.nodes().has(entry.call) && body.nodes().at(entry.call).operator is Call(callee, ..)
+        && direct_calls.takes_the_same(callee.signature(), function.signature())
+    })
+    if called_once.is_empty() { continue }
+    let runs = frequencies.measure_blocks(body, own_symbol: caller)
+    for (callee, block, ..) in called_once {
+      if block.index < runs.block_count() && runs.is_cold(block) { continue }
+      mut movable.names.insert(callee)
+      mut movable.callees.get_or_insert(caller, default: []).push(callee)
+    }
+  }
+  own movable
+}
+
+type Standing(name: symbol.Symbol, room: UInt64)
+
+fn select_moving(
+  functions: Map[symbol.Symbol, program_optimization.Definition], movable: Movable, reentered: reentrancy.ReenteredByStrat,
+) -> Set[symbol.Symbol]
+  uses RunForever
+{
+  let stand = fn(name: symbol.Symbol, function: ssa.Function) { Standing(name, room: frame_size.find_room(function, may_recur: reentered.may_reenter(name))) }
+  var standing: List[Standing] = []
+  for name, (function, ..) in functions { if !movable.names.contains(name) { mut standing.push(stand(name, function)) } }
+  var moving: Set[symbol.Symbol] = []
+  while mut standing.try_pop() is Some((name: root, room: initial_room)) {
+    var room = initial_room
+    var receiving = [root]
+    while mut receiving.try_pop() is Some(caller) {
+      for callee in movable.callees.get(caller).unwrap_or([]) {
+        let Some((function, ..)) = functions.get(callee) else { continue }
+        if frame_size.measure_slots(function) is Some(bytes) && bytes <= room {
+          room -= bytes
+          mut moving.insert(callee)
+          mut receiving.push(callee)
+        } else {
+          mut standing.push(stand(callee, function))
+        }
+      }
+    }
+  }
+  own moving
+}
+
+public fn move_bodies(
+  functions: own Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand], reentered: reentrancy.ReenteredByStrat,
+) -> Result[Map[symbol.Symbol, program_optimization.Definition], malformed.MalformedFunction]
+  uses Panic, RunForever
+{
+  let movable = find_movable(functions, demands, reentered)
+  let moving = select_moving(functions, movable, reentered)
+  if moving.is_empty() { return Ok(own functions) }
+  var moved: Map[symbol.Symbol, ssa.Function] = Map.with_capacity(moving.length())
+  var standing: Map[symbol.Symbol, program_optimization.Definition] = Map.with_capacity(functions.length())
+  for (name, (source, function)) in own functions {
+    if moving.contains(name) {
+      mut moved.insert(name, own function)
+    } else {
+      mut standing.insert(name, program_optimization.Definition(own source, own function))
+    }
+  }
+  let bodies = splicing.Bodies.OfCallees(own moved)
+  var complete: Map[symbol.Symbol, program_optimization.Definition] = Map.with_capacity(standing.length())
+  for (name, (source, function)) in own standing {
+    let receives = movable.callees.get(name).unwrap_or([]).any(fn(callee) { moving.contains(callee) })
+    let whole = if receives {
+      malformed.in_function(source, malformed.at_step(malformed.Step.InlineCalls, splicing.splice(own function, bodies)))?
+    } else {
+      own function
+    }
+    mut complete.insert(name, program_optimization.Definition(own source, function: own whole))
+  }
+  Ok(own complete)
+}

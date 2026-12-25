@@ -1,0 +1,234 @@
+use backend.signature
+use backend.ssa
+use backend.ssa.operators
+use backend.symbol
+use standard.numbers.integers
+use support.tables
+
+public type Object =
+  | Slot(slot: tables.Id[ssa.Slot])
+  | Static(referent: symbol.Referent)
+  | Allocated(node: tables.Id[ssa.Node])
+  | Received(position: UInt64)
+  | ResultMemory
+  | indirect Outward(pointer: Option[tables.Id[ssa.Node]], holder: Object)
+  | Pointed(pointer: tables.Id[ssa.Node])
+  | Outside
+
+public type Address(object: Object, element: Option[tables.Id[ssa.Node]], offset: UInt64)
+
+public type Area =
+  | Bytes(address: Address, count: UInt64)
+  | Part(object: Object)
+  | Beneath(object: Object)
+
+public type AccessKind = Read | Write | Begin | End
+
+public type Access(kind: AccessKind, area: Area)
+
+type Path(start: tables.Id[ssa.Node], base: tables.Id[ssa.Node], offset: UInt64)
+
+public opaque type Paths(of_nodes: tables.Table[ssa.Node, Path])
+
+public fn Paths.empty() -> Paths
+  ensures result.length() == 0
+{
+  Paths(of_nodes: tables.Table.from([]))
+}
+
+public fn Paths.length(self) -> UInt64
+  ensures result == self.of_nodes.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.of_nodes.length()
+}
+
+public fn Paths.add(mut self, node: ssa.Node)
+  ensures self.length() == old(self.length()) + 1
+{
+  let key: tables.Id[ssa.Node] = tables.Id(self.of_nodes.length())
+  let (operator, operands) = node
+  let beneath = if operands.length() > 0 && self.of_nodes.has(operands[0]) { Some(self.of_nodes.at(operands[0])) } else { None }
+  let path = match operator {
+    FieldAddress(distance) if beneath is Some((start, base, offset)) =>
+      Path(start, base, offset: integers.wrapping_add(offset, distance.to_unsigned_bits()))
+    ElementAddress(_) if beneath is Some((start, ..)) => Path(start, base: key, offset: 0)
+    SymbolAddress(offset, ..) => Path(start: key, base: key, offset)
+    _ => Path(start: key, base: key, offset: 0)
+  }
+  let _ = mut self.of_nodes.add(path)
+}
+
+let most_outward_steps: UInt64 = 8
+
+public fn Paths.truncate(mut self, count: UInt64)
+  ensures self.length() == (if count < old(self.length()) { count } else { old(self.length()) })
+{
+  mut self.of_nodes.truncate(count)
+}
+
+fn Paths.describe_object(self, nodes: tables.Table[ssa.Node, ssa.Node], start: tables.Id[ssa.Node], most_holders: UInt64) -> Object
+  decreases most_holders
+{
+  if !nodes.has(start) { return Object.Pointed(start) }
+  let (operator, operands) = nodes.at(start)
+  match operator {
+    Load(Outward) if operands.length() == 1 && self.of_nodes.has(operands[0]) && most_holders > 0 => {
+      let holder = self.describe_object(nodes, self.of_nodes.at(operands[0]).start, most_holders - 1)
+      Object.Outward(pointer: Some(start), own holder)
+    }
+    SlotAddress(slot) => Object.Slot(slot)
+    SymbolAddress(referent, ..) => Object.Static(copy referent)
+    Allocate(_) => Object.Allocated(start)
+    Argument(position, ..) => Object.Received(position)
+    ResultAddress => Object.ResultMemory
+    _ => Object.Pointed(start)
+  }
+}
+
+public fn Paths.describe(self, nodes: tables.Table[ssa.Node, ssa.Node], node: tables.Id[ssa.Node]) -> Address
+  requires node.index < self.length()
+{
+  let (start, base, offset) = self.of_nodes.at(node)
+  Address(object: self.describe_object(nodes, start, most_outward_steps), element: if base == start { None } else { Some(base) }, offset)
+}
+
+fn area_at(function: ssa.Function, address: tables.Id[ssa.Node], count: Option[UInt64]) -> Area
+  requires function.nodes().knows(address)
+{
+  let located = function.describe_address(address)
+  match count {
+    Some(bytes) => Area.Bytes(address: own located, count: bytes)
+    None => Area.Part(own located.object)
+  }
+}
+
+fn called_area(function: ssa.Function, arguments: List[tables.Id[ssa.Node]], target: signature.DeclaredTarget) -> Area
+  requires forall i in 0..arguments.length() => function.nodes().knows(arguments[i])
+{
+  match target {
+    Outside => Area.Part(Object.Outside)
+    Whole(parameter) if parameter < arguments.length() => Area.Part(function.describe_address(arguments[parameter]).object)
+    Within(parameter, offset, length) if parameter < arguments.length() => {
+      var address = function.describe_address(arguments[parameter])
+      address.offset = integers.wrapping_add(address.offset, offset)
+      Area.Bytes(own address, count: length)
+    }
+    Beneath(parameter) if parameter < arguments.length() => Area.Beneath(function.describe_address(arguments[parameter]).object)
+    BeneathOutside | Whole(_) | Within(..) | Beneath(_) => Area.Beneath(Object.Outside)
+  }
+}
+
+let kinds_of_read: List[AccessKind] = [AccessKind.Read]
+let kinds_of_write: List[AccessKind] = [AccessKind.Read, AccessKind.Write]
+let kinds_of_create: List[AccessKind] = [AccessKind.Begin, AccessKind.Write]
+let kinds_of_consume: List[AccessKind] = [AccessKind.Read, AccessKind.End]
+let kinds_of_freed_part: List[AccessKind] = [AccessKind.Read, AccessKind.Write, AccessKind.End]
+
+fn list_called(function: ssa.Function, callee: ssa.Callee, arguments: List[tables.Id[ssa.Node]]) -> List[Access]
+  requires forall i in 0..arguments.length() => function.nodes().knows(arguments[i])
+{
+  let declared = callee.signature().accesses()
+  var accesses: List[Access] = List.with_capacity(declared.length())
+  for (target, access) in declared {
+    let area = called_area(function, arguments, target)
+    let kinds: view List[AccessKind] = match access {
+      Read => kinds_of_read
+      Write => kinds_of_write
+      Create => kinds_of_create
+      Consume => kinds_of_consume
+      FreePart => kinds_of_freed_part
+    }
+    for kind in kinds { mut accesses.push(Access(kind, area: copy area)) }
+  }
+  own accesses
+}
+
+fn list_changes(areas: List[Area]) -> List[Access] {
+  areas.flat_map(fn(area) { [Access(kind: AccessKind.Read, area: copy area), Access(kind: AccessKind.Write, area: copy area)] })
+}
+
+public fn list_accesses(function: ssa.Function, node: tables.Id[ssa.Node]) -> List[Access]
+  requires function.nodes().knows(node)
+{
+  let (operator, operands) = function.nodes().at(node)
+  let at = fn(position: UInt64, count: Option[UInt64]) {
+    if position < operands.length() { area_at(function, operands[position], count) } else { Area.Beneath(Object.Outside) }
+  }
+  let bytes = if operator is Copy { operators.constant_operand(function.nodes(), operands, position: 2) } else { None }
+  match operator {
+    Load(loaded) => [Access(kind: AccessKind.Read, area: at(0, Some(loaded.scalar().bytes())))]
+    Store(type) => [Access(kind: AccessKind.Write, area: at(0, Some(type.bytes())))]
+    Copy => [Access(kind: AccessKind.Write, area: at(0, bytes)), Access(kind: AccessKind.Read, area: at(1, bytes))]
+    Exchange(bytes: count) => list_changes([at(0, Some(count)), at(1, Some(count))])
+    Atomic(_) => list_changes([Area.Beneath(Object.Outside), at(0, Some(8))])
+    Allocate(_) => [Access(kind: AccessKind.Begin, area: Area.Part(Object.Allocated(node)))]
+    Free(_) => [Access(kind: AccessKind.End, area: at(0, None))]
+    Begin(slot) => [Access(kind: AccessKind.Begin, area: Area.Part(Object.Slot(slot)))]
+    End(slot) => [Access(kind: AccessKind.End, area: Area.Part(Object.Slot(slot)))]
+    Call(callee, ..) => list_called(function, callee, operands)
+    Argument(..) | ResultAddress | Parameter(_) | Constant(..) | VectorConstant(..) | SymbolAddress(..) | SlotAddress(_) | ElementAddress(_) | FieldAddress(_) | Unary(_)
+    | Binary(_) | FusedMultiplyAdd(_) | Compare(_) | Convert(_) | Select(_) | VectorUnary(..) | VectorBinary(..)
+    | Assume(_) | Result(..) => []
+  }
+}
+
+public fn Area.object(self) -> view Object
+  views self
+  cost allocations == 0
+{
+  match self {
+    Bytes(address, ..) => address.object
+    Part(object) | Beneath(object) => object
+  }
+}
+
+public fn Object.outermost(self) -> view Object
+  views self
+  cost allocations == 0
+{
+  match self {
+    Outward(holder, ..) => holder.outermost()
+    _ => self
+  }
+}
+
+fn is_directly_held_by(object: Object, holder: Object) -> Bool
+  cost allocations == 0
+{
+  object is Outward(holder: direct, ..) && direct == holder
+}
+
+fn is_own(object: Object) -> Bool
+  cost allocations == 0
+{
+  object is Slot(_) | Allocated(_)
+}
+
+fn are_apart(first: Object, second: Object) -> Bool
+  cost allocations == 0
+{
+  if first == second { return false }
+  if is_directly_held_by(first, holder: second) || is_directly_held_by(second, holder: first) { return true }
+  match (first, second) {
+    (Slot(_) | Allocated(_) | Static(_), Slot(_) | Allocated(_) | Static(_)) => true
+    (Received(_), ResultMemory) | (ResultMemory, Received(_)) => true
+    (Received(_) | ResultMemory, _) => is_own(second)
+    (_, Received(_) | ResultMemory) => is_own(first)
+    _ => false
+  }
+}
+
+public fn may_meet(first: Area, second: Area) -> Bool {
+  match (first, second) {
+    (Bytes(address: one, count: one_count), Bytes(address: other, count: other_count)) => {
+      if are_apart(one.object, other.object) { return false }
+      if one.object != other.object || one.element != other.element { return true }
+      integers.wrapping_subtract(one.offset, other.offset) < other_count
+        || integers.wrapping_subtract(other.offset, one.offset) < one_count
+    }
+    (Beneath(_), _) | (_, Beneath(_)) => true
+    _ => !are_apart(first.object(), second.object())
+  }
+}
