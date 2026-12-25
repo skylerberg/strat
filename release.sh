@@ -167,7 +167,6 @@ mkdir -p "${work_dir}/release"
 STRAT_CC=$(xcrun --find clang)
 STRAT_CFLAGS="-isysroot $(xcrun --show-sdk-path)"
 export STRAT_CC STRAT_CFLAGS
-unset STRAT_STANDARD
 
 echo "Building macos-arm64 compiler locally with ${bootstrap_strat}"
 if [ "$prove_local" -eq 1 ]; then

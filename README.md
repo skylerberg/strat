@@ -44,11 +44,16 @@ checkout's root:
 strat build --skip-proofs -C strat/driver
 ```
 
-`strat` uses the standard library installed beside it, unless
-`STRAT_STANDARD` names another, so the released compiler builds with the
-standard library that it was released with. The compiler is written to
-`strat/driver/driver`, which has no standard library beside it: run it from
-the checkout's root with `STRAT_STANDARD=standard` to give it the checkout's.
+A compiler at `PREFIX/bin` uses the standard library at
+`PREFIX/share/strat/standard`, so the released compiler builds with the
+standard library that it was released with. To build a compiler that uses the
+checkout's standard library, link the library into a prefix of its own:
+
+```sh
+tools/make-toolchain-prefix.sh _build/toolchain
+strat install --skip-proofs --root _build/toolchain --name strat strat/driver
+```
+
 `--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
 CI builds the compiler the same way, from the latest release.
 
@@ -126,6 +131,7 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-recheck/` | Checks each definition by itself against the code database and compares the result with the full check |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
+| `tools/make-toolchain-prefix.sh` | Links the checkout's standard library into a prefix for a compiler or a tool built from the checkout |
 | `tools/macos-sysroot/` | The headers and the stub of `libSystem` that build programs for macOS on another system |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
