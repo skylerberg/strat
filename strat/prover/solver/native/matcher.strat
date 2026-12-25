@@ -5,6 +5,7 @@ use prover.solver.native.formula
 use prover.solver.native.matching
 use prover.solver.native.quantifiers
 use prover.solver.native.world
+use prover.term_table
 
 let places_per_effort: UInt64 = 4
 let matches_per_effort: UInt64 = 10
@@ -18,16 +19,74 @@ type Requirement =
   | Equals(term: logic.Term)
   | HasLiteral
   | Repeats
+  | RepeatsShifted
 
-type Dependency(site: Site, requirement: Requirement, path: List[Edge])
+type Dependency(edge: Edge, site: Site, path: List[Edge])
 
-type Index(by_head: Map[matching.Head, List[Site]], by_edge: Map[Edge, List[Dependency]])
+type Operand(requirement: Requirement, dependency: Dependency)
+
+type Role(roots: List[Site], operands: List[Operand], nested: List[Dependency])
+
+type Index(
+  roles: Map[matching.Head, Role],
+  by_ground: term_table.TermTable[List[Dependency]],
+  on_literal: List[Dependency],
+  on_shifted_repetition: List[Dependency],
+)
+
+type Occurrences(all: List[UInt64], shifted: List[UInt64])
+
+fn Occurrences.note(mut self, pattern: matching.Pattern)
+  uses RunForever
+{
+  match pattern {
+    Variable(position) => mut self.all.push(position)
+    Shifted(position, ..) => {
+      mut self.all.push(position)
+      mut self.shifted.push(position)
+    }
+    Ground(_) => {}
+    Compound(operands, ..) => for operand in operands { mut self.note(operand) }
+  }
+}
+
+fn Occurrences.is_repeated(self, variable: UInt64) -> Bool {
+  self.all.count_where(fn(other) { other == variable }) > 1
+}
+
+fn Index.create() -> Index {
+  Index(roles: [:], by_ground: term_table.create(), on_literal: [], on_shifted_repetition: [])
+}
+
+fn Index.role(mut self, head: matching.Head) -> mut Role {
+  mut self.roles.get_or_insert(copy head, default: Role(roots: [], operands: [], nested: []))
+}
+
+fn Index.add_dependency(mut self, requirement: Requirement, dependency: Dependency)
+  uses Panic
+{
+  let constrained = mut self.role(dependency.edge.head)
+  mut constrained.operands.push(Operand(requirement: copy requirement, dependency: copy dependency))
+  match requirement {
+    Contains(head) => {
+      let needed = mut self.role(head)
+      mut needed.nested.push(copy dependency)
+    }
+    Equals(term) => {
+      if self.by_ground.get(term) is None { mut self.by_ground.insert(term, value: []) }
+      mut self.by_ground[term].push(copy dependency)
+    }
+    HasLiteral => mut self.on_literal.push(copy dependency)
+    RepeatsShifted => mut self.on_shifted_repetition.push(copy dependency)
+    Repeats => {}
+  }
+}
 
 fn Index.add_pattern(
   mut self,
   arena: logic.Arena,
   site: Site,
-  repeated: List[UInt64],
+  variables: Occurrences,
   path: List[Edge],
   pattern: matching.Pattern,
 )
@@ -35,28 +94,29 @@ fn Index.add_pattern(
 {
   let Compound(term, operands) = pattern else { return }
   let Some(head) = matching.head_of(arena, term) else { return }
-  if path.is_empty() { mut self.by_head.get_or_insert(copy head, default: []).push(site) }
+  if path.is_empty() {
+    let root = mut self.role(head)
+    mut root.roots.push(site)
+  }
   for position, operand in operands.enumerate() {
     let edge = Edge(head: copy head, position)
     let requirement = match operand {
-      Variable(position: variable) if repeated.contains(variable) => Some(Requirement.Repeats)
+      Variable(position: variable) | Shifted(position: variable, ..) if variables.is_repeated(variable) =>
+        Some(if variables.shifted.contains(variable) { Requirement.RepeatsShifted } else { Requirement.Repeats })
       Variable(_) => None
+      Shifted(..) => Some(Requirement.HasLiteral)
       Ground(term: expected) => Some(Requirement.Equals(term: expected))
-      Shifted(position: variable, ..) =>
-        Some(if repeated.contains(variable) { Requirement.Repeats } else { Requirement.HasLiteral })
       Compound(term: nested, ..) => match matching.head_of(arena, nested) {
         Some(nested_head) => Some(Requirement.Contains(head: copy nested_head))
         None => None
       }
     }
     if own requirement is Some(required) {
-      mut self.by_edge.get_or_insert(copy edge, default: []).push(
-        Dependency(site, requirement: copy required, path: copy path),
-      )
+      mut self.add_dependency(required, Dependency(edge: copy edge, site, path: copy path))
     }
     var nested_path = [own edge]
     mut nested_path.append_items(path)
-    mut self.add_pattern(arena, site, repeated, nested_path, operand)
+    mut self.add_pattern(arena, site, variables, nested_path, operand)
   }
 }
 
@@ -64,25 +124,40 @@ fn Index.add_quantifier(mut self, arena: logic.Arena, term: logic.Term, quantifi
   uses Panic, RunForever
 {
   for position, trigger in quantifier.triggers.enumerate() {
-    var occurrences: List[UInt64] = []
-    for pattern in trigger { matching.list_variable_positions(pattern, mut occurrences) }
-    let repeated = occurrences.filter(fn(variable) { occurrences.count_where(fn(other) { other == variable }) > 1 })
+    var variables = Occurrences(all: [], shifted: [])
+    for pattern in trigger { mut variables.note(pattern) }
     for index, pattern in trigger.enumerate() {
       let site = Site(quantifier: term, trigger: position, pattern: index)
-      mut self.add_pattern(arena, site, repeated, path: [], pattern)
+      mut self.add_pattern(arena, site, variables, path: [], pattern)
     }
   }
 }
 
-fn is_met(arena: logic.Arena, requirement: Requirement, gained: congruence.Side) -> Bool
+fn is_met(arena: logic.Arena, requirement: Requirement, members: view List[logic.Term]) -> Bool
   uses Panic
 {
   match requirement {
-    Contains(head) => gained.members.any(fn(member) { matching.head_of(arena, member) == Some(head) })
-    Equals(term) => gained.members.contains(term)
-    HasLiteral => gained.members.any(fn(member) { arena.read_term(member) is Integer(_) })
-    Repeats => true
+    Contains(head) => members.any(fn(member) { matching.head_of(arena, member) == Some(head) })
+    Equals(term) => members.contains(term)
+    HasLiteral => members.any(fn(member) { arena.read_term(member) is Integer(_) })
+    Repeats | RepeatsShifted => true
   }
+}
+
+fn Index.list_needing(self, arena: logic.Arena, members: view List[logic.Term]) -> List[Dependency]
+  uses Panic
+{
+  var needing = copy self.on_shifted_repetition
+  var has_literal = false
+  for member in members {
+    if self.by_ground.get(member) is Some(dependencies) { mut needing.append_items(dependencies) }
+    if matching.head_of(arena, member) is Some(head) && self.roles.get(head) is Some(role) {
+      mut needing.append_items(role.nested)
+    }
+    has_literal = has_literal || arena.read_term(member) is Integer(_)
+  }
+  if has_literal { mut needing.append_items(self.on_literal) }
+  if needing.length() > 1 { needing.distinct() } else { needing }
 }
 
 fn climb(
@@ -139,7 +214,7 @@ internal type Matcher(
 
 internal fn Matcher.create() -> Matcher {
   Matcher(
-    index: Index(by_head: [:], by_edge: [:]),
+    index: Index.create(),
     indexed: [],
     active: [],
     change_count: 0,
@@ -170,43 +245,63 @@ fn Index.list_places(
   match growth {
     Entered(term) => {
       let Some(head) = matching.head_of(arena, term) else { return [] }
-      copy self.by_head.get(head).unwrap_or([]).map(fn(site) { (site, term) })
+      let Some(role) = self.roles.get(head) else { return [] }
+      role.roots.map(fn(site) { (site, term) })
     }
-    Joined(earlier, added) => {
-      var places = self.list_dependents(arena, classes, uses: added.uses, gained: earlier)
-      mut places.append(self.list_dependents(arena, classes, uses: earlier.uses, gained: added))
+    Joined(retained, member_count, use_count) => {
+      let members = classes.members_when_retained(retained)
+      let uses = classes.uses_when_retained(retained)
+      var places = self.list_above_added(arena, classes, retained, uses[use_count..], members[..member_count])
+      mut places.append(self.list_above_earlier(arena, classes, retained, uses[..use_count], members[member_count..]))
       places
     }
   }
 }
 
-fn Index.list_dependents(
+fn Index.list_above_added(
   self,
   arena: logic.Arena,
   classes: congruence.Congruence,
-  uses: List[logic.Term],
-  gained: congruence.Side,
+  part: logic.Term,
+  added_uses: view List[logic.Term],
+  earlier_members: view List[logic.Term],
 ) -> List[(Site, logic.Term)]
   uses Panic, RunForever
 {
   var places: List[(Site, logic.Term)] = []
-  let Some(member) = gained.members.first() else { return places }
-  var met: Map[Requirement, Bool] = [:]
-  for parent in uses {
+  for parent in added_uses {
     let Some(head) = matching.head_of(arena, parent) else { continue }
-    for position, operand in logic.list_operands(arena, parent).enumerate() {
-      if !classes.are_equal(operand, member) {
-        continue
+    let Some(role) = self.roles.get(head) else { continue }
+    let operands = logic.list_operands(arena, parent)
+    for operand in role.operands {
+      let dependency = operand.dependency
+      if classes.are_equal(operands[dependency.edge.position], part)
+        && is_met(arena, operand.requirement, earlier_members)
+      {
+        for term in climb(arena, classes, parent, dependency.path) { mut places.push((dependency.site, term)) }
       }
-      for dependency in copy self.by_edge.get(Edge(head: copy head, position)).unwrap_or([]) {
-        let requirement = dependency.requirement
-        let is_known = copy met.get(requirement)
-        let holds = is_known.unwrap_or(is_met(arena, requirement, gained))
-        mut met.insert(copy requirement, value: holds)
-        if holds {
-          for term in climb(arena, classes, parent, dependency.path) { mut places.push((dependency.site, term)) }
-        }
-      }
+    }
+  }
+  places
+}
+
+fn Index.list_above_earlier(
+  self,
+  arena: logic.Arena,
+  classes: congruence.Congruence,
+  part: logic.Term,
+  earlier_uses: view List[logic.Term],
+  added_members: view List[logic.Term],
+) -> List[(Site, logic.Term)]
+  uses Panic, RunForever
+{
+  var places: List[(Site, logic.Term)] = []
+  if earlier_uses.is_empty() {
+    return places
+  }
+  for dependency in self.list_needing(arena, added_members) {
+    for parent in list_parents(arena, classes, part, earlier_uses, dependency.edge) {
+      for term in climb(arena, classes, parent, dependency.path) { mut places.push((dependency.site, term)) }
     }
   }
   places
@@ -249,7 +344,7 @@ internal fn Matcher.read(
   world: world.World,
   formulas: mut formula.Formulas,
   budget: mut budget.Budget,
-)
+) -> List[Match]
   uses Panic, RunForever
 {
   mut self.withdraw(world)
@@ -261,7 +356,7 @@ internal fn Matcher.read(
     if truths.value(quantifier.literal) == Some(true) && !self.active.contains(term) { mut activated.push(term) }
   }
   if growth.is_empty() && activated.is_empty() {
-    return
+    return []
   }
   var places: Map[Site, List[logic.Term]] = [:]
   for change in growth {
@@ -285,15 +380,17 @@ internal fn Matcher.read(
     }
   }
   mut budget.charge(matches.length() / matches_per_effort)
+  matches = matches.distinct()
   mut self.readings.push(Reading(
     level: truths.level(),
     scope: truths.current_scope(),
     change_count: self.change_count,
     active_count: self.active.length(),
-    matches: matches.distinct(),
+    matches: copy matches,
   ))
   self.change_count = classes.change_count()
   mut self.active.append(own activated)
+  matches
 }
 
 internal fn Matcher.list_matches(self) -> List[Match] {
