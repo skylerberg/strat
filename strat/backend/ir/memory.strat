@@ -1,0 +1,136 @@
+use backend.ir
+use backend.signature
+use backend.symbol
+use standard.numbers.integers
+use support.tables
+
+public type Object =
+  | Slot(slot: tables.Id[ir.Slot])
+  | Static(referent: symbol.Referent)
+  | Allocated(node: tables.Id[ir.Node])
+  | Pointed(pointer: tables.Id[ir.Node])
+  | Outside
+
+public type ScaledIndex(index: tables.Id[ir.Node], stride: UInt64)
+
+public type Address(object: Object, indices: List[ScaledIndex], offset: UInt64)
+
+public type Area =
+  | Bytes(address: Address, count: UInt64)
+  | Whole(object: Object)
+  | Beneath(object: Object)
+
+public type AccessKind = Read | Write | Begin | End
+
+public type Access(kind: AccessKind, area: Area)
+
+fn object_of(function: ir.Function, node: tables.Id[ir.Node]) -> Object
+  requires function.nodes().knows(node)
+{
+  match function.nodes().at(node).operator {
+    SlotAddress(slot) => Object.Slot(slot)
+    SymbolAddress(referent, ..) => Object.Static(copy referent)
+    Allocate => Object.Allocated(node)
+    _ => Object.Pointed(node)
+  }
+}
+
+public fn locate(function: ir.Function, node: tables.Id[ir.Node]) -> Address
+  requires function.nodes().knows(node)
+  decreases node.index
+{
+  let (operator, operands) = function.nodes().at(node)
+  match operator {
+    ElementAddress(stride, offset) if operands.length() == 2 => {
+      var address = locate(function, operands[0])
+      mut address.indices.push(ScaledIndex(index: operands[1], stride))
+      address.offset = integers.wrapping_add(address.offset, offset.to_unsigned_bits())
+      own address
+    }
+    SymbolAddress(offset, ..) => Address(object: object_of(function, node), indices: [], offset)
+    _ => Address(object: object_of(function, node), indices: [], offset: 0)
+  }
+}
+
+fn count_of(function: ir.Function, node: tables.Id[ir.Node]) -> Option[UInt64]
+  requires function.nodes().knows(node)
+{
+  if function.nodes().at(node).operator is Constant(bits, ..) { Some(bits) } else { None }
+}
+
+fn area_at(function: ir.Function, address: tables.Id[ir.Node], count: Option[UInt64]) -> Area
+  requires function.nodes().knows(address)
+{
+  let located = locate(function, address)
+  match count {
+    Some(bytes) => Area.Bytes(address: own located, count: bytes)
+    None => Area.Whole(own located.object)
+  }
+}
+
+fn called_area(function: ir.Function, arguments: List[tables.Id[ir.Node]], place: signature.Place) -> Area
+  requires forall i in 0..arguments.length() => function.nodes().knows(arguments[i])
+{
+  match place.root {
+    External => Area.Whole(Object.Outside)
+    StaticData => Area.Whole(Object.Outside)
+    Result(_) => Area.Beneath(Object.Outside)
+    Parameter(index) => {
+      if index >= arguments.length() { return Area.Beneath(Object.Outside) }
+      let address = locate(function, arguments[index])
+      if place.extent is Exact && place.path.is_empty() { return Area.Whole(own address.object) }
+      if place.extent is Exact && place.path.length() == 1 && place.path[0] is Bytes(offset, length) {
+        let bytes = Address(object: copy address.object, indices: copy address.indices, offset: integers.wrapping_add(address.offset, offset))
+        return Area.Bytes(address: own bytes, count: length)
+      }
+      Area.Beneath(own address.object)
+    }
+  }
+}
+
+fn list_called(function: ir.Function, callee: ir.Callee, arguments: List[tables.Id[ir.Node]]) -> List[Access]
+  requires forall i in 0..arguments.length() => function.nodes().knows(arguments[i])
+{
+  let described = match callee {
+    Named(function: named) => named.signature()
+    Pointed(signature: pointed) => pointed
+  }
+  described.effects().flat_map(fn(effect) {
+    let area = called_area(function, arguments, effect.place)
+    let kinds: List[AccessKind] = match effect.access {
+      Read => [AccessKind.Read]
+      Write => [AccessKind.Write]
+      Create => [AccessKind.Begin]
+      Consume => [AccessKind.End]
+      FreePart => [AccessKind.Write, AccessKind.End]
+    }
+    kinds.map(fn(kind) { Access(kind, area: copy area) })
+  })
+}
+
+public fn list_accesses(function: ir.Function, node: tables.Id[ir.Node]) -> List[Access]
+  requires function.nodes().knows(node)
+{
+  let (operator, operands) = function.nodes().at(node)
+  let at = fn(position: UInt64, count: Option[UInt64]) {
+    if position < operands.length() { area_at(function, operands[position], count) } else { Area.Beneath(Object.Outside) }
+  }
+  let bytes = if operator is Copy && operands.length() == 3 { count_of(function, operands[2]) } else { None }
+  match operator {
+    Load(type) => [Access(kind: AccessKind.Read, area: at(0, Some(type.bytes())))]
+    Store(type) => [Access(kind: AccessKind.Write, area: at(0, Some(type.bytes())))]
+    Copy => [Access(kind: AccessKind.Write, area: at(0, bytes)), Access(kind: AccessKind.Read, area: at(1, bytes))]
+    Exchange(bytes: count) => [
+      Access(kind: AccessKind.Write, area: at(0, Some(count))), Access(kind: AccessKind.Write, area: at(1, Some(count))),
+    ]
+    Atomic(_) => [Access(kind: AccessKind.Write, area: Area.Beneath(Object.Outside)), Access(kind: AccessKind.Write, area: at(0, Some(8)))]
+    Allocate => [Access(kind: AccessKind.Begin, area: Area.Whole(Object.Allocated(node)))]
+    Free => [Access(kind: AccessKind.End, area: at(0, None))]
+    Begin(slot) => [Access(kind: AccessKind.Begin, area: Area.Whole(Object.Slot(slot)))]
+    End(slot) => [Access(kind: AccessKind.End, area: Area.Whole(Object.Slot(slot)))]
+    Call(callee) => list_called(function, callee, operands)
+    Parameter(_) | Constant(..) | VectorConstant(..) | SymbolAddress(..) | SlotAddress(_) | ElementAddress(..) | Unary(_)
+    | Binary(_) | FusedMultiplyAdd(_) | Compare(_) | Convert(_) | Select(_) | VectorUnary(..) | VectorBinary(..) | Divide(..)
+    | Remainder(..) | FloatToInteger(..) | Result(_) => []
+  }
+}
