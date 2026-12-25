@@ -573,3 +573,23 @@ of their own. It orders the versions as the full comparison does.
 | The same, with a thirtieth | 74 | 691 | |
 
 The question for the quotient of a product changes neither set by itself.
+
+## Facts without a quantifier
+
+The last two misses of the library are contradictions among facts without a
+quantifier. The search drew instances before it had a model of those facts,
+and never came to them.
+
+| Order | 87 past misses | 697 others |
+|---|---|---|
+| As before | 77 | 691 |
+| The same search takes the ground facts first | 74 | 687 |
+
+A search that starts with the ground facts leaves other values behind, and
+queries close to the limit change. The ground facts now have a search of their
+own, with a tenth of the budget, and the main search starts as before. Both
+misses are proven in 0.2 seconds. A sample of 204 queries of the library takes
+20% fewer instructions, and a set of slow queries takes 1.6% more.
+
+A witness whose range is covered by the literals that the facts use is examined
+value by value. That proves one more miss of the library.
