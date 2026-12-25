@@ -738,9 +738,16 @@ the receiver against its parameter type. A qualified call uses the sum's
 name, as in `Message.at_origin(movement)`.
 
 - **Widening and narrowing:** a variant widens freely to its sum type (except
-  for `mut` parameters, which require the exact type). Conversely, an expected
-  variant or union type narrows a sum whenever the prover can prove membership
-  from `is` checks, early returns, assertions, or contracts.
+  for `mut` parameters, which require the exact type). The type checker narrows
+  a place where an `is` test, a `match` arm, or an assertion establishes its
+  variant. Only a place that cannot be written narrows: a `let`, a read or
+  `own` parameter, or a field path from one. Bind a `var` or a `mut` parameter
+  with `let` before the test, or match it. A call narrows an argument when the
+  callee declares `ensures result == (parameter is Variant)` or
+  `ensures result ==> parameter is Variant`.
+- **Variants and proofs:** the prover never narrows a type. When only a proof
+  shows the variant, test for it and mark the other branch `unreachable`:
+  `let Move(..) = message else { unreachable }`.
 - **Variant unions:** `Message.Move | Message.Stop` accepts any of the listed
   variants of the same sum; a `match` on a union needs to cover only those
   variants.
