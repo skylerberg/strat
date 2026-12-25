@@ -1,5 +1,7 @@
+use backend.callables
 use backend.callables.called_routines
 use backend.callables.callee
+use backend.callables.table as callable_table
 use backend.interpreter
 use backend.interpreter.faults
 use backend.interpreter.objects
@@ -13,6 +15,8 @@ use backend.symbol
 use core
 use core.identity
 use core.types
+use mir.signature as callable
+use specialization
 use standard.numbers.integers
 use standard_library.well_known
 use support.language
@@ -121,9 +125,13 @@ fn declare_sum(variants: List[List[types.Type]]) -> core.Program
   declare([(name_type("Tested"), core.Shape.Sum(variants.map(fn(fields) { variant(fields, is_indirect: false) })))])
 }
 
-let tested: callee.Part = callee.Part.Value(refer_to("Tested"))
+let tested: types.Type = refer_to("Tested")
 
-type Lowered(entry: symbol.Symbol, functions: Map[symbol.Symbol, ssa.Function], called: List[callee.Routine])
+type Named(operation: callee.Operation, holder: types.Type)
+
+type Lowered(
+  entry: symbol.Symbol, functions: Map[symbol.Symbol, ssa.Function], called: List[Named], owner_drop: symbol.Symbol,
+)
 
 fn Lowered.entered(self) -> view ssa.Function
   views self
@@ -132,30 +140,31 @@ fn Lowered.entered(self) -> view ssa.Function
   self.functions[self.entry]
 }
 
-fn find_reached(part: callee.Part) -> types.Type {
-  match part {
-    Buffer(element) => types.Type.Storage(copy element)
-    Box(boxed) => copy boxed.sum
-    Shared(contents) => types.Type.Shared(copy contents)
-    View(viewed) => types.Type.View(copy viewed)
-    Value(subject) => copy subject
-  }
-}
-
-fn lower(definitions: core.Program, operation: callee.Operation, part: callee.Part) -> Lowered
+fn lower(definitions: core.Program, operation: callee.Operation, held: types.Type) -> Lowered
   uses Panic, RunForever
 {
-  let first = callee.Routine(operation, part: copy part)
   var known = shapes.ShapeTable.create()
-  var lowered = Lowered(entry: first.symbol(), functions: [:], called: [])
-  var pending = [own first]
+  var instances: Map[specialization.Instance, callables.Declared] = [:]
+  for function in definitions.functions.keys() {
+    let instance = specialization.root(function)
+    mut instances.insert(copy instance, callables.declare(mut known, definitions, callable.of_instance(definitions, instance)))
+  }
+  let holder = mut known.add(definitions, held)
+  let owner_drop = callee.Routine(operation: callee.Operation.Drop, part: callee.Part.Value(mut known.add(definitions, owner)))
+  let shapes = shapes.Shapes(definitions, known)
+  var described: List[callable_table.Described] = []
+  for instance in instances.keys() {
+    mut described.push(callable_table.describe(shapes, instances, callable_table.Called.Function(copy instance)))
+  }
+  let callees = callable_table.CallableTable.of(own described)
+  let first = callee.Routine(operation, part: if held is Storage(_) { callee.Part.Buffer(holder) } else { callee.Part.Value(holder) })
+  var lowered = Lowered(entry: first.symbol(shapes), functions: [:], called: [], owner_drop: owner_drop.symbol(shapes))
+  var pending = [first]
   while mut pending.try_pop() is Some(routine) {
-    let name = routine.symbol()
-    if lowered.functions.contains(name) || routine.part == callee.Part.Value(copy owner) { continue }
-    mut known.add(definitions, find_reached(routine.part))
-    let shapes = shapes.Shapes(definitions, known)
-    var called = called_routines.CalledRoutines.none()
-    let function = called_routines.describe(shapes, callee.Callee.Structural(copy routine))
+    let name = routine.symbol(shapes)
+    if lowered.functions.contains(name) || name == lowered.owner_drop { continue }
+    var called = called_routines.CalledRoutines.over(callees)
+    let function = called_routines.describe(shapes, callees, callee.Callee.Structural(copy routine))
     match routines.lower_routine(shapes, mut called, function, routine) {
       Ok(written) => mut lowered.functions.insert(name, own written)
       Err(defect) => {
@@ -163,7 +172,11 @@ fn lower(definitions: core.Program, operation: callee.Operation, part: callee.Pa
         Panic.crash("the routine has a defect")
       }
     }
-    if name == lowered.entry { lowered.called = called.list_structural() }
+    if name == lowered.entry {
+      lowered.called = called.list_structural().map(fn(next) {
+        Named(operation: copy next.operation, holder: copy shapes.read(next.holder()).type)
+      })
+    }
     mut pending.append(called.list_structural())
   }
   own lowered
@@ -215,13 +228,15 @@ fn change_count(memory: mut objects.Memory, counted: objects.Pointer, change: UI
   Ok(count)
 }
 
-fn answer(called: symbol.Referent, arguments: List[machine.Value], memory: mut objects.Memory) -> Result[interpreter.Answer, faults.Fault]
+fn answer(
+  owner_drop: symbol.Symbol, called: symbol.Referent, arguments: List[machine.Value], memory: mut objects.Memory,
+) -> Result[interpreter.Answer, faults.Fault]
   uses Panic
 {
   let Word(first) = arguments[0] else { Panic.crash("the argument is a vector") }
   let subject = objects.at_address(first.address)
   let is_runtime = fn(routine: runtime.Routine) { called == symbol.Referent.Defined(runtime.define_routine(routine).symbol) }
-  if called == symbol.Referent.Defined(callee.Routine(operation: callee.Operation.Drop, part: callee.Part.Value(copy owner)).symbol()) {
+  if called == symbol.Referent.Defined(owner_drop) {
     mut memory.write(subject, marked_word.to_little_endian_bytes().to_list())?
     return Ok(interpreter.Answer.Returned([]))
   }
@@ -246,7 +261,10 @@ fn run(lowered: Lowered, held: mut Held, arguments: List[UInt64]) -> List[UInt64
 {
   var program = interpreter.Program.empty()
   for named, function in lowered.functions { mut program.add(named, copy function) }
-  let finished = interpreter.run(program, answer, copy held.memory, lowered.entry, arguments.map(machine.word), step_limit: 10_000)
+  let answer_calls = fn(called: symbol.Referent, arguments: List[machine.Value], memory: mut objects.Memory) {
+    answer(lowered.owner_drop, called, arguments, mut memory)
+  }
+  let finished = interpreter.run(program, answer_calls, copy held.memory, lowered.entry, arguments.map(machine.word), step_limit: 10_000)
   let Returned(results) = finished.ending else {
     let _ = echo finished.ending
     Panic.crash("the routine does not return")
@@ -262,13 +280,13 @@ fn count_nodes(function: ssa.Function, is_counted: fn(ssa.Operator) -> Bool) -> 
 fn lower_buffer(operation: callee.Operation, element: types.Type) -> Lowered
   uses Panic, RunForever
 {
-  lower(declare([]), operation, callee.Part.Buffer(copy element))
+  lower(declare([]), operation, types.Type.Storage(copy element))
 }
 
 fn lower_value(operation: callee.Operation, type: types.Type) -> Lowered
   uses Panic, RunForever
 {
-  lower(declare([]), operation, callee.Part.Value(copy type))
+  lower(declare([]), operation, type)
 }
 
 test "copying a buffer of plain elements fills a new buffer" uses Panic, RunForever {
@@ -295,7 +313,10 @@ test "a copy of a buffer whose capacity exceeds memory is refused" uses Panic, R
   let bytes_wrap_to_zero: UInt64 = 0x2000_0000_0000_0000
   let words: List[UInt64] = [64, 0, bytes_wrap_to_zero]
   let arguments = words.map(machine.word)
-  let finished = interpreter.run(program, answer, objects.Memory.empty(), copying.entry, arguments, step_limit: 100)
+  let answer_calls = fn(called: symbol.Referent, arguments: List[machine.Value], memory: mut objects.Memory) {
+    answer(copying.owner_drop, called, arguments, mut memory)
+  }
+  let finished = interpreter.run(program, answer_calls, objects.Memory.empty(), copying.entry, arguments, step_limit: 100)
   assert finished.ending is Faulted(fault: OutOfMemory(_), ..)
 }
 
@@ -411,7 +432,7 @@ fn lower_cursor(operation: callee.Operation, element: types.Type) -> Lowered
   let id = identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.ListCursor))
   let definitions = declare([(id, record([types.Type.Storage(copy element), copy number]))])
   let cursor = types.Type.Named(types.AppliedType(definition: id, arguments: []))
-  lower(definitions, operation, callee.Part.Value(own cursor))
+  lower(definitions, operation, cursor)
 }
 
 test "dropping a cursor drops the elements from its position and frees the whole block" uses Panic, RunForever {
@@ -573,16 +594,16 @@ test "a value of three parts is dropped in line, and one of four by a routine of
   let buffer = types.Type.Storage(copy number)
   let list_called = fn(type: types.Type) { copy lower_value(callee.Operation.Drop, types.Type.Tuple([copy type])).called }
   let narrow = types.Type.Tuple([copy buffer, copy number, copy number])
-  assert list_called(narrow) == [callee.Routine(operation: callee.Operation.Drop, part: callee.Part.Buffer(copy number))]
+  assert list_called(narrow) == [Named(operation: callee.Operation.Drop, holder: copy buffer)]
   let wide = types.Type.Tuple([copy buffer, copy number, copy number, copy number])
-  assert list_called(wide) == [callee.Routine(operation: callee.Operation.Drop, part: callee.Part.Value(copy wide))]
+  assert list_called(wide) == [Named(operation: callee.Operation.Drop, holder: copy wide)]
 }
 
 test "the routine of a buffer is named after its element type as written" uses Panic, RunForever {
   let definitions = declare([(name_type("Tested"), core.Shape.Refinement(copy number))])
   let holder = types.Type.Tuple([types.Type.Storage(refer_to("Tested"))])
-  let dropping = lower(definitions, callee.Operation.Drop, callee.Part.Value(own holder))
-  assert dropping.called == [callee.Routine(operation: callee.Operation.Drop, part: callee.Part.Buffer(refer_to("Tested")))]
+  let dropping = lower(definitions, callee.Operation.Drop, holder)
+  assert dropping.called == [Named(operation: callee.Operation.Drop, holder: types.Type.Storage(refer_to("Tested")))]
 }
 
 test "a field without contents changes no comparison" uses Panic, RunForever {

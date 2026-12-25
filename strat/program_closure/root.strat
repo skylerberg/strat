@@ -1,3 +1,4 @@
+use backend.callables
 use backend.callables.callee as backend_callee
 use backend.callables.table as callable_table
 use backend.data
@@ -19,6 +20,7 @@ use compilation
 use core
 use core.constant_value
 use core.identity
+use core.types
 use evaluator
 use mir.callee
 use mir.mir
@@ -30,10 +32,12 @@ use program_closure.runtime_routines
 use schedule
 use specialization
 use specialization.entries as entry_points
+use standard.ordering
 use standard_library.well_known
 use support.language
 use support.platform
 use support.source
+use support.tables
 
 public type Failure =
   | Unevaluated(constant: identity.DefinitionId, reason: String)
@@ -183,14 +187,14 @@ fn name_generated(definitions: core.Program, item: generated.Generated) -> Strin
 }
 
 fn Draft.lower_structural(
-  mut self, shapes: shapes.Shapes, routine: backend_callee.Routine,
+  mut self, shapes: shapes.Shapes, callees: callable_table.CallableTable, routine: backend_callee.Routine,
 )
   uses Panic, RunForever
 {
-  let lowered = structural_routines.lower_structural(shapes, routine)
+  let lowered = structural_routines.lower_structural(shapes, callees, routine)
   let (symbol, function, routines) = own lowered
   mut self.request_routines(own routines)
-  let definition: identity.DefinitionId = match routine.find_definition() {
+  let definition: identity.DefinitionId = match routine.find_definition(shapes) {
     Some(named) => named
     None => entries.initialize_seed
   }
@@ -223,7 +227,7 @@ fn Draft.lower_generated(
     }
     UnfinishedConstant(constant) => {
       let Some(Todo(definition, node)) = evaluate(constant) else { Panic.crash("a finished constant reaches a todo") }
-      let lowered = entries.lower_unfinished_constant(shapes, name)
+      let lowered = entries.lower_unfinished_constant(callees, name)
       mut self.add_lowered(Provenance.Written(definition, nodes: [node]), own shown, own lowered)
       return Ok(Unit)
     }
@@ -300,12 +304,12 @@ fn Draft.add_entries(
   }
 }
 
-fn Draft.close_seeds(mut self, shapes: shapes.Shapes, started: entry_points.Entries)
+fn Draft.close_seeds(mut self, shapes: shapes.Shapes, callees: callable_table.CallableTable, started: entry_points.Entries)
   uses Panic, RunForever
 {
   let item = generated.Generated.SeedInitializer
   let shown = name_generated(shapes.definitions, item)
-  let lowered = entries.lower_unread_seeds(shapes)
+  let lowered = entries.lower_unread_seeds(callees)
   mut self.add_lowered(Provenance.Wrapper(definition: find_main(started)), own shown, own lowered)
 }
 
@@ -336,17 +340,23 @@ fn collect_functions(value: constant_value.ConstantValue, functions: mut List[sp
 }
 
 type Body =
-  | Checked(instance: specialization.Instance, graph: mir.CheckedGraph)
+  | Checked(instance: specialization.Instance, graph: mir.CheckedGraph, shapes: mentions.GraphShapes)
   | Foreign(instance: specialization.Instance)
 
+type ListedBody =
+  | Checked(instance: specialization.Instance, graph: mir.CheckedGraph, types: mentions.GraphTypes)
+  | Foreign(instance: specialization.Instance)
+
+type Worker(number: UInt64, listing: mentions.Listing, requested: Set[specialization.Instance])
+
 type Reached(
-  body: Option[Body],
+  body: Option[ListedBody],
   references: List[specialization.Instance],
-  mentions: mentions.Mentions,
+  signature: Option[(specialization.Instance, mentions.SignatureTypes)],
   facts: Option[instance_facts.InstanceFacts],
 )
 
-fn Reached.nothing() -> Reached { Reached(body: None, references: [], mentions: mentions.Mentions.none(), facts: None) }
+fn Reached.nothing() -> Reached { Reached(body: None, references: [], signature: None, facts: None) }
 
 fn list_canonical(definitions: core.Program, requested: List[specialization.Instance]) -> List[specialization.Instance]
   uses Panic
@@ -354,7 +364,17 @@ fn list_canonical(definitions: core.Program, requested: List[specialization.Inst
   requested.map(fn(instance) { specialization.canonicalize(definitions, instance) }).distinct()
 }
 
-fn Reached.reach_constant(mut self, input: Input, constant: identity.DefinitionId.Constant)
+fn Worker.list_new(mut self, definitions: core.Program, requested: List[specialization.Instance]) -> List[specialization.Instance]
+  uses Panic
+{
+  var added: List[specialization.Instance] = []
+  for instance in list_canonical(definitions, requested) {
+    if mut self.requested.insert_new(copy instance) { mut added.push(copy instance) }
+  }
+  own added
+}
+
+fn Reached.reach_constant(mut self, worker: mut Worker, input: Input, constant: identity.DefinitionId.Constant)
   uses Panic, RunForever
 {
   var functions: List[specialization.Instance] = []
@@ -363,12 +383,12 @@ fn Reached.reach_constant(mut self, input: Input, constant: identity.DefinitionI
     collect_functions(value, mut functions)
     unfinished = own echoes
   }
-  mut self.mentions.add_constant(input.definitions, constant)
+  mut worker.listing.add_constant(constant)
   self.facts = Some(instance_facts.InstanceFacts.of_constant(constant, functions, own unfinished))
-  self.references = list_canonical(input.definitions, functions)
+  self.references = mut worker.list_new(input.definitions, functions)
 }
 
-fn Reached.reach_body(mut self, input: Input, instance: own specialization.Instance) -> Result[Unit, Failure]
+fn Reached.reach_body(mut self, worker: mut Worker, input: Input, instance: own specialization.Instance) -> Result[Unit, Failure]
   uses Panic, RunForever
 {
   let definitions = input.definitions
@@ -383,25 +403,37 @@ fn Reached.reach_body(mut self, input: Input, instance: own specialization.Insta
       return Err(Failure.Unevaluated(constant: reference.definition, reason: copy reason))
     }
   }
-  self.references = list_canonical(definitions, references)
-  mut self.mentions.add_graph(definitions, checked.graph())
-  self.body = Some(Body.Checked(own instance, graph: own checked))
+  self.references = mut worker.list_new(definitions, references)
+  let types = mut worker.listing.add_graph(definitions, checked.graph())
+  self.body = Some(ListedBody.Checked(own instance, graph: own checked, own types))
   Ok(Unit)
 }
 
-fn Reached.reach_instance(mut self, input: Input, instance: own specialization.Instance) -> Result[Unit, Failure]
+fn Reached.reach_instance(mut self, worker: mut Worker, input: Input, instance: own specialization.Instance) -> Result[Unit, Failure]
   uses Panic, RunForever
 {
   if instance.definition is Constant(_) {
-    mut self.reach_constant(input, instance.definition)
+    mut self.reach_constant(mut worker, input, instance.definition)
     return Ok(Unit)
   }
-  mut self.mentions.add_instance(input.definitions, instance)
+  mut worker.listing.add_called(copy instance)
+  self.signature = Some((copy instance, mut worker.listing.add_signature(callable.of_instance(input.definitions, instance))))
   if instance.definition is Function(_) && input.definitions.functions.get(instance.definition) is Some((kind: Foreign(_), ..)) {
-    self.body = Some(Body.Foreign(own instance))
+    self.body = Some(ListedBody.Foreign(own instance))
     return Ok(Unit)
   }
-  mut self.reach_body(input, own instance)
+  mut self.reach_body(mut worker, input, own instance)
+}
+
+type Finished(worker: UInt64, listed_before: UInt64, news: mentions.News, reached: Reached, outcome: Result[Unit, Failure])
+
+fn ListedBody.resolve(own self, ids: List[tables.Id[shapes.Shape]]) -> Body
+  uses Panic
+{
+  match own self {
+    Checked(instance, graph, types) => Body.Checked(own instance, own graph, shapes: types.resolve(ids))
+    Foreign(instance) => Body.Foreign(own instance)
+  }
 }
 
 type ReachedProgram(
@@ -412,10 +444,10 @@ type ReachedProgram(
   failures: List[Failure],
 )
 
-fn mention_roots(definitions: core.Program, roots: List[specialization.Instance]) -> mentions.Mentions
+fn mention_roots(definitions: core.Program, roots: List[specialization.Instance]) -> mentions.Listing
   uses Panic, RunForever
 {
-  var mentioned = mentions.Mentions.none()
+  var mentioned = mentions.Listing.empty()
   mut mentioned.add_scheduler(definitions)
   for root in roots {
     if root.definition is Constant(_) { continue }
@@ -426,16 +458,17 @@ fn mention_roots(definitions: core.Program, roots: List[specialization.Instance]
   own mentioned
 }
 
-fn describe_callees(shapes: shapes.Shapes, mentioned: own mentions.Mentions, worker_count: UInt64) -> callable_table.CallableTable
+fn describe_callees(
+  shapes: shapes.Shapes, instances: Map[specialization.Instance, callables.Declared],
+  functions: own Set[specialization.Instance], declared: own List[callable_table.Called], worker_count: UInt64,
+) -> callable_table.CallableTable
   uses Panic, RunForever, Tasks
 {
-  let (functions, methods, ..) = own mentioned
-  var called: List[callable_table.Called] = []
+  var called = own declared
   for instance in own functions { mut called.push(callable_table.Called.Function(own instance)) }
-  for operation in own methods { mut called.push(callable_table.Called.Method(own operation)) }
-  for type in shapes.list_function_types() { mut called.push(callable_table.Called.Closure(copy type)) }
   callable_table.CallableTable.of(schedule.run_each(
-    own called, worker_count, weigh: fn(_) { 1 }, work: fn(described) { callable_table.describe(shapes, own described) },
+    own called, worker_count, weigh: fn(callee) { callee.weigh() },
+    work: fn(callee) { callable_table.describe(shapes, instances, own callee) },
   ))
 }
 
@@ -443,33 +476,55 @@ fn reach_program(input: Input, roots: List[specialization.Instance], worker_coun
   uses Panic, RunForever, Tasks
 {
   let definitions = input.definitions
+  let workers = ordering.max(worker_count, 1)
   var known = shapes.ShapeTable.create()
-  var mentioned = mention_roots(definitions, roots)
+  var ids: List[List[tables.Id[shapes.Shape]]] = List.filled([], count: workers)
+  var functions: Set[specialization.Instance] = []
+  var methods: Set[identity.DefinitionId.Operation] = []
+  var instances: Map[specialization.Instance, callables.Declared] = [:]
   var bodies: List[Body] = []
   var facts: List[instance_facts.InstanceFacts] = []
   var failures: List[Failure] = []
+  let mentioned = mention_roots(definitions, roots)
+  let news = mentioned.list_news(mentions.Listing.empty().lengths())
+  let (functions: root_functions, methods: root_methods, ..) = own news
+  for instance in own root_functions { mut functions.insert(own instance) }
+  for operation in own root_methods { mut methods.insert(own operation) }
+  var called: List[callable_table.Called] = []
+  for implementation in mentioned.list_providers() {
+    let shape = mut known.add(definitions, types.Type.Named(copy definitions.implementations[implementation].for_type))
+    mut called.push(callable_table.Called.Provider(implementation, shape))
+  }
   schedule.run_closure(
-    list_canonical(definitions, roots), worker_count,
-    start: fn() { Unit },
-    work: fn(_: mut Unit, instance) {
+    list_canonical(definitions, roots), workers,
+    start: fn(number) { Worker(number, listing: mentions.Listing.empty(), requested: []) },
+    work: fn(worker: mut Worker, instance) {
+      let lengths = worker.listing.lengths()
       var reached = Reached.nothing()
-      let outcome = mut reached.reach_instance(input, own instance)
-      (own reached, own outcome)
+      let outcome = mut reached.reach_instance(mut worker, input, own instance)
+      Finished(worker: worker.number, listed_before: lengths.types, news: worker.listing.list_news(lengths), own reached, own outcome)
     },
-    absorb: fn(finished) modifies known, mentioned, bodies, facts, failures {
-      let (reached, outcome) = own finished
+    absorb: fn(finished) modifies known, ids, functions, methods, instances, bodies, facts, failures {
+      let (worker, listed_before, news: (types: new_types, functions: new_functions, methods: new_methods, constants: new_constants), reached, outcome) = own finished
+      if ids[worker].length() != listed_before { Panic.crash("the outputs of a worker are absorbed in another order than its work") }
       if own outcome is Err(failure) { mut failures.push(own failure) }
-      let (body, references, mentions: listed, facts: learned) = own reached
-      for type in listed.types { mut known.add(definitions, type) }
-      mut mentioned.join(own listed)
-      if own body is Some(code) { mut bodies.push(own code) }
+      for type in new_types { mut ids[worker].push(mut known.add(definitions, type)) }
+      for constant in new_constants { mut known.add_constant(definitions, constant) }
+      for instance in own new_functions { mut functions.insert(own instance) }
+      for operation in own new_methods { mut methods.insert(own operation) }
+      let (body, references, signature, facts: learned) = own reached
+      if own signature is Some((instance, written)) { mut instances.insert(own instance, (own written).resolve(ids[worker])) }
+      if own body is Some(listed) { mut bodies.push((own listed).resolve(ids[worker])) }
       if own learned is Some(described) { mut facts.push(own described) }
       own references
     },
   )
-  mut mentioned.add_operations(definitions)
-  for type in mentioned.types { mut known.add(definitions, type) }
-  let callees = describe_callees(shapes.Shapes(definitions, known), own mentioned, worker_count)
+  for operation in own methods {
+    let written = callable.of_instance(definitions, specialization.root(operation))
+    mut called.push(callable_table.Called.Method(own operation, declared: callables.declare(mut known, definitions, own written)))
+  }
+  mut called.append(callable_table.declare_closures(mut known, definitions))
+  let callees = describe_callees(shapes.Shapes(definitions, known), instances, own functions, own called, workers)
   ReachedProgram(shapes: own known, own callees, own bodies, own facts, own failures)
 }
 
@@ -493,7 +548,7 @@ fn Draft.lower_body(mut self, lowering: Lowering, body: own Body)
       let lowered = foreign_functions.lower_foreign(shapes, callees, instance, function, binding)
       mut self.add_lowered(Provenance.Wrapper(definition: instance.definition), definitions.show(instance.definition), own lowered)
     }
-    Checked(instance, graph) => {
+    Checked(instance, graph, shapes: graph_shapes) => {
       let find_constant = fn(constant: identity.DefinitionId.Constant) {
         match evaluate(constant) {
           Some(Value(value, ..)) => Some(value)
@@ -501,7 +556,7 @@ fn Draft.lower_body(mut self, lowering: Lowering, body: own Body)
         }
       }
       let shown = definitions.show(instance.definition)
-      for part in bodies.lower_graph(shapes, callees, dispatch, instance, graph, find_constant) {
+      for part in bodies.lower_graph(shapes, callees, dispatch, instance, graph, graph_shapes, find_constant) {
         mut self.add_lowered(Provenance.Written(definition: instance.definition, nodes: copy part.positions), copy shown, own part)
       }
     }
@@ -541,7 +596,7 @@ fn Draft.lower_item(mut self, lowering: Lowering, item: Item) -> Result[Unit, Fa
       Ok(Unit)
     }
     Structural(routine) => {
-      mut self.lower_structural(lowering.shapes, routine)
+      mut self.lower_structural(lowering.shapes, lowering.callees, routine)
       Ok(Unit)
     }
     Generated(requested) => mut self.lower_generated(
@@ -618,7 +673,7 @@ public fn lower[Code: Storable](
   for lowered in own lowered_bodies { mut items.append(mut program.absorb(definitions, dispatch, mut tables, own lowered)) }
   schedule.run_closure(
     own items, worker_count,
-    start: fn() { Unit },
+    start: fn(_) { Unit },
     work: fn(_: mut Unit, item) {
       var draft = Draft.empty()
       let outcome = mut draft.lower_item(lowering, item)
@@ -628,7 +683,7 @@ public fn lower[Code: Storable](
   )
   if start is Some(program_start) && !program.functions.contains(generated.Generated.SeedInitializer.symbol()) {
     var draft = Draft.empty()
-    mut draft.close_seeds(shapes, program_start.entries)
+    mut draft.close_seeds(shapes, callees, program_start.entries)
     let _ = mut program.absorb(definitions, dispatch, mut tables, (own draft).finish(Ok(Unit), generate))
   }
   let rendered = tables.render(definitions, dispatch)
