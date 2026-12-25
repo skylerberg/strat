@@ -369,11 +369,10 @@ place passed:
 | `items: mut List[Int64]` | `reset(mut items)` | Exclusive in-place mutation |
 | `item: own String` | `keep(own item)` | Takes ownership from caller |
 
-A read-only `List` parameter accepts a `List`, literal, `Array`, or slice
-(`numbers[1..]`). An `Array` also converts wherever a `view List` is required,
-such as a result, a field, or a branch of a conditional. A `mut` parameter
-accepts a slice (`mut numbers[1..]`) when the function's `modifies numbers[..]`
-contract guarantees its length does not change ([Chapter
+A read-only `List` parameter accepts a `List`, literal, or slice
+(`numbers[1..]`, or `array[..]` for an `Array`). A `mut` parameter
+accepts a slice (`mut numbers[1..]`, `mut array[..]`) when the function's
+`modifies numbers[..]` contract guarantees its length does not change ([Chapter
 4](#preconditions-postconditions-and-modifies)). A mode keyword applies to the
 longest leading place: `mut config.servers.sort()` passes `config.servers` as
 `mut`.
