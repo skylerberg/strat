@@ -1,50 +1,21 @@
 use backend.callables
 use backend.callables.arrangement
+use backend.callables.called_routines
+use backend.callables.callee
 use backend.emission
 use backend.layout
 use backend.meaning
 use backend.numbers
+use backend.routines as runtime
 use backend.scalar
+use backend.shapes
 use backend.ssa
+use backend.structural.actions
 use backend.values
 use backend.values.variants
+use core.types
 use standard.ordering
 use support.tables
-
-public type ByteRange(start: UInt64, end: UInt64)
-  invariant start <= end
-
-public fn ByteRange.length(self) -> UInt64
-  ensures result == self.end - self.start
-  cost allocations == 0
-{
-  self.end - self.start
-}
-
-public type CopyLeaf[Callee] =
-  | Calls(callee: Callee)
-  | Retains(retain: Callee)
-
-public type DropLeaf[Callee] =
-  | Calls(callee: Callee)
-  | Releases(release: Callee, last: Callee)
-
-public type RelatedLeaf[Callee] =
-  | Calls(callee: Callee)
-  | Scalar(numeric: numbers.Numeric)
-
-public type Part[Leaf](bytes: ByteRange, component: Component[Leaf])
-
-public type Component[Leaf] =
-  | Whole(leaf: Leaf)
-  | Fields(parts: List[Part[Leaf]])
-  | indirect Elements(element: Component[Leaf], stride: UInt64, count: UInt64)
-  | Variants(encoding: layout.Encoding, variants: List[List[Part[Leaf]]])
-  invariant self is Variants(encoding, variants) ==> layout.numbers_variants(encoding, variants.length())
-
-public fn Component[Leaf].is_nothing(self) -> Bool {
-  self is Fields(parts) && parts.is_empty()
-}
 
 internal let undeclared: String = "a structural routine is called with other values than it declares"
 
@@ -84,6 +55,16 @@ internal fn find_returned(function: callables.Function) -> view arrangement.Pass
   }
 }
 
+internal fn refer(
+  shapes: shapes.Shapes, routines: mut called_routines.CalledRoutines, called: callee.Callee,
+) -> view callables.Function
+  views routines
+  uses Panic, RunForever
+{
+  mut routines.add(shapes, called)
+  routines.read(called)
+}
+
 fn call_copy(
   builder: mut emission.Builder, callee: callables.Function, source: tables.Id[ssa.Node], target: tables.Id[ssa.Node],
 )
@@ -105,23 +86,23 @@ fn copy_range(
   }
 }
 
-fn copy_parts[Callee: Copyable + Equal](
-  builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic),
-  parts: List[Part[CopyLeaf[Callee]]], size: UInt64, source: tables.Id[ssa.Node], target: tables.Id[ssa.Node],
+fn copy_pieces(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  pieces: List[actions.Piece], size: UInt64, source: tables.Id[ssa.Node], target: tables.Id[ssa.Node],
 )
-  uses Panic
+  uses Panic, RunForever
 {
   var position: UInt64 = 0
-  var ordered = parts.map(fn(part) { part.bytes })
-  mut ordered.sort_by_key(fn(range) { range.start })
-  for range in ordered {
-    copy_range(mut builder, source, target, start: position, end: range.start)
-    position = ordering.max(position, range.end)
+  var ordered = copy pieces
+  mut ordered.sort_by_key(fn(piece) { piece.offset })
+  for piece in ordered {
+    copy_range(mut builder, source, target, start: position, end: piece.offset)
+    position = ordering.max(position, piece.offset + piece.size)
   }
   copy_range(mut builder, source, target, start: position, end: size)
-  for (bytes, component) in parts {
-    let from = mut builder.offset(source, bytes.start)
-    write_copy(mut builder, find, component, bytes.length(), from, mut builder.offset(target, bytes.start))
+  for piece in pieces {
+    let from = mut builder.offset(source, piece.offset)
+    copy_piece(shapes, mut builder, mut routines, piece, from, mut builder.offset(target, piece.offset))
   }
 }
 
@@ -147,16 +128,16 @@ internal fn is_less(builder: mut emission.Builder, left: tables.Id[ssa.Node], ri
   numbers.compare_words(mut builder, meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), left, right)
 }
 
-fn group_variants[Leaf: Copyable + Equal](listed: List[List[Part[Leaf]]]) -> List[Option[UInt64]]
-  ensures result.length() == listed.length()
+fn group_variants(
+  shapes: shapes.Shapes, operation: callee.Operation, listed: List[List[actions.Piece]],
+) -> List[Option[UInt64]]
+  uses Panic, RunForever
 {
   var groups: List[Option[UInt64]] = List.with_capacity(listed.length())
-  for variant in 0..listed.length()
-    invariant groups.length() == variant
-  {
+  for variant in 0..listed.length() {
     var representative = variant
     for candidate in 0..variant {
-      if listed[candidate] == listed[variant] {
+      if actions.have_same_actions(shapes, operation, listed[candidate], listed[variant]) {
         representative = candidate
         break
       }
@@ -166,15 +147,7 @@ fn group_variants[Leaf: Copyable + Equal](listed: List[List[Part[Leaf]]]) -> Lis
   own groups
 }
 
-internal type VariantArm(point: emission.Point, variant: UInt64)
-
-internal fn switch_variant[Leaf: Copyable + Equal](
-  builder: mut emission.Builder, sum: variants.Discriminated, listed: List[List[Part[Leaf]]],
-) -> List[VariantArm]
-  uses Panic
-{
-  sum.switch(mut builder, group_variants(listed)).filter_map(fn(arm) { Some(VariantArm(point: arm.point, variant: arm.target?)) })
-}
+internal type VariantArm(point: emission.Point, pieces: List[actions.Piece])
 
 internal fn load_discriminant(
   builder: mut emission.Builder, encoding: layout.Encoding, variant_count: UInt64, sum: tables.Id[ssa.Node],
@@ -185,53 +158,89 @@ internal fn load_discriminant(
   variants.SumEncoding(encoding, variant_count).load(mut builder, values.locate(sum))
 }
 
-public fn write_copy[Callee: Copyable + Equal](
-  builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic), component: Component[CopyLeaf[Callee]],
-  size: UInt64, source: tables.Id[ssa.Node], target: tables.Id[ssa.Node],
-)
-  uses Panic
+internal fn switch_variant(
+  shapes: shapes.Shapes, builder: mut emission.Builder, operation: callee.Operation, sum: variants.Discriminated,
+  type: types.Type, listed: List[shapes.Variant],
+) -> List[VariantArm]
+  uses Panic, RunForever
 {
-  match component {
-    Whole(Calls(callee)) => call_copy(mut builder, find(callee), source, target)
-    Whole(Retains(retain)) => {
-      copy_range(mut builder, source, target, start: 0, end: size)
-      let _ = call_declared(mut builder, find(retain), [mut builder.load(scalar.Scalar.Pointer, target)])
+  let pieces = actions.list_variant_pieces(shapes, operation, type, listed)
+  sum.switch(mut builder, group_variants(shapes, operation, pieces)).filter_map(fn(arm) {
+    Some(VariantArm(point: arm.point, pieces: copy pieces[arm.target?]))
+  })
+}
+
+public fn write_copy(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  subject: tables.Id[shapes.Shape], source: tables.Id[ssa.Node], target: tables.Id[ssa.Node],
+)
+  uses Panic, RunForever
+{
+  copy_piece(shapes, mut builder, mut routines, actions.describe_piece(shapes, callee.Operation.Copy, subject), source, target)
+}
+
+internal fn copy_piece(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, piece: actions.Piece,
+  source: tables.Id[ssa.Node], target: tables.Id[ssa.Node],
+)
+  uses Panic, RunForever
+{
+  let copying = callee.Operation.Copy
+  match piece.action {
+    Nothing => copy_range(mut builder, source, target, start: 0, end: piece.size)
+    Calls(called) => call_copy(mut builder, refer(shapes, mut routines, called), source, target)
+    Retains => {
+      copy_range(mut builder, source, target, start: 0, end: piece.size)
+      let retain = refer(shapes, mut routines, callee.Callee.Runtime(runtime.Routine.RetainShared))
+      let _ = call_declared(mut builder, retain, [mut builder.load(scalar.Scalar.Pointer, target)])
     }
-    Fields(parts) => copy_parts(mut builder, find, parts, size, source, target)
-    Elements(element, stride, count) => copy_each(mut builder, find, element, stride, source, target, count: mut builder.word(count))
-    Variants(encoding, variants: listed) => {
-      var arrivals: List[emission.Arrival] = []
-      let sum = load_discriminant(mut builder, encoding, listed.length(), source)
-      for (point, variant) in switch_variant(mut builder, sum, listed) {
-        mut builder.resume(point)
-        copy_parts(mut builder, find, listed[variant], size, source, target)
-        mut arrivals.push(mut builder.leave([]))
+    Divides => {
+      let (type, form, ..) = shapes.read(piece.shape)
+      match form {
+        Record(parts) =>
+          copy_pieces(shapes, mut builder, mut routines, actions.list_pieces(shapes, copying, parts), piece.size, source, target)
+        Array(element, count) => {
+          let element_piece = actions.describe_piece(shapes, copying, element)
+          copy_each(shapes, mut builder, mut routines, element_piece, source, target, count: mut builder.word(count))
+        }
+        Sum(encoding, variants: listed) => {
+          var arrivals: List[emission.Arrival] = []
+          let sum = load_discriminant(mut builder, encoding, listed.length(), source)
+          for (point, pieces) in switch_variant(shapes, mut builder, copying, sum, type, listed) {
+            mut builder.resume(point)
+            copy_pieces(shapes, mut builder, mut routines, pieces, piece.size, source, target)
+            mut arrivals.push(mut builder.leave([]))
+          }
+          let _ = mut builder.join(own arrivals, types: [])
+        }
+        _ => Panic.crash(actions.misapplied)
       }
-      let _ = mut builder.join(own arrivals, types: [])
     }
+    Releases(_) | Relates(_) => Panic.crash(actions.misapplied)
   }
 }
 
-fn copy_each[Callee: Copyable + Equal](
-  builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic), element: Component[CopyLeaf[Callee]],
-  stride: UInt64, source: tables.Id[ssa.Node], target: tables.Id[ssa.Node], count: tables.Id[ssa.Node],
+fn copy_each(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, element: actions.Piece,
+  source: tables.Id[ssa.Node], target: tables.Id[ssa.Node], count: tables.Id[ssa.Node],
 )
-  uses Panic
+  uses Panic, RunForever
 {
   let counted = count_to(mut builder, count)
-  let from = mut builder.element(source, counted.index, stride)
-  write_copy(mut builder, find, element, size: stride, from, mut builder.element(target, counted.index, stride))
+  let from = mut builder.element(source, counted.index, element.size)
+  copy_piece(shapes, mut builder, mut routines, element, from, mut builder.element(target, counted.index, element.size))
   counted.advance(mut builder, distance: 1)
 }
 
-public fn copy_elements[Callee: Copyable + Equal](
-  builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic), element: Component[CopyLeaf[Callee]],
-  stride: UInt64, source: tables.Id[ssa.Node], target: tables.Id[ssa.Node], count: tables.Id[ssa.Node],
+public fn copy_elements(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  element: tables.Id[shapes.Shape], source: tables.Id[ssa.Node], target: tables.Id[ssa.Node], count: tables.Id[ssa.Node],
 )
-  uses Panic
+  uses Panic, RunForever
 {
-  if element.is_nothing() { return mut builder.copy_bytes(target, source, measure_elements(mut builder, count, stride)) }
-  copy_each(mut builder, find, element, stride, source, target, count)
+  let piece = actions.describe_piece(shapes, callee.Operation.Copy, element)
+  if piece.action is Nothing { return mut builder.copy_bytes(target, source, measure_elements(mut builder, count, piece.size)) }
+  copy_each(shapes, mut builder, mut routines, piece, source, target, count)
 }
 
 internal fn measure_elements(builder: mut emission.Builder, count: tables.Id[ssa.Node], stride: UInt64) -> tables.Id[ssa.Node] {
@@ -239,15 +248,13 @@ internal fn measure_elements(builder: mut emission.Builder, count: tables.Id[ssa
   numbers.combine_integers(mut builder, meaning.IntegerBinary.Multiply, scalar.Width.Bits64, left: count, right: bytes)
 }
 
-internal fn drop_parts[Callee: Copyable + Equal](
-  builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic),
-  parts: List[Part[DropLeaf[Callee]]], subject: tables.Id[ssa.Node],
+internal fn drop_pieces(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  pieces: List[actions.Piece], subject: tables.Id[ssa.Node],
 )
-  uses Panic
+  uses Panic, RunForever
 {
-  for (bytes, component) in parts {
-    write_drop(mut builder, find, component, bytes.length(), mut builder.offset(subject, bytes.start))
-  }
+  for piece in pieces { drop_piece(shapes, mut builder, mut routines, piece, mut builder.offset(subject, piece.offset)) }
 }
 
 fn call_drop(builder: mut emission.Builder, callee: callables.Function, subject: tables.Id[ssa.Node])
@@ -257,54 +264,75 @@ fn call_drop(builder: mut emission.Builder, callee: callables.Function, subject:
 }
 
 fn release_shared(
-  builder: mut emission.Builder, release: callables.Function, last: callables.Function, subject: tables.Id[ssa.Node],
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, last: callee.Callee,
+  subject: tables.Id[ssa.Node],
 )
-  uses Panic
+  uses Panic, RunForever
 {
+  let release = refer(shapes, mut routines, callee.Callee.Runtime(runtime.Routine.ReleaseShared))
   let was_last = call_for_scalar(mut builder, release, [mut builder.load(scalar.Scalar.Pointer, subject)])
   let arms = mut builder.branch(was_last)
   mut builder.resume(arms.yes)
-  call_drop(mut builder, last, subject)
+  call_drop(mut builder, refer(shapes, mut routines, last), subject)
   let dropped = mut builder.leave([])
   mut builder.resume(arms.no)
   let _ = mut builder.join([own dropped, mut builder.leave([])], types: [])
 }
 
-public fn write_drop[Callee: Copyable + Equal](
-  builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic), component: Component[DropLeaf[Callee]],
-  size: UInt64, subject: tables.Id[ssa.Node],
+public fn write_drop(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  dropped: tables.Id[shapes.Shape], subject: tables.Id[ssa.Node],
 )
-  uses Panic
+  uses Panic, RunForever
 {
-  match component {
-    Whole(Calls(callee)) => call_drop(mut builder, find(callee), subject)
-    Whole(Releases(release, last)) => release_shared(mut builder, find(release), find(last), subject)
-    Fields(parts) => drop_parts(mut builder, find, parts, subject)
-    Elements(element, stride, count) => {
-      let start = mut builder.word(0)
-      drop_elements(mut builder, find, element, stride, elements: subject, start, stop: mut builder.word(count))
-    }
-    Variants(encoding, variants: listed) => {
-      var arrivals: List[emission.Arrival] = []
-      let sum = load_discriminant(mut builder, encoding, listed.length(), subject)
-      for (point, variant) in switch_variant(mut builder, sum, listed) {
-        mut builder.resume(point)
-        drop_parts(mut builder, find, listed[variant], subject)
-        mut arrivals.push(mut builder.leave([]))
+  drop_piece(shapes, mut builder, mut routines, actions.describe_piece(shapes, callee.Operation.Drop, dropped), subject)
+}
+
+internal fn drop_piece(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, piece: actions.Piece,
+  subject: tables.Id[ssa.Node],
+)
+  uses Panic, RunForever
+{
+  let dropping = callee.Operation.Drop
+  match piece.action {
+    Nothing => {}
+    Calls(called) => call_drop(mut builder, refer(shapes, mut routines, called), subject)
+    Releases(last) => release_shared(shapes, mut builder, mut routines, last, subject)
+    Divides => {
+      let (type, form, ..) = shapes.read(piece.shape)
+      match form {
+        Record(parts) => drop_pieces(shapes, mut builder, mut routines, actions.list_pieces(shapes, dropping, parts), subject)
+        Array(element, count) => {
+          let start = mut builder.word(0)
+          drop_elements(shapes, mut builder, mut routines, element, elements: subject, start, stop: mut builder.word(count))
+        }
+        Sum(encoding, variants: listed) => {
+          var arrivals: List[emission.Arrival] = []
+          let sum = load_discriminant(mut builder, encoding, listed.length(), subject)
+          for (point, pieces) in switch_variant(shapes, mut builder, dropping, sum, type, listed) {
+            mut builder.resume(point)
+            drop_pieces(shapes, mut builder, mut routines, pieces, subject)
+            mut arrivals.push(mut builder.leave([]))
+          }
+          let _ = mut builder.join(own arrivals, types: [])
+        }
+        _ => Panic.crash(actions.misapplied)
       }
-      let _ = mut builder.join(own arrivals, types: [])
     }
+    Retains | Relates(_) => Panic.crash(actions.misapplied)
   }
 }
 
-public fn drop_elements[Callee: Copyable + Equal](
-  builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic), element: Component[DropLeaf[Callee]],
-  stride: UInt64, elements: tables.Id[ssa.Node], start: tables.Id[ssa.Node], stop: tables.Id[ssa.Node],
+public fn drop_elements(
+  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines,
+  element: tables.Id[shapes.Shape], elements: tables.Id[ssa.Node], start: tables.Id[ssa.Node], stop: tables.Id[ssa.Node],
 )
-  uses Panic
+  uses Panic, RunForever
 {
-  if element.is_nothing() { return }
+  let piece = actions.describe_piece(shapes, callee.Operation.Drop, element)
+  if piece.action is Nothing { return }
   let counted = count_between(mut builder, start, stop)
-  write_drop(mut builder, find, element, size: stride, mut builder.element(elements, counted.index, stride))
+  drop_piece(shapes, mut builder, mut routines, piece, mut builder.element(elements, counted.index, piece.size))
   counted.advance(mut builder, distance: 1)
 }
