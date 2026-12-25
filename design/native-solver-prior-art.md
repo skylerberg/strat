@@ -351,3 +351,18 @@ The fourth rule stays, because a round can hold thousands of instances. The
 second proves more of the misses and loses proofs that the search has now, so
 the choice of instances is still open. Drawing the instances that the model
 leaves open in small batches changed nothing.
+
+## Irrelevant facts
+
+Twelve of twenty misses without products were cut down to the facts that a
+proof needs. The solver proves each of the twelve in at most 0.2 seconds, so
+it has the rules, and the irrelevant facts cost it the budget.
+
+- Selecting the facts that share rare symbols with the goal, in growing rings,
+  proves 4 of the 20. A ring without a proof mostly saturates at once. It is
+  not built.
+- Each match of a trigger was charged for a substitution, although most
+  matches repeat a stored one. One query used its whole budget in 93
+  milliseconds, 68% of it for this. A match now costs 1, and a new
+  substitution pays for itself. It proves 4 more of the 44 misses and 1 more
+  of the others, and it loses none.
