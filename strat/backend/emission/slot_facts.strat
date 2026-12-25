@@ -28,6 +28,7 @@ type Flow[Fact](
   filled: Set[ssa.SlotId],
   from_values: graph_walks.Links[Receiver],
   from_slots: graph_walks.Links[Receiver],
+  overwritten_sets: Set[naming.SetId],
   pending: List[Node],
 )
 
@@ -118,20 +119,24 @@ internal fn find_own_slot(places: collections.Interner[ssa.Place], named: naming
   }
 }
 
-type Overwritten = Nothing | FirstWord(slot: ssa.SlotId) | Partly(slots: List[ssa.SlotId])
+type Overwritten = Nothing | FirstWord(slot: ssa.SlotId) | Partly(slot: ssa.SlotId) | Unresolved(location: naming.Location)
 
-fn find_overwritten(
-  places: collections.Interner[ssa.Place], values: List[instructions.Value], target: naming.Access,
-) -> Overwritten {
+fn find_overwritten(values: List[instructions.Value], target: naming.Access) -> Overwritten {
   match instructions.extract_slot_offset(values, target.address) {
     Some((slot, offset: 0)) => Overwritten.FirstWord(slot)
-    Some((slot, offset)) if offset < word_bytes => Overwritten.Partly([slot])
+    Some((slot, offset)) if offset < word_bytes => Overwritten.Partly(slot)
     Some(_) => Overwritten.Nothing
-    None => Overwritten.Partly(target.location.places().filter_map(fn(named) { find_own_slot(places, named) }))
+    None => Overwritten.Unresolved(target.location)
   }
 }
 
-fn Flow[Fact: Storable + Copyable + Equal].overwrite(mut self, overwritten: Overwritten, source: Option[Node]) {
+fn Flow[Fact: Storable + Copyable + Equal].forget(mut self, places: collections.Interner[ssa.Place], named: naming.PlaceId) {
+  if find_own_slot(places, named) is Some(slot) { mut self.include(Node.Slot(slot), State.Unknown) }
+}
+
+fn Flow[Fact: Storable + Copyable + Equal].overwrite(
+  mut self, names: naming.Names, overwritten: Overwritten, source: Option[Node],
+) {
   match overwritten {
     Nothing => {}
     FirstWord(slot) => match source {
@@ -141,23 +146,48 @@ fn Flow[Fact: Storable + Copyable + Equal].overwrite(mut self, overwritten: Over
       }
       None => mut self.include(Node.Slot(slot), State.Unknown)
     }
-    Partly(slots) => for slot in slots { mut self.include(Node.Slot(slot), State.Unknown) }
+    Partly(slot) => mut self.include(Node.Slot(slot), State.Unknown)
+    Unresolved(One(place)) => mut self.forget(names.places, place)
+    Unresolved(OneOf(set)) => if set.index < names.sets.count() && mut self.overwritten_sets.insert_new(set) {
+      for place in names.sets.at(set) { mut self.forget(names.places, place) }
+    }
+  }
+}
+
+fn find_addressed_slot(values: List[instructions.Value], address: ssa.ValueId) -> Option[ssa.SlotId]
+  decreases address.index
+{
+  match values.get(address.index) {
+    Some(Computed(SlotAddress(slot))) => Some(slot)
+    Some(Computed(ElementAddress(base, ..))) if base.index < address.index => find_addressed_slot(values, base)
+    _ => None
   }
 }
 
 fn Flow[Fact: Storable + Copyable + Equal].escape(mut self, values: List[instructions.Value], value: ssa.ValueId) {
-  if instructions.extract_slot_offset(values, value) is Some(location) {
-    mut self.include(Node.Slot(location.slot), State.Unknown)
+  if find_addressed_slot(values, value) is Some(slot) { mut self.include(Node.Slot(slot), State.Unknown) }
+}
+
+fn Flow[Fact: Storable + Copyable + Equal].escape_through_values(
+  mut self, values: List[instructions.Value], blocks: List[instructions.Block],
+) {
+  for value in values {
+    if value is Computed(operation) && !(operation is ElementAddress(..)) {
+      for position in 0..operation.operand_count() { mut self.escape(values, operation.operand(position)) }
+    }
+  }
+  for block in blocks {
+    if block.ending is Jump(arguments, ..) { for argument in arguments { mut self.escape(values, argument) } }
   }
 }
 
 fn Flow[Fact: Storable + Copyable + Equal].write(
-  mut self, places: collections.Interner[ssa.Place], values: List[instructions.Value], step: instructions.Step,
+  mut self, names: naming.Names, values: List[instructions.Value], step: instructions.Step,
 ) {
   match step {
     Store(target, value) => {
       mut self.escape(values, value)
-      mut self.overwrite(find_overwritten(places, values, target), source: Some(Node.Value(value)))
+      mut self.overwrite(names, find_overwritten(values, target), source: Some(Node.Value(value)))
     }
     Copy(target, source, bytes) => {
       let copied = instructions.constant_bits(values, bytes)
@@ -166,18 +196,23 @@ fn Flow[Fact: Storable + Copyable + Equal].write(
         Some((slot, offset: 0)) if copied is Some(count) && count >= word_bytes => Some(Node.Slot(slot))
         _ => None
       }
-      mut self.overwrite(find_overwritten(places, values, target), source: copied_slot)
+      mut self.overwrite(names, find_overwritten(values, target), source: copied_slot)
+    }
+    Exchange(first, second, ..) => {
+      mut self.overwrite(names, find_overwritten(values, first), source: None)
+      let other = naming.Access(address: second, location: copy first.location)
+      mut self.overwrite(names, find_overwritten(values, other), source: None)
     }
     AccessAtomically(target, ..) => {
-      mut self.escape(values, target.address)
-      mut self.overwrite(find_overwritten(places, values, target), source: None)
+      for position in 0..step.operand_count() { mut self.escape(values, step.operand(position)) }
+      mut self.overwrite(names, find_overwritten(values, target), source: None)
     }
     Call(arguments, ..) => {
       for argument in arguments {
         mut self.escape(values, argument.value())
         if argument is Pointing(referents, ..) {
           for referent in referents {
-            if find_own_slot(places, referent.place()) is Some(slot) { mut self.include(Node.Slot(slot), State.Unknown) }
+            mut self.forget(names.places, referent.place())
           }
         }
       }
@@ -231,7 +266,7 @@ fn Flow[Fact: Storable + Copyable].start(mut self) {
 }
 
 internal fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
-  places: collections.Interner[ssa.Place],
+  names: naming.Names,
   values: List[instructions.Value],
   blocks: List[instructions.Block],
   slot_count: UInt64,
@@ -247,9 +282,11 @@ internal fn propagate_slot_facts[Fact: Storable + Copyable + Equal](
     filled: [],
     from_values: graph_walks.Links.over(values.length()),
     from_slots: graph_walks.Links.over(slot_count),
+    overwritten_sets: [],
     pending: [],
   )
-  for block in blocks { for step in block.steps { mut flow.write(places, values, step) } }
+  mut flow.escape_through_values(values, blocks)
+  for block in blocks { for step in block.steps { mut flow.write(names, values, step) } }
   for block in blocks { for step in block.steps { mut flow.read(values, step) } }
   mut flow.start()
   mut flow.run(follow)

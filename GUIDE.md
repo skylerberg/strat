@@ -738,9 +738,16 @@ the receiver against its parameter type. A qualified call uses the sum's
 name, as in `Message.at_origin(movement)`.
 
 - **Widening and narrowing:** a variant widens freely to its sum type (except
-  for `mut` parameters, which require the exact type). Conversely, an expected
-  variant or union type narrows a sum whenever the prover can prove membership
-  from `is` checks, early returns, assertions, or contracts.
+  for `mut` parameters, which require the exact type). The type checker narrows
+  a place where an `is` test, a `match` arm, or an assertion establishes its
+  variant. Only a place that cannot be written narrows: a `let`, a read or
+  `own` parameter, or a field path from one. Bind a `var` or a `mut` parameter
+  with `let` before the test, or match it. A call narrows an argument when the
+  callee declares `ensures result == (parameter is Variant)` or
+  `ensures result ==> parameter is Variant`.
+- **Variants and proofs:** the prover never narrows a type. When only a proof
+  shows the variant, test for it and mark the other branch `unreachable`:
+  `let Move(..) = message else { unreachable }`.
 - **Variant unions:** `Message.Move | Message.Stop` accepts any of the listed
   variants of the same sum; a `match` on a union needs to cover only those
   variants.
@@ -1095,8 +1102,10 @@ and exit with status 101 plus a stack trace.
   runtime instead of requiring a proof. Loop iteration and specification
   expressions remain proven.
 - A function without `uses Panic` is proved free of these failures, so every
-  build omits its checks. `--skip-proofs` assumes that each proof holds: if one
-  does not, the program's behavior is undefined.
+  build omits its checks. A caller without `Panic` that proves the bound of
+  `uses Panic unless <bound>` runs the callee without its checks as well.
+  `--skip-proofs` assumes that each proof holds: if one does not, the program's
+  behavior is undefined.
 
 ```strat
 fn largest(items: List[Int64]) -> Int64
@@ -2552,7 +2561,7 @@ tests that reach its module again.
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
 | `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat build [-o PATH] [--dev] [--target TARGET] [FILE]` | Release build; rejects reachable `todo` or `echo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file
@@ -2562,6 +2571,10 @@ tests that reach its module again.
 - **Common flags and exit codes:** every command accepts `-C DIRECTORY`, and
   every command except `new` accepts `--json` and `--skip-proofs`. Exit codes
   are `0` (ok), `1` (code error), and `2` (invocation/tool error).
+- **Building for another system:** `--target` names `linux-x86_64`,
+  `linux-arm64`, or `macos-arm64`. The C compiler must be `clang`, and
+  `STRAT_CFLAGS` must name the target's headers and libraries, with `-isysroot`
+  for macOS or `--sysroot` for Linux.
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
   override the C compiler, the flags of foreign code, and the Z3 path. Builds
   keep frame pointers and the names of functions; set the x86-64 CPU level under

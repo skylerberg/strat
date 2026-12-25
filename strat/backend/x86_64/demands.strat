@@ -67,11 +67,9 @@ internal fn general_register(uses: mut Uses) -> registers.VirtualRegister
 }
 
 internal fn copy_register(
-  class: registers.RegisterClass,
-  source: registers.VirtualRegister,
-  target: registers.VirtualRegister,
+  source: registers.VirtualRegister, target: registers.VirtualRegister,
 ) -> machine.Instruction {
-  instructions.copy_operand(class, machine.Operand.Located(source), target)
+  instructions.rename(machine.TiedRegisters(input: source, output: target))
 }
 
 internal fn select_extension(
@@ -130,11 +128,12 @@ internal fn shift_by(
   shifted
 }
 
-internal fn choose_point(definitions: value_definitions.Definitions, home: UInt64, point: Point) -> Point
-  requires point.block.index < definitions.flow.block_count()
+internal fn choose_point(definitions: value_definitions.Definitions, value: ssa.ValueId, point: Point) -> Point
+  requires definitions.knows(value) && point.block.index < definitions.flow.block_count()
   ensures result.block.index < definitions.flow.block_count()
+  cost allocations == 0
 {
-  let block = definitions.flow.find_shallowest_block(latest: point.block, earliest: ssa.BlockId(home))
+  let block = definitions.heat.find_rarest_block(definitions.flow, latest: point.block, earliest: ssa.BlockId(definitions.homes[value.index]))
   if block == point.block { point } else { Point(block, position: Position.AtTerminator) }
 }
 
@@ -151,16 +150,29 @@ internal fn SelectedSteps.locate_calls(mut self, origins: own List[ssa.Origin])
 }
 
 internal fn Uses.can_define_at_branch(
-  self, definitions: value_definitions.Definitions, homes: List[UInt64], computed: ssa.ValueId, block: ssa.BlockId,
+  self, definitions: value_definitions.Definitions, computed: ssa.ValueId, block: ssa.BlockId,
 ) -> Bool
   requires self.fits(definitions) && definitions.knows(computed) && block.index < self.block_count
-  requires homes.length() == definitions.values.length()
 {
   let Some(demanded) = self.points.get(computed) else { return false }
   let branch = Point(block, position: Position.AtTerminator)
   join_points(definitions.flow.dominators(), demanded, branch) == branch
-    && choose_point(definitions, homes[computed.index], branch) == branch
+    && choose_point(definitions, computed, branch) == branch
     && !self.read_by_values.contains(ReadAtTerminator(value: computed, block))
+}
+
+internal fn Uses.record_zero_test(mut self, definitions: value_definitions.Definitions, value: ssa.ValueId, point: Point)
+  requires definitions.knows(value)
+  ensures keeps_shape(old(self), self)
+{
+  if !self.is_selecting_values && point.position is AtTerminator {
+    mut self.tested_by_exits.insert(ReadAtTerminator(value: definitions.root(value), block: point.block))
+  }
+}
+
+internal fn Uses.sets_exit_flags(self, value: ssa.ValueId, point: Point) -> Bool {
+  let read = ReadAtTerminator(value, block: point.block)
+  point.position is AtTerminator && self.tested_by_exits.contains(read) && !self.read_by_values.contains(read)
 }
 
 internal type Position =
@@ -194,13 +206,12 @@ internal type Uses(
   assigned: value_table.ValueTable[registers.VirtualRegister],
   points: value_table.ValueTable[Point],
   loads: value_table.ValueTable[PendingLoad],
-  outgoing_bytes: UInt64,
   overflow_branches: value_table.ValueTable[OverflowBranches],
   read_by_values: Set[ReadAtTerminator],
+  tested_by_exits: Set[ReadAtTerminator],
   is_selecting_values: Bool,
   block_count: UInt64,
 )
-  invariant outgoing_bytes <= ssa.greatest_stack_bytes
   invariant points.entries.length() == assigned.entries.length() && loads.entries.length() == assigned.entries.length()
   invariant overflow_branches.entries.length() == assigned.entries.length()
   invariant forall i in 0..points.entries.length() =>
@@ -247,9 +258,9 @@ internal fn Uses.over(definitions: value_definitions.Definitions) -> Uses
     assigned: value_table.ValueTable.over(value_count),
     points: value_table.ValueTable.over(value_count),
     loads: value_table.ValueTable.over(value_count),
-    outgoing_bytes: 0,
     overflow_branches: value_table.ValueTable.over(value_count),
     read_by_values: [],
+    tested_by_exits: [],
     is_selecting_values: false,
     block_count: definitions.flow.block_count(),
   )
@@ -327,7 +338,10 @@ internal fn SelectedSteps.add(mut self, selected: own machine.Instruction)
   mut self.steps.push(own selected)
 }
 
-internal fn plain_address(base: machine.AddressBase) -> machine.Address {
+internal fn plain_address(base: machine.AddressBase) -> machine.Address
+  ensures result.base == base
+  cost allocations == 0
+{
   machine.Address(base, displacement: machine.Displacement(0))
 }
 
@@ -356,7 +370,7 @@ fn should_share_constant(
 internal fn constant_of(
   definitions: value_definitions.Definitions, operation: ssa.Operation,
 ) -> Option[instructions.Constant]
-  requires value_definitions.names_referent(definitions.header, operation)
+  requires definitions.names_objects(operation)
   ensures operation is Constant(type: Integer(_) | Pointer, ..) | SlotAddress(_) ==> result is Some(_)
   requires ssa.operation_refers_below(operation, count: definitions.values.length())
 {
@@ -367,7 +381,11 @@ internal fn constant_of(
     VectorConstant(bits, ..) if bits.low == UInt64.maximum && bits.high == UInt64.maximum =>
       Some(instructions.Constant.VectorAllOnes)
     SlotAddress(slot) =>
-      Some(instructions.Constant.Address(plain_address(machine.AddressBase.SlotBase(slot: slot.index, index: None))))
+      Some(
+        instructions.Constant.Address(
+          plain_address(machine.AddressBase.SlotBase(offset: definitions.slot_offsets[slot.index], index: None)),
+        ),
+      )
     SymbolAddress(referent, offset) => match definitions.header.referent(referent) {
       Defined(symbol) => {
         let displacement = machine.offset_by(machine.Displacement(0), offset)?
@@ -409,6 +427,7 @@ internal fn Uses.fold_load(
   is_foldable: fn(UInt64) -> Bool,
 ) -> Option[machine.Operand]
   requires self.fits(definitions) && definitions.knows(value)
+  ensures result is Some(folded) ==> folded is Loaded(_)
 {
   let root = definitions.root(value)
   if !(definitions.usage(root) is Once) {
@@ -430,6 +449,7 @@ internal fn use_anywhere(
 ) -> machine.Operand
   requires is_selecting(definitions, uses, selected)
   requires definitions.knows(value)
+  ensures result is Loaded(_) | Located(_)
   ensures is_selecting(definitions, uses, selected)
 {
   if uses.fold_load(definitions, value, selected.point, is_foldable) is Some(folded) {
@@ -449,6 +469,7 @@ internal fn use_immediate(
 ) -> machine.Source[machine.Operand]
   requires is_selecting(definitions, uses, selected)
   requires definitions.knows(value)
+  ensures result is From(operand) ==> operand is Loaded(_) | Located(_)
   ensures is_selecting(definitions, uses, selected)
 {
   if definitions.constant(value) is Some(bits) && value_definitions.fits_immediate(width, bits) is Some(immediate) {

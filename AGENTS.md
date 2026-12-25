@@ -174,11 +174,17 @@ the tools.
   prebuilt standard library. A rule that only code in `standard` can reach,
   such as the obligation of a call of an intrinsic, is a unit test of the pass
   that enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`.
-- **A test of a stored result is a database test of `pipeline`.** Each
+- **A test of the result of an edit is an incremental test.** Each other
   integration test clears its worker's database of every package but `standard`
-  before checking, so it cannot compare two runs. A test of a result that is
-  computed again after an edit is in the database tests of `pipeline`,
-  such as `codegen_database.tests.strat`.
+  before checking, so it cannot compare two runs.
+  `integration-tests/incremental/` runs the `strat` executable on successive
+  versions of a project in one database, and requires each report to equal the
+  report from an empty database. It visits the versions forward, backward, and
+  forward again, so a dependency that one edit loses fails a later step. A new
+  kind of dependency, or a fix of a result that only a stored database gets
+  wrong, adds a scenario there. A test of which definitions an edit computes
+  again, or of a stored row, is in the database tests of `pipeline` or
+  `database`, such as `codegen_database.tests.strat`.
 - **A check of a package checks its dependencies' test files.**
   `strat check -C strat/driver` checks the tests of every
   package that the driver reaches.
@@ -211,33 +217,39 @@ standard library only once a release states that fact.
 
 Before you push, run only these, from the root of the repository, with the
 installed release of `strat`. `strat` uses the standard library installed
-beside it unless `STRAT_STANDARD` names another, so each command names the
-standard library that CI gives it:
+beside it, unless the project is the standard library itself:
 
-1. For a change under `standard/`, `strat test --standard --skip-proofs`
-   with the test files of the modules that the change edits, and the
-   checkout's standard library:
-   `STRAT_STANDARD=standard strat test --standard --skip-proofs standard/json.tests.strat`
+1. For a change under `standard/`, `strat test --skip-proofs` of the package
+   with the test files of the modules that the change edits:
+   `strat test -C standard --skip-proofs json.tests.strat`
    for a change in `standard/json.strat`. It checks the standard library and runs
    the tests of those modules. The compiler proves the standard library only
    as a whole, so CI proves it.
 2. For a change under `strat/`, `strat test` of each package that the change
-   edits, with the release's standard library:
-   `STRAT_STANDARD="$HOME/.strat/share/strat/standard" strat test -C strat/lexer`
+   edits: `strat test -C strat/lexer`
    for a change in the lexer. `strat test` checks and proves the package,
    then builds and runs its tests.
-3. For a change to a tool, `strat test` of the tool, with the release's
-   standard library: `STRAT_STANDARD="$HOME/.strat/share/strat/standard"
-   strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
+3. For a change to a tool, `strat test` of the tool:
+   `strat test -C tools/strat-lint` for a change in `tools/strat-lint`.
 4. For a change to a `strat` block of a document,
    `strat run -C tools/strat-doctest -- *.md site/*.md` and then
-   `STRAT_STANDARD=standard strat test -C _build/doctest`. The first writes
+   `strat test -C _build/doctest`. The first writes
    each block as the `root.strat` of a package named after its document and
    the line of its opening fence. A diagnostic at line N of
    `guide_line_129/root.strat` is at line 129 + N of GUIDE.md.
 
-If the change needs a feature that the release lacks, build the compiler
-as [README.md](README.md) describes and run its tests with that compiler.
+For a change to what the database stores or invalidates, also run the
+incremental tests with a compiler built from the checkout, which
+`STRAT_COMPILER` names. Without it, they test the `strat` on `PATH`:
+
+```sh
+STRAT_COMPILER="$PWD/_build/toolchain/bin/strat" strat test --skip-proofs -C integration-tests/incremental
+```
+
+If the change needs a feature that the release lacks, or a document's block
+needs a change to the standard library, build the compiler into
+`_build/toolchain` as [README.md](README.md) describes and run the tests with
+`_build/toolchain/bin/strat`.
 
 Then push. If CI reports a failure, fix it and push again.
 
@@ -274,30 +286,38 @@ so changing them never reuses a stale object.
 ## The code database
 
 `strat` keeps the results of each workspace in a database of its own. A
-workspace is a project's root, or a program that is one file, checked by one version of the compiler with one
-standard library. Its directory is under `workspaces/` in
-`~/Library/Application Support/strat/` on macOS, and in `strat/` under
-`$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. `STRAT_DATABASE` names
-another directory to hold the workspaces.
+workspace is a project's root, or a program that is one file. The database is
+`code.db` in a directory under `_build/database/`, in the project's root or
+beside the file, so removing a worktree removes its databases. The directory is
+named after the workspace, the path of the compiler, and the versions of the
+compiler and the standard library. A command that creates a database removes
+those of the other versions, so a rebuilt compiler replaces its database.
 
-The directory of a workspace holds `workspace`, which describes it, and
-`code.db`. The database holds one version of each package, keyed by the hash of
-each definition's path, and an edit changes it in place. The check of an edit
+The database holds one version of each package, keyed by the hash of each
+definition's path, and an edit changes it in place. The check of an edit
 invalidates only the declarations that depend on the edit.
 
-A new workspace starts from a clone of the workspace that shares the most files
-with it. Without such a workspace, it starts from a clone of `standard.db`,
-which a release installs beside the standard library, and else it starts empty.
-A clone shares its blocks with its source on a file system that supports
-copy-on-write, such as APFS, so a new worktree reuses the results of its
-siblings without copying them. No two workspaces share a lock.
+Each database has a pointer, a file that contains the database's path. A command
+writes the pointer of the database that it opens, so the latest pointer names
+the database that was used last. The pointers of a project are in one directory
+for each pair of versions, under `~/Library/Application Support/strat/pointers/`
+on macOS, and under `strat/pointers/` in `$XDG_DATA_HOME`, else in
+`~/.local/share`, on Linux. A project is a set of package names, so the worktrees
+of a repository share one.
 
-Each command removes the workspaces that no command used for 30 days, and those
-whose root or compiler has been gone for an hour.
+A new workspace follows the pointers of its project from the latest, removes
+each one whose database is gone, and starts from a clone of the first database
+that exists. Without one, it starts from a clone of `standard.db`, which a
+release installs beside the standard library, and else it starts empty. A clone
+shares its blocks with its source on a file system that supports copy-on-write,
+such as APFS, so a new worktree reuses the results of its siblings without
+copying them. No two workspaces share a lock.
+
+`STRAT_DATABASE` names a directory to hold every database and the pointers
+instead.
 
 The compiler version is the path, size, and modification time of the
-`strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
-compiler starts every workspace from `standard.db`.
+`strat` executable, or `STRAT_COMPILER_VERSION` when it is set.
 
 `strat/database` defines the tables over the interface of `strat/kv`. A
 transaction changes every table or none. `STRAT_KV_BACKEND` selects the store:
@@ -312,11 +332,11 @@ related issue. Always making a fresh database is just wasting system resources.
 
 `strat` keeps the objects of foreign code in one directory for each
 user, `~/Library/Caches/strat/objects` on macOS and `strat/objects` under
-`$XDG_CACHE_HOME`, else under `~/.cache`, on Linux. `STRAT_OBJECTS` names
-another directory. An object is named after the digest of its C source, the C
-compiler, and the flags, so every checkout, worktree, and release shares it.
-The object of a unit whose inline assembly reads a file is not kept, because the
-C compiler does not report that file.
+`$XDG_CACHE_HOME`, else under `~/.cache`, on Linux. An object is
+named after the digest of its C source, the C compiler, and the flags, so every
+checkout, worktree, and release shares it. The object of a unit whose inline
+assembly reads a file is not kept, because the C compiler does not report that
+file.
 
 A command that builds marks each object that it reuses as used. At most once
 an hour it evicts the least recently used objects beyond the cache's

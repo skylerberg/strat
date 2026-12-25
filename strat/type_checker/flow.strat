@@ -1,0 +1,180 @@
+use core
+use core.identity
+use core.types
+use type_checker
+use type_checker.patterns
+use type_checker.records
+use type_properties
+
+type Root = Local(local: core.LocalId) | Value(node: core.Node)
+
+internal type Path(root: Root, fields: List[types.FieldIndex])
+
+type Exclusion(path: Path, variants: List[types.VariantIndex])
+
+type Selection(path: Path, variant: core.MemberId.Variant)
+
+internal type Facts(exclusions: List[Exclusion], selections: List[Selection])
+
+internal type Outcomes(when_true: Facts, when_false: Facts)
+
+internal fn path_of(value: view core.Expression, is_writable: fn(core.LocalId) -> Bool) -> Path {
+  if value.kind is Convert(value: inner, ..) | Copy(inner) { return path_of(inner, is_writable) }
+  if value.kind is Read(place) | Move(place) && place.root is Local(local, ..) && !is_writable(local)
+    && place.projections.all(fn(projection) { projection.kind is Field(..) })
+  {
+    return Path(root: Root.Local(local), fields: place.projections.filter_map(fn(projection) {
+      if projection.kind is Field(index, ..) { Some(index) } else { None }
+    }))
+  }
+  Path(root: Root.Value(value.node), fields: [])
+}
+
+internal fn Facts.none() -> Facts {
+  Facts(exclusions: [], selections: [])
+}
+
+internal fn Facts.excluded(self, path: Path) -> view List[types.VariantIndex]
+  views self
+{
+  for exclusion in self.exclusions {
+    if exclusion.path == path { return exclusion.variants }
+  }
+  []
+}
+
+internal fn Facts.selects(self, path: Path, variant: core.MemberId.Variant) -> Bool {
+  self.selections.contains(Selection(path: copy path, variant))
+}
+
+internal fn Facts.exclude(mut self, path: Path, variants: List[types.VariantIndex])
+  uses Panic
+{
+  var excluded = copy self.excluded(path)
+  mut excluded.append(copy variants)
+  mut excluded.sort_unique()
+  mut self.exclusions.retain(fn(exclusion) { exclusion.path != path })
+  mut self.exclusions.push(Exclusion(path: copy path, variants: own excluded))
+}
+
+internal fn join(first: Facts, second: Facts) -> Facts {
+  Facts(
+    exclusions: first.exclusions.map(fn(exclusion) {
+      let other = second.excluded(exclusion.path)
+      Exclusion(path: copy exclusion.path, variants: exclusion.variants.filter(fn(variant) { other.contains(variant) }))
+    }),
+    selections: first.selections.filter(fn(selection) { second.selections.contains(selection) }),
+  )
+}
+
+fn list_variants(available: view records.Records, type: types.Type) -> List[types.VariantIndex]
+  uses Panic, RunForever
+{
+  let find_shape = fn(id: identity.DefinitionId.Type) { available.find_shape(id) }
+  var subject = copy types.strip_wrappers(type)
+  while type_properties.refinement_base(find_shape, subject) is Some(base) { subject = own base }
+  match subject {
+    Variants(indices, ..) => copy indices
+    Named(applied) if available.find(applied.definition) is Some((shape: Sum(variants), ..)) => {
+      var indices: List[types.VariantIndex] = []
+      for index in 0..variants.length() { mut indices.push(types.VariantIndex(index)) }
+      own indices
+    }
+    _ => []
+  }
+}
+
+fn without(variants: List[types.VariantIndex], excluded: List[types.VariantIndex]) -> List[types.VariantIndex] {
+  variants.filter(fn(variant) { !excluded.contains(variant) })
+}
+
+internal fn restrict(
+  available: view records.Records,
+  type: types.Type,
+  excluded: List[types.VariantIndex],
+) -> types.Type
+  uses Panic, RunForever
+{
+  match type {
+    View(inner) => return types.Type.View(restrict(available, inner, excluded))
+    Named(applied) | Variants(applied, ..) if !(available.find(applied.definition) is Some((shape: Refinement(_), ..))) => {
+      let possible = without(list_variants(available, type), excluded)
+      if !excluded.is_empty() && !possible.is_empty() {
+        if !types.ordered_variants(possible) { Panic.crash("the variants of a type are out of order") }
+        return types.Type.Variants(applied: copy applied, indices: own possible)
+      }
+    }
+    _ => {}
+  }
+  copy type
+}
+
+internal fn Facts.assume(
+  mut self,
+  available: view records.Records,
+  path: Path,
+  type: types.Type,
+  matched: Option[List[types.VariantIndex]],
+)
+  uses Panic, RunForever
+{
+  if matched is Some(possible) { mut self.exclude(path, without(list_variants(available, type), possible)) }
+}
+
+internal fn outcomes(
+  callees: type_checker.Callees,
+  cache: type_checker.Inputs,
+  facts: Facts,
+  test: core.Expression,
+  is_writable: fn(core.LocalId) -> Bool,
+) -> Outcomes
+  uses Panic, RunForever
+{
+  var when_true = copy facts
+  var when_false = copy facts
+  match test.kind {
+    Matches(value, pattern) => {
+      let path = path_of(value, is_writable)
+      mut when_true.assume(callees.records(cache), path, value.type, patterns.matched_variants(pattern))
+      mut when_false.exclude(path, patterns.excluded_variants(pattern))
+    }
+    VariantMatches(binding: variant, value) =>
+      mut when_true.selections.push(Selection(path: path_of(value, is_writable), variant))
+    Call(call) => {
+      let target: identity.DefinitionId = match call.callee {
+        Direct(target, ..) => target
+        Capability(operation, ..) => operation
+        Indirect(_) => return Outcomes(own when_true, own when_false)
+      }
+      let Ok(callable) = callees.find(cache, target) else { return Outcomes(own when_true, own when_false) }
+      let offset: UInt64 = if callable.receiver is Some(_) { 1 } else { 0 }
+      for entry in callable.narrowings {
+        let position: UInt64 = match entry.input {
+          Receiver => 0
+          Parameter(position) => position + offset
+        }
+        let Some(argument) = call.arguments.get(position) else { continue }
+        let path = path_of(argument, is_writable)
+        mut when_true.assume(callees.records(cache), path, argument.type, Some(copy entry.matched))
+        mut when_false.exclude(path, entry.excluded)
+      }
+    }
+    Not(inner) => {
+      let negated = outcomes(callees, cache, facts, inner, is_writable)
+      return Outcomes(when_true: own negated.when_false, when_false: own negated.when_true)
+    }
+    Connective(operator, left, right) => {
+      let first = outcomes(callees, cache, facts, left, is_writable)
+      let second = outcomes(
+        callees, cache, if operator is Or { first.when_false } else { first.when_true }, right, is_writable,
+      )
+      return match operator {
+        And => Outcomes(when_true: own second.when_true, when_false: join(first.when_false, second.when_false))
+        Or => Outcomes(when_true: join(first.when_true, second.when_true), when_false: own second.when_false)
+        Implies => Outcomes(when_true: join(first.when_false, second.when_true), when_false: own second.when_false)
+      }
+    }
+    _ => {}
+  }
+  Outcomes(own when_true, own when_false)
+}

@@ -29,13 +29,15 @@ fn copy_place(
   })
 }
 
-fn emit_move(code: mut encoding.Code, frame: frame_layout.Frame, move: registers.Move) -> Option[Unit] {
+fn emit_move(code: mut encoding.Code, frame: frame_layout.Frame, move: registers.Move)
+  requires stack_frame.is_in_frame(frame, move.source) && stack_frame.is_in_frame(frame, move.target)
+{
   let (source, target, class) = move
   match source, target {
     _, InRegister(register) =>
-      copy_place(mut code, class, stack_frame.register_from(register), stack_frame.place_in_frame(frame, source)?)
+      copy_place(mut code, class, stack_frame.register_from(register), stack_frame.place_in_frame(frame, source))
     InRegister(register), InSpillSlot(_) => {
-      let slot = stack_frame.place_in_frame(frame, target)?
+      let slot = stack_frame.place_in_frame(frame, target)
       let stored = stack_frame.register_from(register)
       mut code.encode(match class {
         General => encoding.store(wide, own slot, stored)
@@ -44,7 +46,6 @@ fn emit_move(code: mut encoding.Code, frame: frame_layout.Frame, move: registers
     }
     InSpillSlot(_), InSpillSlot(_) => unreachable
   }
-  Some(Unit)
 }
 
 fn after_move(
@@ -61,43 +62,67 @@ fn after_move(
 
 internal type Emitted(code: encoding.Code, flag: Option[flag_states.FlagState])
 
-internal fn emit_transfers(
+internal fn rematerialize(
+  code: mut encoding.Code,
   frame: frame_layout.Frame,
-  transfers: List[registers.InsertedTransfers],
-  constants: List[Option[machine.Instruction]],
+  constant: machine.Rematerializable,
+  target: registers.PhysicalRegister,
+  flag: own Option[flag_states.FlagState],
+) -> Result[Option[flag_states.FlagState], stack_frame.Fault] {
+  let locations = registers.StepLocations(registers: [target], places: [])
+  let located = stack_frame.locate(frame, is_framed: true, constant.operands, locations)?
+  emit_templates(mut code, constant, located, own flag)
+}
+
+internal transparent proof fn is_allocated(
+  selection: stack_frame.Selection, allocation: registers.Allocation, frame: frame_layout.Frame,
+) -> Bool {
+  identical(allocation.problem(), selection.problem) && frame.spills.length() == allocation.spill_slots().length()
+}
+
+internal fn emit_transfers(
+  selection: stack_frame.Selection,
+  allocation: registers.Allocation,
+  frame: frame_layout.Frame,
   point: registers.MovePoint,
   flag: own Option[flag_states.FlagState],
   options: encoding.Options,
-) -> Option[Emitted] {
+) -> Result[Emitted, stack_frame.Fault]
+  requires is_allocated(selection, allocation, frame)
+{
   var code = encoding.Code.empty_with(options)
   var state = own flag
-  if registers.find_transfers(transfers, point) is Some(insertion) {
-    for transfer in transfers[insertion].transfers {
+  if allocation.transfers_at(point) is Some(transfers) {
+    for index in 0..transfers.length() {
+      let transfer = transfers[index]
+      proof {
+        assert registers.is_performed(selection.problem, transfer, slot_count: frame.spills.length())
+      }
       match transfer {
         Copy(move) => {
-          emit_move(mut code, frame, move)?
+          emit_move(mut code, frame, move)
           state = after_move(own state, move)
         }
         Rematerialize(register, target) => {
-          let Some(constant) = constants.get(register.index)? else {
-            return None
-          }
-          let locations = registers.StepLocations(registers: [target], places: [])
-          let located = stack_frame.locate(frame, is_framed: true, constant.operands, locations)?
-          state = emit_templates(mut code, constant, located, own state)?
+          let Some(constant) = selection.constants[register.index] else { unreachable }
+          state = rematerialize(mut code, frame, constant, target, own state)?
         }
       }
     }
   }
-  Some(Emitted(own code, flag: own state))
+  Ok(Emitted(own code, flag: own state))
 }
 
-internal fn emit_check(code: mut encoding.Code, check: machine.Check[encoding.Place]) -> Option[Unit] {
-  let form = instructions.compare_form(
-    check.comparison, is_first_in_register: check.operands.first() is Some(InRegister(_)),
-  )?
-  mut code.encode(encoding.fill(form, check.operands)?)
-  Some(Unit)
+internal fn emit_check(
+  code: mut encoding.Code, check: machine.Check[encoding.Place],
+) -> Result[Unit, stack_frame.Fault]
+  requires instructions.compares_places(check.comparison, check.operands)
+{
+  let Some(form) = instructions.compare_form(check.comparison, check.operands) else {
+    return Err(stack_frame.Fault.OverwrittenFlag)
+  }
+  mut code.encode(encoding.fill(form, check.operands))
+  Ok(Unit)
 }
 
 internal type Tested(test: machine.FlagTest, flag: Option[flag_states.FlagState])
@@ -107,34 +132,43 @@ internal fn test_flags(
   check: own machine.Check[encoding.Place],
   test: machine.FlagTest,
   flag: own Option[flag_states.FlagState],
-) -> Option[Tested]
-  ensures result is Some(tested) ==> (tested.test is WhenOrderedEqual) == (test is WhenOrderedEqual)
+) -> Result[Tested, stack_frame.Fault]
+  requires instructions.compares_places(check.comparison, check.operands)
+  ensures result is Ok(tested) ==>
+    (tested.test is WhenOrderedEqual) == (test is WhenOrderedEqual) && (tested.test is When(_)) == (test is When(_))
 {
   match flag_states.reuse_flag_test(flag, check, test) {
-    Some(reused) => Some(Tested(test: reused, own flag))
+    Some(reused) => Ok(Tested(test: reused, own flag))
     None => {
       emit_check(mut code, check)?
-      Some(Tested(test, flag: flag_states.compared_flag(own check)))
+      Ok(Tested(test, flag: flag_states.compared_flag(own check)))
     }
   }
 }
 
+type ParityTest(value: encoding.Condition, order: encoding.Condition, operator: encoding.Arithmetic)
+
 fn emit_set(
-  code: mut encoding.Code, test: machine.FlagTest, target: encoding.Register, parity: Option[encoding.Register],
-) -> Option[Unit] {
+  code: mut encoding.Code, test: machine.FlagTest, operands: List[encoding.Place], target: UInt64, parity: UInt64,
+)
+  requires encoding.holds_register(operands, target)
+  requires test is When(_) || encoding.holds_register(operands, parity)
+{
+  let result = encoding.register_at(operands, target)
   let (value, order, operator) = match test {
     When(condition) => {
-      mut code.encode(encoding.set_if(condition, place_of(target)))
-      return Some(Unit)
+      mut code.encode(encoding.set_if(condition, place_of(result)))
+      return
     }
-    WhenOrderedEqual => (encoding.Condition.Equal, encoding.Condition.NotParity, encoding.Arithmetic.And)
-    WhenUnorderedOrNotEqual => (encoding.Condition.NotEqual, encoding.Condition.Parity, encoding.Arithmetic.Or)
+    WhenOrderedEqual =>
+      ParityTest(value: encoding.Condition.Equal, order: encoding.Condition.NotParity, operator: encoding.Arithmetic.And)
+    WhenUnorderedOrNotEqual =>
+      ParityTest(value: encoding.Condition.NotEqual, order: encoding.Condition.Parity, operator: encoding.Arithmetic.Or)
   }
-  let parity_flag = parity?
-  mut code.encode(encoding.set_if(value, place_of(target)))
+  let parity_flag = encoding.register_at(operands, parity)
+  mut code.encode(encoding.set_if(value, place_of(result)))
   mut code.encode(encoding.set_if(order, place_of(parity_flag)))
-  mut code.encode(encoding.arithmetic(operator, scalar.Width.Bits32, target, place_of(parity_flag)))
-  Some(Unit)
+  mut code.encode(encoding.arithmetic(operator, scalar.Width.Bits32, result, place_of(parity_flag)))
 }
 
 fn emit_conditional_move(
@@ -143,7 +177,7 @@ fn emit_conditional_move(
   class: registers.RegisterClass,
   target: encoding.Register,
   replacement: encoding.Register,
-) -> Option[Unit] {
+) {
   let source = place_of(replacement)
   match class, condition {
     General, When(condition) => mut code.encode(encoding.move_if(condition, target, own source))
@@ -154,19 +188,19 @@ fn emit_conditional_move(
     FloatingPoint, When(condition) => {
       var replacing = code.fresh()
       mut replacing.encode(encoding.move_float(target, own source))
-      mut code.skip_when(condition.inverted(), replacing)?
+      mut code.skip_when(condition.inverted(), replacing)
     }
     FloatingPoint, WhenUnorderedOrNotEqual => {
       var replacing = code.fresh()
       mut replacing.encode(encoding.move_float(target, own source))
       var unless_equal = code.fresh()
-      mut unless_equal.skip_when(encoding.Condition.Equal, replacing)?
-      let displacement = integers.try_from_integer[Int8, UInt64](encoding.short_jump_length).ok()?
-      mut code.jump_short(encoding.Jump.When(encoding.Condition.Parity), displacement)
+      mut unless_equal.skip_when(encoding.Condition.Equal, replacing)
+      mut code.jump_short(
+        encoding.Jump.When(encoding.Condition.Parity), integers.from_integer[Int8, UInt64](encoding.short_jump_length),
+      )
       mut code.append(unless_equal)
     }
   }
-  Some(Unit)
 }
 
 type SumEncoding = AsAddition | AsAddress
@@ -211,25 +245,38 @@ internal fn emit_sum(
 
 fn encode_forms(
   options: encoding.Options, forms: List[encoding.Form[UInt64, UInt64]], operands: List[encoding.Place],
-) -> Option[encoding.Code] {
+) -> encoding.Code
+  requires forall i in 0..forms.length() =>
+    encoding.can_fill(forms[i], operands) && !encoding.has_wide_immediate(forms[i].immediate)
+  ensures result.length() <= encoding.most_bytes_beside_wide_immediates * forms.length()
+{
   var code = encoding.Code.empty_with(options)
-  for form in forms {
-    mut code.encode(encoding.fill(form, operands)?)
+  for index in 0..forms.length()
+    invariant code.length() <= encoding.most_bytes_beside_wide_immediates * index
+  {
+    mut code.encode(encoding.fill(forms[index], operands))
   }
-  Some(own code)
+  code
 }
 
 fn check_of(
   comparison: machine.Comparison, operands: List[encoding.Place], count: UInt64,
-) -> Option[machine.Check[encoding.Place]] {
-  if count > operands.length() { return None }
-  Some(machine.Check(comparison, operands: copy operands[..count]))
+) -> machine.Check[encoding.Place]
+  requires count <= operands.length()
+  ensures result.comparison == comparison && result.operands.length() == count
+  ensures forall i in 0..count => result.operands[i] == operands[i]
+{
+  machine.Check(comparison, operands: copy operands[..count])
 }
 
-fn memory_at(operands: List[encoding.Place], index: UInt64) -> Option[view encoding.Memory] {
-  match operands.get(index)? {
-    InMemory(memory) => Some(memory)
-    InRegister(_) => None
+fn memory_at(operands: List[encoding.Place], index: UInt64) -> view encoding.Memory
+  requires index < operands.length() && operands[index] is InMemory(_)
+  ensures operands[index] is InMemory(memory) ==> result == memory
+  cost allocations == 0
+{
+  match operands[index] {
+    InMemory(memory) => memory
+    InRegister(_) => unreachable
   }
 }
 
@@ -238,18 +285,29 @@ fn emit_templates(
   described: machine.Instruction,
   located: stack_frame.LocatedOperands,
   flag: own Option[flag_states.FlagState],
-) -> Option[Option[flag_states.FlagState]] {
+) -> Result[Option[flag_states.FlagState], stack_frame.Fault]
+  requires stack_frame.are_located(described.operands, located.places)
+{
   let operands = located.places
+  proof { stack_frame.places_hold_operands(described.operands, operands) }
   var state = own flag
   var effect = described.flags
-  for template in described.templates {
+  for index in 0..described.templates.length()
+    invariant effect is ComparedWithZero(operand, ..) ==> encoding.holds_register(operands, operand)
+  {
+    let template = described.templates[index]
+    proof { assert machine.fits(template, described.operands) }
     match template {
-      Encode(form) => mut code.encode(encoding.fill(form, operands)?)
+      Encode(form) => mut code.encode(encoding.fill(form, operands))
+      EncodeFurther(form, bytes) => {
+        let further = memory_at(operands, form.place).advance(bytes)
+        mut code.encode(encoding.fill(form, operands) with (place: encoding.Place.InMemory(own further)))
+      }
       Bytes(bytes) => mut code.push_bytes(bytes)
       Copy(class, target, source) =>
-        copy_place(mut code, class, encoding.register_at(operands, target)?, operands.get(source)?)
+        copy_place(mut code, class, encoding.register_at(operands, target), operands[source])
       Constant(target, bits) => {
-        let register = encoding.register_at(operands, target)?
+        let register = encoding.register_at(operands, target)
         if bits == 0 && !(state is Some(Overflowed | Carried)) {
           mut code.encode(encoding.clear(register))
           effect = instruction.FlagEffect.Lost
@@ -257,61 +315,54 @@ fn emit_templates(
           mut code.encode(encoding.constant(place_of(register), bits))
         }
       }
-      Address(target, memory) =>
-        mut code.load_address(encoding.register_at(operands, target)?, memory_at(operands, memory)?)
+      Address(target, memory) => mut code.load_address(encoding.register_at(operands, target), memory_at(operands, memory))
       Import(target, symbol: imported) =>
-        mut code.encode(encoding.load(wide, encoding.register_at(operands, target)?, encoding.import_slot(imported)))
-      ThreadPointer(target) => mut code.load_thread_pointer(encoding.register_at(operands, target)?)
+        mut code.encode(encoding.load(wide, encoding.register_at(operands, target), encoding.import_slot(imported)))
+      ThreadPointer(target) => mut code.load_thread_pointer(encoding.register_at(operands, target))
       Sum(width, target, memory) => {
-        let register = encoding.register_at(operands, target)?
-        if emit_sum(mut code, width, register, memory_at(operands, memory)?) is AsAddress {
+        let register = encoding.register_at(operands, target)
+        if emit_sum(mut code, width, register, memory_at(operands, memory)) is AsAddress {
           effect = instruction.FlagEffect.Kept
         }
       }
       AddImmediate(width, target, left, right) => {
-        let register = encoding.register_at(operands, target)?
-        let augend = encoding.register_at(operands, left)?
+        let register = encoding.register_at(operands, target)
+        let augend = encoding.register_at(operands, left)
         if emit_immediate_sum(mut code, width, register, augend, right) is AsAddress {
           effect = instruction.FlagEffect.Kept
         }
       }
       SetIf(comparison, test, target, parity) => {
-        let check = check_of(comparison, operands, count: target)?
+        let check = check_of(comparison, operands, count: target)
         let (test: tested, flag: compared) = test_flags(mut code, own check, test, own state)?
-        emit_set(
-          mut code, tested, encoding.register_at(operands, target)?, encoding.register_at(operands, parity),
-        )?
+        emit_set(mut code, tested, operands, target, parity)
         state = own compared
         if !(tested is When(_)) { effect = instruction.FlagEffect.Lost }
       }
       MoveIf(comparison, condition, class, target, replacement) => {
-        let check = check_of(comparison, operands, count: target)?
+        let check = check_of(comparison, operands, count: target)
         let (test: tested, flag: compared) = test_flags(mut code, own check, condition, own state)?
-        let register = encoding.register_at(operands, target)?
-        emit_conditional_move(mut code, tested, class, register, encoding.register_at(operands, replacement)?)?
+        if tested is WhenOrderedEqual { unreachable }
+        let register = encoding.register_at(operands, target)
+        emit_conditional_move(mut code, tested, class, register, encoding.register_at(operands, replacement))
         if class is FloatingPoint {
-          return Some(flag_states.invalidate_compared_float(own compared, register))
+          return Ok(flag_states.invalidate_compared_float(own compared, register))
         }
         state = own compared
       }
       Unless(condition, forms, otherwise) => {
-        let alternative = encode_forms(code.options, otherwise, operands)?
-        var skipped = encode_forms(code.options, forms, operands)?
-        mut skipped.jump_short(
-          encoding.Jump.Always, integers.try_from_integer[Int8, UInt64](alternative.length()).ok()?,
-        )
-        mut code.skip_when(condition, skipped)?
+        let alternative = encode_forms(code.options, otherwise, operands)
+        var skipped = encode_forms(code.options, forms, operands)
+        mut skipped.jump_short(encoding.Jump.Always, integers.from_integer[Int8, UInt64](alternative.length()))
+        mut code.skip_when(condition, skipped)
         mut code.append(alternative)
       }
-      RepeatWhile(condition, forms) =>
-        mut code.repeat_while(condition, encode_forms(code.options, forms, operands)?)?
-      TableTarget(position, target, table, ..) => {
-        let base = encoding.register_at(operands, table)?
-        let register = encoding.register_at(operands, position)?
-        if register.code == 4 { return None }
-        let index = encoding.Index(register, scale: encoding.Scale.Four)
+      RepeatWhile(condition, forms) => mut code.repeat_while(condition, encode_forms(code.options, forms, operands))
+      TableTarget(position, target, table) => {
+        let base = encoding.register_at(operands, table)
+        let index = stack_frame.index_by(encoding.register_at(operands, position), encoding.Scale.Four)?
         let entry = encoding.Memory.Based(base, index: Some(index), displacement: 0)
-        let result = encoding.register_at(operands, target)?
+        let result = encoding.register_at(operands, target)
         mut code.encode(encoding.sign_extend(scalar.Width.Bits32, result, encoding.Place.InMemory(own entry)))
         mut code.encode(encoding.arithmetic(encoding.Arithmetic.Add, wide, result, place_of(base)))
       }
@@ -329,19 +380,25 @@ fn emit_templates(
 }
 
 internal fn emit_instruction(
-  pieces: mut List[rendering.Piece],
+  draft: mut rendering.Draft,
   described: machine.Instruction,
   located: stack_frame.LocatedOperands,
   table: UInt64,
   flag: own Option[flag_states.FlagState],
   options: encoding.Options,
-) -> Option[Option[flag_states.FlagState]] {
+) -> Result[Option[flag_states.FlagState], stack_frame.Fault]
+  requires stack_frame.are_located(described.operands, located.places) && table < draft.label_count
+  ensures rendering.extends(draft, old(draft))
+{
   if described.templates.first() is Some(TableTarget(table: base, ..)) {
-    let register = encoding.register_at(located.places, base)?
-    mut pieces.push(rendering.Piece.LabelAddress(register, target: table))
+    proof {
+      assert machine.fits(described.templates[0], described.operands)
+      stack_frame.places_hold_operands(described.operands, located.places)
+    }
+    mut draft.add(rendering.Piece.LabelAddress(register: encoding.register_at(located.places, base), target: table))
   }
   var code = encoding.Code.empty_with(options)
   let state = emit_templates(mut code, described, located, own flag)?
-  mut pieces.push(rendering.Piece.Straight(own code))
-  Some(own state)
+  mut draft.add_code(own code)
+  Ok(own state)
 }

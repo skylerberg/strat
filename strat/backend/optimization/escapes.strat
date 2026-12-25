@@ -1,152 +1,265 @@
 use backend.optimization.addresses
-use backend.optimization.step_flags
-use backend.signature
+use backend.optimization.allocations
+use backend.optimization.value_classes
 use backend.ssa
+use backend.ssa.checker
 
-internal fn find_slot(values: List[ssa.Value], address: addresses.Address) -> Option[ssa.SlotId] {
-  match values.get(address.root.index) {
-    Some(Computed(SlotAddress(slot))) => Some(slot)
-    _ => None
-  }
-}
+internal type Holder =
+  | Comparison
+  | Name
+  | Borrower
+  | Keeper
+  | Stranger
 
-fn mark_slot_if_address(
-  values: List[ssa.Value],
-  escaped: mut List[Bool],
-  address: ssa.ValueId,
-) {
-  if find_slot(values, addresses.locate(values, address)) is Some(slot) {
-    let _ = step_flags.mark_flag(mut escaped, slot.index)
-  }
-}
+internal type Holders(comparison: Bool, name: Bool, borrower: Bool, keeper: Bool, stranger: Bool)
 
-fn mark_slots_if_addresses(
-  values: List[ssa.Value],
-  escaped: mut List[Bool],
-  listed: List[ssa.ValueId],
-) {
-  for address in listed {
-    mark_slot_if_address(values, mut escaped, address)
-  }
-}
+let nobody: Holders = Holders(comparison: false, name: false, borrower: false, keeper: false, stranger: false)
 
-internal type EscapingArguments = Every | Unborrowed | Ignored
-
-fn names_parameter(place: signature.Place, index: UInt64) -> Bool
+fn Holders.with_holder(self, holder: Holder) -> Holders
+  cost time O(1)
   cost allocations == 0
 {
-  place.root == signature.Root.Parameter(index) && !ssa.dereferences(place.path, depth: 0)
+  match holder {
+    Comparison => self with (comparison: true)
+    Name => self with (name: true)
+    Borrower => self with (borrower: true)
+    Keeper => self with (keeper: true)
+    Stranger => self with (stranger: true)
+  }
 }
 
-fn retains_argument(header: ssa.Header, callee: ssa.Callee, index: UInt64) -> Bool {
-  if !header.knows(callee) { return true }
-  let described = header.signature(callee)
-  let is_returned = match described.outcome() {
-    Diverges => false
-    Returns(results) => results.any(fn(produced) {
-      produced is Pointing(sources, ..)
-        && sources.any(fn(source) { source is Within(place) && names_parameter(place, index) })
-    })
-  }
-  is_returned
-    || [described.entry_aliases(), described.return_aliases()].any(fn(aliases) {
-      aliases.any(fn(alias) { names_parameter(alias.first, index) || names_parameter(alias.second, index) })
-    })
+internal fn Holders.are_all(self, tolerates: fn(Holder) -> Bool) -> Bool
+  cost allocations <= 5 * allocations(tolerates)
+{
+  (!self.comparison || tolerates(Holder.Comparison))
+    && (!self.name || tolerates(Holder.Name))
+    && (!self.borrower || tolerates(Holder.Borrower))
+    && (!self.keeper || tolerates(Holder.Keeper))
+    && (!self.stranger || tolerates(Holder.Stranger))
 }
 
-fn borrows_slot(
-  draft: ssa.Draft,
-  callee: ssa.Callee,
-  index: UInt64,
-  argument: ssa.ValueId,
-  effects: ssa.MemoryEffects,
-) -> Bool {
-  let Some(slot) = find_slot(draft.values, addresses.locate(draft.values, address: argument)) else { return false }
-  let holds_slot = fn(contents: ssa.ValueId) {
-    ssa.find_region(draft.values, contents) is Some(region)
-      && draft.regions.get(region.index) is Some(described)
-      && described.places.any(fn(place) { place.slot() == Some(slot) })
-  }
-  !retains_argument(draft.header, callee, index)
-    && effects.writes.any(fn(write) { holds_slot(write.input) })
-    && ![effects.reads, effects.consumes, effects.creates].any(fn(listed) { listed.any(holds_slot) })
+type Naming(address: ssa.ValueId, name: ssa.ValueId)
+
+internal type AddressHolders(
+  starts: List[ssa.ValueId], holders: List[Holders], slot_starts: List[Option[ssa.ValueId]], names: List[Naming],
+)
+  invariant holders.length() == starts.length()
+  invariant forall i in 0..starts.length() => starts[i].index < holders.length()
+  invariant forall i in 0..slot_starts.length() => slot_starts[i] is Some(start) ==> start.index < holders.length()
+
+internal fn AddressHolders.value_count(self) -> UInt64
+  ensures result == self.starts.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.starts.length()
 }
 
-internal fn find_escaped_slots_dense(
-  draft: ssa.Draft,
-  calls: EscapingArguments,
-) -> List[Bool] {
-  let slot_count = draft.header.slots.length()
-  var escaped: List[Bool] = List.filled(false, count: slot_count)
-  if slot_count == 0 {
-    return own escaped
-  }
-  for value in draft.values {
-    if value is Computed(operation) {
-      match operation {
-        Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => {}
-        Unary(value: operand, ..)
-        | Convert(value: operand, ..)
-        | VectorUnary(value: operand, ..)
-        | ElementAddress(index: operand, ..) =>
-          mark_slot_if_address(draft.values, mut escaped, operand)
-        Binary(left, right, ..) | Compare(left, right, ..) | VectorBinary(left, right, ..) => {
-          mark_slot_if_address(draft.values, mut escaped, left)
-          mark_slot_if_address(draft.values, mut escaped, right)
-        }
-        FusedMultiplyAdd(first, second, addend, ..) => {
-          mark_slot_if_address(draft.values, mut escaped, first)
-          mark_slot_if_address(draft.values, mut escaped, second)
-          mark_slot_if_address(draft.values, mut escaped, addend)
-        }
-        Select(condition, yes, no, ..) => {
-          mark_slot_if_address(draft.values, mut escaped, condition)
-          mark_slot_if_address(draft.values, mut escaped, yes)
-          mark_slot_if_address(draft.values, mut escaped, no)
-        }
+internal fn AddressHolders.start_of(self, address: ssa.ValueId) -> ssa.ValueId
+  requires address.index < self.value_count()
+  ensures result.index < self.value_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.starts[address.index]
+}
+
+internal fn AddressHolders.holders_of(self, address: ssa.ValueId) -> Holders
+  requires address.index < self.value_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.holders[self.start_of(address).index]
+}
+
+internal fn AddressHolders.list_escaping_slots(self, tolerates: fn(Holder) -> Bool) -> List[Bool] {
+  self.slot_starts.map(fn(start) { start is Some(address) && !self.holders_of(address).are_all(tolerates) })
+}
+
+internal fn AddressHolders.group_names(self) -> value_classes.ValueClasses {
+  var classes = value_classes.ValueClasses.over(self.value_count())
+  for index, start in self.starts.enumerate() { mut classes.unite(ssa.ValueId(index), start) }
+  for (address, name) in self.names { mut classes.unite(address, name) }
+  mut classes.flatten()
+  classes
+}
+
+fn AddressHolders.record(mut self, address: ssa.ValueId, holder: Holder)
+  requires address.index < self.value_count()
+  ensures self.value_count() == old(self.value_count())
+  cost time O(1)
+  cost allocations == 0
+{
+  let start = self.starts[address.index].index
+  self.holders[start] = self.holders[start].with_holder(holder)
+}
+
+fn AddressHolders.record_name(mut self, values: List[ssa.Value], address: ssa.ValueId, name: ssa.ValueId)
+  requires address.index < self.value_count()
+  ensures self.value_count() == old(self.value_count())
+{
+  if !(ssa.find_scalar_type(values, address) is Some(Pointer)) { return }
+  mut self.record(address, Holder.Name)
+  mut self.names.push(Naming(address, name))
+}
+
+fn AddressHolders.record_operation(mut self, values: List[ssa.Value], output: ssa.ValueId, operation: ssa.Operation)
+  requires ssa.operation_refers_below(operation, count: self.value_count())
+  ensures self.value_count() == old(self.value_count())
+{
+  match operation {
+    Constant(..) | SymbolAddress(..) | SlotAddress(_) | VectorConstant(..) => {}
+    ElementAddress(index, ..) => mut self.record(index, Holder.Stranger)
+    Compare(left, right, ..) => {
+      mut self.record(left, Holder.Comparison)
+      mut self.record(right, Holder.Comparison)
+    }
+    Select(condition, yes, no, ..) => {
+      mut self.record(condition, Holder.Stranger)
+      mut self.record_name(values, address: yes, name: output)
+      mut self.record_name(values, address: no, name: output)
+    }
+    Unary(..) | Binary(..) | FusedMultiplyAdd(..) | Convert(..) | VectorUnary(..) | VectorBinary(..) =>
+      for position in 0..operation.operand_count()
+        invariant self.value_count() == old(self.value_count())
+      {
+        mut self.record(operation.operand(position), Holder.Stranger)
       }
+  }
+}
+
+fn AddressHolders.record_call(
+  mut self, header: ssa.Header, values: List[ssa.Value], callee: ssa.Callee, arguments: List[ssa.ValueId],
+)
+  requires header.knows(callee)
+  requires callee is Address(address, ..) ==> address.index < self.value_count()
+  requires forall i in 0..arguments.length() => arguments[i].index < self.value_count()
+  ensures self.value_count() == old(self.value_count())
+{
+  if callee is Address(address, ..) { mut self.record(address, Holder.Stranger) }
+  let called = header.signature(callee)
+  for index in 0..arguments.length()
+    invariant self.value_count() == old(self.value_count())
+  {
+    if ssa.find_scalar_type(values, arguments[index]) is Some(Pointer) {
+      mut self.record(arguments[index], if called.keeps_argument(index) { Holder.Keeper } else { Holder.Borrower })
     }
   }
-  for block in draft.blocks {
-    for step in block.steps {
-      match step {
-        Store(value, ..) | AtomicUpdate(value, ..) =>
-          mark_slot_if_address(draft.values, mut escaped, value)
-        AtomicCompareExchange(expected, desired, ..) => {
-          mark_slot_if_address(draft.values, mut escaped, expected)
-          mark_slot_if_address(draft.values, mut escaped, desired)
-        }
-        Call(callee, arguments, effects, ..) => for index, argument in arguments.enumerate() {
-          let is_escaping = match calls {
-            Every => true
-            Unborrowed => !borrows_slot(draft, callee, index, argument, effects)
-            Ignored => false
-          }
-          if is_escaping { mark_slot_if_address(draft.values, mut escaped, argument) }
-        }
-        Assume(..) | Trap(..) | Load(..) | Copy(..) | Allocate(..) | Free(..) | Adopt(..) | Absent(_) | Discard(_) | Dead(..) | AtomicLoad(..) => {}
-      }
-    }
-    match block.terminator {
-      Jump(edge) => mark_slots_if_addresses(draft.values, mut escaped, edge.arguments)
-      Branch(yes, no, ..) => {
-        mark_slots_if_addresses(draft.values, mut escaped, yes.arguments)
-        mark_slots_if_addresses(draft.values, mut escaped, no.arguments)
-      }
-      Switch(cases, otherwise, ..) => {
-        for item in cases {
-          mark_slots_if_addresses(draft.values, mut escaped, item.edge.arguments)
-        }
-        mark_slots_if_addresses(draft.values, mut escaped, otherwise.arguments)
-      }
-      Return(values: returned, ..) => mark_slots_if_addresses(draft.values, mut escaped, returned)
-      TailCall(arguments, ..) => mark_slots_if_addresses(draft.values, mut escaped, arguments)
-      Unreachable(_) => {}
-    }
-  }
-  own escaped
 }
 
-internal fn find_escaped_slots(draft: ssa.Draft) -> List[Bool] {
-  find_escaped_slots_dense(draft, calls: EscapingArguments.Every)
+fn AddressHolders.record_step(mut self, header: ssa.Header, values: List[ssa.Value], step: ssa.Step)
+  requires ssa.step_is_declared(header, step) && ssa.step_refers_below(step, count: self.value_count())
+  ensures self.value_count() == old(self.value_count())
+{
+  match step {
+    Store(value, ..) | AtomicUpdate(value, ..) => mut self.record(value, Holder.Stranger)
+    AtomicCompareExchange(expected, desired, ..) => {
+      mut self.record(expected, Holder.Stranger)
+      mut self.record(desired, Holder.Stranger)
+    }
+    Call(callee, arguments, ..) => if !(allocations.describe_allocation(header, step) is Some(Frees(_))) {
+      mut self.record_call(header, values, callee, arguments)
+    }
+    Assume(..)
+    | Trap(..)
+    | Load(..)
+    | Copy(..)
+    | Exchange(..)
+    | Allocate(..)
+    | Free(..)
+    | Adopt(..)
+    | Absent(_)
+    | Discard(_)
+    | Dead(..)
+    | AtomicLoad(..) => {}
+  }
+}
+
+fn AddressHolders.record_edge(mut self, draft: ssa.Draft, edge: ssa.Edge)
+  requires edge.target.index < draft.blocks.length() && ssa.edge_refers_below(edge, count: self.value_count())
+  ensures self.value_count() == old(self.value_count())
+{
+  let parameters = draft.blocks[edge.target.index].parameters
+  for position in 0..edge.arguments.length()
+    invariant self.value_count() == old(self.value_count())
+  {
+    let argument = edge.arguments[position]
+    match parameters.get(position) {
+      Some(name) => mut self.record_name(draft.values, address: argument, name)
+      None => mut self.record(argument, Holder.Stranger)
+    }
+  }
+}
+
+fn AddressHolders.record_terminator(mut self, draft: ssa.Draft, terminator: ssa.Terminator)
+  requires ssa.terminator_refers_below(terminator, count: self.value_count())
+  requires ssa.edges_target_below(terminator, count: draft.blocks.length())
+  ensures self.value_count() == old(self.value_count())
+{
+  for position in 0..terminator.operand_count()
+    invariant self.value_count() == old(self.value_count())
+  {
+    mut self.record(terminator.operand(position), Holder.Stranger)
+  }
+  for position in 0..terminator.edge_count()
+    invariant self.value_count() == old(self.value_count())
+  {
+    mut self.record_edge(draft, terminator.edge(position))
+  }
+}
+
+fn locate_starts(values: List[ssa.Value], slot_count: UInt64) -> AddressHolders
+  requires ssa.values_are_ordered(values) && ssa.slot_addresses_name_slots(values, count: slot_count)
+  ensures result.value_count() == values.length()
+{
+  var starts: List[ssa.ValueId] = List.with_capacity(values.length())
+  var slot_starts: List[Option[ssa.ValueId]] = List.filled(None, count: slot_count)
+  for index in 0..values.length()
+    invariant starts.length() == index && slot_starts.length() == slot_count
+    invariant forall i in 0..index => starts[i].index < index
+    invariant forall i in 0..slot_count => slot_starts[i] is Some(start) ==> start.index < index
+  {
+    let start = match values[index] {
+      Computed(ElementAddress(base, ..)) => starts[base.index]
+      Computed(SlotAddress(slot)) => slot_starts[slot.index].unwrap_or(ssa.ValueId(index))
+      Computed(_) | Parameter(_) | Output(_) => ssa.ValueId(index)
+    }
+    if values[index] is Computed(SlotAddress(slot)) { slot_starts[slot.index] = Some(start) }
+    mut starts.push(start)
+  }
+  AddressHolders(own starts, holders: List.filled(nobody, count: values.length()), own slot_starts, names: [])
+}
+
+internal fn find_address_holders(function: checker.Function) -> AddressHolders
+  ensures result.value_count() == function.draft().values.length()
+{
+  let draft = function.draft()
+  let count = draft.values.length()
+  var known = locate_starts(draft.values, slot_count: draft.header.slots.length())
+  for index in 0..count
+    invariant known.value_count() == count
+  {
+    if draft.values[index] is Computed(operation) {
+      mut known.record_operation(draft.values, output: ssa.ValueId(index), operation)
+    }
+  }
+  for index in 0..draft.blocks.length()
+    invariant known.value_count() == count
+  {
+    let block = draft.blocks[index]
+    for position in 0..block.steps.length()
+      invariant known.value_count() == count
+    {
+      mut known.record_step(draft.header, draft.values, block.steps[position])
+    }
+    mut known.record_terminator(draft, block.terminator)
+  }
+  own known
+}
+
+internal fn find_slot(values: List[ssa.Value], address: addresses.Address) -> Option[ssa.SlotId]
+  cost time O(1)
+  cost allocations == 0
+{
+  if address.root.index < values.length() && values[address.root.index] is Computed(SlotAddress(slot)) { Some(slot) } else { None }
 }
