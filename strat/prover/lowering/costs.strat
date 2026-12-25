@@ -18,6 +18,7 @@ use prover.lowering.invariants
 use prover.lowering.lambdas
 use prover.lowering.path as path_module
 use prover.lowering.cost_bounds
+use prover.lowering.loops
 use prover.lowering.places
 use prover.lowering.spec
 use prover.lowering.store as store_module
@@ -1743,21 +1744,20 @@ internal fn has_recursive_call(model: lowering.ProgramModel, scope: analysis.Typ
   is_recursive
 }
 
-fn compute_loop_potential_credit(
+fn loop_potential_credit(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path,
   model: lowering.ProgramModel,
   scope: analysis.TypeScope,
-  pre_loop_valuation: store_module.Valuation,
+  loop_entry: loops.LoopEntry,
   exit_valuation: store_module.Valuation,
-  changed_locals: List[core.LocalId],
-  enclosing_tracked_locals: List[core.LocalId],
+  tracked_locals: List[core.LocalId],
 ) -> logic.Term
   uses Panic, RunForever
 {
   var total = logic.zero_term()
-  for local in changed_locals {
-    if pre_loop_valuation.read_local(local) is Some(pre_bound)
+  for local in loop_entry.changed_locals {
+    if loop_entry.valuation.read_local(local) is Some(pre_bound)
       && exit_valuation.read_local(local) is Some(post_bound)
     {
       let pre_pot = potential_cost(
@@ -1769,7 +1769,7 @@ fn compute_loop_potential_credit(
         value_type: post_bound.value_type, term: post_bound.term,
       )
       let raw_delta = logic.normalize_linear(mut symbols.arena, logic.subtract(mut symbols.arena, left: pre_pot, right: post_pot))
-      let contribution = if enclosing_tracked_locals.contains(local) {
+      let contribution = if tracked_locals.contains(local) {
         raw_delta
       } else {
         logic.at_least_zero(mut symbols.arena, raw_delta)
@@ -1806,74 +1806,44 @@ fn charge_repeated_cost(
 }
 
 internal fn charge_loop_summary(
-  symbols: mut symbols_module.SymbolTable,
-  path: mut path_module.Path,
-  model: lowering.ProgramModel,
-  env: spec.SpecEnv,
-  costs: List[store_module.CostClause],
-  spent_resources: List[store_module.Charge],
-  iteration_count: cost_bounds.Quantity,
-  iter_bounds: Map[store_module.Charge, cost_bounds.Cost],
-  has_recursive_call: Bool,
-  exit: LoopExit,
-  pre_loop_valuation: store_module.Valuation,
-  changed_locals: List[core.LocalId],
-  enclosing_tracked_locals: List[core.LocalId],
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  scope: analysis.TypeScope, entry: store_module.Valuation, clauses: List[store_module.CostClause], loop_entry: loops.LoopEntry,
+  iterations: cost_bounds.Quantity, iteration_costs: Map[store_module.Charge, cost_bounds.Cost],
+  is_recursive: Bool, exit: LoopExit, tracked_locals: List[core.LocalId],
 )
   uses Panic, RunForever
 {
-  if !path.is_live() || !path.tracks_costs() {
-    return
-  }
-  let strongest = list_strongest_clauses(costs)
+  mut path.set_ledger(copy loop_entry.ledger)
+  if !path.tracks_costs() { return }
+  let Some(valuation) = path.copy_valuation() else { return }
+  let env = spec.SpecEnv(scope, entry, current: valuation)
+  let repetition = if is_recursive { Repetition.RecursiveLoop(exit) } else { Repetition.Once }
+  let strongest = list_strongest_clauses(clauses)
   for clause in strongest {
     let cost = clause.cost
-    let bound_term = spec.denote_spec_expr(mut symbols, model, env, expression: quantification.limit(cost.bound)).emit(
-      mut symbols,
-      mut path,
-    )
-    let potential_credit = if cost.amortized && cost.resource is Metric(_) {
-      compute_loop_potential_credit(
-        mut symbols, mut path, model, scope: env.scope,
-        pre_loop_valuation: pre_loop_valuation,
-        exit_valuation: env.current,
-        changed_locals: changed_locals,
-        enclosing_tracked_locals: enclosing_tracked_locals,
-      )
-    } else {
-      logic.zero_term()
-    }
-    let bound = cost_bounds.Bound.of_clause(cost.bound, limit: bound_term)
-    let repetition = if has_recursive_call { Repetition.RecursiveLoop(exit) } else { Repetition.Once }
-    cost_of_bound(mut symbols.arena, model, clause.resource, bound, repetition).credited(mut symbols.arena, potential_credit).charge(mut symbols, mut path, clause.resource)
+    let limit = spec.denote_spec_expr(mut symbols, model, env, expression: quantification.limit(cost.bound)).emit(mut symbols, mut path)
+    let credit = if cost.amortized && cost.resource is Metric(_) {
+      loop_potential_credit(mut symbols, mut path, model, scope, loop_entry, exit_valuation: valuation, tracked_locals)
+    } else { logic.zero_term() }
+    let bound = cost_bounds.Bound.of_clause(cost.bound, limit)
+    cost_of_bound(mut symbols.arena, model, clause.resource, bound, repetition).credited(mut symbols.arena, credit).charge(mut symbols, mut path, clause.resource)
   }
-  charge_iterations(
-    mut symbols,
-    mut path,
-    model,
-    resources: spent_resources.filter(fn(resource) { !strongest.any(fn(clause) { clause.resource == resource }) }),
-    count: cost_bounds.Cost(actual: copy iteration_count, units: iteration_count.limit()),
-    iter_bounds: iter_bounds,
-    is_recursive: has_recursive_call,
-  )
+  var unstated: Map[store_module.Charge, cost_bounds.Cost] = [:]
+  for resource, cost in iteration_costs {
+    if !strongest.any(fn(clause) { clause.resource == resource }) { mut unstated.insert(copy resource, value: copy cost) }
+  }
+  let count = cost_bounds.Cost(actual: copy iterations, units: iterations.limit())
+  charge_iterations(mut symbols, mut path, model, count, costs: unstated, is_recursive)
 }
 
 internal fn charge_iterations(
-  symbols: mut symbols_module.SymbolTable,
-  path: mut path_module.Path,
-  model: lowering.ProgramModel,
-  resources: List[store_module.Charge],
-  count: cost_bounds.Cost,
-  iter_bounds: Map[store_module.Charge, cost_bounds.Cost],
-  is_recursive: Bool,
+  symbols: mut symbols_module.SymbolTable, path: mut path_module.Path, model: lowering.ProgramModel,
+  count: cost_bounds.Cost, costs: Map[store_module.Charge, cost_bounds.Cost], is_recursive: Bool,
 )
   uses Panic, RunForever
 {
-  if !path.is_live() || !path.tracks_costs() {
-    return
-  }
-  for resource in resources {
-    let cost = iter_bounds.get(resource).unwrap_or(cost_bounds.Cost.unbounded())
+  if !path.is_live() || !path.tracks_costs() { return }
+  for resource, cost in costs {
     charge_repeated_cost(mut symbols, mut path, model, resource, count, cost, is_recursive)
   }
 }
