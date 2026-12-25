@@ -1,0 +1,104 @@
+use backend.scalar
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.graph
+use backend.ssa.latest_changes
+use backend.ssa.memory
+use standard.numbers.integers
+use support.tables
+
+type Loaded(area: memory.Area, type: scalar.Scalar, change: latest_changes.Change)
+
+type Reading(node: tables.Id[ssa.Node], block: tables.Id[ssa.Block])
+
+type Source =
+  | Value(node: tables.Id[ssa.Node])
+  | Moved(base: tables.Id[ssa.Node], offset: UInt64)
+
+fn find_stored_value(function: ssa.Function, store: tables.Id[ssa.Node], loaded: Loaded) -> Option[tables.Id[ssa.Node]] {
+  if !function.nodes().has(store) { return None }
+  let (operator, operands) = function.node(store)
+  let Store(type) = operator else { return None }
+  let area = memory.Area.Bytes(address: memory.locate(function.nodes(), operands[0]), count: type.bytes())
+  if type == loaded.type && area == loaded.area { Some(operands[1]) } else { None }
+}
+
+fn find_offset_within(part: memory.Area, whole: memory.Area) -> Option[UInt64] {
+  let Bytes(address: inner, count: inner_count) = part else { return None }
+  let Bytes(address: outer, count: outer_count) = whole else { return None }
+  if inner.object != outer.object || inner.indices != outer.indices { return None }
+  let offset = integers.wrapping_subtract(inner.offset, outer.offset)
+  if offset <= outer_count && inner_count <= outer_count - offset { Some(offset) } else { None }
+}
+
+fn find_copied_source(
+  function: ssa.Function, changes: latest_changes.LatestChanges, copied: tables.Id[ssa.Node], load: tables.Id[ssa.Node], loaded: Loaded,
+) -> Option[Source] {
+  if !function.nodes().has(copied) { return None }
+  let (operator, operands) = function.node(copied)
+  if !(operator is Copy) { return None }
+  let accesses = memory.list_accesses(function, copied)
+  let (area: target, ..) = accesses.find(fn(access) { access.kind is Write })?
+  let (area: source, ..) = accesses.find(fn(access) { access.kind is Read })?
+  let offset = find_offset_within(loaded.area, target)?
+  let is_unchanged = changes.before(copied, source) == changes.before(load, source)
+  if is_unchanged { Some(Source.Moved(base: operands[1], offset)) } else { None }
+}
+
+fn describe_load(function: ssa.Function, changes: latest_changes.LatestChanges, effect: tables.Id[ssa.Node]) -> Option[Loaded] {
+  if !function.nodes().has(effect) { return None }
+  let Load(type, ..) = function.nodes().at(effect).operator else { return None }
+  let area = copy memory.list_accesses(function, effect).first()?.area
+  Some(Loaded(change: changes.before(effect, area)?, own area, type))
+}
+
+type Forwarding(load: tables.Id[ssa.Node], source: Source)
+
+fn find_forwardings(function: ssa.Function) -> List[Forwarding] {
+  let changes = latest_changes.find_latest_changes(function, counts: fn(kind) { !(kind is Read) })
+  let flow = function.flow()
+  var readings: Map[Loaded, List[Reading]] = [:]
+  var forwardings: List[Forwarding] = []
+  for block in flow.dominators().list_in_preorder() {
+    if !function.blocks().has(block) { continue }
+    for effect in function.block(block).effects {
+      let Some(loaded) = describe_load(function, changes, effect) else { continue }
+      let open = mut readings.get_or_insert(copy loaded, default: [])
+      while open.last() is Some(reading) && !(block.index < flow.block_count() && flow.dominators().dominates(reading.block, block))
+        decreases open.length()
+      {
+        let _ = mut open.pop()
+      }
+      let equal = open.last().map(fn(reading) { reading.node })
+      let source = match loaded.change {
+        _ if equal is Some(earlier) => Some(Source.Value(earlier))
+        By(effect: changed) => match find_stored_value(function, changed, loaded) {
+          Some(value) => Some(Source.Value(value))
+          None => find_copied_source(function, changes, changed, effect, loaded)
+        }
+        AtStart | WherePathsMeet(_) => None
+      }
+      if source is Some(known) { mut forwardings.push(Forwarding(load: effect, source: known)) }
+      if equal is None { mut open.push(Reading(node: effect, block)) }
+    }
+  }
+  own forwardings
+}
+
+public fn forward_loads(function: own ssa.Function) -> Result[ssa.Function, checking.Defect] {
+  let forwardings = find_forwardings(function)
+  if forwardings.is_empty() { return Ok(own function) }
+  var draft = (own function).edit()
+  for (load, source) in forwardings {
+    match source {
+      Value(node) => mut draft.replaced.insert(load, node)
+      Moved(base, offset) => {
+        let address = mut draft.compute(ssa.Operator.FieldAddress(offset.to_signed_bits()), [base])
+        if !draft.nodes.has(load) { continue }
+        let operator = copy draft.nodes.at(load).operator
+        mut draft.nodes.set(load, ssa.Node(own operator, operands: [address]))
+      }
+    }
+  }
+  (own draft).finish()
+}
