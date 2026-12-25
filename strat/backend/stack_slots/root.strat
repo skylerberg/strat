@@ -1,6 +1,8 @@
 use backend.ssa
+use backend.ssa.exposure
 use backend.ssa.frame_size
 use backend.stack_slots.cells
+use backend.stack_slots.shared_places
 use backend.stack_slots.skyline
 use backend.stack_slots.slot_lifetimes
 use backend.stack_slots.timeline
@@ -49,14 +51,15 @@ fn list_requests(slots: List[ssa.Slot], by_slot: List[timeline.Lifetime], proof 
 }
 
 fn choose_offsets(
-  function: ssa.Function, by_slot: List[timeline.Lifetime], length: UInt64,
+  slots: List[ssa.Slot], by_slot: List[timeline.Lifetime], accesses: List[UInt64], length: UInt64,
 ) -> Result[Placement, frame_size.FrameTooLarge]
   requires 1 <= length && length <= core.maximum_length
-  requires by_slot.length() == function.slots().length() && timeline.end_below(by_slot, length)
-  ensures result is Ok(placement) ==> placement.offsets.length() == function.slots().length()
+  requires by_slot.length() == slots.length() && timeline.end_below(by_slot, length)
+  requires forall i in 0..accesses.length() => accesses[i] < slots.length()
+  ensures result is Ok(placement) ==> placement.offsets.length() == slots.length()
 {
-  let slot_count = function.slots().length()
-  let requests = list_requests(function.slots().entries(), by_slot, length)
+  let slot_count = slots.length()
+  let requests = list_requests(slots, by_slot, length)
   var heights = skyline.Skyline.over(length)
   var placed: List[cells.PlacedSlot] = []
   for index in 0..requests.length()
@@ -72,8 +75,21 @@ fn choose_offsets(
     mut heights.raise(lifetime, height: end)
     if bytes > 0 { mut placed.push(cells.PlacedSlot(offset, end, slot, alignment)) }
   }
-  let packing = cells.pack_densest_first(placed, accesses: cells.list_slot_accesses(function), slot_count)?
+  let packing = cells.pack_densest_first(placed, accesses, slot_count)?
   Ok(Placement(offsets: own packing.offsets, bytes: packing.bytes))
+}
+
+fn give_members_the_place_of_their_leader(places: Placement, shared: shared_places.SharedPlaces) -> Placement
+  requires places.offsets.length() == shared.leaders.length()
+  ensures result.offsets.length() == places.offsets.length()
+{
+  var offsets: List[UInt64] = List.with_capacity(shared.leaders.length())
+  for slot in 0..shared.leaders.length()
+    invariant offsets.length() == slot && (forall i in 0..slot => offsets[i] <= places.bytes)
+  {
+    mut offsets.push(places.offsets[shared.leaders[slot]])
+  }
+  Placement(own offsets, bytes: places.bytes)
 }
 
 public fn place_slots(function: ssa.Function) -> Result[Placement, frame_size.FrameTooLarge]
@@ -83,9 +99,15 @@ public fn place_slots(function: ssa.Function) -> Result[Placement, frame_size.Fr
   if function.slots().length() == 0 { return Ok(Placement(offsets: [], bytes: 0)) }
   let points = timeline.Timeline.of(function)
   if points.length() == 0 { Panic.crash("the function has no block") }
-  let by_slot = slot_lifetimes.find_slot_lifetimes(function, points)
-  let placement = choose_offsets(function, by_slot, length: points.length())?
-  if check_placement(function.slots().entries(), placement, by_slot, length: points.length()) is Err(issue) {
+  let exposures = exposure.Exposures.of(function).of_slots
+  let by_slot = slot_lifetimes.find_slot_lifetimes(function, exposures, points)
+  let writes = shared_places.list_writes(function, points)
+  let shared = shared_places.share_places(by_slot, writes, exposures, points.length())
+  let slots = function.slots().entries()
+  let accesses = shared.name_leaders(cells.list_slot_accesses(function))
+  let places = choose_offsets(shared.list_places(slots), shared.lifetimes, accesses, length: points.length())?
+  let placement = give_members_the_place_of_their_leader(places, shared)
+  if check_placement(slots, placement, shared, by_slot, writes, length: points.length()) is Err(issue) {
     Panic.crash("the placement of the stack slots is wrong: ${issue.describe()}")
   }
   Ok(own placement)
@@ -115,6 +137,8 @@ type PlacementIssue =
   | Misaligned(slot: tables.Id[ssa.Slot], offset: UInt64, alignment: UInt64)
   | OutOfBounds(slot: tables.Id[ssa.Slot], offset: UInt64, bytes: UInt64, total: UInt64)
   | Overlap(slot: tables.Id[ssa.Slot], offset: UInt64, occupied: UInt64)
+  | Separated(slot: tables.Id[ssa.Slot], offset: UInt64, shared: UInt64)
+  | Disturbed(written: tables.Id[ssa.Slot], needed: tables.Id[ssa.Slot], time: UInt64)
 
 fn PlacementIssue.describe(self) -> String {
   match self {
@@ -123,6 +147,8 @@ fn PlacementIssue.describe(self) -> String {
     OutOfBounds(slot, offset, bytes, total) => "slot s${slot.index} at ${offset}..+${bytes} exceeds frame size ${total}"
     Overlap(slot, offset, occupied) =>
       "slot s${slot.index} at ${offset} overlaps a live slot that ends at ${occupied}"
+    Separated(slot, offset, shared) => "slot s${slot.index} at ${offset} shares a place that is at ${shared}"
+    Disturbed(written, needed, time) => "slot s${written.index} is written at time ${time} while s${needed.index} is needed in the same place"
   }
 }
 
@@ -159,12 +185,39 @@ fn locate_slots(
   Ok(own located)
 }
 
-fn check_placement(
-  slots: List[ssa.Slot], placement: Placement, by_slot: List[timeline.Lifetime], length: UInt64,
+fn require_shared_places(
+  slots: List[ssa.Slot], placement: Placement, shared: shared_places.SharedPlaces,
 ) -> Result[Unit, PlacementIssue]
-  requires slots.length() == by_slot.length() && timeline.end_below(by_slot, length) && 1 <= length && length <= core.maximum_length
+  requires slots.length() == shared.leaders.length()
 {
-  let located = locate_slots(slots, placement, by_slot, length)?
+  if placement.offsets.length() != shared.leaders.length() {
+    return Err(PlacementIssue.WrongSlotCount(expected: shared.leaders.length(), actual: placement.offsets.length()))
+  }
+  for slot in 0..placement.offsets.length() {
+    let offset = placement.offsets[slot]
+    let expected = placement.offsets[shared.leaders[slot]]
+    if offset != expected { return Err(PlacementIssue.Separated(slot: tables.Id(slot), offset, shared: expected)) }
+    let alignment = slots[slot].alignment
+    if !shared.lifetimes[shared.leaders[slot]].segments.is_empty() && offset % alignment != 0 {
+      return Err(PlacementIssue.Misaligned(slot: tables.Id(slot), offset, alignment))
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_placement(
+  slots: List[ssa.Slot], placement: Placement, shared: shared_places.SharedPlaces, by_slot: List[timeline.Lifetime],
+  writes: List[shared_places.Write], length: UInt64,
+) -> Result[Unit, PlacementIssue]
+  requires slots.length() == by_slot.length() && slots.length() == shared.leaders.length()
+  requires timeline.end_below(shared.lifetimes, length) && 1 <= length && length <= core.maximum_length
+  requires shared_places.are_writes_of(writes, slot_count: slots.length())
+{
+  let located = locate_slots(slots, placement, shared.lifetimes, length)?
+  require_shared_places(slots, placement, shared)?
+  if shared.find_disturbance(by_slot, writes) is Some((written, needed, time)) {
+    return Err(PlacementIssue.Disturbed(written: tables.Id(written), needed: tables.Id(needed), time))
+  }
   var heights = skyline.Skyline.over(length)
   for index in 0..located.length()
     invariant heights.width == length
