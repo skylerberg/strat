@@ -138,7 +138,13 @@ fn Draft.find_only_successor(self, entries: tables.Table[ssa.Block, UInt64], blo
 fn Draft.join(mut self, block: tables.Id[ssa.Block], next: tables.Id[ssa.Block])
   requires self.blocks.knows(block) && self.blocks.knows(next)
 {
-  let (parameters, effects, exit) = copy self.blocks.at(next)
+  let absorbed = mut self.blocks.at_mut(next)
+  let parameters = own absorbed.parameters
+  let effects = own absorbed.effects
+  let exit = own absorbed.exit
+  absorbed.parameters = []
+  absorbed.effects = []
+  absorbed.exit = ssa.Exit(kind: ssa.ExitKind.Unreachable, operands: [], edges: [])
   for edge in copy self.blocks.at(block).exit.edges {
     for position, parameter in parameters.enumerate() {
       if edge.arguments.get(position) is Some(argument) { mut self.replaced.insert(parameter, copy argument) }
@@ -261,11 +267,54 @@ fn Draft.replace_single_parameters(mut self, retained: List[tables.Id[ssa.Block]
   }
 }
 
-fn Draft.runs_always(self, effect: tables.Id[ssa.Node]) -> Bool {
-  self.nodes.has(effect) && !self.replaced.contains(effect) && !operators.only_computes(self.nodes, self.nodes.at(effect))
+type Resolved(nodes: tables.Table[ssa.Node, tables.Id[ssa.Node]])
+
+fn Draft.resolve_all(self) -> Resolved
+  ensures result.nodes.length() == self.nodes.length()
+{
+  let count = self.nodes.length()
+  var resolved: tables.Table[ssa.Node, tables.Id[ssa.Node]] = tables.Table.from(List.generate(count, fn(index) { tables.Id(index) }))
+  for replaced in self.replaced.keys()
+    invariant resolved.length() == count
+  {
+    if resolved.has(replaced) { mut resolved.set(replaced, self.resolve(replaced)) }
+  }
+  Resolved(nodes: own resolved)
 }
 
-fn Draft.find_read_nodes(self, retained: List[tables.Id[ssa.Block]], arguments: graph_walks.Links[tables.Id[ssa.Node]]) -> graph_walks.Walk
+fn Resolved.of(self, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node]
+  cost allocations == 0
+{
+  if self.nodes.has(node) { self.nodes.at(node) } else { node }
+}
+
+fn Draft.runs_always(self, effect: tables.Id[ssa.Node]) -> Bool {
+  if !self.nodes.has(effect) || self.replaced.contains(effect) { return false }
+  let node = self.nodes.at(effect)
+  !(node.operator is Begin(_) | End(_)) && !operators.only_computes(self.nodes, node)
+}
+
+fn Draft.enter_life_of_slots(self, retained: List[tables.Id[ssa.Block]], read: mut graph_walks.Walk) {
+  if self.slots.length() == 0 { return }
+  var is_addressed: tables.Table[ssa.Slot, Bool] = tables.Table.filled(false, count: self.slots.length())
+  for index, node in self.nodes.entries().enumerate() {
+    if node.operator is SlotAddress(slot) && read.has_entered(index) && is_addressed.has(slot) { mut is_addressed.set(slot, true) }
+  }
+  for block in retained {
+    if !self.blocks.has(block) { continue }
+    for effect in self.blocks.at(block).effects {
+      if self.nodes.has(effect) && !self.replaced.contains(effect) && self.nodes.at(effect).operator is Begin(slot) | End(slot)
+        && is_addressed.has(slot) && is_addressed.at(slot)
+      {
+        mut read.enter(effect.index)
+      }
+    }
+  }
+}
+
+fn Draft.find_read_nodes(
+  self, retained: List[tables.Id[ssa.Block]], arguments: graph_walks.Links[tables.Id[ssa.Node]], resolved: Resolved,
+) -> graph_walks.Walk
   requires arguments.owner_count() == self.nodes.length()
 {
   var read = graph_walks.Walk.over(self.nodes.length())
@@ -277,12 +326,12 @@ fn Draft.find_read_nodes(self, retained: List[tables.Id[ssa.Block]], arguments: 
     for effect in effects
       invariant read.count() == self.nodes.length()
     {
-      if self.runs_always(effect) { mut read.enter(self.resolve(effect).index) }
+      if self.runs_always(effect) { mut read.enter(effect.index) }
     }
     for operand in exit.operands
       invariant read.count() == self.nodes.length()
     {
-      mut read.enter(self.resolve(operand).index)
+      mut read.enter(resolved.of(operand).index)
     }
   }
   while mut read.advance() is Some(index)
@@ -294,7 +343,7 @@ fn Draft.find_read_nodes(self, retained: List[tables.Id[ssa.Block]], arguments: 
     for operand in self.nodes.at(node).operands
       invariant read.remaining() == remaining && read.count() == self.nodes.length()
     {
-      mut read.enter(self.resolve(operand).index)
+      mut read.enter(resolved.of(operand).index)
     }
     var cursor = arguments.first(index)
     while cursor > 0
@@ -302,156 +351,231 @@ fn Draft.find_read_nodes(self, retained: List[tables.Id[ssa.Block]], arguments: 
       decreases cursor
     {
       let link = arguments.at(cursor)
-      mut read.enter(self.resolve(link.item).index)
+      mut read.enter(resolved.of(link.item).index)
       cursor = link.next
     }
   }
+  self.enter_life_of_slots(retained, mut read)
   own read
 }
 
-fn Draft.select_read(self, is_read: graph_walks.Walk, block: tables.Id[ssa.Block], values: List[tables.Id[ssa.Node]]) -> List[tables.Id[ssa.Node]] {
-  if !self.blocks.has(block) || self.blocks.at(block).parameters.length() != values.length() { return copy values }
-  let parameters = self.blocks.at(block).parameters
-  var selected: List[tables.Id[ssa.Node]] = List.with_capacity(values.length())
-  for position, value in values.enumerate() {
-    if parameters.get(position) is Some(parameter) && is_read.has_entered(parameter.index) { mut selected.push(value) }
+fn select_passed(
+  parameters: List[tables.Id[ssa.Node]], read: graph_walks.Walk, arguments: mut List[tables.Id[ssa.Node]],
+) {
+  if parameters.all(fn(parameter) { read.has_entered(parameter.index) }) { return }
+  var selected: List[tables.Id[ssa.Node]] = []
+  for position, argument in arguments.enumerate() {
+    if parameters.get(position) is Some(parameter) && read.has_entered(parameter.index) { mut selected.push(argument) }
   }
-  own selected
+  arguments = own selected
 }
 
-fn Draft.find_addressed_slots(self, is_read: graph_walks.Walk) -> Set[tables.Id[ssa.Slot]] {
-  var addressed: Set[tables.Id[ssa.Slot]] = []
-  for index, node in self.nodes.entries().enumerate() {
-    if node.operator is SlotAddress(slot) && is_read.has_entered(index) { mut addressed.insert(slot) }
+fn Draft.drop_unread(mut self, retained: List[tables.Id[ssa.Block]], read: graph_walks.Walk) {
+  for source in retained {
+    if !self.blocks.has(source) { continue }
+    let targets = self.blocks.at(source).exit.edges.map(fn(edge) { edge.target })
+    for position, target in targets.enumerate() {
+      if !self.blocks.has(target) || self.blocks.at(target).parameters.all(fn(parameter) { read.has_entered(parameter.index) }) { continue }
+      let parameters = copy self.blocks.at(target).parameters
+      if !self.blocks.has(source) { continue }
+      let left = mut self.blocks.at_mut(source)
+      if mut left.exit.edges.get_mut(position) is Some(edge) { select_passed(parameters, read, mut edge.arguments) }
+    }
   }
-  own addressed
+  for key in retained {
+    if !self.blocks.has(key) { continue }
+    let block = mut self.blocks.at_mut(key)
+    mut block.parameters.retain(fn(parameter) { read.has_entered(parameter.index) })
+    mut block.effects.retain(fn(effect) { read.has_entered(effect.index) })
+  }
 }
 
 type Naming(
-  nodes: tables.Table[ssa.Node, ssa.Node],
+  resolved: Resolved,
   names: tables.Table[ssa.Node, Option[tables.Id[ssa.Node]]],
+  nodes: tables.Table[ssa.Node, ssa.Node],
   computed: computed_nodes.ComputedNodes,
-  is_read: graph_walks.Walk,
-  addressed: Set[tables.Id[ssa.Slot]],
   slots: tables.Table[ssa.Slot, ssa.Slot],
   slot_names: Map[tables.Id[ssa.Slot], tables.Id[ssa.Slot]],
   sites: sites.Sites,
   site_names: Map[tables.Id[sites.Site], tables.Id[sites.Site]],
-  walk: graph_walks.SourcesFirst,
 )
 
-fn Naming.find(self, node: tables.Id[ssa.Node]) -> Result[tables.Id[ssa.Node], checking.Defect] {
-  if self.names.has(node) && self.names.at(node) is Some(name) { Ok(name) } else { Err(checking.Defect.UnknownOperand(node)) }
+fn Naming.over(resolved: own Resolved, read_count: UInt64) -> Naming {
+  let count = resolved.nodes.length()
+  Naming(
+    own resolved, names: tables.Table.filled(None, count), nodes: tables.Table.from(List.with_capacity(read_count)),
+    computed: computed_nodes.ComputedNodes.with_capacity(read_count), slots: tables.Table.from([]), slot_names: [:],
+    sites: sites.Sites.empty(), site_names: [:],
+  )
 }
 
-fn Naming.write(mut self, node: own ssa.Node) -> tables.Id[ssa.Node] {
-  if !computed_nodes.is_numbered(self.nodes, node) { return mut self.nodes.add(own node) }
-  if self.computed.find(self.nodes, node.operator, node.operands) is Some(name) { return name }
-  let name = mut self.nodes.add(own node)
-  mut self.computed.add(self.nodes, name)
-  name
+fn Naming.name_of(self, node: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Node]]
+  cost allocations == 0
+{
+  let resolved = self.resolved.of(node)
+  if self.names.has(resolved) { copy self.names.at(resolved) } else { None }
 }
 
-fn Naming.name_slot(mut self, draft: Draft, slot: tables.Id[ssa.Slot]) -> tables.Id[ssa.Slot] {
+fn Naming.name_all(self, nodes: mut List[tables.Id[ssa.Node]]) -> Result[Unit, checking.Defect] {
+  for node in mut nodes { node = self.name_of(node).ok_or(checking.Defect.UnknownOperand(self.resolved.of(node)))? }
+  Ok(Unit)
+}
+
+fn Naming.name_slot(mut self, slots: tables.Table[ssa.Slot, ssa.Slot], slot: tables.Id[ssa.Slot]) -> tables.Id[ssa.Slot] {
   if self.slot_names.get(slot) is Some(name) { return copy name }
-  if !draft.slots.has(slot) { return slot }
-  let name = mut self.slots.add(copy draft.slots.at(slot))
+  if !slots.has(slot) { return slot }
+  let name = mut self.slots.add(copy slots.at(slot))
   mut self.slot_names.insert(slot, name)
   name
 }
 
-fn Naming.name_site(mut self, draft: Draft, site: Option[tables.Id[sites.Site]]) -> Option[tables.Id[sites.Site]] {
+fn Naming.name_site(mut self, sites: sites.Sites, site: Option[tables.Id[sites.Site]]) -> Option[tables.Id[sites.Site]] {
+  let requested = site?
+  if self.site_names.get(requested) is Some(name) { return Some(copy name) }
   var unnamed: List[tables.Id[sites.Site]] = []
   var next = site
-  for _ in 0..draft.sites.length() {
+  for _ in 0..sites.length() {
     let Some(named) = next else { break }
-    if self.site_names.contains(named) || named.index >= draft.sites.length() { break }
+    if self.site_names.contains(named) || named.index >= sites.length() { break }
     mut unnamed.push(named)
-    next = draft.sites.site(named).caller
+    next = sites.site(named).caller
   }
   for named in unnamed.reversed() {
-    if named.index >= draft.sites.length() { continue }
-    let (origin, caller) = draft.sites.site(named)
+    if named.index >= sites.length() { continue }
+    let (origin, caller) = sites.site(named)
     let outer = caller.and_then(fn(enclosing) { copy self.site_names.get(enclosing) })
     if outer is Some(enclosing) && enclosing.index >= self.sites.length() { continue }
     mut self.site_names.insert(named, mut self.sites.add(origin, caller: outer))
   }
-  copy self.site_names.get(site?)
+  copy self.site_names.get(requested)
 }
 
-fn Naming.name_operator(mut self, draft: Draft, operator: ssa.Operator) -> ssa.Operator {
-  match operator {
-    SlotAddress(slot) => ssa.Operator.SlotAddress(mut self.name_slot(draft, slot))
-    Begin(slot) => ssa.Operator.Begin(mut self.name_slot(draft, slot))
-    End(slot) => ssa.Operator.End(mut self.name_slot(draft, slot))
-    Allocate(site) => ssa.Operator.Allocate(mut self.name_site(draft, site))
-    Free(site) => ssa.Operator.Free(mut self.name_site(draft, site))
-    Call(callee, site) => ssa.Operator.Call(callee: copy callee, site: mut self.name_site(draft, site))
-    _ => copy operator
+type Labels(slots: tables.Table[ssa.Slot, ssa.Slot], sites: sites.Sites)
+
+fn Naming.move_node(mut self, labels: Labels, key: tables.Id[ssa.Node], node: own ssa.Node) -> Result[Unit, checking.Defect] {
+  var moved = own node
+  self.name_all(mut moved.operands)?
+  match mut moved.operator {
+    SlotAddress(slot) | Begin(slot) | End(slot) => slot = mut self.name_slot(labels.slots, slot)
+    Allocate(site) | Free(site) | Call(site, ..) => site = mut self.name_site(labels.sites, site)
+    _ => {}
   }
-}
-
-fn Naming.name(mut self, draft: Draft, requested: tables.Id[ssa.Node]) -> Result[tables.Id[ssa.Node], checking.Defect] {
-  let root = draft.resolve(requested)
-  let unnamed = mut self.walk.visit(root.index, list_sources: fn(index, sources: mut List[UInt64]) {
-    let node: tables.Id[ssa.Node] = tables.Id(index)
-    if draft.nodes.has(node) { for operand in draft.nodes.at(node).operands { mut sources.push(draft.resolve(operand).index) } }
-  })
-  for index in unnamed {
-    let node: tables.Id[ssa.Node] = tables.Id(index)
-    if !draft.nodes.has(node) { return Err(checking.Defect.UnknownOperand(node)) }
-    let (operator, operands) = draft.nodes.at(node)
-    var named: List[tables.Id[ssa.Node]] = List.with_capacity(operands.length())
-    for operand in operands { mut named.push(self.find(draft.resolve(operand))?) }
-    let written = mut self.name_operator(draft, operator)
-    let renamed = ssa.Node(operator: own written, operands: own named)
-    if node != root && operators.stands_in_block(self.nodes, renamed) { return Err(checking.Defect.WrongPlace(node)) }
-    let name = mut self.write(own renamed)
-    if self.names.has(node) { mut self.names.set(node, Some(name)) }
-  }
-  self.find(root)
-}
-
-fn Naming.name_all(mut self, draft: Draft, nodes: List[tables.Id[ssa.Node]]) -> Result[List[tables.Id[ssa.Node]], checking.Defect] {
-  var named: List[tables.Id[ssa.Node]] = List.with_capacity(nodes.length())
-  for node in nodes { mut named.push((mut self.name(draft, node))?) }
-  Ok(own named)
-}
-
-fn Naming.is_needed(self, draft: Draft, effect: tables.Id[ssa.Node]) -> Bool {
-  if !draft.nodes.has(effect) { return true }
-  let node = draft.nodes.at(effect)
-  match node.operator {
-    _ if draft.replaced.contains(effect) => false
-    Begin(slot) | End(slot) => self.addressed.contains(slot)
-    _ => !operators.only_computes(draft.nodes, node) || self.is_read.has_entered(effect.index)
-  }
-}
-
-fn Naming.name_block(
-  mut self, draft: Draft, key: tables.Id[ssa.Block], block: ssa.Block, numbers: Map[tables.Id[ssa.Block], tables.Id[ssa.Block]],
-) -> Result[ssa.Block, checking.Defect] {
-  let (parameters, effects, exit) = block
-  let entered = (mut self.name_all(draft, draft.select_read(self.is_read, key, parameters)))?
-  let listed = (mut self.name_all(draft, effects.filter(fn(effect) { self.is_needed(draft, effect) })))?
-  let placed = listed.filter(fn(effect) { !self.nodes.has(effect) || operators.stands_in_block(self.nodes, self.nodes.at(effect)) })
-  let operands = (mut self.name_all(draft, exit.operands))?
-  var edges: List[ssa.Edge] = List.with_capacity(exit.edges.length())
-  for (target, arguments) in exit.edges {
-    let number = (copy numbers.get(target)).ok_or(checking.Defect.UnknownReference(target))?
-    mut edges.push(ssa.Edge(target: number, arguments: (mut self.name_all(draft, draft.select_read(self.is_read, target, arguments)))?))
-  }
-  let kind = if exit.kind is TailCall(callee, site) {
-    ssa.ExitKind.TailCall(callee: copy callee, site: mut self.name_site(draft, site))
+  let name = if !computed_nodes.is_numbered(self.nodes, moved) {
+    mut self.nodes.add(own moved)
+  } else if self.computed.find(self.nodes, moved.operator, moved.operands) is Some(earlier) {
+    earlier
   } else {
-    copy exit.kind
+    let added = mut self.nodes.add(own moved)
+    mut self.computed.add(self.nodes, added)
+    added
   }
-  Ok(ssa.Block(parameters: own entered, effects: own placed, exit: ssa.Exit(own kind, own operands, own edges)))
+  if self.names.has(key) { mut self.names.set(key, Some(name)) }
+  Ok(Unit)
 }
 
-fn Draft.check_arguments(self, listed: List[tables.Id[ssa.Block]]) -> Result[Unit, checking.Defect] {
+type LateNode(key: tables.Id[ssa.Node], node: ssa.Node)
+
+fn Naming.move_nodes(
+  mut self, labels: Labels, nodes: own tables.Table[ssa.Node, ssa.Node], read: graph_walks.Walk,
+) -> Result[Unit, checking.Defect] {
+  var late: List[Option[LateNode]] = []
+  var index: UInt64 = 0
+  for node in (own nodes).into_entries()
+    invariant index == visited.length()
+  {
+    let key: tables.Id[ssa.Node] = tables.Id(index)
+    index += 1
+    if !read.has_entered(key.index) { continue }
+    if node.operands.any(fn(operand) { self.name_of(operand) is None }) {
+      mut late.push(Some(LateNode(key, own node)))
+    } else {
+      (mut self.move_node(labels, key, own node))?
+    }
+  }
+  if late.is_empty() { Ok(Unit) } else { mut self.move_late_nodes(labels, own late) }
+}
+
+fn Naming.move_late_nodes(mut self, labels: Labels, late: own List[Option[LateNode]]) -> Result[Unit, checking.Defect] {
+  var waiting = own late
+  var positions: Map[tables.Id[ssa.Node], UInt64] = [:]
+  var keys: List[tables.Id[ssa.Node]] = []
+  for position, entry in waiting.enumerate() {
+    if entry is Some((key, ..)) {
+      mut positions.insert(key, position)
+      mut keys.push(key)
+    }
+  }
+  var walk = graph_walks.SourcesFirst.over(self.names.length())
+  for root in keys {
+    let ordered = mut walk.visit(root.index, list_sources: fn(node, sources: mut List[UInt64]) {
+      let Some(position) = positions.get(tables.Id(node)) else { return }
+      if waiting.get(position) is Some(Some(entry)) { for operand in entry.node.operands { mut sources.push(self.resolved.of(operand).index) } }
+    })
+    for node in ordered {
+      let Some(position) = positions.get(tables.Id(node)) else { continue }
+      let Some(entry) = mut waiting.get_mut(position) else { continue }
+      if mut entry.take() is Some((key, node: moved)) { (mut self.move_node(labels, key, own moved))? }
+    }
+  }
+  Ok(Unit)
+}
+
+type Numbers(blocks: tables.Table[ssa.Block, Option[tables.Id[ssa.Block]]])
+
+fn number_blocks(retained: List[tables.Id[ssa.Block]], count: UInt64) -> Numbers {
+  var numbers: tables.Table[ssa.Block, Option[tables.Id[ssa.Block]]] = tables.Table.filled(None, count)
+  for number, block in retained.enumerate() { if numbers.has(block) { mut numbers.set(block, Some(tables.Id(number))) } }
+  Numbers(blocks: own numbers)
+}
+
+fn Numbers.of(self, block: tables.Id[ssa.Block]) -> Option[tables.Id[ssa.Block]]
+  cost allocations == 0
+{
+  if self.blocks.has(block) { copy self.blocks.at(block) } else { None }
+}
+
+type NumberedBlock(number: UInt64, block: ssa.Block)
+
+fn Naming.move_block(mut self, labels: Labels, numbers: Numbers, block: own ssa.Block) -> Result[ssa.Block, checking.Defect] {
+  var moved = own block
+  self.name_all(mut moved.parameters)?
+  self.name_all(mut moved.effects)?
+  mut moved.effects.retain(fn(effect) { !self.nodes.has(effect) || operators.stands_in_block(self.nodes, self.nodes.at(effect)) })
+  self.name_all(mut moved.exit.operands)?
+  for edge in mut moved.exit.edges {
+    edge.target = numbers.of(edge.target).ok_or(checking.Defect.UnknownReference(edge.target))?
+    self.name_all(mut edge.arguments)?
+  }
+  if mut moved.exit.kind is TailCall(site, ..) { site = mut self.name_site(labels.sites, site) }
+  Ok(own moved)
+}
+
+fn Naming.move_blocks(
+  mut self, labels: Labels, retained: List[tables.Id[ssa.Block]], blocks: own tables.Table[ssa.Block, ssa.Block],
+) -> Result[tables.Table[ssa.Block, ssa.Block], checking.Defect] {
+  let numbers = number_blocks(retained, count: blocks.length())
+  var numbered: List[NumberedBlock] = List.with_capacity(retained.length())
+  var index: UInt64 = 0
+  for block in (own blocks).into_entries()
+    invariant index == visited.length()
+  {
+    let key: tables.Id[ssa.Block] = tables.Id(index)
+    index += 1
+    if numbers.of(key) is Some(number) {
+      mut numbered.push(NumberedBlock(number: number.index, block: (mut self.move_block(labels, numbers, own block))?))
+    }
+  }
+  mut numbered.sort_by_key(fn(entry) { entry.number })
+  var ordered: List[ssa.Block] = List.with_capacity(numbered.length())
+  for entry in own numbered { mut ordered.push(own entry.block) }
+  Ok(tables.Table.from(own ordered))
+}
+
+fn Draft.check_references(self, listed: List[tables.Id[ssa.Block]]) -> Result[Unit, checking.Defect] {
   for source in listed {
     if !self.blocks.has(source) { return Err(checking.Defect.UnknownReference(source)) }
+    for effect in self.blocks.at(source).effects { if !self.nodes.has(effect) { return Err(checking.Defect.UnknownOperand(effect)) } }
     for (target, arguments) in self.blocks.at(source).exit.edges {
       if !self.blocks.has(target) { return Err(checking.Defect.UnknownReference(target)) }
       if self.blocks.at(target).parameters.length() != arguments.length() { return Err(checking.Defect.WrongArguments(source, target)) }
@@ -460,41 +584,38 @@ fn Draft.check_arguments(self, listed: List[tables.Id[ssa.Block]]) -> Result[Uni
   Ok(Unit)
 }
 
-public fn Draft.finish(own self) -> Result[ssa.Function, checking.Defect] {
-  var draft = own self
-  let listed = draft.list_blocks()
-  draft.check_arguments(listed)?
-  let entries = draft.count_entries(listed)
+fn Draft.join_single_successors(mut self, listed: own List[tables.Id[ssa.Block]]) -> List[tables.Id[ssa.Block]] {
+  let entries = self.count_entries(listed)
   var joined: Set[tables.Id[ssa.Block]] = []
   for block in listed {
     if joined.contains(block) { continue }
     for _ in 0..listed.length() {
-      let Some(next) = draft.find_only_successor(entries, block) else { break }
-      if !draft.blocks.has(block) || !draft.blocks.has(next) || !mut joined.insert_new(next) { break }
-      mut draft.join(block, next)
+      let Some(next) = self.find_only_successor(entries, block) else { break }
+      if !self.blocks.has(block) || !self.blocks.has(next) || !mut joined.insert_new(next) { break }
+      mut self.join(block, next)
     }
   }
+  if joined.is_empty() { own listed } else { listed.filter(fn(block) { !joined.contains(block) }) }
+}
+
+public fn Draft.finish(own self) -> Result[ssa.Function, checking.Defect] {
+  var draft = own self
+  let listed = draft.list_blocks()
+  draft.check_references(listed)?
+  let retained = mut draft.join_single_successors(own listed)
   mut draft.shorten_replacements()
-  let retained = listed.filter(fn(block) { !joined.contains(block) })
   let arguments = draft.link_arguments(retained)
   mut draft.replace_single_parameters(retained, arguments)
   mut draft.shorten_replacements()
-  var numbers: Map[tables.Id[ssa.Block], tables.Id[ssa.Block]] = [:]
-  for number, block in retained.enumerate() { mut numbers.insert(block, tables.Id(number)) }
-  let count = draft.nodes.length()
-  let is_read = draft.find_read_nodes(retained, arguments)
-  var naming = Naming(
-    nodes: tables.Table.from([]), names: tables.Table.filled(None, count), computed: computed_nodes.ComputedNodes.empty(),
-    addressed: draft.find_addressed_slots(is_read), own is_read, slots: tables.Table.from([]), slot_names: [:], sites: sites.Sites.empty(), site_names: [:],
-    walk: graph_walks.SourcesFirst.over(count),
-  )
-  var blocks: List[ssa.Block] = List.with_capacity(retained.length())
-  for block in retained {
-    if !draft.blocks.has(block) { return Err(checking.Defect.UnknownReference(block)) }
-    mut blocks.push((mut naming.name_block(draft, block, draft.blocks.at(block), numbers))?)
-  }
+  let resolved = draft.resolve_all()
+  let read = draft.find_read_nodes(retained, arguments, resolved)
+  mut draft.drop_unread(retained, read)
+  let (signature, slots, sites, nodes, blocks, ..) = own draft
+  let labels = Labels(own slots, own sites)
+  var naming = Naming.over(own resolved, read_count: nodes.length())
+  (mut naming.move_nodes(labels, own nodes, read))?
+  let moved = (mut naming.move_blocks(labels, retained, own blocks))?
   ssa.Function.build(
-    signature: own draft.signature, slots: own naming.slots, sites: own naming.sites, nodes: own naming.nodes, blocks: tables.Table.from(own blocks),
-    computed: own naming.computed,
+    own signature, slots: own naming.slots, sites: own naming.sites, nodes: own naming.nodes, blocks: own moved, computed: own naming.computed,
   )
 }
