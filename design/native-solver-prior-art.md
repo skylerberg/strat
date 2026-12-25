@@ -514,3 +514,13 @@ literal is assumed.
 
 This is the relevancy that a filter on the terms of an assignment did not
 give: the terms of a case that does not apply are never made.
+
+A full comparison with the late definitions alone missed 22 queries, and 17
+before them. Two changes belong with them:
+
+- The value of a connective in the model comes from its parts. Without a
+  definition its atom had no value, and the search decided it. This was
+  rejected while every definition was early. With both, 15 queries are missed.
+- A fact can match a term of a case that does not apply. When nothing else is
+  left, the search states each definition that is missing. Offering this
+  earlier, by its cost, proves 682 of the 697 others instead of 690.
