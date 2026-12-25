@@ -1,33 +1,88 @@
 use backend.meaning
-use backend.optimization.bit_parts
-use backend.optimization.slot_accesses
-use backend.optimization.slot_cells
 use backend.scalar
 use backend.ssa
 use backend.ssa.checking
 use backend.ssa.drafts
+use backend.ssa.exposure
 use backend.ssa.graph
 use backend.ssa.meetings
-use backend.symbol
-use standard.numbers.integers
+use backend.ssa.memory
+use backend.ssa.operators
+use backend.ssa.uses
 use support.tables
+
+type Cell(slot: tables.Id[ssa.Slot], offset: UInt64, type: scalar.Scalar)
+
+type CellAccess =
+  | Reads(cell: Cell)
+  | Writes(cell: Cell, value: tables.Id[ssa.Node])
+
+fn describe_access(function: ssa.Function, effect: tables.Id[ssa.Node]) -> Option[CellAccess] {
+  if !function.nodes().has(effect) { return None }
+  let (operator, operands) = function.node(effect)
+  let type = match operator {
+    Load(type, ..) => type
+    Store(type) => type
+    _ => return None
+  }
+  let (object, indices, offset) = memory.locate(function.nodes(), operands[0])
+  let Slot(slot) = object else { return None }
+  if !indices.is_empty() { return None }
+  let cell = Cell(slot, offset, type)
+  Some(if operator is Store(_) { CellAccess.Writes(cell, value: operands[1]) } else { CellAccess.Reads(cell) })
+}
+
+fn CellAccess.cell(self) -> Cell
+  cost allocations == 0
+{
+  match self {
+    Reads(cell) | Writes(cell, ..) => cell
+  }
+}
+
+fn overlap(first: Cell, second: Cell) -> Bool
+  cost allocations == 0
+{
+  first.slot == second.slot && first != second && (if first.offset <= second.offset {
+    second.offset - first.offset < first.type.bytes()
+  } else {
+    first.offset - second.offset < second.type.bytes()
+  })
+}
+
+fn list_kept_slots(function: ssa.Function) -> Set[tables.Id[ssa.Slot]]
+  uses Panic
+{
+  let exposures = exposure.find_exposures(function, readers: uses.Uses.of(function))
+  let addressed = exposure.find_addressed_slots(function)
+  var kept: Set[tables.Id[ssa.Slot]] = []
+  for index, exposed in exposures.entries().enumerate() { if !(exposed is Private) { mut kept.insert(tables.Id(index)) } }
+  var cells: List[Cell] = []
+  for block in function.blocks().entries() {
+    for effect in block.effects {
+      if !function.nodes().has(effect) { continue }
+      let (operator, operands) = function.nodes().at(effect)
+      if describe_access(function, effect) is Some(access) {
+        mut cells.push(access.cell())
+      } else if !(operator is Assume(_)) {
+        for operand in operands { if addressed.has(operand) && copy addressed.at(operand) is Some(slot) { mut kept.insert(slot) } }
+      }
+    }
+  }
+  mut cells.sort_by_key(fn(cell) { (cell.slot.index, cell.offset) })
+  for position in 1..cells.length() { if overlap(cells[position - 1], cells[position]) { mut kept.insert(cells[position].slot) } }
+  own kept
+}
 
 type Definition(value: tables.Id[ssa.Node], block: tables.Id[ssa.Block])
 
-type Meeting(cell: slot_accesses.Cell, parameter: tables.Id[ssa.Node])
+type Meeting(cell: Cell, parameter: tables.Id[ssa.Node])
 
 type Promotion(
   draft: drafts.Draft,
-  cells: slot_cells.SlotCells,
-  definitions: Map[slot_accesses.Cell, List[Definition]],
+  definitions: Map[Cell, List[Definition]],
   meetings: Map[tables.Id[ssa.Block], List[Meeting]],
 )
-
-type SlotAccesses(described: tables.Table[ssa.Node, Option[slot_accesses.SlotAccess]])
-
-fn SlotAccesses.of_effect(self, effect: tables.Id[ssa.Node]) -> Option[slot_accesses.SlotAccess] {
-  if self.described.has(effect) { copy self.described.at(effect) } else { None }
-}
 
 fn Promotion.undefined(mut self, type: scalar.Scalar) -> tables.Id[ssa.Node] {
   mut self.draft.compute(
@@ -39,7 +94,7 @@ fn Promotion.undefined(mut self, type: scalar.Scalar) -> tables.Id[ssa.Node] {
   )
 }
 
-fn Promotion.value_at(mut self, flow: graph.Graph, cell: slot_accesses.Cell, block: tables.Id[ssa.Block]) -> tables.Id[ssa.Node] {
+fn Promotion.value_at(mut self, flow: graph.Graph, cell: Cell, block: tables.Id[ssa.Block]) -> tables.Id[ssa.Node] {
   if mut self.definitions.get_mut(cell) is Some(open) && block.index < flow.block_count() {
     while open.last() is Some(latest) && !flow.dominators().dominates(latest.block, block)
       decreases open.length()
@@ -51,26 +106,15 @@ fn Promotion.value_at(mut self, flow: graph.Graph, cell: slot_accesses.Cell, blo
   mut self.undefined(cell.type)
 }
 
-fn Promotion.define(mut self, cell: slot_accesses.Cell, value: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) {
+fn Promotion.define(mut self, cell: Cell, value: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) {
   mut self.definitions.get_or_insert(cell, default: []).push(Definition(value, block))
 }
 
-fn list_written(cells: slot_cells.SlotCells, access: slot_accesses.SlotAccess) -> List[slot_accesses.Cell] {
-  match access {
-    Writes(part, ..) => if cells.find(part) is Some((cell, ..)) { [cell] } else { [] }
-    Copies((target: OfSlot(place), count, ..)) => cells.list_cells(place, count)
-    Begins(slot) => cells.list_all(slot)
-    Borrows(borrows) => borrows.flat_map(fn((slot, is_changed, ..)) { if is_changed { cells.list_all(slot) } else { [] } })
-    Reads(_) | Copies(_) | Claims(_) | Unclear(_) => []
-  }
-}
-
-fn list_defining_blocks(function: ssa.Function, cells: slot_cells.SlotCells, accesses: SlotAccesses) -> Map[slot_accesses.Cell, List[UInt64]] {
-  var defining: Map[slot_accesses.Cell, List[UInt64]] = [:]
+fn list_defining_blocks(function: ssa.Function, kept: Set[tables.Id[ssa.Slot]]) -> Map[Cell, List[UInt64]] {
+  var defining: Map[Cell, List[UInt64]] = [:]
   for index, block in function.blocks().entries().enumerate() {
     for effect in block.effects {
-      let Some(access) = accesses.of_effect(effect) else { continue }
-      for cell in list_written(cells, access) {
+      if describe_access(function, effect) is Some(Writes(cell, ..)) && !kept.contains(cell.slot) {
         let blocks = mut defining.get_or_insert(cell, default: [])
         if blocks.last() != Some(index) { mut blocks.push(index) }
       }
@@ -79,7 +123,7 @@ fn list_defining_blocks(function: ssa.Function, cells: slot_cells.SlotCells, acc
   own defining
 }
 
-fn Promotion.place_meetings(mut self, function: ssa.Function, defining: Map[slot_accesses.Cell, List[UInt64]]) {
+fn Promotion.place_meetings(mut self, function: ssa.Function, defining: Map[Cell, List[UInt64]]) {
   let flow = function.flow()
   var is_defining: List[Bool] = List.filled(false, count: flow.block_count())
   for blocks in defining.values()
@@ -100,161 +144,64 @@ fn Promotion.place_meetings(mut self, function: ssa.Function, defining: Map[slot
   }
 }
 
-fn Promotion.displace(mut self, address: tables.Id[ssa.Node], distance: UInt64) -> tables.Id[ssa.Node] {
-  if distance == 0 { address } else { mut self.draft.compute(ssa.Operator.FieldAddress(distance.to_signed_bits()), [address]) }
-}
-
-fn Promotion.load(mut self, address: tables.Id[ssa.Node], distance: UInt64, type: scalar.Scalar) -> tables.Id[ssa.Node] {
-  let start = mut self.displace(address, distance)
-  mut self.draft.compute(ssa.Operator.Load(type, is_owner: false), [start])
-}
-
-fn Promotion.store(mut self, address: tables.Id[ssa.Node], distance: UInt64, held: bit_parts.Held) -> tables.Id[ssa.Node] {
-  let start = mut self.displace(address, distance)
-  mut self.draft.compute(ssa.Operator.Store(held.type), [start, held.value])
-}
-
-fn Promotion.read(
-  mut self, flow: graph.Graph, part: slot_accesses.Cell, block: tables.Id[ssa.Block],
-) -> Option[tables.Id[ssa.Node]] {
-  let (cell, distance) = self.cells.find(part)?
-  let held = bit_parts.Held(value: mut self.value_at(flow, cell, block), type: cell.type)
-  Some(bit_parts.extract(mut self.draft, held, distance, part.type))
-}
-
-fn Promotion.write(mut self, flow: graph.Graph, part: slot_accesses.Cell, value: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) {
-  let Some((cell, distance)) = self.cells.find(part) else { return }
-  let written = bit_parts.Held(value, type: part.type)
-  let held = bit_parts.Held(value: mut self.value_at(flow, cell, block), type: cell.type)
-  mut self.define(cell, bit_parts.insert(mut self.draft, held, distance, written), block)
-}
-
-fn address_of(function: ssa.Function, effect: tables.Id[ssa.Node], position: UInt64) -> Option[tables.Id[ssa.Node]] {
-  if function.nodes().has(effect) { copy function.nodes().at(effect).operands.get(position) } else { None }
-}
-
-fn Promotion.load_cells(
-  mut self, target: slot_accesses.Place, count: UInt64, source: tables.Id[ssa.Node], block: tables.Id[ssa.Block], written: mut List[tables.Id[ssa.Node]],
-) {
-  for cell in self.cells.list_cells(target, count) {
-    let loaded = mut self.load(source, distance: integers.wrapping_subtract(cell.place.offset, target.offset), cell.type)
-    mut written.push(loaded)
-    mut self.define(cell, loaded, block)
-  }
-}
-
-fn Promotion.store_cells(
-  mut self, flow: graph.Graph, source: slot_accesses.Place, count: UInt64, target: tables.Id[ssa.Node], block: tables.Id[ssa.Block],
-  written: mut List[tables.Id[ssa.Node]],
-) {
-  for cell in self.cells.list_cells(source, count) {
-    let held = bit_parts.Held(value: mut self.value_at(flow, cell, block), type: cell.type)
-    mut written.push(mut self.store(target, distance: integers.wrapping_subtract(cell.place.offset, source.offset), held))
-  }
-}
-
-fn Promotion.move_cells(
-  mut self, flow: graph.Graph, target: slot_accesses.Place, source: slot_accesses.Place, count: UInt64, block: tables.Id[ssa.Block],
-) {
-  for cell in self.cells.list_cells(target, count) {
-    let distance = integers.wrapping_subtract(cell.place.offset, target.offset)
-    let part = slot_accesses.Cell(place: source.displaced(distance), type: cell.type)
-    if mut self.read(flow, part, block) is Some(value) { mut self.define(cell, value, block) }
-  }
-}
-
-fn Promotion.rewrite_copy(
-  mut self, function: ssa.Function, effect: tables.Id[ssa.Node], copied: slot_accesses.SlotCopy, block: tables.Id[ssa.Block],
-  written: mut List[tables.Id[ssa.Node]],
-) {
-  let flow = function.flow()
-  let into = copied.target.place().filter(fn(place) { self.cells.is_promoted(place.slot) })
-  let from = copied.source.place().filter(fn(place) { self.cells.is_promoted(place.slot) })
-  match (into, from) {
-    (Some(target), Some(source)) => mut self.move_cells(flow, target, source, copied.count, block)
-    (Some(target), None) => if address_of(function, effect, position: 1) is Some(source) {
-      mut self.load_cells(target, copied.count, source, block, mut written)
-    }
-    (None, Some(source)) => if address_of(function, effect, position: 0) is Some(target) {
-      mut self.store_cells(flow, source, copied.count, target, block, mut written)
-    }
-    (None, None) => mut written.push(effect)
-  }
-}
-
-fn Promotion.rewrite_borrows(
-  mut self, flow: graph.Graph, call: tables.Id[ssa.Node], borrows: List[slot_accesses.Borrow], block: tables.Id[ssa.Block],
-  written: mut List[tables.Id[ssa.Node]],
-) {
-  let lent = borrows.filter(fn(borrow) { self.cells.is_promoted(borrow.slot) })
-  for (slot, is_read, ..) in lent {
-    let address = mut self.draft.compute(ssa.Operator.SlotAddress(slot), [])
-    if is_read { mut self.store_cells(flow, slot_accesses.Place(slot, offset: 0), UInt64.maximum, address, block, mut written) }
-  }
-  mut written.push(call)
-  for (slot, is_changed, ..) in lent {
-    let address = mut self.draft.compute(ssa.Operator.SlotAddress(slot), [])
-    if is_changed { mut self.load_cells(slot_accesses.Place(slot, offset: 0), UInt64.maximum, address, block, mut written) }
-  }
-}
-
-fn Promotion.rewrite_effect(
-  mut self, function: ssa.Function, accesses: SlotAccesses, effect: tables.Id[ssa.Node], block: tables.Id[ssa.Block],
-  written: mut List[tables.Id[ssa.Node]],
-) {
-  let flow = function.flow()
-  match accesses.of_effect(effect) {
-    Some(Reads(part)) if self.cells.is_promoted(part.place.slot) => {
-      if mut self.read(flow, part, block) is Some(value) { mut self.draft.replaced.insert(effect, value) }
-    }
-    Some(Writes(part, value)) if self.cells.is_promoted(part.place.slot) => mut self.write(flow, part, value, block)
-    Some(Claims(slot)) if self.cells.is_promoted(slot) => {}
-    Some(Copies(copied)) => mut self.rewrite_copy(function, effect, copied, block, mut written)
-    Some(Borrows(borrows)) => mut self.rewrite_borrows(flow, effect, borrows, block, mut written)
-    Some(Begins(slot)) => {
-      mut written.push(effect)
-      for cell in self.cells.list_all(slot) { mut self.define(cell, mut self.undefined(cell.type), block) }
-    }
-    Some(Reads(_) | Writes(..) | Claims(_) | Unclear(_)) | None => mut written.push(effect)
-  }
-}
-
-fn Promotion.promote_block(mut self, function: ssa.Function, accesses: SlotAccesses, block: tables.Id[ssa.Block])
+fn Promotion.promote_block(
+  mut self, function: ssa.Function, kept: Set[tables.Id[ssa.Slot]], removed: mut Set[tables.Id[ssa.Node]], block: tables.Id[ssa.Block],
+)
   requires function.blocks().knows(block)
 {
   let flow = function.flow()
   let entered = copy self.meetings.get(block).unwrap_or([])
   for (cell, parameter) in entered { mut self.define(cell, parameter, block) }
-  var effects: List[tables.Id[ssa.Node]] = []
-  for effect in function.blocks().at(block).effects { mut self.rewrite_effect(function, accesses, effect, block, mut effects) }
+  for effect in function.blocks().at(block).effects {
+    let Some(access) = describe_access(function, effect) else { continue }
+    if kept.contains(access.cell().slot) { continue }
+    match access {
+      Reads(cell) => mut self.draft.replaced.insert(effect, mut self.value_at(flow, cell, block))
+      Writes(cell, value) => {
+        mut self.define(cell, value, block)
+        mut removed.insert(effect)
+      }
+    }
+  }
   for position, edge in function.blocks().at(block).exit.edges.enumerate() {
     let passed = copy self.meetings.get(edge.target).unwrap_or([])
     for (cell, ..) in passed {
       let value = mut self.value_at(flow, cell, block)
       if !self.draft.blocks.has(block) { continue }
       let left = mut self.draft.blocks.at_mut(block)
-      if mut left.exit.edges.get_mut(position) is Some(leaving) { mut leaving.arguments.push(value) }
+      if mut left.exit.edges.get_mut(position) is Some(written) { mut written.arguments.push(value) }
     }
   }
   if self.draft.blocks.has(block) {
-    let rewritten = mut self.draft.blocks.at_mut(block)
-    rewritten.effects = own effects
-    for (parameter, ..) in entered { mut rewritten.parameters.push(parameter) }
+    let written = mut self.draft.blocks.at_mut(block)
+    for (parameter, ..) in entered { mut written.parameters.push(parameter) }
   }
 }
 
-public fn promote_slots(function: own ssa.Function, own_symbol: symbol.Symbol) -> Result[ssa.Function, checking.Defect]
+fn list_claims(function: ssa.Function, kept: Set[tables.Id[ssa.Slot]]) -> List[tables.Id[ssa.Node]] {
+  let addressed = exposure.find_addressed_slots(function)
+  function.blocks().entries().flat_map(fn(block) {
+    block.effects.filter(fn(effect) {
+      function.nodes().has(effect) && function.nodes().at(effect).operator is Assume(_) && function.nodes().at(effect).operands.any(fn(operand) {
+        addressed.has(operand) && copy addressed.at(operand) is Some(slot) && !kept.contains(slot)
+      })
+    })
+  })
+}
+
+public fn promote_slots(function: own ssa.Function) -> Result[ssa.Function, checking.Defect]
   uses Panic
 {
   if function.slots().length() == 0 { return Ok(own function) }
-  let accesses = SlotAccesses(described: slot_accesses.describe_accesses(function))
-  let cells = slot_cells.find_slot_cells(function, accesses.described, own_symbol)
-  if !cells.promotes_any() { return Ok(own function) }
-  let defining = list_defining_blocks(function, cells, accesses)
-  var promotion = Promotion(draft: (copy function).edit(), own cells, definitions: [:], meetings: [:])
-  mut promotion.place_meetings(function, defining)
+  let kept = list_kept_slots(function)
+  if kept.length() == function.slots().length() { return Ok(own function) }
+  var promotion = Promotion(draft: (copy function).edit(), definitions: [:], meetings: [:])
+  mut promotion.place_meetings(function, list_defining_blocks(function, kept))
+  var removed = Set.from_elements(list_claims(function, kept))
   for block in function.flow().dominators().list_in_preorder() {
-    if function.blocks().has(block) { mut promotion.promote_block(function, accesses, block) }
+    if function.blocks().has(block) { mut promotion.promote_block(function, kept, mut removed, block) }
   }
-  (own promotion.draft).finish()
+  var draft = own promotion.draft
+  mut draft.remove_effects(removed)
+  (own draft).finish()
 }
