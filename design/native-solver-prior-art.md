@@ -469,3 +469,31 @@ each pivot, so a decision that repeats it says little.
 - A definition was expanded through each later one, again for every fact. The
   definitions are now kept in reduced form, so one pass expands a fact. Two
   queries that exhaust the budget take 2.4 and 1.4 seconds instead of 8 and 3.
+
+## A case analysis over a large record
+
+A miss with 752 facts is a case analysis over about 11 cases. A chain of four
+instances about a witness refutes each case. The search refutes a few of them
+before its budget ends, because a refuted case undoes nearly the whole
+assignment.
+
+- Each new case took about 2,700 decisions. Of these, 97% set the atom of a
+  connective, such as `a or b`, to false. The model has no value for such an
+  atom, so each clause with one looks violated.
+- With the value of a connective computed from its parts, later cases take 19
+  to 321 decisions. The query still fails: each case asserts about 58,000
+  implied literals again, which is half of the effort.
+
+None of these changes is kept. The baseline proves 4 of the 19 saved misses and
+688 of the other saved queries.
+
+| Change | 19 misses | 697 others |
+|---|---|---|
+| Decide the literals that demand a witness last | 3 | 688 |
+| Draw the instances about a witness before any decision | 4 | 684 |
+| Scan the clauses from the newest to the oldest | 3 | 683 |
+| A connective has its latest value in the model | 4 | 686 |
+| A connective has the value of its parts in the model | 2 | 686 |
+
+The next step for these queries is a smaller assignment: 1,400 instances lead
+to 62,000 assigned atoms.
