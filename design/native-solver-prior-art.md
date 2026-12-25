@@ -457,3 +457,15 @@ rested on a chain of 200 guesses and never on a flag.
 
 The last rule stays. The value of an arithmetic atom in the model changes with
 each pivot, so a decision that repeats it says little.
+
+## Zero factors, and the cost of an examination
+
+- A factor known to be at most 0 had a settled sign, and the search never
+  asked whether it is 0. A query of 12 facts guessed bounds of a sum down to
+  -136 instead. The question comes after the products by signs.
+- An examination of products read every arithmetic fact of the assignment. It
+  now reads those that share an unknown with a product, directly or through
+  other facts.
+- A definition was expanded through each later one, again for every fact. The
+  definitions are now kept in reduced form, so one pass expands a fact. Two
+  queries that exhaust the budget take 2.4 and 1.4 seconds instead of 8 and 3.
