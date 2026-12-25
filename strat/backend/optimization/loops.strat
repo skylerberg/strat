@@ -1,173 +1,18 @@
 use backend.meaning
 use backend.optimization.addresses
-use backend.optimization.contents_origins
 use backend.optimization.expressions
+use backend.optimization.memory_changes
 use backend.optimization.progress
+use backend.optimization.readable_bytes
 use backend.scalar
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.compaction
 use backend.ssa.defining_blocks
-use backend.ssa.dominance
-use backend.ssa.footprints
 use backend.ssa.graph
-use backend.ssa.graph_walks
 use backend.ssa.value_table
-use standard.numbers.integers
-use standard.ordering
 
 type Placement(block: ssa.BlockId, contents: ssa.ValueId)
-
-type Overwritten =
-  | Bytes(range: addresses.Range)
-  | From(origin: addresses.RootOrigin)
-  | EndedSlot
-
-fn Overwritten.is_disjoint_from(self, range: addresses.Range) -> Bool
-  cost allocations == 0
-{
-  match self {
-    Bytes(range: written) => range.is_disjoint_from(written)
-    From(origin) => range.address.origin.is_disjoint_from(origin)
-    EndedSlot => true
-  }
-}
-
-internal type Overwrites(
-  sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]],
-  stored: Map[ssa.ValueId, Overwritten],
-  origins: contents_origins.ContentsOrigins,
-)
-
-type AccessedObject(root: ssa.ValueId, indices: List[addresses.ScaledIndex], origin: Option[ssa.ValueId])
-
-type KnownObject(number: UInt64, size_classes: UInt64)
-
-type RangeKey(object: UInt64, size_class: UInt64, bucket: UInt64)
-
-type KnownRange(known_at: dominance.Point, offset: UInt64, end: UInt64)
-
-internal type LoadSafety(
-  slots: view List[ssa.Slot], objects: Map[AccessedObject, KnownObject], ranges: Map[RangeKey, List[KnownRange]],
-)
-
-fn find_size_class(bytes: UInt64) -> UInt64
-  ensures result < 64
-{
-  63 - integers.leading_zeros(bytes | 1)
-}
-
-fn KnownRange.covers(self, offset: UInt64, end: UInt64) -> Bool {
-  self.offset <= offset && end <= self.end
-}
-
-fn LoadSafety.record(
-  mut self, dominators: dominance.Dominators, known_at: dominance.Point, range: addresses.Range,
-  origin: Option[ssa.ValueId],
-)
-  requires known_at.block.index < dominators.block_count()
-{
-  let (address, bytes) = range
-  let Some(end) = integers.checked_add(address.offset, bytes) else { return }
-  let size_class = find_size_class(bytes)
-  let number = self.objects.length()
-  let object = mut self.objects.get_or_insert(
-    AccessedObject(root: address.root, indices: copy address.indices, origin), default: KnownObject(number, size_classes: 0),
-  )
-  object.size_classes = object.size_classes | (1 << size_class)
-  let key = RangeKey(object: object.number, size_class, bucket: address.offset >> size_class)
-  let known = mut self.ranges.get_or_insert(key, default: [])
-  let is_known = origin is Some(_) && known.any(fn(earlier) {
-    earlier.covers(address.offset, end) && dominators.dominates(earlier.known_at.block, known_at.block)
-  })
-  if !is_known { mut known.push(KnownRange(known_at, offset: address.offset, end)) }
-}
-
-internal fn find_load_safety(
-  draft: ssa.Draft, dominators: dominance.Dominators, overwrites: Overwrites,
-) -> LoadSafety
-  views draft
-{
-  var safety = LoadSafety(slots: draft.header.slots, objects: [:], ranges: [:])
-  for index, block in draft.blocks.enumerate() {
-    if index >= dominators.block_count() { continue }
-    for step_index, step in block.steps.enumerate() {
-      let known_at = dominance.Point(block: ssa.BlockId(index), position: step_index + 1)
-      if step is Assume(value, claim) {
-        let stated = addresses.Range(address: addresses.locate(draft.values, value), bytes: claim.readable_bytes())
-        mut safety.record(dominators, known_at, stated, origin: None)
-      }
-      let footprint = footprints.trace(step)
-      for position in 0..footprint.length() {
-        if footprint.access(position) is Read(contents, memory) && memory is Scalar(..)
-          && addresses.locate_range(draft.values, memory) is Some(read)
-        {
-          mut safety.record(dominators, known_at, read, origin: Some(overwrites.origins.of(contents)))
-        }
-      }
-    }
-  }
-  own safety
-}
-
-fn LoadSafety.is_within_slot(self, range: addresses.Range) -> Bool {
-  range.address.indices.is_empty()
-    && range.address.origin is Slot(slot)
-    && self.slots.get(slot.index) is Some(described)
-    && integers.checked_add(range.address.offset, range.bytes) is Some(end)
-    && end <= described.bytes
-}
-
-fn LoadSafety.find_highest_known_block(
-  self, dominators: dominance.Dominators, range: addresses.Range, origin: Option[ssa.ValueId], since: dominance.Point,
-  user: ssa.BlockId,
-) -> Option[ssa.BlockId]
-  requires user.index < dominators.block_count()
-{
-  let accessed: view AccessedObject = AccessedObject(root: range.address.root, indices: range.address.indices, origin)
-  let object = self.objects.get(accessed)?
-  let offset = range.address.offset
-  let end = integers.checked_add(offset, range.bytes)?
-  var highest: Option[ssa.BlockId] = None
-  for size_class: UInt64 in 0..64 {
-    if ((object.size_classes >> size_class) & 1) == 0 { continue }
-    let bucket = offset >> size_class
-    for distance in 0..ordering.min(bucket, 2) + 1 {
-      let key = RangeKey(object: object.number, size_class, bucket: bucket - distance)
-      for known in self.ranges.get(key).unwrap_or([]) {
-        let (block, ..) = known.known_at
-        let is_higher = match highest {
-          Some(higher) => block.index < higher.index
-          None => true
-        }
-        if is_higher && known.covers(offset, end) && dominators.dominates(block, block: user)
-          && dominance.precedes(dominators, since, known.known_at)
-        {
-          highest = Some(block)
-        }
-      }
-    }
-  }
-  highest
-}
-
-internal fn LoadSafety.find_highest_block(
-  self, function: checker.Function, overwrites: Overwrites, range: addresses.Range, contents: ssa.ValueId,
-  user: ssa.BlockId,
-) -> Option[ssa.BlockId]
-  requires user.index < function.graph().dominators().block_count()
-{
-  if self.is_within_slot(range) { return Some(ssa.BlockId(0)) }
-  let dominators = function.graph().dominators()
-  let origin = overwrites.origins.of(contents)
-  let since = function.homes().get(origin.index).unwrap_or(None)?
-  let claimed = self.find_highest_known_block(dominators, range, origin: None, since, user)
-  let loaded = self.find_highest_known_block(dominators, range, origin: Some(origin), since, user)
-  match claimed, loaded {
-    Some(first), Some(second) => Some(if first.index < second.index { first } else { second })
-    _, _ => claimed.or(loaded)
-  }
-}
 
 transparent proof fn sum_from(values: Sequence[UInt64], start: Integer) -> Integer
   requires 0 <= start && start <= values.length()
@@ -596,74 +441,6 @@ internal fn find_post_dominators(function: checker.Function) -> PostDominators
   PostDominators(own exit_parents, own starts, own ends)
 }
 
-fn describe_overwritten(values: List[ssa.Value], access: footprints.Access) -> Option[Overwritten] {
-  match access {
-    Write(memory, ..) => {
-      if memory is Block(address, bytes) && ssa.constant_of(values, bytes) is None {
-        return Some(Overwritten.From(addresses.locate(values, address).origin))
-      }
-      Some(Overwritten.Bytes(addresses.locate_range(values, memory)?))
-    }
-    EndSlot(..) => Some(Overwritten.EndedSlot)
-    Read(..) | Synchronize(..) | Create(..) | Consume(..) | Begin(_) | End(_) | Move(..) => None
-  }
-}
-
-internal fn find_overwrites(function: checker.Function) -> Overwrites {
-  let draft = function.draft()
-  var sources: Map[ssa.RegionId, Map[ssa.ValueId, List[ssa.ValueId]]] = [:]
-  var stored: Map[ssa.ValueId, Overwritten] = [:]
-  let incoming = compaction.link_incoming_arguments(
-    draft.blocks, value_count: draft.values.length(),
-    is_linked: fn(parameter) { ssa.find_region(draft.values, parameter) is Some(_) },
-  )
-  for index in 0..incoming.owner_count() {
-    let parameter = ssa.ValueId(index)
-    let arguments = incoming.list(index)
-    if !arguments.is_empty() && ssa.find_region(draft.values, parameter) is Some(region) {
-      mut sources.get_or_insert(region, default: [:]).insert(parameter, own arguments)
-    }
-  }
-  for block in draft.blocks {
-    for step in block.steps {
-      let footprint = footprints.trace(step)
-      for position in 0..footprint.length() {
-        let access = footprint.access(position)
-        if access.replaced() is Some(contents) && ssa.find_region(draft.values, contents.output) is Some(region)
-          && describe_overwritten(draft.values, access) is Some(written)
-        {
-          mut sources.get_or_insert(region, default: [:]).insert(contents.output, [contents.input])
-          mut stored.insert(contents.output, own written)
-        }
-      }
-    }
-  }
-  Overwrites(own sources, own stored, origins: contents_origins.find_contents_origins(draft))
-}
-
-fn Overwrites.find_overwritten(self, contents: ssa.ValueId, region: ssa.RegionId) -> Option[ssa.ValueId]
-  cost allocations == 0
-{
-  if !self.stored.contains_key(contents) { return None }
-  let input = self.sources.get(region)?.get(contents)?.first()?
-  Some(input)
-}
-
-fn Overwrites.skip_stores(self, range: addresses.Range, contents: ssa.ValueId, region: ssa.RegionId) -> ssa.ValueId
-  cost allocations == 0
-{
-  var earliest = contents
-  while self.stored.get(earliest) is Some(stored)
-    && stored.is_disjoint_from(range)
-    && self.find_overwritten(earliest, region) is Some(input)
-    && input.index < earliest.index
-    decreases earliest.index
-  {
-    earliest = input
-  }
-  earliest
-}
-
 internal type Entrance(block: ssa.BlockId, argument: ssa.ValueId)
 
 internal fn find_only_entrance(function: checker.Function, header: ssa.BlockId, position: UInt64) -> Option[Entrance] {
@@ -673,54 +450,12 @@ internal fn find_only_entrance(function: checker.Function, header: ssa.BlockId, 
   Some(Entrance(block: entrances[0].source, argument: entrances[0].find_argument(function.draft().blocks, position)?))
 }
 
-type RepeatedStores =
-  | Known(stored: List[Overwritten])
-  | Unknown
-
-fn Overwrites.list_repeated_stores(
-  self,
-  region: ssa.RegionId,
-  parameter: ssa.ValueId,
-  entering: ssa.ValueId,
-) -> RepeatedStores {
-  let Some(sources) = self.sources.get(region) else {
-    return RepeatedStores.Unknown
-  }
-  let Some(incoming) = sources.get(parameter) else {
-    return RepeatedStores.Unknown
-  }
-  let repeated = incoming.filter(fn(source) { source != entering })
-  var stored: List[Overwritten] = []
-  for contents in graph_walks.reach_beyond(repeated, sources, barrier: parameter) {
-    if contents == parameter {
-      continue
-    }
-    match self.stored.get(contents) {
-      Some(written) => mut stored.push(copy written)
-      None => if !sources.contains_key(contents) {
-        return RepeatedStores.Unknown
-      }
-    }
-  }
-  RepeatedStores.Known(own stored)
-}
-
-fn RepeatedStores.leave_unchanged(self, range: addresses.Range) -> Bool
-  cost allocations == 0
-{
-  match self {
-    Known(stored) => stored.all(fn(overwritten) { overwritten.is_disjoint_from(range) })
-    Unknown => false
-  }
-}
-
 fn find_loop_entrance(
   function: checker.Function,
-  overwrites: Overwrites,
-  repeated: mut Map[ssa.ValueId, RepeatedStores],
+  history: memory_changes.History,
+  repeated: mut Map[ssa.ValueId, memory_changes.LoopChanges],
   range: addresses.Range,
   parameter: ssa.ValueId,
-  region: ssa.RegionId,
   user: ssa.BlockId,
 ) -> Option[Entrance] {
   let draft = function.draft()
@@ -730,21 +465,20 @@ fn find_loop_entrance(
   let position = draft.blocks.get(header.index)?.parameters.index_of(parameter)?
   let entrance = find_only_entrance(function, header, position)?
   if !repeated.contains_key(parameter) {
-    mut repeated.insert(parameter, overwrites.list_repeated_stores(region, parameter, entering: entrance.argument))
+    mut repeated.insert(parameter, history.list_loop_changes(parameter, entering: entrance.argument))
   }
-  if repeated.get(parameter)?.leave_unchanged(range) { Some(entrance) } else { None }
+  if repeated.get(parameter)?.let_pass(range) { Some(entrance) } else { None }
 }
 
 fn place_load(
   function: checker.Function,
-  overwrites: Overwrites,
-  safety: LoadSafety,
+  history: memory_changes.History,
+  readable: readable_bytes.ReadableBytes,
   post_dominators: PostDominators,
-  repeated: mut Map[ssa.ValueId, RepeatedStores],
+  repeated: mut Map[ssa.ValueId, memory_changes.LoopChanges],
   homes: mut defining_blocks.DefiningBlocks,
   range: addresses.Range,
   address_home: ssa.BlockId,
-  region: ssa.RegionId,
   source: ssa.BlockId,
   current: Placement,
 ) -> Placement
@@ -766,24 +500,27 @@ fn place_load(
       && ((highest is Some(block) && dominators.dominates(block, block: target))
         || post_dominators.is_guaranteed_to_reach(start: target, goal: source))
   }
-  let known = safety.find_highest_block(function, overwrites, range, current.contents, user: current.block)
+  let known = readable.find_highest_block(function, range, current.contents, user: current.block)
   let moved = Placement(
     block: function.graph().climb_out_of_loops(current.block, may_enter: fn(outside) {
       limit.index <= outside.index && is_safe(known, outside)
     }),
     contents: current.contents,
   )
-  let earlier = overwrites.skip_stores(range, contents: current.contents, region)
+  var remaining = draft.values.length()
+  let earlier = memory_changes.find_earliest_equal_contents(
+    history.predecessors, range, contents: current.contents, memory_changes.Motion.Upward, barrier: None, mut remaining,
+  )
   let Some(entrance) = find_loop_entrance(
-    function, overwrites, mut repeated, range, parameter: earlier, region, user: current.block,
+    function, history, mut repeated, range, parameter: earlier, user: current.block,
   ) else { return moved }
   if entrance.block.index >= current.block.index || !dominators.dominates(address_home, block: entrance.block) {
     return moved
   }
-  let known_on_entry = safety.find_highest_block(function, overwrites, range, entrance.argument, user: entrance.block)
+  let known_on_entry = readable.find_highest_block(function, range, entrance.argument, user: entrance.block)
   if !is_safe(known_on_entry, entrance.block) { return moved }
   place_load(
-    function, overwrites, safety, post_dominators, mut repeated, mut homes, range, address_home, region, source,
+    function, history, readable, post_dominators, mut repeated, mut homes, range, address_home, source,
     current: Placement(block: entrance.block, contents: entrance.argument),
   )
 }
@@ -792,10 +529,10 @@ type PlacedStep(block: ssa.BlockId, step: ssa.Step)
 
 fn place_step(
   function: checker.Function,
-  overwrites: Overwrites,
-  safety: LoadSafety,
+  history: memory_changes.History,
+  readable: readable_bytes.ReadableBytes,
   post_dominators: PostDominators,
-  repeated: mut Map[ssa.ValueId, RepeatedStores],
+  repeated: mut Map[ssa.ValueId, memory_changes.LoopChanges],
   homes: mut defining_blocks.DefiningBlocks,
   block: ssa.BlockId,
   step_index: UInt64,
@@ -813,20 +550,18 @@ fn place_step(
   match step {
     Load(output, address, contents) => {
       if ssa.find_scalar_type(draft.values, output) is Some(type)
-        && ssa.find_region(draft.values, contents) is Some(region)
         && mut homes.find(draft.values, address) is Some(address_home)
       {
         let range = addresses.Range(address: addresses.locate(draft.values, address), bytes: type.bytes())
         let placement = place_load(
           function,
-          overwrites,
-          safety,
+          history,
+          readable,
           post_dominators,
           mut repeated,
           mut homes,
           range,
           address_home,
-          region,
           source: block,
           current: Placement(block, contents),
         )
@@ -865,11 +600,11 @@ internal fn hoist_invariants(function: own checker.Function) -> Result[checker.F
   if !function.graph().loops().has_loops() {
     return Ok(own function)
   }
-  let overwrites = find_overwrites(function)
-  let safety = find_load_safety(draft, function.graph().dominators(), overwrites)
+  let history = memory_changes.trace_history(draft)
+  let readable = readable_bytes.find_readable_bytes(draft, function.graph().dominators())
   let post_dominators = find_post_dominators(function)
   var homes = defining_blocks.DefiningBlocks.of(draft)
-  var repeated: Map[ssa.ValueId, RepeatedStores] = [:]
+  var repeated: Map[ssa.ValueId, memory_changes.LoopChanges] = [:]
   var retained: List[List[ssa.Step]] = List.filled([], count: block_count)
   var hoisted: List[List[ssa.Step]] = List.filled([], count: block_count)
   var moved_any = false
@@ -881,8 +616,8 @@ internal fn hoist_invariants(function: own checker.Function) -> Result[checker.F
     {
       let placed = place_step(
         function,
-        overwrites,
-        safety,
+        history,
+        readable,
         post_dominators,
         mut repeated,
         mut homes,
