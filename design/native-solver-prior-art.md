@@ -106,11 +106,41 @@ that Z3 proves and the native solver does not, and 2,930 that both prove.
 The differences in points 1 and 2 are therefore real, but they do not explain
 the queries that fail.
 
+## Instances during the search
+
+These measurements use the hard set in four orders of its assertions. The mean
+number of failures is 7.25 without a change.
+
+Z3 proves `h-3954`, `h-4168` and `h-1038` without a final check: a conflict
+arises before any assignment is complete. The native solver completes an
+assignment before it draws the instances of open formulas.
+
+| Query | Z3 instances | Native instances when its budget ends |
+|---|---|---|
+| `h-3954` | 1,118 | 229 |
+| `h-4168` | 596 | 207 |
+| `h-4593` | 1,665 | 138 |
+| `h-8345` | 3,530 | 195 |
+
+The step limits of the two solvers allow a similar number of instructions, by
+estimate. Z3 needs about a tenth of its limit on these queries.
+
+| Experiment | Mean failures | Verdict |
+|---|---|---|
+| Instances of depth 1 with triggers of several terms, before the first decision | 8.5 | Rejected |
+| Instances of depth 2 before the first decision | 20.75 | Rejected. Seven stubborn queries improve, and other queries drown. |
+| Half of the budget without early instances, then half with them | 7.5 | Rejected. Twice the budget gives 4.0. |
+| A learned unit clause keeps the decisions | 10.25 | Rejected. A return to level 0 acts as a restart. |
+| One price in time for every unit of effort | 8.25 | Rejected |
+
+An early instance helps only if its cost is small when it is irrelevant.
+
 ## Order of work
 
-1. Values that differ unless a constraint makes them equal.
-2. Incremental matching.
-3. Repair of products.
+Values that differ, incremental matching and the repair of products are done.
+
+1. Decide only what the model violates, so that an irrelevant clause is free.
+2. Draw instances during the search.
 
 ## Tests of prior art
 
