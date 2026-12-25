@@ -114,6 +114,12 @@ affects those costs even when the signature stays equal. Missing run
 information requires conservative invalidation. Evaluation still depends
 on the executable body in all these cases.
 
+A changed body can close a recursion through functions that did not change,
+whose proofs assumed that they do not recurse. The change clears the proof of
+each function that reaches the changed body and that the changed body reaches,
+by `Signature`, `Body` and `Reference` edges. A new definition needs no such
+walk, because a stored proof can reach it only through a changed body.
+
 A change can affect several paths through a recursive group. The traversal
 visits each definition at most once per change kind (body or cost).
 Only body changes invalidate lowered code, including when a proof
