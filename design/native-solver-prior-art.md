@@ -623,3 +623,32 @@ With the shares of 4,000,000 two of them are.
 
 When an obligation exhausts its budget, one more search now follows, with
 4,000,000. The first search is unchanged, so it can lose nothing.
+
+## Terms that a guess puts into instances
+
+A match binds a variable to the representative of the argument's class. Under a
+decision, the instance therefore mentions a term that is equal to the argument
+only by that decision, and it outlives the decision. Z3 binds the argument.
+
+The branch `native-bind-arguments` binds the argument, and uses representatives
+only before the first decision. It proves `a - (b - t) = t + (a - b)` modulo a
+power of two, which the solver missed before, and it takes 250 s instead of
+298 s on the compiler. A full comparison misses 4 queries instead of 3: it
+loses two that were proven in half a second. One of them is proven again
+without the definition of the signed reading of an integer, which it does not
+need.
+
+Rejected on top of it: skipping an instance whose arguments are congruent to
+those of an earlier one (6 misses, twice the time), and binding the literal or
+the construction of a class under a decision (77 instead of 83 past misses).
+
+Rejected without it: a law that relates two quotients of one dividend (82
+instead of 84 past misses), and bisection of a range that an integer split
+already bounds (no change).
+
+Rejected before it was built: a first search with only the facts nearest to the
+goal. For five missed queries, the distance of each fact from the goal was
+compared with a minimal set of facts that Z3 needs. By shared symbols, 1 to 3
+steps reach the needed facts and most of the others alike: one query has 16
+needed facts and 89 others at distance 1. By triggers, up to 21 of 24 needed
+facts are not reached at all. No limit on the distance separates them.
