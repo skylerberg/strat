@@ -4,6 +4,8 @@ use backend.meaning
 use backend.optimization
 use backend.optimization.addresses
 use backend.optimization.memory
+use backend.optimization.memory_changes
+use backend.optimization.readable_bytes
 use backend.optimization.rotation
 use backend.optimization.statics
 use backend.optimization.unused_steps
@@ -54,9 +56,11 @@ fn divide(left: ssa.ValueId, right: ssa.ValueId) -> ssa.TrappingOperation {
   )
 }
 
+type Evidence = Nothing | Claim | EarlierStore
+
 type StoredField = OtherField | LoadedField | OtherPointer
 
-fn build_loop_with_store(field: StoredField, loads_after_loop: Bool, is_claimed: Bool) -> checker.Function
+fn build_loop_with_store(field: StoredField, loads_after_loop: Bool, evidence: Evidence) -> checker.Function
   uses Panic
 {
   var builder = memory.start_aliasing([memory.pointer, memory.pointer, memory.word], results: [memory.word])
@@ -69,7 +73,14 @@ fn build_loop_with_store(field: StoredField, loads_after_loop: Bool, is_claimed:
   let other_base = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
   let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
   let initial = mut builder.add_parameter(entry, ssa.ValueType.Contents(region))
-  if is_claimed { mut builder.add_step(entry, examples.assume_readable(base, 8)) }
+  let entering = match evidence {
+    Nothing => initial
+    Claim => {
+      mut builder.add_step(entry, examples.assume_readable(base, 8))
+      initial
+    }
+    EarlierStore => memory.store(mut builder, entry, region, base, value: memory.number(mut builder, bits: 5), initial)
+  }
   let next_field = memory.field(mut builder, base, offset: 8)
   let stored_address = match field {
     OtherField => next_field
@@ -77,7 +88,7 @@ fn build_loop_with_store(field: StoredField, loads_after_loop: Bool, is_claimed:
     OtherPointer => other_base
   }
   let zero = memory.number(mut builder, bits: 0)
-  mut builder.finish_block(entry, memory.jump(head, [zero, zero, initial]))
+  mut builder.finish_block(entry, memory.jump(head, [zero, zero, entering]))
   let index = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
   let total = mut builder.add_parameter(head, ssa.ValueType.Scalar(memory.word))
   let contents = mut builder.add_parameter(head, ssa.ValueType.Contents(region))
@@ -105,7 +116,7 @@ fn run_loop_with_store(function: checker.Function) -> Result[List[UInt64], inter
 
 test "a load moves out of a loop that stores to a different field" uses Panic, RunForever {
   let hoisted = memory.accept_rewriting(
-    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: false, is_claimed: true)),
+    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: false, evidence: Evidence.Claim)),
   )
   assert count_loads_in(hoisted, block: 0) == 1 && count_loads_in(hoisted, block: 2) == 0
   assert run_loop_with_store(hoisted) == Ok([15])
@@ -113,10 +124,18 @@ test "a load moves out of a loop that stores to a different field" uses Panic, R
 
 test "a load in a zero-trip loop without a dereferenceable claim stays in the loop" uses Panic, RunForever {
   let hoisted = memory.accept_rewriting(
-    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: false, is_claimed: false)),
+    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: false, evidence: Evidence.Nothing)),
   )
   assert count_loads_in(hoisted, block: 0) == 0 && count_loads_in(hoisted, block: 2) == 1
   assert memory.run(hoisted, [0, 0, 0]) == Ok([0])
+}
+
+test "a load of a field that was stored above moves out of a loop that may not run" uses Panic, RunForever {
+  let hoisted = memory.accept_rewriting(
+    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: false, evidence: Evidence.EarlierStore)),
+  )
+  assert count_loads_in(hoisted, block: 0) == 1 && count_loads_in(hoisted, block: 2) == 0
+  assert run_loop_with_store(hoisted) == Ok([15])
 }
 
 test "the release passes keep a claim until a load has moved out of its loop" uses Panic, RunForever {
@@ -126,7 +145,7 @@ test "the release passes keep a claim until a load has moved out of its loop" us
     if pass is HoistInvariants { break }
   }
   let hoisted = optimization.optimize(
-    build_loop_with_store(StoredField.OtherField, loads_after_loop: false, is_claimed: true),
+    build_loop_with_store(StoredField.OtherField, loads_after_loop: false, evidence: Evidence.Claim),
     passes,
     statics.Statics.empty(),
     least_work: [:],
@@ -250,7 +269,7 @@ test "an unconditionally executed invariant load moves into the preheader" uses 
 test "a load stays in a loop that may store to its address" uses Panic, RunForever {
   for stored in [StoredField.LoadedField, StoredField.OtherPointer] {
     let hoisted = memory.accept_rewriting(
-      hoist_invariants(build_loop_with_store(stored, loads_after_loop: false, is_claimed: true)),
+      hoist_invariants(build_loop_with_store(stored, loads_after_loop: false, evidence: Evidence.Claim)),
     )
     assert count_loads_in(hoisted, block: 2) == 1
     assert run_loop_with_store(hoisted) == Ok([20])
@@ -259,7 +278,7 @@ test "a load stays in a loop that may store to its address" uses Panic, RunForev
 
 test "a load after a loop stays below the loop" uses Panic {
   let hoisted = memory.accept_rewriting(
-    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: true, is_claimed: true)),
+    hoist_invariants(build_loop_with_store(StoredField.OtherField, loads_after_loop: true, evidence: Evidence.Claim)),
   )
   assert count_loads_in(hoisted, block: 3) == 1
 }
@@ -1046,23 +1065,22 @@ test "place_load does not hoist into a loop entrance not dominated by address_ho
   assert entrance.index < function.graph().dominators().block_count()
   assert sibling.index < entrance.index && !function.graph().dominators().dominates(sibling, block: entrance)
   let draft = function.draft()
-  let overwrites = find_overwrites(function)
-  let safety = find_load_safety(draft, function.graph().dominators(), overwrites)
+  let history = memory_changes.trace_history(draft)
+  let readable = readable_bytes.find_readable_bytes(draft, function.graph().dominators())
   let post_dominators = find_post_dominators(function)
   var homes = defining_blocks.DefiningBlocks.of(draft)
-  var repeated: Map[ssa.ValueId, RepeatedStores] = [:]
+  var repeated: Map[ssa.ValueId, memory_changes.LoopChanges] = [:]
   let range = addresses.Range(address: addresses.locate(draft.values, address: base), bytes: memory.word.bytes())
   assert head.index < draft.blocks.length()
   let placed = place_load(
     function,
-    overwrites,
-    safety,
+    history,
+    readable,
     post_dominators,
     mut repeated,
     mut homes,
     range,
     address_home: sibling,
-    region,
     source: head,
     current: Placement(block: head, contents),
   )

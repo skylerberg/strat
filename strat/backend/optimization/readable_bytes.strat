@@ -1,0 +1,147 @@
+use backend.optimization.addresses
+use backend.optimization.contents_origins
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.dominance
+use backend.ssa.footprints
+use standard.numbers.integers
+use standard.ordering
+
+type AccessedObject(root: ssa.ValueId, indices: List[addresses.ScaledIndex], origin: Option[ssa.ValueId])
+
+type KnownObject(number: UInt64, size_classes: UInt64)
+
+type RangeKey(object: UInt64, size_class: UInt64, bucket: UInt64)
+
+type KnownRange(known_at: dominance.Point, offset: UInt64, end: UInt64)
+
+internal type ReadableBytes(
+  slots: List[ssa.Slot], result_address: Option[ssa.ValueId], origins: contents_origins.ContentsOrigins,
+  objects: Map[AccessedObject, KnownObject], ranges: Map[RangeKey, List[KnownRange]],
+)
+
+fn find_size_class(bytes: UInt64) -> UInt64
+  ensures result < 64
+{
+  63 - integers.leading_zeros(bytes | 1)
+}
+
+fn KnownRange.covers(self, offset: UInt64, end: UInt64) -> Bool {
+  self.offset <= offset && end <= self.end
+}
+
+fn ReadableBytes.record(
+  mut self, dominators: dominance.Dominators, known_at: dominance.Point, range: addresses.Range,
+  origin: Option[ssa.ValueId],
+)
+  requires known_at.block.index < dominators.block_count()
+{
+  let (address, bytes) = range
+  let Some(end) = integers.checked_add(address.offset, bytes) else { return }
+  let size_class = find_size_class(bytes)
+  let number = self.objects.length()
+  let object = mut self.objects.get_or_insert(
+    AccessedObject(root: address.root, indices: copy address.indices, origin), default: KnownObject(number, size_classes: 0),
+  )
+  object.size_classes = object.size_classes | (1 << size_class)
+  let key = RangeKey(object: object.number, size_class, bucket: address.offset >> size_class)
+  let known = mut self.ranges.get_or_insert(key, default: [])
+  let is_known = origin is Some(_) && known.any(fn(earlier) {
+    earlier.covers(address.offset, end) && dominators.dominates(earlier.known_at.block, known_at.block)
+  })
+  if !is_known { mut known.push(KnownRange(known_at, offset: address.offset, end)) }
+}
+
+fn find_result_address(draft: ssa.Draft) -> Option[ssa.ValueId] {
+  if !draft.signature().has_indirect_result() { return None }
+  copy draft.blocks.first()?.parameters.first()
+}
+
+internal fn find_readable_bytes(draft: ssa.Draft, dominators: dominance.Dominators) -> ReadableBytes {
+  var readable = ReadableBytes(
+    slots: copy draft.header.slots, result_address: find_result_address(draft),
+    origins: contents_origins.find_contents_origins(draft), objects: [:], ranges: [:],
+  )
+  for index, block in draft.blocks.enumerate() {
+    if index >= dominators.block_count() { continue }
+    for step_index, step in block.steps.enumerate() {
+      let known_at = dominance.Point(block: ssa.BlockId(index), position: step_index + 1)
+      if step is Assume(value, claim) {
+        let stated = addresses.Range(address: addresses.locate(draft.values, value), bytes: claim.readable_bytes())
+        mut readable.record(dominators, known_at, stated, origin: None)
+      }
+      let footprint = footprints.trace(step)
+      for position in 0..footprint.length() {
+        let access = footprint.access(position)
+        if access is Read(memory, ..) | Write(memory, ..) && memory is Scalar(..) && access.used() is Some(contents)
+          && addresses.locate_range(draft.values, memory) is Some(accessed)
+        {
+          mut readable.record(dominators, known_at, accessed, origin: Some(readable.origins.of(contents)))
+        }
+      }
+    }
+  }
+  own readable
+}
+
+fn ReadableBytes.are_always_valid(self, range: addresses.Range) -> Bool {
+  if !range.address.indices.is_empty() { return false }
+  if self.result_address == Some(range.address.root) { return true }
+  range.address.origin is Slot(slot)
+    && self.slots.get(slot.index) is Some(described)
+    && integers.checked_add(range.address.offset, range.bytes) is Some(end)
+    && end <= described.bytes
+}
+
+fn ReadableBytes.list_covering(self, range: addresses.Range, origin: Option[ssa.ValueId]) -> List[dominance.Point] {
+  let Some(object) = self.objects.get(
+    AccessedObject(root: range.address.root, indices: copy range.address.indices, origin),
+  ) else { return [] }
+  let offset = range.address.offset
+  let Some(end) = integers.checked_add(offset, range.bytes) else { return [] }
+  var covering: List[dominance.Point] = []
+  for size_class: UInt64 in 0..64 {
+    if ((object.size_classes >> size_class) & 1) == 0 { continue }
+    let bucket = offset >> size_class
+    for distance in 0..ordering.min(bucket, 2) + 1 {
+      let key = RangeKey(object: object.number, size_class, bucket: bucket - distance)
+      for known in self.ranges.get(key).unwrap_or([]) {
+        if known.covers(offset, end) { mut covering.push(known.known_at) }
+      }
+    }
+  }
+  own covering
+}
+
+fn ReadableBytes.list_known(
+  self, function: checker.Function, range: addresses.Range, contents: ssa.ValueId,
+) -> List[dominance.Point] {
+  let origin = self.origins.of(contents)
+  let Some(since) = function.homes().get(origin.index).unwrap_or(None) else { return [] }
+  var known = self.list_covering(range, origin: None)
+  mut known.append(self.list_covering(range, origin: Some(origin)))
+  known.filter(fn(point) { dominance.precedes(function.graph().dominators(), since, point) })
+}
+
+internal fn ReadableBytes.find_highest_block(
+  self, function: checker.Function, range: addresses.Range, contents: ssa.ValueId, user: ssa.BlockId,
+) -> Option[ssa.BlockId]
+  requires user.index < function.graph().dominators().block_count()
+{
+  if self.are_always_valid(range) { return Some(ssa.BlockId(0)) }
+  var highest: Option[ssa.BlockId] = None
+  for (block, ..) in self.list_known(function, range, contents) {
+    let is_higher = highest is None || (highest is Some(higher) && block.index < higher.index)
+    if is_higher && function.graph().dominators().dominates(block, block: user) { highest = Some(block) }
+  }
+  highest
+}
+
+internal fn ReadableBytes.are_known_at(
+  self, function: checker.Function, range: addresses.Range, contents: ssa.ValueId, user: dominance.Point,
+) -> Bool {
+  self.are_always_valid(range)
+    || self.list_known(function, range, contents).any(fn(point) {
+      dominance.precedes(function.graph().dominators(), point, user)
+    })
+}

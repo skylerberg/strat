@@ -1,0 +1,179 @@
+use backend.meaning
+use backend.optimization.addresses
+use backend.scalar
+use backend.ssa
+use backend.ssa.compaction
+use backend.ssa.footprints
+use backend.ssa.graph_walks
+
+internal type Predecessor =
+  | Stored(range: addresses.Range, type: scalar.Scalar, value: ssa.ValueId, input: ssa.ValueId, is_zero: Bool)
+  | Copied(
+      target: addresses.Range,
+      source: addresses.Address,
+      source_value: ssa.ValueId,
+      input: ssa.ValueId,
+      source_contents: ssa.ValueId,
+    )
+  | Unmeasured(origin: addresses.RootOrigin, input: ssa.ValueId)
+  | Moved(input: ssa.ValueId)
+  | Ended(slot: addresses.Range, input: ssa.ValueId)
+
+internal type Motion = Upward | Downward
+
+internal fn Predecessor.input(self) -> ssa.ValueId
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Stored(input, ..) | Copied(input, ..) | Unmeasured(input, ..) | Moved(input) | Ended(input, ..) => input
+  }
+}
+
+internal fn Predecessor.lets_pass(self, range: addresses.Range, motion: Motion) -> Bool {
+  match self {
+    Stored(range: written, ..) | Copied(target: written, ..) => range.is_disjoint_from(written)
+    Unmeasured(origin, ..) => range.address.origin.is_disjoint_from(origin)
+    Moved(_) => motion is Downward
+    Ended(slot, ..) => motion is Upward || range.is_disjoint_from(slot)
+  }
+}
+
+internal fn find_earliest_equal_contents(
+  predecessors: Map[ssa.ValueId, Predecessor],
+  range: addresses.Range,
+  contents: ssa.ValueId,
+  motion: Motion,
+  barrier: Option[ssa.ValueId],
+  remaining: mut UInt64,
+) -> ssa.ValueId
+  ensures result.index <= contents.index && remaining <= old(remaining)
+{
+  var position = contents
+  while remaining > 0
+    invariant position.index <= contents.index && remaining <= old(remaining)
+    decreases remaining
+  {
+    remaining -= 1
+    if barrier == Some(position) { break }
+    let Some(predecessor) = predecessors.get(position) else { break }
+    let input = predecessor.input()
+    if !predecessor.lets_pass(range, motion) || input.index >= position.index { break }
+    position = input
+  }
+  position
+}
+
+fn is_zero(values: List[ssa.Value], value: ssa.ValueId) -> Bool {
+  match values.get(value.index) {
+    Some(Computed(Constant(bits, ..))) => bits == 0
+    Some(Computed(VectorConstant(bits, ..))) => bits == meaning.VectorBits.zero()
+    _ => false
+  }
+}
+
+internal type DescribedWrite(output: ssa.ValueId, predecessor: Predecessor)
+
+fn describe_predecessor(header: ssa.Header, values: List[ssa.Value], access: footprints.Access) -> Option[Predecessor] {
+  match access {
+    Write(contents, memory) => {
+      let Scalar(value, ..) = memory else { return None }
+      Some(Predecessor.Stored(
+        range: addresses.locate_range(values, memory)?, type: ssa.find_scalar_type(values, value)?, value,
+        input: contents.input, is_zero: is_zero(values, value),
+      ))
+    }
+    EndSlot(slot, contents) =>
+      Some(Predecessor.Ended(slot: addresses.locate_ended_slot(header, slot, contents), input: contents.input))
+    Move(source, ..) => Some(Predecessor.Moved(input: source))
+    Read(..) | Synchronize(..) | Create(..) | Consume(..) | Begin(_) | End(_) => None
+  }
+}
+
+fn describe_copied(values: List[ssa.Value], source: footprints.Access.Read, target: footprints.Access.Write) -> Option[Predecessor] {
+  let (Block(address: source_value, ..), Block(address: written, bytes)) = (source.memory, target.memory) else { return None }
+  if ssa.constant_of(values, bytes) is None {
+    let origin = addresses.locate(values, address: written).origin
+    return Some(Predecessor.Unmeasured(origin, input: target.contents.input))
+  }
+  Some(Predecessor.Copied(
+    target: addresses.locate_range(values, target.memory)?, source: addresses.locate(values, address: source_value),
+    source_value, input: target.contents.input, source_contents: source.contents,
+  ))
+}
+
+internal fn describe_write(
+  header: ssa.Header, values: List[ssa.Value], step: ssa.Step,
+) -> Option[DescribedWrite] {
+  match footprints.trace(step) {
+    Single(access) =>
+      Some(DescribedWrite(output: access.defined()?, predecessor: describe_predecessor(header, values, access)?))
+    Copying(source, target) =>
+      Some(DescribedWrite(output: target.contents.output, predecessor: describe_copied(values, source, target)?))
+    Nothing | Calling(_) => None
+  }
+}
+
+internal fn collect_predecessors(
+  draft: ssa.Draft,
+) -> Map[ssa.ValueId, Predecessor] {
+  var predecessors: Map[ssa.ValueId, Predecessor] = [:]
+  for block in draft.blocks {
+    for step in block.steps {
+      if describe_write(draft.header, draft.values, step) is Some(write) {
+        mut predecessors.insert(write.output, copy write.predecessor)
+      }
+    }
+  }
+  predecessors
+}
+
+internal type LoopChanges =
+  | Listed(changes: List[Predecessor])
+  | Unlisted
+
+internal fn LoopChanges.let_pass(self, range: addresses.Range) -> Bool {
+  match self {
+    Listed(changes) => changes.all(fn(change) { change.lets_pass(range, Motion.Upward) })
+    Unlisted => false
+  }
+}
+
+internal type History(predecessors: Map[ssa.ValueId, Predecessor], arriving: graph_walks.Links[ssa.ValueId])
+
+internal fn trace_history(draft: ssa.Draft) -> History {
+  History(
+    predecessors: collect_predecessors(draft),
+    arriving: compaction.link_incoming_arguments(
+      draft.blocks, value_count: draft.values.length(),
+      is_linked: fn(parameter) { ssa.find_region(draft.values, parameter) is Some(_) },
+    ),
+  )
+}
+
+internal fn History.list_loop_changes(self, parameter: ssa.ValueId, entering: ssa.ValueId) -> LoopChanges {
+  let count = self.arriving.owner_count()
+  var reached = graph_walks.Walk.over(count)
+  if parameter.index >= count { return LoopChanges.Unlisted }
+  for argument in self.arriving.list(parameter.index) { if argument != entering { mut reached.enter(argument.index) } }
+  var changes: List[Predecessor] = []
+  while mut reached.advance() is Some(index)
+    decreases reached.remaining()
+  {
+    if index == parameter.index || index >= count { continue }
+    if self.predecessors.get(ssa.ValueId(index)) is Some(change) {
+      mut changes.push(copy change)
+      mut reached.enter(change.input().index)
+      continue
+    }
+    let arguments = self.arriving.list(index)
+    if arguments.is_empty() { return LoopChanges.Unlisted }
+    proof let remaining = reached.remaining()
+    for argument in arguments
+      invariant reached.remaining() == remaining
+    {
+      mut reached.enter(argument.index)
+    }
+  }
+  LoopChanges.Listed(own changes)
+}
