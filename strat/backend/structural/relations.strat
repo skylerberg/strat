@@ -1,0 +1,297 @@
+use backend.callables
+use backend.emission
+use backend.meaning
+use backend.numbers
+use backend.scalar
+use backend.ssa
+use backend.structural
+use support.tables
+
+public type Relation = Equality | Order
+
+public let less_index: UInt64 = 0
+public let equal_index: UInt64 = 1
+let greater_index: UInt64 = 2
+
+type Verdict(unequal: tables.Id[ssa.Node], is_same: tables.Id[ssa.Node])
+
+internal type Operands(left: tables.Id[ssa.Node], right: tables.Id[ssa.Node])
+
+fn Operands.offset(self, builder: mut emission.Builder, bytes: UInt64) -> Operands {
+  Operands(left: mut builder.offset(self.left, bytes), right: mut builder.offset(self.right, bytes))
+}
+
+internal fn Operands.element(self, builder: mut emission.Builder, index: tables.Id[ssa.Node], stride: UInt64) -> Operands {
+  Operands(left: mut builder.element(self.left, index, stride), right: mut builder.element(self.right, index, stride))
+}
+
+fn Operands.load(self, builder: mut emission.Builder, type: scalar.Scalar) -> Operands {
+  Operands(left: mut builder.load(type, self.left), right: mut builder.load(type, self.right))
+}
+
+fn unsigned_integer(width: scalar.Width) -> numbers.Numeric
+  cost allocations == 0
+{
+  numbers.Numeric.Integer(scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width))
+}
+
+let unsigned_word: numbers.Numeric = unsigned_integer(scalar.Width.Bits64)
+
+fn relate(builder: mut emission.Builder, relation: Relation, numeric: numbers.Numeric, operands: Operands) -> Verdict {
+  let (left, right) = operands
+  let is_same = numbers.compare_in_order(mut builder, numbers.OrderComparison.Equal, numeric, left, right)
+  if relation is Equality { return Verdict(unequal: mut builder.constant(meaning.truth, bits: 0), is_same) }
+  let precedes = numbers.compare_in_order(mut builder, numbers.OrderComparison.Less, numeric, left, right)
+  let less = mut builder.constant(meaning.truth, less_index)
+  let greater = mut builder.constant(meaning.truth, greater_index)
+  Verdict(unequal: numbers.select(mut builder, meaning.truth, precedes, yes: less, no: greater), is_same)
+}
+
+internal type Differences(relation: Relation, arrivals: List[emission.Arrival])
+
+internal fn Differences.none(relation: Relation) -> Differences { Differences(relation, arrivals: []) }
+
+fn Differences.leave_unless_same(mut self, builder: mut emission.Builder, verdict: Verdict) {
+  let arms = mut builder.branch(verdict.is_same)
+  mut builder.resume(arms.no)
+  mut self.arrivals.push(mut builder.leave([verdict.unequal]))
+  mut builder.resume(arms.yes)
+}
+
+internal fn Differences.join(own self, builder: mut emission.Builder) -> tables.Id[ssa.Node] {
+  let same = mut builder.constant(meaning.truth, bits: if self.relation is Equality { 1 } else { equal_index })
+  var arrivals = own self.arrivals
+  mut arrivals.push(mut builder.leave([same]))
+  (mut builder.join(own arrivals, types: [meaning.truth]))[0]
+}
+
+internal fn Differences.compare_words(mut self, builder: mut emission.Builder, words: Operands) {
+  mut self.leave_unless_same(mut builder, relate(mut builder, self.relation, unsigned_word, words))
+}
+
+fn Differences.compare_scalars(mut self, builder: mut emission.Builder, numeric: numbers.Numeric, operands: Operands) {
+  let loaded = operands.load(mut builder, numeric.scalar())
+  mut self.leave_unless_same(mut builder, relate(mut builder, self.relation, numeric, loaded))
+}
+
+fn Differences.compare_through(mut self, builder: mut emission.Builder, callee: callables.Function, operands: Operands)
+  uses Panic
+{
+  var arguments = structural.pass(mut builder, callee.callable.parameters[0].passing, operands.left)
+  mut arguments.append(structural.pass(mut builder, callee.callable.parameters[1].passing, operands.right))
+  let value = structural.call_for_scalar(mut builder, callee, own arguments)
+  let verdict = match self.relation {
+    Equality => Verdict(unequal: mut builder.constant(meaning.truth, bits: 0), is_same: value)
+    Order => {
+      let equal = mut builder.constant(meaning.truth, equal_index)
+      let is_equal = meaning.IntegerComparison.Equal
+      Verdict(unequal: value, is_same: numbers.compare_integers(mut builder, is_equal, scalar.Width.Bits8, left: value, right: equal))
+    }
+  }
+  mut self.leave_unless_same(mut builder, verdict)
+}
+
+fn has_byte_order[Callee: Copyable + Equal](relation: Relation, component: structural.Component[structural.RelatedLeaf[Callee]]) -> Bool {
+  component is Whole(Scalar(Integer(type))) && type.width is Bits8 && (relation is Equality || type.signedness is Unsigned)
+}
+
+fn is_padding_free[Callee: Copyable + Equal](component: structural.Component[structural.RelatedLeaf[Callee]], size: UInt64) -> Bool {
+  match component {
+    Whole(Scalar(Integer(_))) => true
+    Fields(parts) => {
+      var cursor: UInt64 = 0
+      for (bytes, component: held) in parts {
+        if bytes.start != cursor || !is_padding_free(held, bytes.length()) { return false }
+        cursor = bytes.end
+      }
+      cursor == size
+    }
+    _ => false
+  }
+}
+
+type Chunk = TwoWords | Single(width: scalar.Width)
+
+fn Chunk.bytes(self) -> UInt64
+  ensures 1 <= result && result <= 16
+  cost allocations == 0
+{
+  match self {
+    TwoWords => 16
+    Single(width) => width.bytes()
+  }
+}
+
+let single_chunks: List[Chunk] = [
+  Chunk.Single(scalar.Width.Bits64), Chunk.Single(scalar.Width.Bits32), Chunk.Single(scalar.Width.Bits16),
+  Chunk.Single(scalar.Width.Bits8),
+]
+
+fn find_word_difference(builder: mut emission.Builder, words: Operands) -> tables.Id[ssa.Node] {
+  let (left, right) = words.load(mut builder, meaning.word)
+  numbers.combine_integers(mut builder, meaning.IntegerBinary.ExclusiveOr, scalar.Width.Bits64, left, right)
+}
+
+fn Differences.compare_chunk(mut self, builder: mut emission.Builder, chunk: Chunk, operands: Operands) {
+  match chunk {
+    Single(width) => mut self.compare_scalars(mut builder, unsigned_integer(width), operands)
+    TwoWords => {
+      let left = find_word_difference(mut builder, operands)
+      let right = find_word_difference(mut builder, operands.offset(mut builder, bytes: 8))
+      let difference = numbers.combine_integers(mut builder, meaning.IntegerBinary.Or, scalar.Width.Bits64, left, right)
+      mut self.compare_words(mut builder, Operands(left: difference, right: mut builder.word(0)))
+    }
+  }
+}
+
+fn Differences.compare_equal_block(mut self, builder: mut emission.Builder, operands: Operands, size: UInt64) {
+  var offset: UInt64 = 0
+  for chunk in single_chunks
+    invariant offset <= size
+  {
+    while size - offset >= chunk.bytes()
+      invariant offset <= size
+      decreases size - offset
+    {
+      mut self.compare_chunk(mut builder, chunk, operands.offset(mut builder, offset))
+      offset += chunk.bytes()
+    }
+  }
+}
+
+fn Differences.compare_equal_bytes(mut self, builder: mut emission.Builder, operands: Operands, count: tables.Id[ssa.Node])
+{
+  var chunks = [Chunk.TwoWords]
+  mut chunks.append_items(single_chunks)
+  var arrivals: List[emission.Arrival] = []
+  for chunk in chunks {
+    let size = mut builder.word(chunk.bytes())
+    let arms = mut builder.branch(structural.is_less(mut builder, count, size))
+    mut builder.resume(arms.no)
+    let last = numbers.subtract_words(mut builder, left: count, right: size)
+    if chunk is TwoWords {
+      let counted = structural.count_to(mut builder, limit: last)
+      mut self.compare_chunk(mut builder, chunk, operands.element(mut builder, counted.index, stride: 1))
+      counted.advance(mut builder, chunk.bytes())
+    } else if chunk.bytes() > 1 {
+      mut self.compare_chunk(mut builder, chunk, operands)
+    }
+    mut self.compare_chunk(mut builder, chunk, operands.element(mut builder, last, stride: 1))
+    mut arrivals.push(mut builder.leave([]))
+    mut builder.resume(arms.yes)
+  }
+  mut arrivals.push(mut builder.leave([]))
+  let _ = mut builder.join(own arrivals, types: [])
+}
+
+fn Differences.order_words(mut self, builder: mut emission.Builder, words: Operands) {
+  let swap = meaning.Unary.OnInteger(operator: meaning.IntegerUnary.SwapBytes, width: scalar.Width.Bits64)
+  let loaded = words.load(mut builder, meaning.word)
+  let left = mut builder.compute(ssa.Operator.Unary(swap), [loaded.left])
+  let right = mut builder.compute(ssa.Operator.Unary(swap), [loaded.right])
+  let (is_same, ..) = relate(mut builder, Relation.Equality, unsigned_word, loaded)
+  let (unequal, ..) = relate(mut builder, Relation.Order, unsigned_word, Operands(left, right))
+  mut self.leave_unless_same(mut builder, Verdict(unequal, is_same))
+}
+
+fn Differences.compare_ordered_bytes(mut self, builder: mut emission.Builder, operands: Operands, count: tables.Id[ssa.Node]) {
+  let eight = mut builder.word(8)
+  let arms = mut builder.branch(structural.is_less(mut builder, count, eight))
+  mut builder.resume(arms.no)
+  let last = numbers.subtract_words(mut builder, left: count, right: eight)
+  let words = structural.count_to(mut builder, limit: last)
+  mut self.order_words(mut builder, operands.element(mut builder, words.index, stride: 1))
+  words.advance(mut builder, distance: 8)
+  mut self.order_words(mut builder, operands.element(mut builder, last, stride: 1))
+  let compared_words = mut builder.leave([])
+  mut builder.resume(arms.yes)
+  let bytes = structural.count_to(mut builder, limit: count)
+  mut self.compare_scalars(
+    mut builder, unsigned_integer(scalar.Width.Bits8), operands.element(mut builder, bytes.index, stride: 1),
+  )
+  bytes.advance(mut builder, distance: 1)
+  let _ = mut builder.join([own compared_words, mut builder.leave([])], types: [])
+}
+
+let unrolled_comparison_bytes: UInt64 = 64
+
+fn Differences.compare_equal_integers(mut self, builder: mut emission.Builder, operands: Operands, size: UInt64) {
+  if size <= unrolled_comparison_bytes {
+    mut self.compare_equal_block(mut builder, operands, size)
+  } else {
+    mut self.compare_equal_bytes(mut builder, operands, count: mut builder.word(size))
+  }
+}
+
+internal fn Differences.compare_elements[Callee: Copyable + Equal](
+  mut self, builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic),
+  element: structural.Component[structural.RelatedLeaf[Callee]], stride: UInt64, elements: Operands, count: tables.Id[ssa.Node],
+)
+  uses Panic
+{
+  if has_byte_order(self.relation, element) {
+    return match self.relation {
+      Equality => mut self.compare_equal_bytes(mut builder, elements, count)
+      Order => mut self.compare_ordered_bytes(mut builder, elements, count)
+    }
+  }
+  let counted = structural.count_to(mut builder, limit: count)
+  mut self.compare(mut builder, find, element, size: stride, elements.element(mut builder, counted.index, stride))
+  counted.advance(mut builder, distance: 1)
+}
+
+fn Differences.compare_parts[Callee: Copyable + Equal](
+  mut self, builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic),
+  parts: List[structural.Part[structural.RelatedLeaf[Callee]]], operands: Operands,
+)
+  uses Panic
+{
+  for (bytes, component) in parts {
+    mut self.compare(mut builder, find, component, bytes.length(), operands.offset(mut builder, bytes.start))
+  }
+}
+
+internal fn Differences.compare[Callee: Copyable + Equal](
+  mut self, builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic),
+  component: structural.Component[structural.RelatedLeaf[Callee]], size: UInt64, operands: Operands,
+)
+  uses Panic
+{
+  if self.relation is Equality && size > 0 && is_padding_free(component, size) {
+    return mut self.compare_equal_integers(mut builder, operands, size)
+  }
+  match component {
+    Whole(Scalar(numeric)) => mut self.compare_scalars(mut builder, numeric, operands)
+    Whole(Calls(callee)) => mut self.compare_through(mut builder, find(callee), operands)
+    Fields(parts) => mut self.compare_parts(mut builder, find, parts, operands)
+    Elements(element, ..) if self.relation is Equality && has_byte_order(self.relation, element) =>
+      mut self.compare_equal_integers(mut builder, operands, size)
+    Elements(element, stride, count) =>
+      mut self.compare_elements(mut builder, find, element, stride, operands, count: mut builder.word(count))
+    Variants(encoding, variants: listed) => {
+      let left = structural.load_discriminant(mut builder, encoding, listed.length(), operands.left)
+      let right = structural.load_discriminant(mut builder, encoding, listed.length(), operands.right)
+      mut self.compare_words(
+        mut builder, Operands(left: left.number_variant(mut builder), right: right.number_variant(mut builder)),
+      )
+      var arrivals: List[emission.Arrival] = []
+      for (point, variant) in structural.switch_variant(mut builder, left, listed) {
+        mut builder.resume(point)
+        mut self.compare_parts(mut builder, find, listed[variant], operands)
+        mut arrivals.push(mut builder.leave([]))
+      }
+      let _ = mut builder.join(own arrivals, types: [])
+    }
+  }
+}
+
+public fn write_relation[Callee: Copyable + Equal](
+  builder: mut emission.Builder, find: (fn(Callee) -> view callables.Function uses Panic), relation: Relation,
+  component: structural.Component[structural.RelatedLeaf[Callee]], size: UInt64, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  var differences = Differences.none(relation)
+  mut differences.compare(mut builder, find, component, size, Operands(left, right))
+  (own differences).join(mut builder)
+}
