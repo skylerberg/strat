@@ -1,0 +1,164 @@
+use backend.optimization.choices
+use backend.ssa
+use backend.ssa.graph_walks
+use backend.ssa.latencies
+use backend.symbol
+use standard.ordering
+use support.tables
+
+type Dependence(reader: tables.Id[ssa.Node], source: tables.Id[ssa.Node], cycles: Float64, is_repeated: Bool)
+
+let cycles_of_selection: Float64 = 1.0
+
+fn list_edge_dependences(function: ssa.Function) -> List[Dependence] {
+  let blocks = function.blocks()
+  var dependences: List[Dependence] = []
+  for position in 0..blocks.length() {
+    for (target, arguments) in blocks.at(blocks.key(position)).exit.edges {
+      if !blocks.has(target) { continue }
+      for index, reader in blocks.at(target).parameters.enumerate() {
+        if arguments.get(index) is Some(source) {
+          mut dependences.push(Dependence(reader, source: copy source, cycles: 0.0, is_repeated: target.index <= position))
+        }
+      }
+    }
+  }
+  own dependences
+}
+
+fn list_choice_dependences(function: ssa.Function, listed: List[choices.Choice]) -> List[Dependence] {
+  let blocks = function.blocks()
+  listed.flat_map(fn(choice) {
+    if !blocks.has(choice.yes.target) { return [] }
+    let parameters = blocks.at(choice.yes.target).parameters
+    choice.list_differences().filter_map(fn(difference) {
+      let reader = copy parameters.get(difference.position)?
+      Some(Dependence(reader, source: choice.condition, cycles: cycles_of_selection, is_repeated: choice.yes.target.index <= choice.source.index))
+    })
+  })
+}
+
+fn list_recursive_dependences(function: ssa.Function, itself: symbol.Symbol) -> List[Dependence] {
+  let nodes = function.nodes()
+  let calls = function.blocks().entries().flat_map(fn(block) {
+    var passed = block.effects.filter_map(fn(effect) {
+      if nodes.has(effect) && nodes.at(effect).operator is Call(callee: Named(function: Defined(symbol: called, ..)), ..) && called == itself {
+        Some(copy nodes.at(effect).operands)
+      } else {
+        None
+      }
+    })
+    if block.exit.kind is TailCall(callee: Named(function: Defined(symbol: called, ..)), ..) && called == itself {
+      mut passed.push(copy block.exit.operands)
+    }
+    own passed
+  })
+  if calls.is_empty() { return [] }
+  var dependences: List[Dependence] = []
+  for position in 0..nodes.length() {
+    let reader = nodes.key(position)
+    let Argument(position: argument, ..) = nodes.at(reader).operator else { continue }
+    for passed in calls {
+      if passed.get(argument) is Some(source) { mut dependences.push(Dependence(reader, source: copy source, cycles: 0.0, is_repeated: true)) }
+    }
+  }
+  own dependences
+}
+
+fn list_dependences(function: ssa.Function, listed: List[choices.Choice], itself: symbol.Symbol) -> List[Dependence] {
+  let nodes = function.nodes()
+  var dependences: List[Dependence] = []
+  for position in 0..nodes.length() {
+    let reader = nodes.key(position)
+    let cycles = latencies.cycles_of(function, reader)
+    for source in nodes.at(reader).operands { mut dependences.push(Dependence(reader, source, cycles, is_repeated: false)) }
+  }
+  mut dependences.append(list_edge_dependences(function))
+  mut dependences.append(list_choice_dependences(function, listed))
+  mut dependences.append(list_recursive_dependences(function, itself))
+  own dependences
+}
+
+fn link(dependences: List[Dependence], count: UInt64, by_reader: Bool) -> tables.Rows[ssa.Node, Dependence]
+  uses Panic
+{
+  tables.group_values(
+    count, dependences, key: fn(dependence) { if by_reader { dependence.reader.index } else { dependence.source.index } },
+    value: fn(dependence) { copy dependence },
+  )
+}
+
+fn list_sources_first(sources: tables.Rows[ssa.Node, Dependence]) -> List[UInt64] {
+  var walk = graph_walks.SourcesFirst.over(sources.length())
+  var listed: List[UInt64] = List.with_capacity(sources.length())
+  for root in 0..sources.length() {
+    mut listed.append(mut walk.visit(root, list_sources: fn(node) {
+      if node < sources.length() { sources.at(tables.Id(node)).map(fn(dependence) { dependence.source.index }) } else { [] }
+    }))
+  }
+  own listed
+}
+
+fn find_cycles(sources: tables.Rows[ssa.Node, Dependence], readers: tables.Rows[ssa.Node, Dependence]) -> List[UInt64] {
+  var cycles: List[UInt64] = List.filled(0, count: sources.length())
+  var walk = graph_walks.SourcesFirst.over(readers.length())
+  for root in list_sources_first(sources).reversed() {
+    let members = mut walk.visit(root, list_sources: fn(node) {
+      if node < readers.length() { readers.at(tables.Id(node)).map(fn(dependence) { dependence.reader.index }) } else { [] }
+    })
+    for member in members {
+      if member < cycles.length() { cycles[member] = root }
+    }
+  }
+  own cycles
+}
+
+public type Recurrences(cycles: List[UInt64], arrivals: List[Float64], departures: List[Float64])
+
+public fn find_recurrences(function: ssa.Function, listed: List[choices.Choice], itself: symbol.Symbol) -> Recurrences
+  uses Panic
+{
+  let dependences = list_dependences(function, listed, itself)
+  if !dependences.any(fn(dependence) { dependence.is_repeated }) { return Recurrences(cycles: [], arrivals: [], departures: []) }
+  let count = function.nodes().length()
+  let cycles = find_cycles(link(dependences, count, by_reader: true), link(dependences, count, by_reader: false))
+  let in_round = dependences.filter(fn(dependence) {
+    !dependence.is_repeated && cycles.get(dependence.reader.index) == cycles.get(dependence.source.index)
+  })
+  let sources = link(in_round, count, by_reader: true)
+  let order = list_sources_first(sources)
+  var arrivals: List[Float64] = List.filled(0.0, count)
+  var departures: List[Float64] = List.filled(0.0, count)
+  for node in order {
+    if node >= sources.length() { continue }
+    for (source, cycles: delay, ..) in sources.at(tables.Id(node)) { postpone(mut arrivals, node, time_at(arrivals, source.index) + delay) }
+  }
+  for node in order.reversed() {
+    if node >= sources.length() { continue }
+    for (source, cycles: delay, ..) in sources.at(tables.Id(node)) { postpone(mut departures, source.index, time_at(departures, node) + delay) }
+  }
+  Recurrences(own cycles, own arrivals, own departures)
+}
+
+fn time_at(times: List[Float64], node: UInt64) -> Float64 { copy times.get(node).unwrap_or(0.0) }
+
+fn postpone(times: mut List[Float64], node: UInt64, time: Float64)
+  ensures times.length() == old(times.length())
+{
+  if node < times.length() { times[node] = ordering.max(times[node], time) }
+}
+
+public fn Recurrences.repeats_with(self, first: tables.Id[ssa.Node], second: tables.Id[ssa.Node]) -> Bool {
+  self.cycles.get(first.index) is Some(cycle) && self.cycles.get(second.index) == Some(cycle)
+}
+
+public fn Recurrences.measure_delay(self, choice: choices.Choice, difference: choices.Difference, parameter: tables.Id[ssa.Node]) -> Float64 {
+  let arrival_of = fn(node: tables.Id[ssa.Node]) { if self.repeats_with(node, parameter) { time_at(self.arrivals, node.index) } else { 0.0 } }
+  let is_carried = [choice.condition, difference.yes, difference.no].any(fn(node) { self.repeats_with(node, parameter) })
+  if !is_carried { return 0.0 }
+  let is_next_round = choice.yes.target.index <= choice.source.index
+  let rest = if is_next_round { 0.0 } else { time_at(self.departures, parameter.index) }
+  let branched = fn(node: tables.Id[ssa.Node]) { if self.repeats_with(node, parameter) { arrival_of(node) + rest } else { 0.0 } }
+  let selected = [choice.condition, difference.yes, difference.no].fold(0.0, fn(latest, node) { ordering.max(latest, arrival_of(node)) })
+  selected + cycles_of_selection + rest - ordering.min(branched(difference.yes), branched(difference.no))
+}
