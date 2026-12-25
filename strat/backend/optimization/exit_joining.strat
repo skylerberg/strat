@@ -1,0 +1,152 @@
+use backend.meaning
+use backend.optimization.counters
+use backend.optimization.entry_values
+use backend.optimization.expressions
+use backend.optimization.formulas
+use backend.optimization.loop_copies
+use backend.optimization.loop_work
+use backend.optimization.loops
+use backend.scalar
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.copy_price
+use backend.ssa.costs
+use backend.ssa.frequencies
+use backend.symbol
+use standard.numbers.integers
+use support.tables
+
+fn reaches_each_value(counted: counters.CountedTest) -> Bool
+  cost allocations == 0
+{
+  counted.counter.advance == 1 && !(counted.bound is Inclusive(_))
+}
+
+fn only_loads(function: ssa.Function, block: ssa.Block) -> Bool {
+  block.effects.all(fn(effect) { function.nodes().has(effect) && function.nodes().at(effect).operator is Load(..) | Assume(_) })
+}
+
+fn find_leaving_edge(function: ssa.Function, test: loops.LoopTest) -> Option[ssa.Edge] {
+  if !function.blocks().has(test.block) { return None }
+  copy function.block(test.block).exit.edges.get(test.leaving_position())
+}
+
+type JoinedExits(loop: loops.Loop, first: counters.CountedTest, later: List[counters.CountedTest])
+
+fn find_joined_exits(function: ssa.Function, loop: loops.Loop) -> Option[JoinedExits] {
+  let first = counters.describe_counted_test(function, loop, loop.header)?
+  if !reaches_each_value(first) { return None }
+  let left = find_leaving_edge(function, first.test)?
+  var later: List[counters.CountedTest] = []
+  var next = first.test.body
+  for _ in loop.blocks {
+    if next == loop.header || next.index >= function.flow().block_count() || function.flow().incoming(next).length() != 1 { break }
+    let Some(test) = loop.find_test(function, next) else { break }
+    if !function.blocks().has(next) || !only_loads(function, function.block(next)) || find_leaving_edge(function, test) != Some(left) { break }
+    if counters.describe_counted_test(function, loop, next) is Some(counted) && reaches_each_value(counted)
+      && counted.counter.width == first.counter.width
+    {
+      mut later.push(counted)
+    }
+    next = test.body
+  }
+  if later.is_empty() { None } else { Some(JoinedExits(loop: copy loop, first, own later)) }
+}
+
+type Entry(expressions: expressions.Expressions, entering: List[tables.Id[ssa.Node]])
+
+fn Entry.select_less(
+  mut self, signedness: scalar.Signedness, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+  yes: tables.Id[ssa.Node], no: tables.Id[ssa.Node],
+) -> tables.Id[ssa.Node] {
+  let comparison = meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Less(signedness), width)
+  let condition = mut self.expressions.compute(ssa.Node(operator: ssa.Operator.Compare(comparison), operands: [left, right]))
+  mut self.expressions.compute(ssa.Node(operator: ssa.Operator.Select(scalar.Scalar.Integer(width)), operands: [condition, yes, no]))
+}
+
+fn Entry.combine(
+  mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+) -> tables.Id[ssa.Node] {
+  mut self.expressions.compute(ssa.Node(operator: ssa.Operator.Binary(meaning.Binary.OnIntegers(operator, width)), operands: [left, right]))
+}
+
+fn Entry.count_rounds(
+  mut self, function: ssa.Function, loop: loops.Loop, counted: counters.CountedTest,
+) -> Option[tables.Id[ssa.Node]] {
+  let width = counted.counter.width
+  let start = entry_values.compute_first_compared(
+    mut self.expressions, varies: fn(node) { loop.varies(function, node) }, counted, self.entering,
+  )?
+  let distance = mut self.combine(meaning.IntegerBinary.Subtract, width, left: counted.limit, right: start)
+  match counted.bound {
+    Differs => Some(distance)
+    Exclusive(signedness) | Inclusive(signedness) => {
+      let none = mut self.expressions.compute(ssa.Node(operator: ssa.Operator.Constant(type: scalar.Scalar.Integer(width), bits: 0), operands: []))
+      Some(mut self.select_less(signedness, width, left: start, right: counted.limit, yes: distance, no: none))
+    }
+  }
+}
+
+fn Entry.find_common_limit(mut self, function: ssa.Function, exits: JoinedExits) -> Option[tables.Id[ssa.Node]] {
+  let (loop, first, later) = exits
+  let width = first.counter.width
+  var rounds = mut self.count_rounds(function, loop, first)?
+  for counted in later {
+    let counted_rounds = mut self.count_rounds(function, loop, counted)?
+    rounds = mut self.select_less(
+      scalar.Signedness.Unsigned, width, left: counted_rounds, right: rounds, yes: counted_rounds, no: rounds,
+    )
+  }
+  let start = entry_values.compute_first_compared(
+    mut self.expressions, varies: fn(node) { loop.varies(function, node) }, first, self.entering,
+  )?
+  Some(mut self.combine(meaning.IntegerBinary.Add, width, left: start, right: rounds))
+}
+
+fn is_worth_joining(function: ssa.Function, runs: frequencies.Frequencies, exits: JoinedExits, added: costs.Cost) -> Bool {
+  var decisions = loop_work.Decisions.none()
+  for later in exits.later { mut decisions.continuations.insert(later.test.block, later.test.body) }
+  let written = loop_work.measure_loop(function, exits.loop, runs, loop_work.Decisions.none())
+  let joined = loop_work.measure_loop(function, exits.loop, runs, decisions)
+  let saved_steps = integers.to_float64(frequencies.iterations_per_entry) * (written.repeated_steps - joined.repeated_steps) - added.steps
+  copy_price.measure_surplus(saved_steps, added_bytes: added.bytes) is Some(_)
+}
+
+fn limit_loop(expressions: mut expressions.Expressions, exits: JoinedExits, limit: tables.Id[ssa.Node]) {
+  let (first, later, ..) = exits
+  let comparison = match first.bound {
+    Differs => meaning.IntegerComparison.NotEqual
+    Exclusive(signedness) | Inclusive(signedness) => meaning.IntegerComparison.Less(signedness)
+  }
+  let stays = mut expressions.write(
+    formulas.test(comparison, first.counter.width, left: formulas.known(first.compared), right: formulas.known(limit)),
+  )
+  if !expressions.draft.blocks.has(first.test.block) { return }
+  let tested = mut expressions.draft.blocks.at_mut(first.test.block)
+  if copy tested.exit.edges.get(first.test.staying_position()) is Some(staying)
+    && copy tested.exit.edges.get(first.test.leaving_position()) is Some(leaving)
+  {
+    tested.exit = ssa.Exit(kind: ssa.ExitKind.Branch, operands: [stays], edges: [own staying, own leaving])
+    for counted in later { loop_copies.decide(mut expressions.draft, counted.test.block, position: counted.test.staying_position()) }
+  }
+}
+
+public fn join_exits(function: own ssa.Function, itself: symbol.Symbol) -> Result[ssa.Function, checking.Defect] {
+  let candidates = loops.list_loops(function).filter(fn(loop) { loop.is_innermost(function) })
+    .filter_map(fn(loop) { find_joined_exits(function, loop) })
+  if candidates.is_empty() { return Ok(own function) }
+  let runs = frequencies.measure_blocks(function, own_symbol: itself)
+  var expressions = expressions.Expressions.over((copy function).edit())
+  for exits in candidates {
+    if exits.loop.header.index < runs.block_count() && runs.is_cold(exits.loop.header) { continue }
+    let entering = exits.loop.enter_once(mut expressions.draft).arguments
+    let first = expressions.draft.nodes.length()
+    var entry = Entry(own expressions, own entering)
+    let limit = mut entry.find_common_limit(function, exits)
+    expressions = own entry.expressions
+    let Some(common) = limit else { continue }
+    let added = loop_work.price_added_nodes(expressions.draft.nodes, root: common, first)
+    if is_worth_joining(function, runs, exits, added) { limit_loop(mut expressions, exits, limit: common) }
+  }
+  (own expressions.draft).finish()
+}

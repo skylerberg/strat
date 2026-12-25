@@ -3,13 +3,12 @@ use backend.optimization.loops
 use backend.ssa
 use backend.ssa.checking
 use backend.ssa.definitions
-use backend.ssa.graph
+use backend.ssa.latest_changes
 use backend.ssa.memory
 use backend.ssa.operators
 use standard.numbers.integers
 use support.tables
 
-let greatest_change_count: UInt64 = 256
 let greatest_witness_count: UInt64 = 64
 
 fn may_stop(function: ssa.Function, effect: tables.Id[ssa.Node]) -> Bool
@@ -40,67 +39,58 @@ fn list_certain_effects(function: ssa.Function, loop: loops.Loop, endless: Set[t
   own certain
 }
 
-type Change(kind: memory.AccessKind, area: memory.Area)
+type Changes(of_contents: latest_changes.LatestChanges, of_life: latest_changes.LatestChanges)
 
-fn list_changes(function: ssa.Function, loop: loops.Loop) -> Option[List[Change]] {
-  var changes: List[Change] = []
-  for block in loop.blocks {
-    if !function.blocks().has(block) { return None }
-    for effect in function.block(block).effects {
-      if !function.nodes().has(effect) { return None }
-      for (kind, area) in memory.list_accesses(function, effect) {
-        if kind is Read { continue }
-        if changes.length() == greatest_change_count { return None }
-        mut changes.push(Change(kind, area: copy area))
-      }
-    }
+fn find_changes(function: ssa.Function) -> Changes {
+  Changes(
+    of_contents: latest_changes.find_latest_changes(function, fn(kind) { !(kind is Read) }),
+    of_life: latest_changes.find_latest_changes(function, fn(kind) { kind is Begin | End }),
+  )
+}
+
+fn place_of(function: ssa.Function, change: latest_changes.Change) -> Option[definitions.Point] {
+  match change {
+    AtStart => Some(definitions.Point(block: 0, position: 0))
+    WherePathsMeet(block) => Some(definitions.Point(block: block.index, position: 0))
+    By(effect) => if function.nodes().has(effect) && function.definition(effect) is From(point) { Some(point) } else { None }
   }
-  Some(own changes)
+}
+
+fn find_change_above(
+  function: ssa.Function, loop: loops.Loop, changes: latest_changes.LatestChanges, effect: tables.Id[ssa.Node], area: memory.Area,
+) -> Option[definitions.Point] {
+  let place = place_of(function, changes.before(effect, area)?)?
+  if loop.contains(function, tables.Id(place.block)) { None } else { Some(place) }
 }
 
 type Base(object: memory.Object, indices: List[memory.ScaledIndex])
 
 type Witness(at: definitions.Point, offset: UInt64, end: UInt64)
 
-type Ending(at: definitions.Point, area: memory.Area)
-
-type Readability(witnesses: Map[Base, List[Witness]], endings: List[Ending])
-
-fn describe_known_bytes(function: ssa.Function, effect: tables.Id[ssa.Node], access: Option[memory.Access]) -> Option[memory.Area] {
+fn find_known_bytes(function: ssa.Function, effect: tables.Id[ssa.Node]) -> Option[memory.Area] {
   if !function.nodes().has(effect) { return None }
   let (operator, operands) = function.node(effect)
-  if operator is Assume(claim) && operands.length() == 1 {
-    return Some(memory.Area.Bytes(address: memory.locate(function.nodes(), operands[0]), count: claim.readable_bytes()))
+  let count = match operator {
+    Assume(claim) => claim.readable_bytes()
+    Load(type, ..) | Store(type) => type.bytes()
+    _ => return None
   }
-  if operator is Load(..) | Store(_) && access is Some((area, ..)) { Some(copy area) } else { None }
+  Some(memory.Area.Bytes(address: memory.locate(function.nodes(), copy operands.first()?), count))
 }
 
-fn find_readability(function: ssa.Function) -> Readability {
-  var readability = Readability(witnesses: [:], endings: [])
-  for index in 0..function.blocks().length() {
-    for position, effect in function.blocks().at(function.blocks().key(index)).effects.enumerate() {
-      if !function.nodes().has(effect) { continue }
-      let at = definitions.Point(block: index, position)
-      let accesses = memory.list_accesses(function, effect)
-      if describe_known_bytes(function, effect, copy accesses.first()) is Some(Bytes(address: (object, indices, offset), count))
+fn list_witnesses(function: ssa.Function) -> Map[Base, List[Witness]] {
+  var witnesses: Map[Base, List[Witness]] = [:]
+  for index, block in function.blocks().entries().enumerate() {
+    for position, effect in block.effects.enumerate() {
+      if find_known_bytes(function, effect) is Some(Bytes(address: (object, indices, offset), count))
         && integers.checked_add(offset, count) is Some(end)
       {
-        mut readability.witnesses.get_or_insert(Base(own object, own indices), default: []).push(Witness(at, offset, end))
+        let at = definitions.Point(block: index, position)
+        mut witnesses.get_or_insert(Base(object: copy object, indices: copy indices), default: []).push(Witness(at, offset, end))
       }
-      for (kind, area) in accesses { if kind is End { mut readability.endings.push(Ending(at, area: copy area)) } }
     }
   }
-  own readability
-}
-
-fn lies_between(flow: graph.Graph, witness: definitions.Point, ending: definitions.Point, header: tables.Id[ssa.Block]) -> Bool {
-  if ending.block == witness.block { return ending.position > witness.position }
-  if ending.block < witness.block { return false }
-  if ending.block < header.index { return true }
-  match flow.loops().common_loop(tables.Id(ending.block), header) {
-    Some(around) => !flow.loops().encloses(around, tables.Id(witness.block))
-    None => false
-  }
+  own witnesses
 }
 
 fn is_within_storage(function: ssa.Function, address: memory.Address, count: UInt64) -> Bool {
@@ -112,47 +102,38 @@ fn is_within_storage(function: ssa.Function, address: memory.Address, count: UIn
   }
 }
 
-fn Readability.is_readable_before(self, function: ssa.Function, header: tables.Id[ssa.Block], area: memory.Area) -> Bool {
+fn is_readable_before(
+  function: ssa.Function, header: tables.Id[ssa.Block], witnesses: Map[Base, List[Witness]], area: memory.Area, alive_since: definitions.Point,
+) -> Bool {
   let Bytes(address, count) = area else { return false }
   if is_within_storage(function, address, count) { return true }
   let flow = function.flow()
-  if header.index >= flow.block_count() || self.endings.length() > greatest_change_count { return false }
   let Some(end) = integers.checked_add(address.offset, count) else { return false }
-  let endings = self.endings.filter(fn(ending) { memory.may_meet(ending.area, area) })
-  let known = self.witnesses.get(Base(object: copy address.object, indices: copy address.indices)).unwrap_or([])
+  let known = witnesses.get(Base(object: copy address.object, indices: copy address.indices)).unwrap_or([])
+  let entry = definitions.Point(block: header.index, position: 0)
   for position, (at, offset: first, end: last) in known.enumerate() {
     if position == greatest_witness_count { return false }
-    if first <= address.offset && end <= last && at.block != header.index
-      && flow.dominators().dominates(tables.Id(at.block), block: header)
-      && !endings.any(fn(ending) { lies_between(flow, at, ending.at, header) })
-    {
+    if first <= address.offset && end <= last && at.block != header.index && at.precedes(flow, entry) && alive_since.precedes(flow, at) {
       return true
     }
   }
   false
 }
 
-fn stays_unchanged(changes: Option[List[Change]], area: memory.Area, only_its_life: Bool) -> Bool {
-  match changes {
-    Some(listed) => !listed.any(fn((kind, area: changed)) { !(only_its_life && kind is Write) && memory.may_meet(changed, area) })
-    None => false
-  }
-}
-
 fn can_leave(
-  function: ssa.Function, loop: loops.Loop, changes: Option[List[Change]], certain: Set[tables.Id[ssa.Node]], readability: Readability,
+  function: ssa.Function, loop: loops.Loop, certain: Set[tables.Id[ssa.Node]], witnesses: Map[Base, List[Witness]], changes: Changes,
   effect: tables.Id[ssa.Node],
 ) -> Bool {
   if !function.nodes().has(effect) { return false }
   let (operator, operands) = function.node(effect)
-  let is_division = operators.may_be_undefined(function.nodes(), function.nodes().at(effect))
-  if !(operator is Load(..) | Assume(_)) && !is_division { return false }
   if operands.any(fn(operand) { loop.varies(function, operand) }) { return false }
-  if is_division { return certain.contains(effect) }
-  let accesses = memory.list_accesses(function, effect)
-  let Some(area) = describe_known_bytes(function, effect, copy accesses.first()) else { return false }
-  if !stays_unchanged(changes, area, only_its_life: operator is Assume(_)) { return false }
-  certain.contains(effect) || (operator is Load(..) && readability.is_readable_before(function, loop.header, area))
+  if operators.may_be_undefined(function.nodes(), function.node(effect)) { return certain.contains(effect) }
+  if !(operator is Load(..) | Assume(_)) { return false }
+  let Some(area) = find_known_bytes(function, effect) else { return false }
+  let Some(alive_since) = find_change_above(function, loop, changes.of_life, effect, area) else { return false }
+  if operator is Assume(_) { return certain.contains(effect) }
+  find_change_above(function, loop, changes.of_contents, effect, area) is Some(_)
+    && (certain.contains(effect) || is_readable_before(function, loop.header, witnesses, area, alive_since))
 }
 
 type LeavingEffects(loop: loops.Loop, effects: List[tables.Id[ssa.Node]])
@@ -165,16 +146,16 @@ fn find_leaving_effects(function: ssa.Function) -> List[LeavingEffects] {
   let listed = loops.list_loops(function)
   if listed.is_empty() { return [] }
   let endless = list_endless_loops(function, listed)
-  let readability = find_readability(function)
+  let witnesses = list_witnesses(function)
+  let changes = find_changes(function)
   var leaving: List[LeavingEffects] = []
   for loop in listed {
-    let changes = list_changes(function, loop)
     let certain = list_certain_effects(function, loop, endless)
     var effects: List[tables.Id[ssa.Node]] = []
     for block in loop.blocks {
       if !function.blocks().has(block) || function.flow().loops().innermost_loop(block) != Some(loop.header) { continue }
       for effect in function.block(block).effects {
-        if can_leave(function, loop, changes, certain, readability, effect) { mut effects.push(effect) }
+        if can_leave(function, loop, certain, witnesses, changes, effect) { mut effects.push(effect) }
       }
     }
     if !effects.is_empty() { mut leaving.push(LeavingEffects(loop: copy loop, own effects)) }

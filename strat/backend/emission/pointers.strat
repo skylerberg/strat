@@ -1,0 +1,318 @@
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.operators
+use standard.numbers.integers
+use support.tables
+
+public type Origin =
+  | Received(position: UInt64)
+  | Beneath(position: UInt64)
+  | Outside
+  | Static
+  | Slot(slot: tables.Id[ssa.Slot])
+  | Fresh(node: tables.Id[ssa.Node])
+
+public type Target(origin: Origin, offset: Option[UInt64])
+
+public type Storing(holders: List[Target], values: List[Target])
+
+type Contents(by_offset: Map[Option[UInt64], List[Target]])
+
+public opaque type Pointers(of_nodes: List[List[Target]], held: Map[Origin, Contents])
+
+fn include(targets: mut List[Target], added: Target) -> Bool {
+  let Some(position) = targets.find_index(fn(target) { target.origin == added.origin }) else {
+    mut targets.push(added)
+    return true
+  }
+  if targets[position].offset is None || targets[position].offset == added.offset { return false }
+  targets[position] = Target(origin: added.origin, offset: None)
+  true
+}
+
+fn include_all(targets: mut List[Target], added: List[Target]) -> Bool {
+  var has_changed = false
+  for target in added { if include(mut targets, target) { has_changed = true } }
+  has_changed
+}
+
+public fn find_constant(nodes: tables.Table[ssa.Node, ssa.Node], node: tables.Id[ssa.Node]) -> Option[UInt64]
+  cost allocations == 0
+{
+  if nodes.has(node) && nodes.at(node).operator is Constant(bits, ..) { Some(bits) } else { None }
+}
+
+fn Target.shift(self, distance: Option[UInt64]) -> Target
+  cost allocations == 0
+{
+  let offset = if self.offset is Some(start) && distance is Some(bytes) { Some(integers.wrapping_add(start, bytes)) } else { None }
+  Target(origin: self.origin, offset)
+}
+
+fn shift_all(targets: List[Target], distance: Option[UInt64]) -> List[Target] {
+  targets.map(fn(target) { target.shift(distance) })
+}
+
+public fn Pointers.targets_of(self, node: tables.Id[ssa.Node]) -> view List[Target]
+  views self
+  uses Panic
+{
+  self.of_nodes[node.index]
+}
+
+fn Contents.list_at(self, offset: Option[UInt64]) -> List[Target] {
+  var listed: List[Target] = []
+  if offset is Some(_) {
+    for place in [offset, None] {
+      if self.by_offset.get(place) is Some(targets) { let _ = include_all(mut listed, targets) }
+    }
+    return own listed
+  }
+  for _, targets in self.by_offset { let _ = include_all(mut listed, targets) }
+  own listed
+}
+
+fn Pointers.list_contents(self, holder: Target) -> List[Target] {
+  match holder.origin {
+    Received(position) | Beneath(position) => return [Target(origin: Origin.Beneath(position), offset: None)]
+    Outside | Static => return [Target(origin: Origin.Outside, offset: None)]
+    Slot(_) | Fresh(_) => {}
+  }
+  if self.held.get(holder.origin) is Some(contents) { contents.list_at(holder.offset) } else { [] }
+}
+
+fn Pointers.list_all_contents(self, holders: List[Target]) -> List[Target] {
+  var contents: List[Target] = []
+  for holder in holders { let _ = include_all(mut contents, self.list_contents(holder)) }
+  own contents
+}
+
+fn Pointers.list_reachable(self, start: List[Target]) -> List[Target]
+  uses RunForever
+{
+  var reachable = shift_all(start, distance: None)
+  while include_all(mut reachable, self.list_all_contents(reachable)) {}
+  own reachable
+}
+
+fn Pointers.follow(self, start: List[Target], path: List[signature.PathStep]) -> List[Target] {
+  var targets = copy start
+  for step in path {
+    targets = match step {
+      Bytes(offset, ..) => shift_all(targets, distance: Some(offset))
+      Elements => shift_all(targets, distance: None)
+      Pointee => self.list_all_contents(targets)
+    }
+  }
+  own targets
+}
+
+fn Pointers.find_root(self, call: tables.Id[ssa.Node], arguments: List[tables.Id[ssa.Node]], root: signature.Root) -> List[Target]
+  uses Panic
+{
+  match root {
+    External => [Target(origin: Origin.Outside, offset: None)]
+    StaticData => [Target(origin: Origin.Static, offset: None)]
+    Parameter(index) => copy self.targets_of(arguments[index])
+    Result(_) => [Target(origin: Origin.Fresh(call), offset: None)]
+  }
+}
+
+public fn Pointers.resolve(self, call: tables.Id[ssa.Node], arguments: List[tables.Id[ssa.Node]], place: signature.Place) -> List[Target]
+  uses Panic, RunForever
+{
+  let targets = self.follow(self.find_root(call, arguments, place.root), place.path)
+  if place.extent is Reachable { self.list_reachable(targets) } else { own targets }
+}
+
+fn Pointers.find_holders(self, call: tables.Id[ssa.Node], arguments: List[tables.Id[ssa.Node]], place: signature.Place) -> List[Target]
+  uses Panic, RunForever
+{
+  let root = self.find_root(call, arguments, place.root)
+  match place.path.last_index_of(signature.PathStep.Pointee) {
+    Some(position) if place.extent is Exact => self.follow(root, place.path[..position])
+    Some(position) => self.list_reachable(self.follow(root, place.path[..position]))
+    None => if place.extent is Reachable { self.list_reachable(self.follow(root, place.path)) } else { [] }
+  }
+}
+
+fn Pointers.list_stored_by_call(
+  self, call: tables.Id[ssa.Node], callee: signature.Signature, arguments: List[tables.Id[ssa.Node]],
+) -> List[Storing]
+  uses Panic, RunForever
+{
+  var storings: List[Storing] = []
+  for effect in callee.effects() {
+    if effect.access is Read | Write || !effect.place.path.contains(signature.PathStep.Pointee) { continue }
+    let fresh = Target(origin: Origin.Fresh(call), offset: None)
+    mut storings.push(Storing(holders: self.find_holders(call, arguments, effect.place), values: [fresh]))
+  }
+  for aliases in [callee.entry_aliases(), callee.return_aliases()] {
+    for (first, second) in aliases {
+      let held_first = self.find_holders(call, arguments, first)
+      let held_second = self.find_holders(call, arguments, second)
+      mut storings.push(Storing(holders: own held_first, values: self.resolve(call, arguments, second)))
+      mut storings.push(Storing(holders: own held_second, values: self.resolve(call, arguments, first)))
+    }
+  }
+  own storings
+}
+
+fn Pointers.list_copied(self, function: ssa.Function, operands: List[tables.Id[ssa.Node]]) -> List[Storing]
+  uses Panic
+{
+  let count = find_constant(function.nodes(), operands[2])
+  var storings: List[Storing] = []
+  for target in self.targets_of(operands[0]) {
+    for source in self.targets_of(operands[1]) {
+      if !(source.origin is Slot(_) | Fresh(_)) {
+        mut storings.push(Storing(holders: [target.shift(None)], values: self.list_contents(source)))
+        continue
+      }
+      let Some(contents) = self.held.get(source.origin) else { continue }
+      for offset, values in contents.by_offset {
+        let distance = if offset is Some(held) && source.offset is Some(start) {
+          Some(integers.wrapping_subtract(held, start))
+        } else {
+          None
+        }
+        if distance is Some(bytes) && count is Some(limit) && bytes >= limit { continue }
+        mut storings.push(Storing(holders: [target.shift(distance)], values: copy values))
+      }
+    }
+  }
+  own storings
+}
+
+public fn Pointers.list_stored(self, function: ssa.Function, node: tables.Id[ssa.Node]) -> List[Storing]
+  requires function.nodes().knows(node)
+  uses Panic, RunForever
+{
+  let (operator, operands) = function.nodes().at(node)
+  match operator {
+    Store(type) if type.bytes() >= scalar.pointer_bytes =>
+      [Storing(holders: copy self.targets_of(operands[0]), values: copy self.targets_of(operands[1]))]
+    Atomic(Exchange | CompareExchange) =>
+      [Storing(holders: copy self.targets_of(operands[0]), values: copy self.targets_of(operands[operands.length() - 1]))]
+    Copy => self.list_copied(function, operands)
+    Exchange(_) => {
+      let (first, second) = (self.targets_of(operands[0]), self.targets_of(operands[1]))
+      [
+        Storing(holders: copy first, values: self.list_all_contents(shift_all(second, distance: None))),
+        Storing(holders: copy second, values: self.list_all_contents(shift_all(first, distance: None))),
+      ]
+    }
+    Call(callee, ..) => self.list_stored_by_call(node, callee.signature(), operands)
+    _ => []
+  }
+}
+
+fn Pointers.find_result(self, function: ssa.Function, call: tables.Id[ssa.Node], position: UInt64) -> List[Target]
+  uses Panic, RunForever
+{
+  if !function.nodes().has(call) { return [] }
+  let (operator, operands: arguments) = function.nodes().at(call)
+  let Call(callee, ..) = operator else { return [] }
+  let Returns(results) = callee.signature().outcome() else { return [] }
+  let Pointing(sources, ..) = results[position] else { return [] }
+  var targets: List[Target] = []
+  for source in sources {
+    let _ = include_all(mut targets, match source {
+      Fresh => [Target(origin: Origin.Fresh(call), offset: None)]
+      Within(place) => self.resolve(call, arguments, place)
+    })
+  }
+  own targets
+}
+
+fn Pointers.combine(self, operands: List[tables.Id[ssa.Node]]) -> List[Target]
+  uses Panic
+{
+  var targets: List[Target] = []
+  for operand in operands { let _ = include_all(mut targets, self.targets_of(operand)) }
+  own targets
+}
+
+fn Pointers.compute(self, function: ssa.Function, node: tables.Id[ssa.Node]) -> List[Target]
+  requires function.nodes().knows(node)
+  uses Panic, RunForever
+{
+  let nodes = function.nodes()
+  let (operator, operands) = nodes.at(node)
+  let first = fn() { self.targets_of(operands[0]) }
+  match operator {
+    Argument(position, type) if type is Pointer => [Target(origin: Origin.Received(position), offset: Some(0))]
+    ResultAddress => [Target(origin: Origin.Received(0), offset: Some(0))]
+    SymbolAddress(offset, ..) => [Target(origin: Origin.Static, offset: Some(offset))]
+    SlotAddress(slot) => [Target(origin: Origin.Slot(slot), offset: Some(0))]
+    Allocate(_) => [Target(origin: Origin.Fresh(node), offset: Some(0))]
+    FieldAddress(offset) => shift_all(first(), distance: Some(offset.to_unsigned_bits()))
+    ElementAddress(stride) => shift_all(first(), distance: match find_constant(nodes, operands[1]) {
+      Some(index) => Some(integers.wrapping_multiply(index, stride))
+      None => None
+    })
+    Select(_) => self.combine(operands[1..])
+    Binary(OnIntegers(width: Bits64, ..)) => shift_all(self.combine(operands), distance: None)
+    Convert(PointerToInteger) => copy first()
+    Convert(IntegerToPointer) => {
+      let targets = first()
+      if targets.is_empty() { [Target(origin: Origin.Outside, offset: None)] } else { copy targets }
+    }
+    Load(type, ..) if type.bytes() >= scalar.pointer_bytes => self.list_all_contents(first())
+    Atomic(_) => self.list_all_contents(first())
+    Result(position, ..) => self.find_result(function, operands[0], position)
+    _ => []
+  }
+}
+
+fn Pointers.include_storing(mut self, storing: Storing) -> Bool {
+  var has_changed = false
+  for (origin, offset) in storing.holders {
+    if !(origin is Slot(_) | Fresh(_)) || storing.values.is_empty() { continue }
+    let contents = mut self.held.get_or_insert(origin, default: Contents(by_offset: [:]))
+    if include_all(mut contents.by_offset.get_or_insert(offset, default: []), storing.values) { has_changed = true }
+  }
+  has_changed
+}
+
+fn Pointers.include_arguments(mut self, function: ssa.Function, exit: ssa.Exit) -> Bool
+  uses Panic
+{
+  var has_changed = false
+  for (target, arguments) in exit.edges {
+    let parameters = function.blocks().entries()[target.index].parameters
+    for position, argument in arguments.enumerate() {
+      let targets = copy self.targets_of(argument)
+      if include_all(mut self.of_nodes[parameters[position].index], targets) { has_changed = true }
+    }
+  }
+  has_changed
+}
+
+fn Pointers.include_round(mut self, function: ssa.Function) -> Bool
+  uses Panic, RunForever
+{
+  var has_changed = false
+  let nodes = function.nodes()
+  for position in 0..nodes.length() {
+    let node = nodes.key(position)
+    if include_all(mut self.of_nodes[position], self.compute(function, node)) { has_changed = true }
+    if nodes.at(node).operator.has_effect() {
+      for storing in self.list_stored(function, node) { if mut self.include_storing(storing) { has_changed = true } }
+    }
+  }
+  for block in function.blocks().entries() {
+    if mut self.include_arguments(function, block.exit) { has_changed = true }
+  }
+  has_changed
+}
+
+public fn find_pointers(function: ssa.Function) -> Pointers
+  uses Panic, RunForever
+{
+  var known = Pointers(of_nodes: List.filled([], count: function.nodes().length()), held: [:])
+  while mut known.include_round(function) {}
+  own known
+}
