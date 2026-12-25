@@ -1,0 +1,170 @@
+use backend.meaning
+use backend.optimization.expressions
+use backend.optimization.interval_tests
+use backend.ssa
+use backend.ssa.checking
+use standard.numbers.integers
+use support.tables
+
+let most_values_of_case: UInt64 = 64
+
+let fewest_tests_of_switch: UInt64 = 3
+
+type Split(test: interval_tests.IntervalTest, inside: ssa.Edge, outside: ssa.Edge)
+
+fn describe_split(known: expressions.Expressions, exit: ssa.Exit) -> Option[Split] {
+  if !(exit.kind is Branch) { return None }
+  let test = interval_tests.find_test(known, copy exit.operands.first()?, holds: true)?
+  Some(Split(test, inside: copy exit.edges.get(0)?, outside: copy exit.edges.get(1)?))
+}
+
+fn find_tested(known: expressions.Expressions, exit: ssa.Exit) -> Option[tables.Id[ssa.Node]] {
+  if exit.kind is Switch(..) { return copy exit.operands.first() }
+  Some(describe_split(known, exit)?.test.tested)
+}
+
+fn holds_only_test(known: expressions.Expressions, block: ssa.Block) -> Bool {
+  block.parameters.is_empty() && block.exit.kind is Branch | Switch(..)
+    && block.effects.all(fn(effect) { known.find(effect) is Some((operator: Assume(_), ..)) })
+}
+
+fn count_entries(blocks: List[ssa.Block]) -> List[UInt64] {
+  var entries: List[UInt64] = List.filled(0, count: blocks.length())
+  for block in blocks {
+    for edge in block.exit.edges {
+      if mut entries.get_mut(edge.target.index) is Some(count) { count = integers.wrapping_add(count, 1) }
+    }
+  }
+  own entries
+}
+
+fn consume(entries: mut List[UInt64], block: tables.Id[ssa.Block]) {
+  if mut entries.get_mut(block.index) is Some(count) { count = integers.wrapping_subtract(count, 1) }
+}
+
+fn find_next_test(
+  known: expressions.Expressions, entries: List[UInt64], edge: ssa.Edge, tested: tables.Id[ssa.Node],
+) -> Option[ssa.Exit] {
+  let block = known.draft.blocks.entries().get(edge.target.index)?
+  let is_next = edge.target.index > 0 && entries.get(edge.target.index) == Some(1) && holds_only_test(known, block)
+    && find_tested(known, block.exit) == Some(tested)
+  if is_next { Some(copy block.exit) } else { None }
+}
+
+fn join_splits(outer: Split, inner: Split, is_inner_inside: Bool) -> Option[Split] {
+  let other = if is_inner_inside { outer.outside } else { outer.inside }
+  let leaves_inside = inner.outside == other
+  if !leaves_inside && inner.inside != other { return None }
+  if inner.test.width != outer.test.width { return None }
+  let entered = if is_inner_inside { outer.test } else { outer.test.negate()? }
+  let leaving = if leaves_inside { inner.test } else { inner.test.negate()? }
+  Some(Split(test: entered.intersect(leaving)?, inside: if leaves_inside { copy inner.inside } else { copy inner.outside }, outside: copy other))
+}
+
+type JoinedSplit(split: Split, passed: tables.Id[ssa.Block])
+
+fn join_next_split(known: expressions.Expressions, entries: List[UInt64], split: Split) -> Option[JoinedSplit] {
+  for (edge, is_inside) in [(copy split.inside, true), (copy split.outside, false)] {
+    let Some(next) = find_next_test(known, entries, edge, split.test.tested) else { continue }
+    let Some(inner) = describe_split(known, next) else { continue }
+    if join_splits(outer: split, inner, is_inner_inside: is_inside) is Some(joined) { return Some(JoinedSplit(split: copy joined, passed: edge.target)) }
+  }
+  None
+}
+
+fn join_splits_from(known: expressions.Expressions, entries: mut List[UInt64], first: Split) -> Option[Split] {
+  var split = copy first
+  var has_joined = false
+  for _ in 0..entries.length() {
+    let next = join_next_split(known, entries, split)
+    let Some((split: joined, passed)) = own next else { break }
+    consume(mut entries, passed)
+    consume(mut entries, joined.outside.target)
+    split = own joined
+    has_joined = true
+  }
+  if has_joined { Some(own split) } else { None }
+}
+
+type Dispatch(values: List[UInt64], listed: Set[UInt64], edges: List[ssa.Edge], test_count: UInt64, otherwise: ssa.Edge)
+
+fn Dispatch.list_case(mut self, value: UInt64, edge: ssa.Edge) {
+  if !mut self.listed.insert_new(value) { return }
+  mut self.values.push(value)
+  mut self.edges.push(copy edge)
+}
+
+fn Dispatch.include_split(mut self, split: Split) -> Bool {
+  let is_inside = split.test.interval.reach < most_values_of_case
+  let Some(test) = (if is_inside { Some(split.test) } else { split.test.negate() }) else { return false }
+  if test.interval.reach >= most_values_of_case { return false }
+  for offset in 0..=test.interval.reach {
+    let value = meaning.truncate(test.width, integers.wrapping_add(test.interval.start, offset))
+    mut self.list_case(value, edge: if is_inside { split.inside } else { split.outside })
+  }
+  self.test_count = integers.wrapping_add(self.test_count, 1)
+  self.otherwise = if is_inside { copy split.outside } else { copy split.inside }
+  true
+}
+
+fn Dispatch.include(mut self, known: expressions.Expressions, exit: ssa.Exit) -> Bool {
+  if exit.kind is Switch(values, ..) {
+    for position, value in values.enumerate() { if exit.edges.get(position) is Some(edge) { mut self.list_case(value, edge) } }
+    self.test_count = integers.wrapping_add(self.test_count, values.length())
+    if exit.edges.last() is Some(otherwise) { self.otherwise = copy otherwise }
+    return true
+  }
+  describe_split(known, exit) is Some(split) && mut self.include_split(split)
+}
+
+fn collect_dispatch(known: expressions.Expressions, entries: mut List[UInt64], tested: tables.Id[ssa.Node], begun: own Dispatch) -> Option[ssa.Exit] {
+  var dispatch = own begun
+  var absorbed: List[tables.Id[ssa.Block]] = []
+  for _ in 0..entries.length() {
+    let passed = dispatch.otherwise.target
+    let Some(next) = find_next_test(known, entries, dispatch.otherwise, tested) else { break }
+    if !mut dispatch.include(known, next) { break }
+    mut absorbed.push(passed)
+  }
+  if absorbed.is_empty() || dispatch.test_count < fewest_tests_of_switch { return None }
+  for block in absorbed { consume(mut entries, block) }
+  let (values, edges, otherwise, ..) = own dispatch
+  var all = own edges
+  mut all.push(own otherwise)
+  Some(ssa.Exit(kind: ssa.ExitKind.Switch(own values, width: known.width_of(tested)?), operands: [tested], edges: own all))
+}
+
+fn write_split(known: mut expressions.Expressions, split: Split) -> ssa.Exit {
+  let condition = mut known.write(split.test.write())
+  ssa.Exit(kind: ssa.ExitKind.Branch, operands: [condition], edges: [copy split.inside, copy split.outside])
+}
+
+fn join_tests_from(known: mut expressions.Expressions, entries: mut List[UInt64], exit: ssa.Exit) -> Option[ssa.Exit] {
+  let tested = find_tested(known, exit)?
+  var begun = Dispatch(values: [], listed: [], edges: [], test_count: 0, otherwise: copy exit.edges.last()?)
+  let Some(first) = describe_split(known, exit) else {
+    let _ = mut begun.include(known, exit)
+    return collect_dispatch(known, mut entries, tested, own begun)
+  }
+  let joined = join_splits_from(known, mut entries, first)
+  let has_begun = mut begun.include_split(match joined {
+    Some(split) => split
+    None => first
+  })
+  if has_begun && collect_dispatch(known, mut entries, tested, own begun) is Some(dispatch) { return Some(copy dispatch) }
+  Some(write_split(mut known, joined?))
+}
+
+public fn join_tests(function: own ssa.Function) -> Result[ssa.Function, checking.Defect] {
+  let block_count = function.blocks().length()
+  var known = expressions.Expressions.over((own function).edit())
+  var entries = count_entries(known.draft.blocks.entries())
+  for index in 0..block_count {
+    let block: tables.Id[ssa.Block] = tables.Id(index)
+    if !known.draft.blocks.has(block) || (index > 0 && entries.get(index) == Some(0)) { continue }
+    let exit = copy known.draft.blocks.at(block).exit
+    let joined = join_tests_from(mut known, mut entries, exit)
+    if own joined is Some(shorter) && known.draft.blocks.has(block) { (mut known.draft.blocks.at_mut(block)).exit = own shorter }
+  }
+  (own known.draft).finish()
+}

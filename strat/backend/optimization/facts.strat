@@ -1,0 +1,405 @@
+use backend.meaning
+use backend.optimization.comparison_rules
+use backend.optimization.displacements
+use backend.optimization.division_rules
+use backend.optimization.expressions
+use backend.optimization.formulas
+use backend.optimization.integer_tests
+use backend.optimization.properties
+use backend.optimization.relations
+use backend.optimization.scoped_map
+use backend.rules.bounds
+use backend.rules.intervals
+use backend.rules.quotients
+use backend.scalar
+use backend.ssa
+use backend.ssa.definitions
+use standard.numbers.integers
+use support.tables
+
+public type Case(node: tables.Id[ssa.Node], bits: UInt64)
+
+public type Quotient(node: tables.Id[ssa.Node], name: tables.Id[ssa.Node], point: definitions.Point)
+
+public type Facts(
+  ranges: scoped_map.ScopedMap[tables.Id[ssa.Node], bounds.Bounds],
+  relations: relations.Relations,
+  excluded: scoped_map.ScopedMap[Case, Bool],
+  quotients: scoped_map.ScopedMap[ssa.Node, Quotient],
+  readable: scoped_map.ScopedMap[tables.Id[ssa.Node], UInt64],
+)
+
+public type Scope(
+  ranges: scoped_map.Scope, relations: relations.Scope, excluded: scoped_map.Scope, quotients: scoped_map.Scope, readable: scoped_map.Scope,
+)
+
+let byte: scalar.Width = scalar.Width.Bits8
+
+let unsigned: scalar.Signedness = scalar.Signedness.Unsigned
+
+let query_depth: UInt64 = 3
+
+public fn Facts.empty() -> Facts {
+  Facts(
+    ranges: scoped_map.ScopedMap.empty(), relations: relations.Relations.empty(), excluded: scoped_map.ScopedMap.empty(),
+    quotients: scoped_map.ScopedMap.empty(), readable: scoped_map.ScopedMap.empty(),
+  )
+}
+
+public fn Facts.open_scope(self) -> Scope
+  cost allocations == 0
+{
+  Scope(
+    ranges: self.ranges.open_scope(), relations: self.relations.open_scope(), excluded: self.excluded.open_scope(),
+    quotients: self.quotients.open_scope(), readable: self.readable.open_scope(),
+  )
+}
+
+public fn Facts.close_scope(mut self, scope: Scope) {
+  mut self.ranges.close_scope(scope.ranges)
+  mut self.relations.close_scope(scope.relations)
+  mut self.excluded.close_scope(scope.excluded)
+  mut self.quotients.close_scope(scope.quotients)
+  mut self.readable.close_scope(scope.readable)
+}
+
+fn Facts.is_refined(self, known: expressions.Expressions, node: tables.Id[ssa.Node], depth: UInt64) -> Bool
+  decreases depth
+{
+  if self.ranges.get(self.relations.leader_of(node)) is Some(_) { return true }
+  if depth == 0 { return false }
+  let Some((operator, operands)) = known.find(node) else { return false }
+  if !(operator is Binary(OnIntegers(..)) | Convert(_) | Select(_)) { return false }
+  for operand in operands { if self.is_refined(known, operand, depth - 1) { return true } }
+  false
+}
+
+fn Facts.range_within(self, known: expressions.Expressions, node: tables.Id[ssa.Node], depth: UInt64) -> Option[bounds.Bounds]
+  decreases depth
+{
+  let width = known.width_of(node)?
+  var range = known.range_of(node)?
+  if self.ranges.get(self.relations.leader_of(node)) is Some(learned) { range = range.intersect(width, learned).unwrap_or(range) }
+  if depth == 0 || !self.is_refined(known, node, depth) { return Some(range) }
+  let (operator, operands) = known.find(node)?
+  if operator is Compare(_) { return Some(range) }
+  match properties.derive_range(known, operator, operands, fn(operand) { self.range_within(known, operand, depth - 1) }) {
+    Some(derived) => Some(range.intersect(width, derived).unwrap_or(range))
+    None => Some(range)
+  }
+}
+
+public fn Facts.range_of(self, known: expressions.Expressions, node: tables.Id[ssa.Node]) -> Option[bounds.Bounds] {
+  self.range_within(known, node, query_depth)
+}
+
+fn Facts.learn_range(mut self, known: expressions.Expressions, node: tables.Id[ssa.Node], stated: bounds.Bounds, depth: UInt64)
+  decreases depth
+{
+  if known.constant_of(node) is Some(_) { return }
+  let Some(width) = known.width_of(node) else { return }
+  let Some(range) = self.range_within(known, node, 0) else { return }
+  let narrowed = range.intersect(width, stated).unwrap_or(range)
+  if narrowed == range { return }
+  mut self.ranges.insert(self.relations.leader_of(node), narrowed)
+  if depth == 0 { return }
+  if find_source_range(known, width, node, narrowed) is Some((node: source, range: original)) {
+    mut self.learn_range(known, source, original, depth - 1)
+  }
+}
+
+type SourceRange(node: tables.Id[ssa.Node], range: bounds.Bounds)
+
+fn find_source_range(
+  known: expressions.Expressions, width: scalar.Width, node: tables.Id[ssa.Node], range: bounds.Bounds,
+) -> Option[SourceRange] {
+  if known.conversion_of(node) is Some((conversion, value)) {
+    return match conversion {
+      ZeroExtend(source, ..) => Some(SourceRange(node: value, range: bounds.before_extension(unsigned, source, range)?))
+      SignExtend(source, ..) => Some(SourceRange(node: value, range: bounds.before_extension(scalar.Signedness.Signed, source, range)?))
+      _ => None
+    }
+  }
+  let (operator, left, right, ..) = known.integers_of(node)?
+  if operator is ShiftRight(Unsigned) {
+    return Some(SourceRange(node: left, range: bounds.before_right_shift(width, known.constant_of(right)?, range)?))
+  }
+  let (base, displacement) = displacements.find_displaced(known.nodes(), width, node)
+  if base == node { return None }
+  Some(SourceRange(node: base, range: intervals.before_addition(width, addend: displacement, sum: range)?))
+}
+
+public fn Facts.assume_test(mut self, known: expressions.Expressions, test: integer_tests.IntegerTest) {
+  let (comparison, width, left, right) = test
+  if self.range_of(known, left) is Some(first)
+    && self.range_of(known, right) is Some(second)
+    && bounds.assume(comparison, width, left: first, right: second) is Some(narrowed)
+  {
+    mut self.learn_range(known, left, narrowed.left, query_depth)
+    mut self.learn_range(known, right, narrowed.right, query_depth)
+  }
+  mut self.learn_relation(known, left, right, relations.list_possible(comparison))
+}
+
+fn Facts.learn_relation(
+  mut self, known: expressions.Expressions, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node], stated: relations.PossibleOrders,
+) {
+  if known.constant_of(left) is Some(_) || known.constant_of(right) is Some(_) { return }
+  let first = self.range_within(known, left, 0)
+  let second = self.range_within(known, right, 0)
+  mut self.relations.learn(left, right, stated)
+  if self.relations.leader_of(left) != self.relations.leader_of(right) { return }
+  if second is Some(range) { mut self.learn_range(known, left, range, query_depth) }
+  if first is Some(range) { mut self.learn_range(known, right, range, query_depth) }
+}
+
+public fn Facts.exclude(mut self, known: expressions.Expressions, node: tables.Id[ssa.Node], bits: UInt64) {
+  let Some(width) = known.width_of(node) else { return }
+  mut self.excluded.insert(Case(node, bits), true)
+  let Some(range) = self.range_of(known, node) else { return }
+  let narrowed = bounds.assume(meaning.IntegerComparison.NotEqual, width, left: range, right: bounds.exactly(width, bits))
+  if narrowed is Some((left, ..)) { mut self.learn_range(known, node, left, query_depth) }
+}
+
+public fn Facts.confine(mut self, known: expressions.Expressions, node: tables.Id[ssa.Node], cases: List[UInt64]) {
+  let Some(width) = known.width_of(node) else { return }
+  var joined: Option[bounds.Bounds] = None
+  for bits in cases {
+    let exact = bounds.exactly(width, bits)
+    joined = Some(match joined {
+      Some(earlier) => earlier.join(exact)
+      None => exact
+    })
+  }
+  if joined is Some(range) { mut self.learn_range(known, node, range, query_depth) }
+}
+
+public fn Facts.may_equal(self, known: expressions.Expressions, node: tables.Id[ssa.Node], bits: UInt64) -> Bool {
+  if self.excluded.get(Case(node, bits)) is Some(_) { return false }
+  match self.range_of(known, node) {
+    Some(range) => range.low <= bits && bits <= range.high
+    None => true
+  }
+}
+
+fn Facts.assume_within(mut self, known: expressions.Expressions, condition: tables.Id[ssa.Node], holds: Bool, depth: UInt64)
+  decreases depth
+{
+  mut self.learn_range(known, condition, if holds { bounds.between(byte, low: 1, high: 255) } else { bounds.exactly(byte, 0) }, 0)
+  if depth == 0 { return }
+  if known.integers_of(condition) is Some((operator, left, right, ..)) {
+    if (operator is And && holds) || (operator is Or && !holds) {
+      mut self.assume_within(known, left, holds, depth - 1)
+      mut self.assume_within(known, right, holds, depth - 1)
+    }
+    return
+  }
+  let Some((comparison, left, right)) = known.comparison_of(condition) else { return }
+  match comparison {
+    OfIntegers(comparison: integer_comparison, width) => {
+      let test = integer_tests.IntegerTest(comparison: integer_comparison, width, left, right)
+      mut self.assume_test(known, if holds { test } else { test.negate() })
+      if width is Bits8 && integer_comparison is Equal && known.constant_of(right) == Some(0) {
+        mut self.assume_within(known, left, !holds, depth - 1)
+      }
+    }
+    OfPointers(is_equal) => {
+      let stated = if is_equal == holds { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual }
+      mut self.relations.learn(left, right, relations.list_possible(stated))
+    }
+    SignedOverflow(operator, width) => if !holds
+      && self.range_of(known, left) is Some(first)
+      && self.range_of(known, right) is Some(second)
+    {
+      let narrowed = bounds.assume_no_overflow(operator, width, left: first, right: second)
+      mut self.learn_range(known, left, narrowed.left, query_depth)
+      mut self.learn_range(known, right, narrowed.right, query_depth)
+    }
+    OfFloats(..) => {}
+  }
+}
+
+public fn Facts.assume(mut self, known: expressions.Expressions, condition: tables.Id[ssa.Node], holds: Bool) {
+  mut self.assume_within(known, condition, holds, query_depth)
+}
+
+public fn Facts.assume_edge(mut self, known: expressions.Expressions, exit: ssa.Exit, position: UInt64) {
+  let Some(tested) = copy exit.operands.first() else { return }
+  match exit.kind {
+    Branch => mut self.assume(known, tested, holds: position == 0)
+    Switch(values, ..) => match values.get(position) {
+      Some(bits) => mut self.confine(known, tested, [copy bits])
+      None => for bits in values { mut self.exclude(known, tested, bits) }
+    }
+    Jump | Return | TailCall(..) | Unreachable => {}
+  }
+}
+
+fn Facts.is_at_most(self, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node]) -> Bool {
+  self.relations.possible_orders(left, right) is Some(possible) && possible.unsigned.greater == 0
+}
+
+fn Facts.is_below(self, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node]) -> Bool {
+  self.relations.possible_orders(left, right) is Some(possible) && possible.unsigned.greater == 0 && possible.unsigned.equal == 0
+}
+
+fn Facts.sum_fits(
+  self, known: expressions.Expressions, width: scalar.Width, first: tables.Id[ssa.Node], second: tables.Id[ssa.Node],
+) -> Bool {
+  self.range_of(known, first) is Some(left) && self.range_of(known, second) is Some(right)
+    && integers.checked_add(left.high, right.high) is Some(high) && high <= meaning.maximum_of(width)
+}
+
+fn Facts.find_addend(
+  self, known: expressions.Expressions, width: scalar.Width, sum: tables.Id[ssa.Node], addend: tables.Id[ssa.Node],
+) -> Option[tables.Id[ssa.Node]] {
+  let (operator, width: summed, left, right) = known.integers_of(sum)?
+  if !(operator is Add) || summed != width { return None }
+  let sought = self.relations.leader_of(addend)
+  let other = if self.relations.leader_of(left) == sought { right } else if self.relations.leader_of(right) == sought { left } else { return None }
+  if self.sum_fits(known, width, left, right) { Some(other) } else { None }
+}
+
+fn Facts.is_strictly_below(
+  self, known: expressions.Expressions, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+) -> Bool {
+  let (base, displacement) = displacements.find_displaced(known.nodes(), width, left)
+  let decrement = meaning.truncate(width, meaning.wrapping_difference(0, displacement))
+  if decrement != 0 && self.range_of(known, base) is Some(range) && range.low >= decrement && self.is_at_most(base, right) { return true }
+  self.find_addend(known, width, sum: right, addend: left) is Some(amount)
+    && self.range_of(known, amount) is Some(range) && range.low >= 1
+}
+
+fn Facts.is_not_above(
+  self, known: expressions.Expressions, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+) -> Bool {
+  if self.is_strictly_below(known, width, left, right) || self.find_addend(known, width, sum: right, addend: left) is Some(_) { return true }
+  let (base, displacement) = displacements.find_displaced(known.nodes(), width, left)
+  displacement == 1 && self.is_below(base, right)
+}
+
+fn Facts.decide_by_sums(self, known: expressions.Expressions, test: integer_tests.IntegerTest) -> Option[Bool] {
+  let (comparison, width, left, right) = test
+  match comparison {
+    Less(Unsigned) if self.is_strictly_below(known, width, left, right) => Some(true)
+    Less(Unsigned) if self.is_not_above(known, width, right, left) => Some(false)
+    LessOrEqual(Unsigned) if self.is_not_above(known, width, left, right) => Some(true)
+    LessOrEqual(Unsigned) if self.is_strictly_below(known, width, right, left) => Some(false)
+    _ => None
+  }
+}
+
+public fn Facts.decide_test(self, known: expressions.Expressions, test: integer_tests.IntegerTest) -> Option[Bool] {
+  if comparison_rules.decide_by_ranges(known, test, fn(node) { self.range_of(known, node) }) is Some(outcome) { return Some(outcome) }
+  if self.relations.decide(test) is Some(outcome) { return Some(outcome) }
+  self.decide_by_sums(known, test)
+}
+
+fn Facts.decide_within(self, known: expressions.Expressions, condition: tables.Id[ssa.Node], depth: UInt64) -> Option[Bool]
+  decreases depth
+{
+  let range = self.range_within(known, condition, 1)?
+  if range.low > 0 { return Some(true) }
+  if range.high == 0 { return Some(false) }
+  if depth == 0 { return None }
+  if known.integers_of(condition) is Some((operator, width: Bits8, left, right)) {
+    let settling = match operator {
+      And => false
+      Or => true
+      _ => return None
+    }
+    let first = self.decide_within(known, left, depth - 1)
+    let second = self.decide_within(known, right, depth - 1)
+    if first == Some(settling) || second == Some(settling) { return Some(settling) }
+    return if first == Some(!settling) && second == Some(!settling) && known.is_truth(condition) { Some(!settling) } else { None }
+  }
+  let (comparison, left, right) = known.comparison_of(condition)?
+  match comparison {
+    OfIntegers(comparison: integer_comparison, width) => {
+      let test = integer_tests.IntegerTest(comparison: integer_comparison, width, left, right)
+      if self.decide_test(known, test) is Some(outcome) { return Some(outcome) }
+      if !(width is Bits8 && integer_comparison is Equal && known.constant_of(right) == Some(0)) { return None }
+      Some(!self.decide_within(known, left, depth - 1)?)
+    }
+    OfPointers(is_equal) => {
+      let possible = self.relations.possible_orders(left, right)?.unsigned
+      if possible.equal == 0 { return Some(!is_equal) }
+      if possible.less == 0 && possible.greater == 0 { Some(is_equal) } else { None }
+    }
+    OfFloats(comparison: float_comparison, precision) => {
+      let opposite = meaning.Comparison.OfFloats(comparison: float_comparison.negate(), precision)
+      let negated = known.find_computed(ssa.Operator.Compare(opposite), [left, right])?
+      Some(!self.decide_within(known, negated, depth - 1)?)
+    }
+    SignedOverflow(operator, width) =>
+      if bounds.cannot_overflow_signed(operator, width, self.range_of(known, left)?, self.range_of(known, right)?) { Some(false) } else { None }
+  }
+}
+
+public fn Facts.decide(self, known: expressions.Expressions, condition: tables.Id[ssa.Node]) -> Option[Bool] {
+  if known.constant_of(condition) is Some(bits) { return Some(bits != 0) }
+  self.decide_within(known, condition, query_depth)
+}
+
+fn Facts.is_sum_below_twice(
+  self, known: expressions.Expressions, width: scalar.Width, sum: tables.Id[ssa.Node], limit: tables.Id[ssa.Node],
+) -> Bool {
+  let Some((operator, width: summed, left, right)) = known.integers_of(sum) else { return false }
+  let holds = fn(comparison: meaning.IntegerComparison, first: tables.Id[ssa.Node], second: tables.Id[ssa.Node]) {
+    self.decide_test(known, integer_tests.IntegerTest(comparison, width, left: first, right: second)) == Some(true)
+  }
+  let at_most = meaning.IntegerComparison.LessOrEqual(unsigned)
+  let below = meaning.IntegerComparison.Less(unsigned)
+  operator is Add && summed == width && holds(at_most, left, sum)
+    && ((holds(below, left, limit) && holds(at_most, right, limit)) || (holds(at_most, left, limit) && holds(below, right, limit)))
+}
+
+public fn Facts.find_ranges(self, known: expressions.Expressions, division: expressions.Integers) -> Option[division_rules.Ranges] {
+  Some(division_rules.Ranges(dividend: self.range_of(known, division.left)?, divisor: self.range_of(known, division.right)?))
+}
+
+public fn Facts.find_dividend_limit(self, known: expressions.Expressions, division: expressions.Integers) -> Option[quotients.DividendLimit] {
+  let (width, left: dividend, right: divisor, ..) = division
+  if self.find_ranges(known, division) is Some(ranges) && quotients.find_dividend_limit(width, ranges.dividend, ranges.divisor) is Some(limit) {
+    return Some(limit)
+  }
+  let holds = fn(comparison: meaning.IntegerComparison) {
+    self.decide_test(known, integer_tests.IntegerTest(comparison, width, left: dividend, right: divisor)) == Some(true)
+  }
+  if holds(meaning.IntegerComparison.Less(unsigned)) { return Some(quotients.DividendLimit.Divisor) }
+  if holds(meaning.IntegerComparison.LessOrEqual(unsigned)) || self.is_sum_below_twice(known, width, dividend, divisor) {
+    Some(quotients.DividendLimit.TwiceDivisor)
+  } else {
+    None
+  }
+}
+
+public fn Facts.evaluate_range(self, known: expressions.Expressions, node: ssa.Node) -> Option[bounds.Bounds] {
+  properties.derive_range(known, node.operator, node.operands, fn(operand) { self.range_of(known, operand) })
+}
+
+public fn Facts.learn_readable(mut self, address: tables.Id[ssa.Node], bytes: UInt64) -> Bool {
+  if self.readable.get(address) is Some(stated) && stated >= bytes { return false }
+  mut self.readable.insert(address, bytes)
+  true
+}
+
+public fn Facts.refine(self, known: expressions.Expressions, node: tables.Id[ssa.Node]) -> Option[formulas.Formula] {
+  if known.constant_of(node) is Some(_) { return None }
+  if known.comparison_of(node) is Some(_) { return Some(formulas.truth(self.decide(known, node)?)) }
+  if known.selection_of(node) is Some((condition, yes, no, ..)) && self.decide(known, condition) is Some(holds) {
+    let chosen = if holds { yes } else { no }
+    return Some(self.refine_operand(known, chosen))
+  }
+  let width = known.width_of(node)?
+  if !self.is_refined(known, node, 1) { return None }
+  Some(formulas.number(width, self.range_within(known, node, 1)?.constant()?))
+}
+
+fn Facts.refine_operand(self, known: expressions.Expressions, node: tables.Id[ssa.Node]) -> formulas.Formula {
+  let Some(width) = known.width_of(node) else { return formulas.known(node) }
+  match self.range_within(known, node, 1).and_then(fn(range) { range.constant() }) {
+    Some(bits) => formulas.number(width, bits)
+    None => formulas.known(node)
+  }
+}
