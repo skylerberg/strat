@@ -870,7 +870,7 @@ test "a variadic call reads from rax how many vector registers it passes" uses P
 
 test "a value that a call passes twice is copied" uses Panic {
   let steps = list_instructions(call_printf([scalar.Scalar.Pointer, scalar.Scalar.Pointer]))
-  assert steps.filter(fn(instruction) { instruction.templates.first() is Some(Copy(..)) }).length() == 1
+  assert steps.count_where(fn(step) { step.templates.is_empty() && step.operands.first() is Some(Register(Tied(..))) }) == 1
 }
 
 fn choose_among(values: List[UInt64]) -> stack_frame.Selection
@@ -3675,7 +3675,7 @@ fn compare_doubles(left: encoding.Register, right: encoding.Register) -> Option[
 test "writing a compared float register forgets the comparison" uses Panic {
   let comparison = compare_doubles(encoding.rax, encoding.rcx)
   let addition = instructions.combine_float(
-    instructions.FloatArithmetic.Add, meaning.Precision.Double, some_tie, some_place,
+    instructions.FloatOperator.Add, meaning.Precision.Double, some_tie, some_place,
   )
   assert comparison is Some(_)
   assert flag_after(addition, [conventions.vector(0), conventions.vector(2)], comparison) == None
@@ -3893,4 +3893,171 @@ test "an exclusive-or ends in the register of the operand that nothing reads lat
   let multiplied = steps.find_index(fn(step) { is_multiplication(step) }).expect("the product is selected")
   assert steps[multiplied + 1].operands.first() is Some(Register(Tied(input, ..)))
     && steps[multiplied].operands.any(fn(operand) { operand is Register(Tied(output, ..)) && output == input })
+}
+
+fn holds_after_ucomis(test: machine.FlagTest, compared: examples.ComparedFloats) -> Bool
+  uses Panic
+{
+  let carry = compared.is_unordered || compared.is_less
+  let zero = compared.is_unordered || compared.is_equal
+  match test {
+    When(Above) => !carry && !zero
+    When(AboveOrEqual) => !carry
+    When(Below) => carry
+    When(BelowOrEqual) => carry || zero
+    WhenOrderedEqual => zero && !compared.is_unordered
+    WhenUnorderedOrNotEqual => !zero || compared.is_unordered
+    When(_) => Panic.crash("the condition reads no flag of a float comparison")
+  }
+}
+
+type SelectedTest(test: machine.FlagTest, reads_left_first: Bool)
+
+fn select_float_test(comparison: meaning.Comparison) -> SelectedTest
+  uses Panic
+{
+  let type = comparison.operand()
+  var builder = begin([type, type], [meaning.truth])
+  let left = receive(mut builder, entry, type)
+  let right = receive(mut builder, entry, type)
+  let holds = mut builder.compute(ssa.Operation.Compare(comparison, left, right))
+  mut builder.finish_block(entry, returning([holds], []))
+  let steps = list_instructions(select_for(finish(own builder), x86_64_level.Level.V3))
+  let received = steps[0].fixed[0].operand.output()
+  for step in steps {
+    if step.templates.first() is Some(SetIf(test, ..)) && step.operands[0] is Register(Input(first)) {
+      return SelectedTest(test, reads_left_first: received == Some(first))
+    }
+  }
+  Panic.crash("the comparison sets no truth")
+}
+
+test "every float comparison reads the flags that a NaN and both zeros leave" uses Panic {
+  for precision in examples.precisions {
+    for float_comparison in examples.float_comparisons {
+      let comparison = meaning.Comparison.OfFloats(comparison: float_comparison, precision)
+      let (test: selected, reads_left_first) = select_float_test(comparison)
+      for left in examples.list_compared_floats(precision) {
+        for right in examples.list_compared_floats(precision) {
+          let first = if reads_left_first { left } else { right }
+          let second = if reads_left_first { right } else { left }
+          assert holds_after_ucomis(selected, examples.compare_bits(precision, first, second))
+            == meaning.evaluate_comparison(comparison, left, right)
+        }
+      }
+    }
+  }
+}
+
+test "a conjunction of the bits of a float and a constant is one instruction" uses Panic {
+  let double = scalar.Scalar.Float64
+  var builder = begin([double], [double])
+  let value = receive(mut builder, entry, double)
+  let mask = mut builder.compute(ssa.Operation.Constant(type: double, bits: 0x7FFF_FFFF_FFFF_FFFF))
+  let absolute = mut builder.compute(
+    ssa.Operation.Binary(
+      operator: meaning.Binary.OnFloats(operator: meaning.FloatBinary.And, precision: meaning.Precision.Double),
+      left: value,
+      right: mask,
+    ),
+  )
+  mut builder.finish_block(entry, returning([absolute], []))
+  let conjunction = encoding.secondary(encoding.Prefix.Plain, 0x54)
+  assert list_instructions(select_for(finish(own builder), x86_64_level.Level.V3)).count_where(fn(step) {
+    has_opcode(step, conjunction) && step.templates.length() == 1
+  }) == 1
+}
+
+fn branch_on_zero(
+  tested: fn(mut drafting.Builder, ssa.ValueId, ssa.ValueId) -> ssa.ValueId, width: scalar.Width,
+) -> object.Fragment
+  uses Panic
+{
+  var builder = begin([word, word], [word])
+  let yes = mut builder.add_block()
+  let no = mut builder.add_block()
+  let left = receive(mut builder, entry, word)
+  let right = receive(mut builder, entry, word)
+  let value = tested(mut builder, left, right)
+  let united = combine_words(mut builder, meaning.IntegerBinary.Or, left, right)
+  let zero = mut builder.compute(ssa.Operation.Constant(type: scalar.Scalar.Integer(width), bits: 0))
+  let condition = mut builder.compute(
+    ssa.Operation.Compare(
+      comparison: meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width), left: value, right: zero,
+    ),
+  )
+  if yes.index >= builder.block_count() || no.index >= builder.block_count() || entry.index >= builder.block_count() {
+    Panic.crash("a block is missing")
+  }
+  mut builder.finish_block(entry, ssa.Terminator.Branch(condition, yes: edge_to(yes, []), no: edge_to(no, [])))
+  mut builder.finish_block(yes, returning([united], []))
+  mut builder.finish_block(no, returning([combine_words(mut builder, meaning.IntegerBinary.Add, value, united)], []))
+  assemble_selected(select_for(finish(own builder), x86_64_level.Level.V1))
+}
+
+test "a branch reads the flags of the shift that computes its value" uses Panic {
+  let fragment = branch_on_zero(
+    fn(builder, left, _) { combine_words(mut builder, meaning.IntegerBinary.ShiftLeft, left, constant(mut builder, 8)) }, wide,
+  )
+  assert !fragment.bytes.contains(0x85)
+}
+
+test "only a shift by a part of the width leaves the flags of its result" {
+  let flags = fn(operator: encoding.Shift, width: scalar.Width, amount: UInt8) {
+    instructions.shift_immediate(operator, width, some_tie, amount).flags is ComparedWithZero(..)
+  }
+  assert flags(encoding.Shift.ShiftLeft, wide, 8) && flags(encoding.Shift.ShiftRight, scalar.Width.Bits32, 31)
+  assert !flags(encoding.Shift.ShiftLeft, wide, 64) && !flags(encoding.Shift.ShiftLeft, scalar.Width.Bits32, 32)
+  assert !flags(encoding.Shift.RotateLeft, wide, 8)
+}
+
+test "a branch on two comparisons tests their bits without joining them" uses Panic {
+  var builder = begin([word, word, word], [])
+  let yes = mut builder.add_block()
+  let no = mut builder.add_block()
+  let first = receive(mut builder, entry, word)
+  let second = receive(mut builder, entry, word)
+  let third = receive(mut builder, entry, word)
+  let joined = mut builder.compute(
+    ssa.Operation.Binary(
+      operator: meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.And, width: scalar.Width.Bits8),
+      left: is_below(mut builder, first, second),
+      right: is_below(mut builder, second, third),
+    ),
+  )
+  mut builder.finish_block(entry, ssa.Terminator.Branch(condition: joined, yes: edge_to(yes, []), no: edge_to(no, [])))
+  mut builder.finish_block(yes, returning([], []))
+  mut builder.finish_block(no, returning([], []))
+  let selection = select_for(finish(own builder), x86_64_level.Level.V1)
+  assert selection.blocks[0].exit is Branch(check: (comparison: TestBits(Bits8), ..), ..)
+  assert list_block_instructions(selection, 0).count_where(fn(step) { is_set(step) }) == 2
+}
+
+test "a conjunction that a loop does not change is computed before the loop that branches on it" uses Panic {
+  var builder = begin([word, word], [])
+  let header = mut builder.add_block()
+  let latch = mut builder.add_block()
+  let otherwise = mut builder.add_block()
+  let left = receive(mut builder, entry, word)
+  let right = receive(mut builder, entry, word)
+  let masked = combine_words(mut builder, meaning.IntegerBinary.And, left, right)
+  let holds = mut builder.compute(
+    ssa.Operation.Compare(
+      comparison: meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width: wide),
+      left: masked,
+      right: constant(mut builder, 0),
+    ),
+  )
+  if [header, otherwise, latch].any(fn(block) { block.index >= builder.block_count() }) { Panic.crash("a block is missing") }
+  let index = receive(mut builder, header, word)
+  let next = combine_words(mut builder, meaning.IntegerBinary.Add, index, constant(mut builder, 1))
+  let continues = is_below(mut builder, next, left)
+  mut builder.finish_block(entry, ssa.Terminator.Jump(edge_to(header, [constant(mut builder, 0)])))
+  mut builder.finish_block(header, ssa.Terminator.Branch(condition: holds, yes: edge_to(otherwise, []), no: edge_to(latch, [])))
+  mut builder.finish_block(
+    latch, ssa.Terminator.Branch(condition: continues, yes: edge_to(header, [next]), no: edge_to(otherwise, [])),
+  )
+  mut builder.finish_block(otherwise, returning([], []))
+  let selection = select_for(finish(own builder), x86_64_level.Level.V1)
+  assert !selection.blocks.any(fn(block) { block.exit is Branch(check: (comparison: TestBits(_), ..), ..) })
 }

@@ -62,6 +62,10 @@ done
 [ -d standard ] || fail "run package.sh from the repository root (standard/ not found)"
 [ -d smoketest ] || fail "run package.sh from the repository root (smoketest/ not found)"
 
+case "$target" in
+  linux-*) "$(dirname "$0")/check_glibc.sh" "$compiler" ;;
+esac
+
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/strat-package.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 trap 'exit 1' INT TERM
@@ -85,8 +89,8 @@ STRAT_DATABASE="${work_dir}/code-database" \
 
 smoketest_dir="${work_dir}/smoketest"
 cp -R smoketest "$smoketest_dir"
-env -u STRAT_STANDARD -u STRAT_STANDARD_ARCHIVE "${stage_dir}/bin/strat" test -C "$smoketest_dir"
-env -u STRAT_STANDARD -u STRAT_STANDARD_ARCHIVE "${stage_dir}/bin/strat" run -C "$smoketest_dir"
+env -u STRAT_STANDARD "${stage_dir}/bin/strat" test -C "$smoketest_dir"
+env -u STRAT_STANDARD "${stage_dir}/bin/strat" run -C "$smoketest_dir"
 
 mkdir -p "$(dirname "$output")"
 tar -czf "$output" -C "${work_dir}/package" "$package_name"
