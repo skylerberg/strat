@@ -3,6 +3,7 @@ use backend.profile
 use backend.rules.members
 use backend.scalar
 use backend.schedule
+use backend.selection.arithmetic
 use backend.selection.heat
 use backend.ssa
 use backend.ssa.graph
@@ -12,12 +13,16 @@ use support.tables
 
 public type Position(source: tables.Id[ssa.Block], value: tables.Id[ssa.Node], width: scalar.Width, first: UInt64)
 
+public type Scrutinee =
+  | Value(value: tables.Id[ssa.Node], width: scalar.Width)
+  | Offset(position: Position)
+
+public type Relation = Equal | Above
+
 public type Test =
   | Holds(condition: tables.Id[ssa.Node])
-  | Equals(value: tables.Id[ssa.Node], width: scalar.Width, constant: UInt64)
-  | IsAbove(value: tables.Id[ssa.Node], width: scalar.Width, constant: UInt64)
-  | Exceeds(position: Position, greatest: UInt64)
-  | IsMember(position: Position, members: UInt64)
+  | Compares(scrutinee: Scrutinee, relation: Relation, constant: UInt64)
+  | IsMember(scrutinee: Scrutinee, members: UInt64)
 
 public type Exit =
   | Jump(target: UInt64, arguments: List[tables.Id[ssa.Node]])
@@ -25,10 +30,10 @@ public type Exit =
   | Order(
     value: tables.Id[ssa.Node], width: scalar.Width, constant: UInt64, equal: UInt64, below: UInt64, above: UInt64,
   )
-  | Table(position: Position, entries: List[UInt64], landings: List[UInt64])
+  | Table(scrutinee: Scrutinee, entries: List[UInt64], landings: List[UInt64])
   | Return(values: List[tables.Id[ssa.Node]])
   | TailCall(callee: ssa.Callee, operands: List[tables.Id[ssa.Node]])
-  | Unreachable
+  | Unreachable(traps: Bool)
   invariant match self {
     Table(entries, landings, ..) => forall i in 0..entries.length() => entries[i] < landings.length()
     _ => true
@@ -45,7 +50,7 @@ public fn exit_targets_below(exit: Exit, count: UInt64) -> Bool
       Branch(yes, no, ..) => yes < count && no < count
       Order(equal, below, above, ..) => equal < count && below < count && above < count
       Table(landings, ..) => are_below(landings, count)
-      Return(_) | TailCall(..) | Unreachable => true
+      Return(_) | TailCall(..) | Unreachable(_) => true
     })
   cost allocations == 0
 {
@@ -54,7 +59,7 @@ public fn exit_targets_below(exit: Exit, count: UInt64) -> Bool
     Branch(yes, no, ..) => yes < count && no < count
     Order(equal, below, above, ..) => equal < count && below < count && above < count
     Table(landings, ..) => are_below(landings, count)
-    Return(_) | TailCall(..) | Unreachable => true
+    Return(_) | TailCall(..) | Unreachable(_) => true
   }
 }
 
@@ -128,7 +133,10 @@ fn find_shared_targets(flow: graph.Graph) -> Set[UInt64] {
   own shared
 }
 
-type Origin(node_count: UInt64, heat: view heat.BlockHeat, shared_targets: view Set[UInt64], source: tables.Id[ssa.Block])
+type Origin(
+  node_count: UInt64, heat: view heat.BlockHeat, shared_targets: view Set[UInt64], source: tables.Id[ssa.Block],
+  upper_bits: arithmetic.UpperBits, fewest_table_cases: UInt64,
+)
 
 transparent proof fn Origin.serves(self, added: AddedBlocks) -> Bool {
   added.first == self.heat.block_count()
@@ -230,10 +238,22 @@ fn list_groups(cases: List[Case]) -> List[PlacedGroup]
   own groups
 }
 
+fn Origin.measure_from(self, value: tables.Id[ssa.Node], width: scalar.Width, first: UInt64) -> Scrutinee
+  ensures value.index < self.node_count ==> (forall read: tables.Id[ssa.Node] in result => read.index < self.node_count)
+  cost allocations == 0
+{
+  if first == 0 && (self.upper_bits is Zero || width is Bits64) {
+    Scrutinee.Value(value, width)
+  } else {
+    Scrutinee.Offset(Position(source: self.source, value, width, first))
+  }
+}
+
 fn Origin.build_table(
   self,
   added: mut AddedBlocks,
-  position: Position,
+  scrutinee: Scrutinee,
+  first: UInt64,
   cases: List[Case],
   otherwise: ssa.Edge,
   missed: Float64,
@@ -242,7 +262,7 @@ fn Origin.build_table(
   requires self.serves(added) && self.source.index < added.first
   requires otherwise.target.index < added.first && are_cases_below(cases, count: added.first, added.node_count)
   requires ssa.names_nodes(otherwise.arguments, count: added.node_count)
-  requires greatest < most_table_entries && position.value.index < added.node_count
+  requires greatest < most_table_entries && (forall read: tables.Id[ssa.Node] in scrutinee => read.index < added.node_count)
   ensures added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end())
   ensures exit_targets_below(result, count: added.end()) && exit_refers_below(result, added.node_count)
   ensures !(result is Return(_) | TailCall(..))
@@ -265,7 +285,7 @@ fn Origin.build_table(
     invariant are_below(entries, count: landings.length()) && are_below(landings, count: added.end())
   {
     var edge: view ssa.Edge = otherwise
-    if cases.get(next) is Some(case) && integers.wrapping_subtract(case.value, position.first) == offset {
+    if cases.get(next) is Some(case) && integers.wrapping_subtract(case.value, first) == offset {
       next += 1
       edge = case.edge
     }
@@ -277,7 +297,7 @@ fn Origin.build_table(
     mut entries.push(landings.length())
     mut landings.push(self.connect(mut added, edge, frequency: frequencies.get(edge).unwrap_or(0.0)))
   }
-  Exit.Table(position, own entries, own landings)
+  Exit.Table(scrutinee, own entries, own landings)
 }
 
 fn Origin.search(
@@ -288,7 +308,6 @@ fn Origin.search(
   cases: List[Case],
   otherwise: ssa.Edge,
   missed: Float64,
-  fewest_table_cases: UInt64,
 ) -> Exit
   requires self.serves(added) && self.source.index < added.first
   requires otherwise.target.index < added.first && are_cases_below(cases, count: added.first, added.node_count)
@@ -303,12 +322,12 @@ fn Origin.search(
     return Exit.Jump(target: otherwise.target.index, arguments: copy otherwise.arguments)
   }
   let greatest = integers.wrapping_subtract(last.value, first.value)
-  let position = Position(source: self.source, value, width, first: first.value)
+  let scrutinee = self.measure_from(value, width, first: first.value)
   let groups = list_groups(cases)
   if cases.length() == 1 {
     let target = self.connect(mut added, first.edge, first.frequency)
     let rest = self.split(mut added, otherwise, frequency: missed)
-    return Exit.Branch(test: Test.Equals(value, width, constant: first.value), yes: target, no: rest)
+    return Exit.Branch(test: Test.Compares(scrutinee: Scrutinee.Value(value, width), relation: Relation.Equal, constant: first.value), yes: target, no: rest)
   }
   let is_contiguous = greatest == cases.length() - 1
   let missed_inside = if is_contiguous { 0.0 } else { missed / 2.0 }
@@ -321,19 +340,19 @@ fn Origin.search(
       Run => target
       Set(bits) => {
         let miss = self.split(mut added, otherwise, frequency: missed_inside)
-        let test = Test.IsMember(position, members: bits)
+        let test = Test.IsMember(scrutinee, members: bits)
         self.continue_with(
           mut added, Exit.Branch(own test, yes: target, no: miss), frequency: total_of(cases) + missed_inside,
         )
       }
     }
-    return Exit.Branch(test: Test.Exceeds(position, greatest), yes: outside, no: inside)
+    return Exit.Branch(test: Test.Compares(scrutinee, relation: Relation.Above, constant: greatest), yes: outside, no: inside)
   }
-  if groups.length() >= fewest_table_cases && is_table_dense(cases.length(), greatest, fewest_table_cases) {
+  if groups.length() >= self.fewest_table_cases && is_table_dense(cases.length(), greatest, self.fewest_table_cases) {
     let outside = self.split(mut added, otherwise, frequency: missed_outside)
-    let table = self.build_table(mut added, position, cases, otherwise, missed: missed_inside, greatest)
+    let table = self.build_table(mut added, scrutinee, first: first.value, cases, otherwise, missed: missed_inside, greatest)
     let inside = self.continue_with(mut added, own table, frequency: total_of(cases) + missed_inside)
-    return Exit.Branch(test: Test.Exceeds(position, greatest), yes: outside, no: inside)
+    return Exit.Branch(test: Test.Compares(scrutinee, relation: Relation.Above, constant: greatest), yes: outside, no: inside)
   }
   let (start: middle, group) = groups[groups.length() / 2]
   let pivot = cases[middle]
@@ -345,19 +364,17 @@ fn Origin.search(
   let above = if upper_cases.is_empty() {
     self.split(mut added, otherwise, frequency: missed_above)
   } else {
-    let upper = self.search(
-      mut added, value, width, cases: upper_cases, otherwise, missed: missed_above, fewest_table_cases,
-    )
+    let upper = self.search(mut added, value, width, cases: upper_cases, otherwise, missed: missed_above)
     self.continue_with(mut added, own upper, frequency: total_of(upper_cases) + missed_above)
   }
-  let lower = self.search(mut added, value, width, cases: lower_cases, otherwise, missed: missed_below, fewest_table_cases)
+  let lower = self.search(mut added, value, width, cases: lower_cases, otherwise, missed: missed_below)
   let below = self.continue_with(mut added, own lower, frequency: total_of(lower_cases) + missed_below)
   if is_alone {
     let equal = self.connect(mut added, pivot.edge, pivot.frequency)
     return Exit.Order(value, width, constant: pivot.value, equal, below, above)
   }
   let greatest_below = integers.wrapping_subtract(pivot.value, 1)
-  Exit.Branch(test: Test.IsAbove(value, width, constant: greatest_below), yes: above, no: below)
+  Exit.Branch(test: Test.Compares(scrutinee: Scrutinee.Value(value, width), relation: Relation.Above, constant: greatest_below), yes: above, no: below)
 }
 
 type SortedCases(cases: List[Case], missed: Float64)
@@ -391,7 +408,7 @@ fn sort_cases(
   SortedCases(cases: own sorted, missed)
 }
 
-fn Origin.lower_exit(self, added: mut AddedBlocks, exit: ssa.Exit, fewest_table_cases: UInt64) -> Exit
+fn Origin.lower_exit(self, added: mut AddedBlocks, exit: ssa.Exit, ends_in_call: Bool) -> Exit
   uses Panic
   requires self.serves(added) && self.source.index < added.first
   requires ssa.names_nodes(exit.operands, count: added.node_count)
@@ -413,12 +430,19 @@ fn Origin.lower_exit(self, added: mut AddedBlocks, exit: ssa.Exit, fewest_table_
       if values.length() >= edges.length() { Panic.crash("a switch of block ${self.source.index} has no edge for the other values") }
       let otherwise: view ssa.Edge = edges[values.length()]
       let sorted = sort_cases(width, values, edges, otherwise, frequencies, block_count: added.first, added.node_count)
-      self.search(mut added, value: operands[0], width, sorted.cases, otherwise, sorted.missed, fewest_table_cases)
+      self.search(mut added, value: operands[0], width, sorted.cases, otherwise, sorted.missed)
     }
     Return => Exit.Return(copy operands)
     TailCall(callee, ..) => Exit.TailCall(callee: copy callee, operands: copy operands)
-    Unreachable => Exit.Unreachable
+    Unreachable => Exit.Unreachable(traps: !ends_in_call)
   }
+}
+
+fn ends_with_diverging_call(function: ssa.Function, schedule: schedule.Schedule, block: tables.Id[ssa.Block]) -> Bool
+  requires block.index < schedule.block_count() && schedule.node_count() == function.nodes().length()
+  cost allocations == 0
+{
+  schedule.order(block).last() is Some(last) && function.node(last).operator is Call(callee, ..) && callee.signature().outcome() is Diverges
 }
 
 fn renumber(exit: own Exit, numbers: List[UInt64]) -> Exit
@@ -430,10 +454,10 @@ fn renumber(exit: own Exit, numbers: List[UInt64]) -> Exit
     Branch(test, yes, no) => Exit.Branch(own test, yes: numbers[yes], no: numbers[no])
     Order(value, width, constant, equal, below, above) =>
       Exit.Order(value, width, constant, equal: numbers[equal], below: numbers[below], above: numbers[above])
-    Table(position, entries, landings) => Exit.Table(position, own entries, landings: renumber_targets(landings, numbers))
+    Table(scrutinee, entries, landings) => Exit.Table(own scrutinee, own entries, landings: renumber_targets(landings, numbers))
     Return(values) => Exit.Return(own values)
     TailCall(callee, operands) => Exit.TailCall(own callee, own operands)
-    Unreachable => Exit.Unreachable
+    Unreachable(traps) => Exit.Unreachable(traps)
   }
 }
 
@@ -484,10 +508,11 @@ fn number_hottest_first(blocks: List[Block], schedule: schedule.Schedule) -> Lis
 }
 
 public fn lower(
-  function: ssa.Function, schedule: schedule.Schedule, heat: view heat.BlockHeat, fewest_table_cases: UInt64,
+  function: ssa.Function, schedule: schedule.Schedule, heat: view heat.BlockHeat, upper_bits: arithmetic.UpperBits, fewest_table_cases: UInt64,
 ) -> ControlFlow
   uses Panic
   requires heat.block_count() == function.blocks().length() && schedule.block_count() == function.blocks().length()
+  requires schedule.node_count() == function.nodes().length()
   ensures forall i in 0..result.blocks.length() => result.blocks[i].source.index < function.blocks().length()
   ensures forall i in 0..result.blocks.length() =>
     result.blocks[i].heat.region.index < heat.regions().regions.length()
@@ -509,8 +534,8 @@ public fn lower(
     invariant forall i in 0..blocks.length() => exit_targets_below(blocks[i].exit, count: added.end())
   {
     let source = sources.key(index)
-    let origin = Origin(node_count, heat, shared_targets, source)
-    let exit = origin.lower_exit(mut added, function.block(source).exit, fewest_table_cases)
+    let origin = Origin(node_count, heat, shared_targets, source, upper_bits, fewest_table_cases)
+    let exit = origin.lower_exit(mut added, function.block(source).exit, ends_in_call: ends_with_diverging_call(function, schedule, source))
     mut blocks.push(Block(source, is_added: false, own exit, heat: heat.at(source)))
   }
   mut blocks.append(own added.blocks)
