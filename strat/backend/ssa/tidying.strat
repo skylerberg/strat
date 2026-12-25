@@ -1,0 +1,857 @@
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.computed_nodes
+use backend.ssa.graph_walks
+use backend.ssa.operators
+use backend.ssa.sites
+use backend.ssa.typing
+use standard.numbers.integers
+use support.tables
+
+internal transparent proof fn are_fit(
+  nodes: tables.Table[ssa.Node, ssa.Node], replaced: Map[tables.Id[ssa.Node], tables.Id[ssa.Node]],
+) -> Bool {
+  forall key: tables.Id[ssa.Node] => replaced.model().contains_key(key) ==>
+    nodes.knows(key) && nodes.knows(replaced.model().get(key))
+      && typing.gives_the_same(nodes.at(replaced.model().get(key)).operator, nodes.at(key).operator)
+}
+
+type Tidying(written: ssa.UncheckedFunction, replaced: Map[tables.Id[ssa.Node], tables.Id[ssa.Node]])
+  invariant are_fit(written.nodes, replaced)
+
+fn Tidying.replace(mut self, original: tables.Id[ssa.Node], name: tables.Id[ssa.Node])
+  modifies self.replaced
+{
+  let nodes = self.written.nodes
+  if nodes.has(original) && nodes.has(name) && typing.can_replace(nodes.at(name).operator, nodes.at(original).operator) {
+    mut self.replaced.insert(original, name)
+  }
+}
+
+internal fn resolve(replaced: Map[tables.Id[ssa.Node], tables.Id[ssa.Node]], node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  var resolved = node
+  for _ in 0..replaced.length() {
+    let Some(next) = replaced.get(resolved) else { break }
+    resolved = copy next
+  }
+  resolved
+}
+
+fn Tidying.resolve(self, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node]
+  ensures self.written.nodes.knows(node) ==> self.written.nodes.knows(result)
+    && typing.gives_the_same(self.written.nodes.at(result).operator, self.written.nodes.at(node).operator)
+{
+  var resolved = node
+  for _ in 0..self.replaced.length()
+    invariant self.written.nodes.knows(node) ==> self.written.nodes.knows(resolved)
+      && typing.gives_the_same(self.written.nodes.at(resolved).operator, self.written.nodes.at(node).operator)
+  {
+    let Some(next) = self.replaced.get(resolved) else { break }
+    resolved = copy next
+  }
+  resolved
+}
+
+fn Tidying.shorten_replacements(mut self)
+  modifies self.replaced
+{
+  var is_short: Set[tables.Id[ssa.Node]] = []
+  var replaced: List[tables.Id[ssa.Node]] = List.with_capacity(self.replaced.length())
+  for node in self.replaced.keys() { mut replaced.push(node) }
+  for node in replaced
+  {
+    var chain: List[tables.Id[ssa.Node]] = []
+    var end = node
+    for _ in 0..self.replaced.length() {
+      let Some(next) = self.replaced.get(end) else { break }
+      if is_short.contains(end) {
+        end = copy next
+        break
+      }
+      mut is_short.insert(end)
+      mut chain.push(end)
+      end = copy next
+    }
+    for passed in chain
+      {
+      mut self.replace(passed, end)
+    }
+  }
+}
+
+internal fn list_blocks(blocks: tables.Table[ssa.Block, ssa.Block]) -> List[tables.Id[ssa.Block]] {
+  var walk = graph_walks.SourcesFirst.over(blocks.length())
+  let last_first = mut walk.visit(0, list_sources: fn(index, sources: mut List[UInt64]) {
+    let block: tables.Id[ssa.Block] = tables.Id(index)
+    if blocks.has(block) { for edge in blocks.at(block).exit.edges.reversed() { mut sources.push(edge.target.index) } }
+  })
+  last_first.reversed().map(fn(index) { tables.Id(index) })
+}
+
+fn Tidying.count_entries(self, listed: List[tables.Id[ssa.Block]]) -> tables.Table[ssa.Block, UInt64]
+  ensures result.length() == self.written.blocks.length()
+{
+  var entries: tables.Table[ssa.Block, UInt64] = tables.Table.filled(0, count: self.written.blocks.length())
+  for block in listed
+    invariant entries.length() == self.written.blocks.length()
+  {
+    if !self.written.blocks.has(block) { continue }
+    for edge in self.written.blocks.at(block).exit.edges
+      invariant entries.length() == self.written.blocks.length()
+    {
+      if entries.has(edge.target) && entries.at(edge.target) < UInt64.maximum { mut entries.set(edge.target, entries.at(edge.target) + 1) }
+    }
+  }
+  own entries
+}
+
+fn Tidying.find_only_successor(self, entries: tables.Table[ssa.Block, UInt64], block: tables.Id[ssa.Block]) -> Option[tables.Id[ssa.Block]] {
+  if !self.written.blocks.has(block) || !(self.written.blocks.at(block).exit.kind is Jump) { return None }
+  let (target, arguments) = self.written.blocks.at(block).exit.edges.first()?
+  let is_joined = target.index != 0 && target != block && entries.has(target) && entries.at(target) == 1 && self.written.blocks.has(target)
+    && self.written.blocks.at(target).parameters.length() == arguments.length()
+  if is_joined { Some(target) } else { None }
+}
+
+fn Tidying.join(mut self, block: tables.Id[ssa.Block], next: tables.Id[ssa.Block])
+  modifies self.written.blocks, self.replaced
+  requires self.written.blocks.knows(block) && self.written.blocks.knows(next)
+{
+  let absorbed = mut self.written.blocks.at_mut(next)
+  let parameters = own absorbed.parameters
+  let effects = own absorbed.effects
+  let exit = own absorbed.exit
+  absorbed.parameters = []
+  absorbed.effects = []
+  absorbed.exit = ssa.Exit(kind: ssa.ExitKind.Unreachable, operands: [], edges: [])
+  for edge in copy self.written.blocks.at(block).exit.edges {
+    for position, parameter in parameters.enumerate() {
+      if edge.arguments.get(position) is Some(argument) { mut self.replace(parameter, copy argument) }
+    }
+  }
+  let joined = mut self.written.blocks.at_mut(block)
+  mut joined.effects.append(own effects)
+  joined.exit = own exit
+}
+
+fn Tidying.link_arguments(self, retained: List[tables.Id[ssa.Block]]) -> graph_walks.Links[tables.Id[ssa.Node]]
+  ensures result.owner_count() == self.written.nodes.length()
+{
+  var arguments: graph_walks.Links[tables.Id[ssa.Node]] = graph_walks.Links.over(self.written.nodes.length())
+  for source in retained
+    invariant arguments.owner_count() == self.written.nodes.length()
+  {
+    if !self.written.blocks.has(source) { continue }
+    for edge in self.written.blocks.at(source).exit.edges
+      invariant arguments.owner_count() == self.written.nodes.length()
+    {
+      if !self.written.blocks.has(edge.target) { continue }
+      for position, parameter in self.written.blocks.at(edge.target).parameters.enumerate()
+        invariant arguments.owner_count() == self.written.nodes.length()
+      {
+        if edge.arguments.get(position) is Some(argument) && parameter.index < self.written.nodes.length() {
+          mut arguments.add(parameter.index, copy argument)
+        }
+      }
+    }
+  }
+  own arguments
+}
+
+type Received =
+  | Nothing
+  | Only(value: tables.Id[ssa.Node])
+  | Several
+
+let most_changes: UInt64 = 4
+
+type Incoming(received: Received, changes_left: UInt64)
+
+fn Tidying.value_of(self, incoming: Map[tables.Id[ssa.Node], Incoming], node: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Node]] {
+  let resolved = self.resolve(node)
+  let Some((received, ..)) = incoming.get(resolved) else { return Some(resolved) }
+  match received {
+    Nothing => None
+    Only(value) => Some(value)
+    Several => Some(resolved)
+  }
+}
+
+fn Tidying.receive(
+  self, incoming: Map[tables.Id[ssa.Node], Incoming], parameter: tables.Id[ssa.Node], arguments: List[tables.Id[ssa.Node]],
+) -> Received {
+  var only: Option[tables.Id[ssa.Node]] = None
+  for argument in arguments {
+    let Some(value) = self.value_of(incoming, argument) else { continue }
+    if value == parameter || only == Some(value) { continue }
+    if only is Some(_) { return Received.Several }
+    only = Some(value)
+  }
+  if only is Some(value) { Received.Only(value) } else { Received.Nothing }
+}
+
+fn Tidying.list_parameters(self, retained: List[tables.Id[ssa.Block]]) -> List[tables.Id[ssa.Node]] {
+  retained.flat_map(fn(block) { if self.written.blocks.has(block) { copy self.written.blocks.at(block).parameters } else { [] } }).filter(fn(parameter) {
+    self.written.nodes.has(parameter) && !self.replaced.contains(parameter)
+  })
+}
+
+fn Tidying.link_receivers(
+  self, arguments: graph_walks.Links[tables.Id[ssa.Node]], parameters: List[tables.Id[ssa.Node]],
+) -> graph_walks.Links[tables.Id[ssa.Node]]
+  ensures result.owner_count() == arguments.owner_count()
+{
+  var receivers: graph_walks.Links[tables.Id[ssa.Node]] = graph_walks.Links.over(arguments.owner_count())
+  for parameter in parameters
+    invariant receivers.owner_count() == arguments.owner_count()
+  {
+    if parameter.index >= arguments.owner_count() { continue }
+    for argument in arguments.list(parameter.index)
+      invariant receivers.owner_count() == arguments.owner_count()
+    {
+      let source = self.resolve(argument)
+      if source.index < receivers.owner_count() { mut receivers.add(source.index, parameter) }
+    }
+  }
+  own receivers
+}
+
+fn Tidying.find_incoming(self, retained: List[tables.Id[ssa.Block]], arguments: graph_walks.Links[tables.Id[ssa.Node]]) -> Option[Map[tables.Id[ssa.Node], Incoming]] {
+  let parameters = self.list_parameters(retained)
+  let receivers = self.link_receivers(arguments, parameters)
+  var incoming: Map[tables.Id[ssa.Node], Incoming] = Map.with_capacity(parameters.length())
+  for parameter in parameters { mut incoming.insert(parameter, Incoming(received: Received.Nothing, changes_left: most_changes)) }
+  let most_visits = integers.checked_add(parameters.length(), integers.checked_multiply(most_changes, arguments.link_count())?)?
+  var pending = own parameters
+  for visit in 0..most_visits {
+    let Some(parameter) = copy pending.get(visit) else { return Some(own incoming) }
+    let Some((received: earlier, changes_left)) = copy incoming.get(parameter) else { continue }
+    if earlier is Several || parameter.index >= arguments.owner_count() || parameter.index >= receivers.owner_count() { continue }
+    let received = if changes_left > 1 { self.receive(incoming, parameter, arguments.list(parameter.index)) } else { Received.Several }
+    if received == earlier || changes_left == 0 { continue }
+    mut incoming.insert(parameter, Incoming(own received, changes_left: changes_left - 1))
+    mut pending.append(receivers.list(parameter.index))
+  }
+  if pending.length() <= most_visits { Some(own incoming) } else { None }
+}
+
+fn Tidying.replace_single_parameters(mut self, retained: List[tables.Id[ssa.Block]], arguments: graph_walks.Links[tables.Id[ssa.Node]])
+  modifies self.replaced
+{
+  let Some(incoming) = self.find_incoming(retained, arguments) else { return }
+  for entry in incoming
+  {
+    if entry.value.received is Only(value) { mut self.replace(entry.key, value) }
+  }
+}
+
+type Resolved(nodes: tables.Table[ssa.Node, tables.Id[ssa.Node]])
+
+transparent proof fn are_resolved(original: tables.Table[ssa.Node, ssa.Node], resolved: tables.Table[ssa.Node, tables.Id[ssa.Node]]) -> Bool {
+  resolved.length() == original.length() && forall key: tables.Id[ssa.Node] => original.knows(key) ==>
+    original.knows(resolved.at(key)) && typing.gives_the_same(original.at(resolved.at(key)).operator, original.at(key).operator)
+}
+
+fn Tidying.resolve_all(self) -> Resolved
+  ensures are_resolved(self.written.nodes, result.nodes)
+{
+  let count = self.written.nodes.length()
+  var resolved: tables.Table[ssa.Node, tables.Id[ssa.Node]] = tables.Table.from([])
+  for index in 0..count
+    invariant resolved.length() == index && forall key: tables.Id[ssa.Node] => key.index < index ==>
+      self.written.nodes.knows(resolved.at(key))
+        && typing.gives_the_same(self.written.nodes.at(resolved.at(key)).operator, self.written.nodes.at(key).operator)
+  {
+    let key = self.written.nodes.key(index)
+    let _ = mut resolved.add(if self.replaced.contains(key) { self.resolve(key) } else { key })
+  }
+  Resolved(nodes: own resolved)
+}
+
+fn Resolved.of(self, node: tables.Id[ssa.Node]) -> tables.Id[ssa.Node]
+  ensures self.nodes.knows(node) ==> result == self.nodes.at(node)
+  cost allocations == 0
+{
+  if self.nodes.has(node) { self.nodes.at(node) } else { node }
+}
+
+fn Tidying.runs_always(self, effect: tables.Id[ssa.Node]) -> Bool {
+  if !self.written.nodes.has(effect) || self.replaced.contains(effect) { return false }
+  let node = self.written.nodes.at(effect)
+  !(node.operator is Begin(_) | End(_)) && !operators.only_computes(self.written.nodes, node)
+}
+
+fn Tidying.enter_life_of_slots(self, retained: List[tables.Id[ssa.Block]], read: mut graph_walks.Walk) {
+  if self.written.slots.length() == 0 { return }
+  var is_addressed: tables.Table[ssa.Slot, Bool] = tables.Table.filled(false, count: self.written.slots.length())
+  for index, node in self.written.nodes.entries().enumerate() {
+    if node.operator is SlotAddress(slot) && read.has_entered(index) && is_addressed.has(slot) { mut is_addressed.set(slot, true) }
+  }
+  for block in retained {
+    if !self.written.blocks.has(block) { continue }
+    for effect in self.written.blocks.at(block).effects {
+      if self.written.nodes.has(effect) && !self.replaced.contains(effect) && self.written.nodes.at(effect).operator is Begin(slot) | End(slot)
+        && is_addressed.has(slot) && is_addressed.at(slot)
+      {
+        mut read.enter(effect.index)
+      }
+    }
+  }
+}
+
+fn Tidying.find_read_nodes(
+  self, retained: List[tables.Id[ssa.Block]], arguments: graph_walks.Links[tables.Id[ssa.Node]], resolved: Resolved,
+) -> graph_walks.Walk
+  requires arguments.owner_count() == self.written.nodes.length()
+{
+  var read = graph_walks.Walk.over(self.written.nodes.length())
+  for block in retained
+    invariant read.count() == self.written.nodes.length()
+  {
+    if !self.written.blocks.has(block) { continue }
+    let (effects, exit, ..) = self.written.blocks.at(block)
+    for effect in effects
+      invariant read.count() == self.written.nodes.length()
+    {
+      if self.runs_always(effect) { mut read.enter(effect.index) }
+    }
+    for operand in exit.operands
+      invariant read.count() == self.written.nodes.length()
+    {
+      mut read.enter(resolved.of(operand).index)
+    }
+  }
+  while mut read.advance() is Some(index)
+    invariant read.count() == self.written.nodes.length()
+    decreases read.remaining()
+  {
+    proof let remaining = read.remaining()
+    let node: tables.Id[ssa.Node] = tables.Id(index)
+    for operand in self.written.nodes.at(node).operands
+      invariant read.remaining() == remaining && read.count() == self.written.nodes.length()
+    {
+      mut read.enter(resolved.of(operand).index)
+    }
+    var cursor = arguments.first(index)
+    while cursor > 0
+      invariant cursor <= arguments.link_count() && read.remaining() == remaining && read.count() == self.written.nodes.length()
+      decreases cursor
+    {
+      let link = arguments.at(cursor)
+      mut read.enter(resolved.of(link.item).index)
+      cursor = link.next
+    }
+  }
+  self.enter_life_of_slots(retained, mut read)
+  own read
+}
+
+fn select_passed(
+  parameters: List[tables.Id[ssa.Node]], read: graph_walks.Walk, arguments: mut List[tables.Id[ssa.Node]],
+) {
+  if parameters.all(fn(parameter) { read.has_entered(parameter.index) }) { return }
+  var selected: List[tables.Id[ssa.Node]] = []
+  for position, argument in arguments.enumerate() {
+    if parameters.get(position) is Some(parameter) && read.has_entered(parameter.index) { mut selected.push(argument) }
+  }
+  arguments = own selected
+}
+
+fn Tidying.drop_unread(mut self, retained: List[tables.Id[ssa.Block]], read: graph_walks.Walk)
+  modifies self.written.blocks
+{
+  for source in retained {
+    if !self.written.blocks.has(source) { continue }
+    let targets = self.written.blocks.at(source).exit.edges.map(fn(edge) { edge.target })
+    for position, target in targets.enumerate() {
+      if !self.written.blocks.has(target) || self.written.blocks.at(target).parameters.all(fn(parameter) { read.has_entered(parameter.index) }) { continue }
+      let parameters = copy self.written.blocks.at(target).parameters
+      if !self.written.blocks.has(source) { continue }
+      let left = mut self.written.blocks.at_mut(source)
+      if mut left.exit.edges.get_mut(position) is Some(edge) { select_passed(parameters, read, mut edge.arguments) }
+    }
+  }
+  for key in retained {
+    if !self.written.blocks.has(key) { continue }
+    let block = mut self.written.blocks.at_mut(key)
+    mut block.parameters.retain(fn(parameter) { read.has_entered(parameter.index) })
+    mut block.effects.retain(fn(effect) { read.has_entered(effect.index) })
+  }
+}
+
+internal transparent proof fn are_ordered(nodes: tables.Table[ssa.Node, ssa.Node]) -> Bool {
+  forall key: tables.Id[ssa.Node] => nodes.knows(key) ==> ssa.names_nodes(nodes.at(key).operands, count: key.index)
+}
+
+transparent proof fn are_named(
+  original: tables.Table[ssa.Node, ssa.Node], names: tables.Table[ssa.Node, Option[tables.Id[ssa.Node]]], nodes: tables.Table[ssa.Node, ssa.Node],
+) -> Bool {
+  names.length() == original.length() && forall key: tables.Id[ssa.Node] => names.knows(key) && names.at(key) is Some(name) ==>
+    nodes.knows(name) && typing.gives_the_same(nodes.at(name).operator, original.at(key).operator)
+}
+
+transparent proof fn are_waiting(
+  original: tables.Table[ssa.Node, ssa.Node], names: tables.Table[ssa.Node, Option[tables.Id[ssa.Node]]], waiting: tables.Table[ssa.Node, ssa.Node],
+) -> Bool {
+  waiting.length() == original.length() && names.length() == original.length()
+    && forall key: tables.Id[ssa.Node] => names.knows(key) && names.at(key) is None ==> identical(waiting.at(key), original.at(key))
+}
+
+type SlotNames(slots: tables.Table[ssa.Slot, ssa.Slot], names: Map[tables.Id[ssa.Slot], tables.Id[ssa.Slot]])
+  invariant forall slot: tables.Id[ssa.Slot] => names.model().contains_key(slot) ==> names.model().get(slot).index < slots.length()
+
+fn SlotNames.name(mut self, slots: tables.Table[ssa.Slot, ssa.Slot], slot: tables.Id[ssa.Slot]) -> tables.Id[ssa.Slot]
+  ensures slot.index < slots.length() ==> result.index < self.slots.length()
+  ensures self.slots.length() >= old(self.slots.length())
+{
+  if self.names.get(slot) is Some(name) { return copy name }
+  if !slots.has(slot) { return slot }
+  var (slots: named, names) = own self
+  let name = mut named.add(copy slots.at(slot))
+  mut names.insert(slot, name)
+  self = SlotNames(slots: own named, own names)
+  name
+}
+
+type SiteNames(sites: sites.Sites, names: Map[tables.Id[sites.Site], tables.Id[sites.Site]])
+  invariant forall site: tables.Id[sites.Site] => names.model().contains_key(site) ==> names.model().get(site).index < sites.length()
+
+fn SiteNames.add(mut self, origins: sites.Sites, site: tables.Id[sites.Site])
+  ensures self.sites.length() >= old(self.sites.length())
+{
+  if site.index >= origins.length() { return }
+  let (origin, caller) = origins.site(site)
+  let outer = caller.and_then(fn(enclosing) { copy self.names.get(enclosing) })
+  if outer is Some(enclosing) && enclosing.index >= self.sites.length() { return }
+  var (sites: named, names) = own self
+  let name = mut named.add(origin, caller: outer)
+  mut names.insert(site, name)
+  self = SiteNames(sites: own named, own names)
+}
+
+fn SiteNames.name(mut self, origins: sites.Sites, site: Option[tables.Id[sites.Site]]) -> Option[tables.Id[sites.Site]]
+  ensures result is Some(name) ==> name.index < self.sites.length()
+  ensures self.sites.length() >= old(self.sites.length())
+{
+  let requested = site?
+  if self.names.get(requested) is Some(name) { return Some(copy name) }
+  var unnamed: List[tables.Id[sites.Site]] = []
+  var next = site
+  for _ in 0..origins.length() {
+    let Some(named) = next else { break }
+    if self.names.contains(named) || named.index >= origins.length() { break }
+    mut unnamed.push(named)
+    next = origins.site(named).caller
+  }
+  proof let earlier_count = self.sites.length()
+  for named in unnamed.reversed()
+    invariant self.sites.length() >= earlier_count
+  {
+    mut self.add(origins, named)
+  }
+  copy self.names.get(requested)
+}
+
+type Naming(
+  resolved: Resolved,
+  names: tables.Table[ssa.Node, Option[tables.Id[ssa.Node]]],
+  waiting: tables.Table[ssa.Node, ssa.Node],
+  nodes: tables.Table[ssa.Node, ssa.Node],
+  computed: computed_nodes.ComputedNodes,
+  slots: SlotNames,
+  sites: SiteNames,
+  labels: Labels,
+  proof original: ssa.UncheckedFunction,
+)
+
+transparent proof fn is_named(naming: Naming) -> Bool {
+  are_resolved(naming.original.nodes, naming.resolved.nodes) && are_named(naming.original.nodes, naming.names, naming.nodes)
+    && are_ordered(naming.nodes) && identical(naming.labels.slots, naming.original.slots)
+    && identical(naming.labels.sites, naming.original.sites)
+    && (typing.is_written_soundly(naming.original) ==>
+      typing.are_sound(naming.original.signature, naming.slots.slots.length(), naming.sites.sites.length(), naming.nodes))
+}
+
+transparent proof fn is_consistent(naming: Naming) -> Bool {
+  is_named(naming) && are_waiting(naming.original.nodes, naming.names, naming.waiting)
+}
+
+type Labels(slots: tables.Table[ssa.Slot, ssa.Slot], sites: sites.Sites)
+
+fn Naming.over(resolved: own Resolved, written: own ssa.UncheckedFunction) -> Naming
+  requires are_resolved(written.nodes, resolved.nodes)
+  ensures is_consistent(result) && identical(result.original, old(written))
+{
+  proof let original = written
+  let count = written.nodes.length()
+  let (slots, sites: located, nodes, ..) = own written
+  Naming(
+    own resolved, names: tables.Table.filled(None, count), waiting: own nodes, nodes: tables.Table.from(List.with_capacity(count)),
+    computed: computed_nodes.ComputedNodes.with_capacity(count), slots: SlotNames(slots: tables.Table.from([]), names: [:]),
+    sites: SiteNames(sites: sites.Sites.empty(), names: [:]), labels: Labels(own slots, sites: own located), original,
+  )
+}
+
+fn Naming.name_of(self, node: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Node]]
+  requires is_named(self)
+  ensures result is Some(name) && self.original.nodes.knows(node) ==> self.nodes.knows(name)
+    && typing.gives_the_same(self.nodes.at(name).operator, self.original.nodes.at(node).operator)
+  cost allocations == 0
+{
+  let resolved = self.resolved.of(node)
+  if self.names.has(resolved) { copy self.names.at(resolved) } else { None }
+}
+
+fn Naming.name_all(self, nodes: mut List[tables.Id[ssa.Node]]) -> Result[Unit, checking.Defect]
+  requires is_named(self)
+{
+  for node in mut nodes { node = self.name_of(node).ok_or(checking.Defect.UnknownOperand(self.resolved.of(node)))? }
+  Ok(Unit)
+}
+
+fn Naming.name_operands(self, operands: own List[tables.Id[ssa.Node]]) -> Result[List[tables.Id[ssa.Node]], checking.Defect]
+  requires is_named(self)
+  ensures result is Ok(named) ==> named.length() == old(operands).length() && ssa.names_nodes(named, count: self.nodes.length())
+  ensures result is Ok(named) ==> forall i in 0..named.length() => self.original.nodes.knows(old(operands)[i]) ==>
+    typing.gives_the_same(self.nodes.at(named[i]).operator, self.original.nodes.at(old(operands)[i]).operator)
+{
+  proof let written = operands
+  var named = own operands
+  for position in 0..named.length()
+    invariant named.length() == written.length()
+    invariant forall i in position..named.length() => identical(named[i], written[i])
+    invariant forall i in 0..position => self.nodes.knows(named[i]) && (self.original.nodes.knows(written[i]) ==>
+      typing.gives_the_same(self.nodes.at(named[i]).operator, self.original.nodes.at(written[i]).operator))
+  {
+    let node = named[position]
+    let Some(name) = self.name_of(node) else { return Err(checking.Defect.UnknownOperand(self.resolved.of(node))) }
+    if !self.nodes.has(name) { return Err(checking.Defect.UnknownOperand(name)) }
+    named[position] = name
+  }
+  Ok(own named)
+}
+
+fn Naming.name_slot(mut self, slot: tables.Id[ssa.Slot]) -> tables.Id[ssa.Slot]
+  requires is_named(self)
+  modifies self.slots
+  ensures is_named(self) && self.slots.slots.length() >= old(self.slots.slots.length())
+  ensures slot.index < self.original.slots.length() ==> result.index < self.slots.slots.length()
+{
+  proof let earlier_count = self.slots.slots.length()
+  let name = mut self.slots.name(self.labels.slots, slot)
+  proof { named_nodes_stay_sound(self, earlier_count, self.sites.sites.length()) }
+  name
+}
+
+fn Naming.name_site(mut self, site: Option[tables.Id[sites.Site]]) -> Option[tables.Id[sites.Site]]
+  requires is_named(self)
+  modifies self.sites
+  ensures is_named(self) && self.sites.sites.length() >= old(self.sites.sites.length())
+  ensures result is Some(name) ==> name.index < self.sites.sites.length()
+{
+  proof let earlier_count = self.sites.sites.length()
+  let name = mut self.sites.name(self.labels.sites, site)
+  proof { named_nodes_stay_sound(self, self.slots.slots.length(), earlier_count) }
+  name
+}
+
+theorem named_nodes_stay_sound(naming: Naming, slot_count: UInt64, site_count: UInt64)
+  requires slot_count <= naming.slots.slots.length() && site_count <= naming.sites.sites.length()
+  requires typing.is_written_soundly(naming.original) ==> typing.are_sound(naming.original.signature, slot_count, site_count, naming.nodes)
+  ensures typing.is_written_soundly(naming.original) ==>
+    typing.are_sound(naming.original.signature, naming.slots.slots.length(), naming.sites.sites.length(), naming.nodes)
+{
+  if typing.is_written_soundly(naming.original) {
+    typing.writing_a_node_keeps_the_others(
+      naming.original.signature, slot_count, site_count, naming.slots.slots.length(), naming.sites.sites.length(), naming.nodes, naming.nodes,
+      tables.Id(naming.nodes.length()),
+    )
+  }
+}
+
+fn Naming.relabel(mut self, operator: own ssa.Operator) -> ssa.Operator
+  requires is_named(self)
+  modifies self.slots, self.sites
+  ensures is_named(self) && typing.is_relabelled(result, old(operator))
+  ensures typing.names_declared(old(operator), self.original.slots.length(), self.original.sites.length()) ==>
+    typing.names_declared(result, self.slots.slots.length(), self.sites.sites.length())
+{
+  match own operator {
+    SlotAddress(slot) => ssa.Operator.SlotAddress(mut self.name_slot(slot))
+    Begin(slot) => ssa.Operator.Begin(mut self.name_slot(slot))
+    End(slot) => ssa.Operator.End(mut self.name_slot(slot))
+    Allocate(site) => ssa.Operator.Allocate(mut self.name_site(site))
+    Free(site) => ssa.Operator.Free(mut self.name_site(site))
+    Call(callee, site) => ssa.Operator.Call(own callee, site: mut self.name_site(site))
+    other => own other
+  }
+}
+
+fn Naming.move_node(mut self, key: tables.Id[ssa.Node]) -> Result[Unit, checking.Defect]
+  requires is_consistent(self) && self.names.knows(key) && self.names.at(key) is None
+  ensures result is Ok(_) ==> is_consistent(self) && identical(self.original, old(self.original))
+{
+  proof let node = self.original.nodes.at(key)
+  proof { assert identical(self.waiting.at(key), node) }
+  let waiting = mut self.waiting.at_mut(key)
+  let operands = own waiting.operands
+  let operator = own waiting.operator
+  waiting.operands = []
+  waiting.operator = ssa.Operator.ResultAddress
+  let named = self.name_operands(own operands)?
+  let labelled = mut self.relabel(own operator)
+  let moved = ssa.Node(operator: own labelled, operands: own named)
+  proof {
+    typing.a_relabelled_operator_gives_the_same(moved.operator, node.operator)
+    if typing.is_written_soundly(self.original) {
+      assert typing.is_sound(
+        self.original.signature, self.original.slots.length(), self.original.sites.length(), self.original.nodes, node,
+      )
+      typing.a_moved_node_is_sound(
+        self.original.signature, self.original.slots.length(), self.original.sites.length(), self.slots.slots.length(),
+        self.sites.sites.length(), self.original.nodes, self.nodes, node, moved,
+      )
+    }
+  }
+  proof let before = self.nodes
+  proof let written = moved
+  let name = mut self.computed.number(mut self.nodes, own moved)
+  proof { a_moved_node_joins(self, before, written, name) }
+  proof {
+    assert are_ordered(self.nodes)
+    typing.equal_operators_give_the_same(self.nodes.at(name).operator, written.operator)
+  }
+  mut self.names.set(key, Some(name))
+  proof {
+    assert are_named(self.original.nodes, self.names, self.nodes)
+    assert are_waiting(self.original.nodes, self.names, self.waiting)
+    assert is_named(self)
+  }
+  Ok(Unit)
+}
+
+theorem a_moved_node_joins(naming: Naming, before: tables.Table[ssa.Node, ssa.Node], moved: ssa.Node, name: tables.Id[ssa.Node])
+  requires naming.nodes.knows(name) && before.length() <= naming.nodes.length()
+  requires forall other: tables.Id[ssa.Node] => before.knows(other) ==> identical(naming.nodes.at(other), before.at(other))
+  requires !before.knows(name) ==> identical(naming.nodes.at(name), moved) && naming.nodes.length() == before.length() + 1
+  requires before.knows(name) ==> naming.nodes.length() == before.length()
+  requires typing.is_written_soundly(naming.original) ==>
+    typing.are_sound(naming.original.signature, naming.slots.slots.length(), naming.sites.sites.length(), before)
+      && typing.is_sound(naming.original.signature, naming.slots.slots.length(), naming.sites.sites.length(), before, moved)
+  ensures typing.is_written_soundly(naming.original) ==>
+    typing.are_sound(naming.original.signature, naming.slots.slots.length(), naming.sites.sites.length(), naming.nodes)
+{
+  if typing.is_written_soundly(naming.original) {
+    typing.a_node_joins_the_others(
+      naming.original.signature, naming.slots.slots.length(), naming.sites.sites.length(), before, naming.nodes, moved,
+    )
+  }
+}
+
+fn Naming.is_ready(self, key: tables.Id[ssa.Node]) -> Bool
+  requires is_consistent(self)
+{
+  self.waiting.has(key) && self.waiting.at(key).operands.all(fn(operand) { self.name_of(operand) is Some(_) })
+}
+
+fn Naming.move_nodes(mut self, read: graph_walks.Walk) -> Result[Unit, checking.Defect]
+  requires is_consistent(self)
+  ensures result is Ok(_) ==> is_consistent(self) && identical(self.original, old(self.original))
+{
+  var late: List[tables.Id[ssa.Node]] = []
+  for index in 0..self.names.length()
+    invariant is_consistent(self) && identical(self.original, old(self.original))
+  {
+    let key: tables.Id[ssa.Node] = tables.Id(index)
+    if !read.has_entered(index) || !self.names.has(key) || self.names.at(key) is Some(_) { continue }
+    if self.is_ready(key) { (mut self.move_node(key))? } else { mut late.push(key) }
+  }
+  if late.is_empty() { Ok(Unit) } else { mut self.move_late_nodes(late) }
+}
+
+fn Naming.move_late_nodes(mut self, late: List[tables.Id[ssa.Node]]) -> Result[Unit, checking.Defect]
+  requires is_consistent(self)
+  ensures result is Ok(_) ==> is_consistent(self) && identical(self.original, old(self.original))
+{
+  let are_late = Set.from_elements(copy late)
+  var walk = graph_walks.SourcesFirst.over(self.names.length())
+  for root in late
+    invariant is_consistent(self) && identical(self.original, old(self.original))
+  {
+    let ordered = mut walk.visit(root.index, list_sources: fn(node, sources: mut List[UInt64]) {
+      let key: tables.Id[ssa.Node] = tables.Id(node)
+      if are_late.contains(key) && self.waiting.has(key) {
+        for operand in self.waiting.at(key).operands { mut sources.push(self.resolved.of(operand).index) }
+      }
+    })
+    for node in ordered
+      invariant is_consistent(self) && identical(self.original, old(self.original))
+    {
+      let key: tables.Id[ssa.Node] = tables.Id(node)
+      if are_late.contains(key) && self.names.has(key) && self.names.at(key) is None { (mut self.move_node(key))? }
+    }
+  }
+  Ok(Unit)
+}
+
+type Numbers(blocks: tables.Table[ssa.Block, Option[tables.Id[ssa.Block]]])
+
+fn number_blocks(retained: List[tables.Id[ssa.Block]], count: UInt64) -> Numbers {
+  var numbers: tables.Table[ssa.Block, Option[tables.Id[ssa.Block]]] = tables.Table.filled(None, count)
+  for number, block in retained.enumerate() { if numbers.has(block) { mut numbers.set(block, Some(tables.Id(number))) } }
+  Numbers(blocks: own numbers)
+}
+
+fn Numbers.of(self, block: tables.Id[ssa.Block]) -> Option[tables.Id[ssa.Block]]
+  cost allocations == 0
+{
+  if self.blocks.has(block) { copy self.blocks.at(block) } else { None }
+}
+
+fn Numbers.renumber_targets(self, exit: mut ssa.Exit) -> Result[Unit, checking.Defect] {
+  for edge in mut exit.edges { edge.target = self.of(edge.target).ok_or(checking.Defect.UnknownReference(edge.target))? }
+  Ok(Unit)
+}
+
+type NumberedBlock(number: UInt64, block: ssa.Block)
+
+fn put_in_order(numbered: own List[NumberedBlock]) -> tables.Table[ssa.Block, ssa.Block] {
+  var sorted = own numbered
+  mut sorted.sort_by_key(fn(entry) { entry.number })
+  var ordered: List[ssa.Block] = List.with_capacity(sorted.length())
+  for entry in own sorted { mut ordered.push(own entry.block) }
+  tables.Table.from(own ordered)
+}
+
+fn Naming.move_block(mut self, numbers: Numbers, block: own ssa.Block) -> Result[ssa.Block, checking.Defect]
+  requires is_named(self)
+  modifies self.sites
+  ensures is_named(self)
+{
+  var moved = own block
+  self.name_all(mut moved.parameters)?
+  self.name_all(mut moved.effects)?
+  mut moved.effects.retain(fn(effect) { !self.nodes.has(effect) || operators.stands_in_block(self.nodes, self.nodes.at(effect)) })
+  self.name_all(mut moved.exit.operands)?
+  numbers.renumber_targets(mut moved.exit)?
+  for edge in mut moved.exit.edges { self.name_all(mut edge.arguments)? }
+  if mut moved.exit.kind is TailCall(site, ..) { site = mut self.name_site(site) }
+  Ok(own moved)
+}
+
+fn Naming.move_blocks(
+  mut self, retained: List[tables.Id[ssa.Block]], blocks: own tables.Table[ssa.Block, ssa.Block],
+) -> Result[tables.Table[ssa.Block, ssa.Block], checking.Defect]
+  requires is_named(self)
+  modifies self.sites
+  ensures is_named(self)
+{
+  let numbers = number_blocks(retained, count: blocks.length())
+  var numbered: List[NumberedBlock] = List.with_capacity(retained.length())
+  var index: UInt64 = 0
+  for block in (own blocks).into_entries()
+    invariant index == visited.length() && is_named(self)
+  {
+    let key: tables.Id[ssa.Block] = tables.Id(index)
+    index += 1
+    if numbers.of(key) is Some(number) {
+      mut numbered.push(NumberedBlock(number: number.index, block: (mut self.move_block(numbers, own block))?))
+    }
+  }
+  Ok(put_in_order(own numbered))
+}
+
+fn Numbers.renumber_blocks(self, blocks: own tables.Table[ssa.Block, ssa.Block]) -> Result[tables.Table[ssa.Block, ssa.Block], checking.Defect] {
+  var numbered: List[NumberedBlock] = List.with_capacity(blocks.length())
+  var index: UInt64 = 0
+  for block in (own blocks).into_entries()
+    invariant index == visited.length()
+  {
+    let key: tables.Id[ssa.Block] = tables.Id(index)
+    index += 1
+    let Some(number) = self.of(key) else { continue }
+    var moved = own block
+    self.renumber_targets(mut moved.exit)?
+    mut numbered.push(NumberedBlock(number: number.index, block: own moved))
+  }
+  Ok(put_in_order(own numbered))
+}
+
+fn Tidying.check_references(self, listed: List[tables.Id[ssa.Block]]) -> Result[Unit, checking.Defect] {
+  for source in listed {
+    if !self.written.blocks.has(source) { return Err(checking.Defect.UnknownReference(source)) }
+    for effect in self.written.blocks.at(source).effects { if !self.written.nodes.has(effect) { return Err(checking.Defect.UnknownOperand(effect)) } }
+    for (target, arguments) in self.written.blocks.at(source).exit.edges {
+      if !self.written.blocks.has(target) { return Err(checking.Defect.UnknownReference(target)) }
+      if self.written.blocks.at(target).parameters.length() != arguments.length() { return Err(checking.Defect.WrongArguments(source, target)) }
+    }
+  }
+  Ok(Unit)
+}
+
+fn Tidying.join_single_successors(mut self, listed: own List[tables.Id[ssa.Block]]) -> List[tables.Id[ssa.Block]]
+  modifies self.written.blocks, self.replaced
+{
+  let entries = self.count_entries(listed)
+  var joined: Set[tables.Id[ssa.Block]] = []
+  for block in listed {
+    if joined.contains(block) { continue }
+    for _ in 0..listed.length() {
+      let Some(next) = self.find_only_successor(entries, block) else { break }
+      if !self.written.blocks.has(block) || !self.written.blocks.has(next) || !mut joined.insert_new(next) { break }
+      mut self.join(block, next)
+    }
+  }
+  if joined.is_empty() { own listed } else { listed.filter(fn(block) { !joined.contains(block) }) }
+}
+
+fn Tidying.keeps_its_nodes(self, retained: List[tables.Id[ssa.Block]], read: graph_walks.Walk) -> Bool {
+  if !self.replaced.is_empty() { return false }
+  for index in 0..self.written.nodes.length() { if !read.has_entered(index) { return false } }
+  let is_retained = Set.from_elements(copy retained)
+  for index, block in self.written.blocks.entries().enumerate() {
+    if block.exit.kind is TailCall(..) && !is_retained.contains(tables.Id(index)) { return false }
+  }
+  true
+}
+
+internal type Tidied(written: ssa.UncheckedFunction, computed: computed_nodes.ComputedNodes)
+
+internal fn tidy(
+  written: own ssa.UncheckedFunction, replaced: own Map[tables.Id[ssa.Node], tables.Id[ssa.Node]], named: own Option[computed_nodes.ComputedNodes],
+) -> Result[Tidied, checking.Defect]
+  requires are_fit(written.nodes, replaced) && (named is Some(_) ==> are_ordered(written.nodes))
+  ensures result is Ok(tidied) ==> are_ordered(tidied.written.nodes)
+  ensures result is Ok(tidied) && typing.is_written_soundly(old(written)) ==> typing.is_written_soundly(tidied.written)
+{
+  var tidying = Tidying(own written, own replaced)
+  let listed = list_blocks(tidying.written.blocks)
+  tidying.check_references(listed)?
+  let retained = mut tidying.join_single_successors(own listed)
+  mut tidying.shorten_replacements()
+  let arguments = tidying.link_arguments(retained)
+  mut tidying.replace_single_parameters(retained, arguments)
+  mut tidying.shorten_replacements()
+  let resolved = tidying.resolve_all()
+  let read = tidying.find_read_nodes(retained, arguments, resolved)
+  mut tidying.drop_unread(retained, read)
+  if own named is Some(computed) && tidying.keeps_its_nodes(retained, read) {
+    let (signature: described, slots, sites: located, nodes, blocks) = own tidying.written
+    let ordered = number_blocks(retained, count: blocks.length()).renumber_blocks(own blocks)?
+    return Ok(Tidied(written: ssa.UncheckedFunction(signature: own described, own slots, sites: own located, own nodes, blocks: own ordered), own computed))
+  }
+  var written = own tidying.written
+  let blocks = own written.blocks
+  written.blocks = tables.Table.from([])
+  let described = copy written.signature
+  var naming = Naming.over(own resolved, own written)
+  (mut naming.move_nodes(read))?
+  let moved = (mut naming.move_blocks(retained, own blocks))?
+  let (nodes: named_nodes, computed, slots: named_slots, sites: named_sites, ..) = own naming
+  Ok(Tidied(
+    written: ssa.UncheckedFunction(
+      signature: own described, slots: own named_slots.slots, sites: own named_sites.sites, nodes: own named_nodes, blocks: own moved,
+    ),
+    own computed,
+  ))
+}
