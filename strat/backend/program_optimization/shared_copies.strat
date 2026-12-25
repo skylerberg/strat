@@ -1,6 +1,7 @@
 use backend.program_optimization
 use backend.program_optimization.arguments as argument_facts
 use backend.program_optimization.binding
+use backend.program_optimization.components
 use backend.program_optimization.direct_calls
 use backend.program_optimization.malformed
 use backend.program_optimization.price
@@ -14,6 +15,7 @@ use backend.ssa.frequencies
 use backend.ssa.known_values
 use backend.symbol
 use schedule
+use standard.numbers.integers
 use standard.ordering
 use support.tables
 
@@ -28,7 +30,7 @@ type Passed =
   | Received(parameter: UInt64)
   | Computed
 
-type Call(node: tables.Id[ssa.Node], callee: symbol.Symbol, place: Option[price.Place], arguments: List[Passed])
+type Call(node: tables.Id[ssa.Node], callee: symbol.Symbol, block: tables.Id[ssa.Block], arguments: List[Passed])
 
 type Member(source: program_optimization.Source, function: ssa.Function, bill: bills.Bill, calls: List[Call])
 
@@ -52,7 +54,6 @@ fn Member.read(
     known_values.evaluate(function, bill.prices.defined_in, arguments, records).values
   }
   let slots = argument_facts.describe_slots(function, bill, known, mut records)
-  let measured = times.measure_times(bill, function, time_of: fn(_) { 0.0 })
   var calls: List[Call] = []
   for (call, callee, block) in direct_calls.list_calls(function) {
     let operands = function.nodes().entries()[call.index].operands
@@ -64,10 +65,37 @@ fn Member.read(
       }
       describe_passed(function, operand, own value)
     })
-    let place = times.find_occurrence(bill, function, block).map(fn(occurrence) { price.Place(occurrence, share_of_step: measured.share_of_step[block.index]) })
-    mut calls.push(Call(node: call, callee, place, own arguments))
+    mut calls.push(Call(node: call, callee, block, own arguments))
   }
   Member(own source, own function, own bill, own calls)
+}
+
+fn Member.locate(self, call: Call, own_times: times.Times) -> Option[price.Place]
+  uses Panic
+{
+  let occurrence = times.find_occurrence(self.bill, self.function, call.block)?
+  Some(price.Place(occurrence, share_of_step: own_times.share_of_step[call.block.index]))
+}
+
+fn Member.measure(self, component: Set[symbol.Symbol], measured: Map[symbol.Symbol, times.Times]) -> times.Times
+  uses Panic
+{
+  times.measure_times(self.bill, self.function, component, measured: fn(called) {
+    if measured.get(called) is Some((steps_inside, ..)) { Some(steps_inside) } else { None }
+  })
+}
+
+fn measure_members(members: Map[symbol.Symbol, Member]) -> Map[symbol.Symbol, times.Times]
+  uses Panic
+{
+  var called: Map[symbol.Symbol, List[symbol.Symbol]] = Map.with_capacity(members.length())
+  for name, (function, ..) in members { mut called.insert(name, direct_calls.list_targets(function)) }
+  var measured: Map[symbol.Symbol, times.Times] = Map.with_capacity(members.length())
+  for names in components.Components.of(called).members {
+    let component = Set.from_elements(copy names)
+    for name in names { mut measured.insert(name, members[name].measure(component, measured)) }
+  }
+  own measured
 }
 
 type Common =
@@ -226,9 +254,9 @@ fn Benefits.offer(mut self, forward: Forward, bytes_of_target: Float64) -> Bool 
 
 fn list_forwards(members: Map[symbol.Symbol, Member]) -> List[Forward] {
   var forwards: List[Forward] = []
-  for caller, (calls, ..) in members {
-    for (callee, place, arguments, ..) in calls {
-      let Some((occurrence: reached, ..)) = place else { continue }
+  for caller, (function, bill, calls, ..) in members {
+    for (callee, block, arguments, ..) in calls {
+      let Some(reached) = times.find_occurrence(bill, function, block) else { continue }
       for parameter, argument in arguments.enumerate() {
         if argument is Received(received) {
           mut forwards.push(Forward(
@@ -303,13 +331,15 @@ type Key(original: symbol.Symbol, arguments: List[known_values.Known])
 
 type Family(targets: List[Target], growth: Float64)
 
-type Binding(key: Key, bytes: Float64, bytes_beneath: Float64, saved_steps: Float64)
+type Original(member: view Member, steps_inside: Float64)
 
-fn Binding.copied(self) -> price.Copy
+fn Original.price(self, bytes: Float64, saved_steps: Float64) -> price.Copy
   cost allocations == 0
 {
-  price.Copy.beside_original(bytes: self.bytes + self.bytes_beneath, saved_steps: self.saved_steps)
+  price.Copy.beside_original(self.member.function.signature(), self.steps_inside, bytes, saved_steps)
 }
+
+type Binding(key: Key, bytes: Float64, bytes_beneath: Float64, saved_steps: Float64)
 
 fn Benefits.describe_binding(self, key: own Key, original: Member, records: known_values.Records) -> Binding
   uses Panic
@@ -325,35 +355,60 @@ fn Benefits.describe_binding(self, key: own Key, original: Member, records: know
   Binding(own key, bytes, bytes_beneath, saved_steps)
 }
 
-fn pays_when_busiest(copied: price.Copy) -> Bool
-  cost allocations == 0
+type PassedConstant(position: Position, value: known_values.Known)
+
+fn count_calls_passing(members: Map[symbol.Symbol, Member]) -> Map[PassedConstant, UInt64]
+  uses Panic
 {
-  copied.measure_surplus(copied.measure_worth(price.busiest)) is Some(_)
+  var counts: Map[PassedConstant, UInt64] = [:]
+  for _, (calls, ..) in members {
+    for (callee, arguments, ..) in calls {
+      for parameter, argument in arguments.enumerate() {
+        if argument is Known(value) { mut counts.get_or_insert(PassedConstant(position: Position(function: callee, parameter), value: copy value), default: 0) += 1 }
+      }
+    }
+  }
+  own counts
 }
 
-fn Benefits.choose_binding(self, passed: own Key, original: Member, records: known_values.Records) -> Binding
+type Copies(
+  benefits: Benefits, calls_passing: Map[PassedConstant, UInt64], families: Map[symbol.Symbol, Family], bindings: Map[Key, Binding], worths: Map[Key, Float64], created: Set[Key],
+)
+
+fn Copies.count_sharing(self, key: Key) -> UInt64 {
+  var fewest = UInt64.maximum
+  for parameter, argument in key.arguments.enumerate() {
+    if argument is Varying { continue }
+    let position = Position(function: key.original, parameter)
+    fewest = ordering.min(fewest, (copy self.calls_passing.get(PassedConstant(position, value: copy argument))).unwrap_or(1))
+  }
+  fewest
+}
+
+fn Copies.may_pay(self, binding: Binding, saved_steps: Float64, original: Original) -> Bool {
+  let copied = original.price(bytes: binding.bytes + binding.bytes_beneath, saved_steps)
+  let greatest_worth = integers.to_float64(self.count_sharing(binding.key)) * copied.measure_worth(price.busiest)
+  copied.measure_surplus(greatest_worth) is Some(_)
+}
+
+fn Copies.choose_binding(self, passed: own Key, original: Original, records: known_values.Records) -> Binding
   uses Panic
 {
   let count = passed.arguments.length()
-  var bound = self.describe_binding(own passed, original, records)
+  var bound = self.benefits.describe_binding(own passed, original.member, records)
   for parameter in 0..count {
     if bound.key.arguments.get(parameter) is Some(Varying) | None { continue }
     let arguments = list_received(count, fn(other) { if other == parameter { None } else { copy bound.key.arguments.get(other) } })
-    let without = self.describe_binding(Key(original: bound.key.original, own arguments), original, records)
-    let for_argument = price.Copy.beside_original(bytes: bound.bytes + bound.bytes_beneath, saved_steps: bound.saved_steps - without.saved_steps)
-    if !pays_when_busiest(for_argument) && pays_when_busiest(without.copied()) { bound = own without }
+    let without = self.benefits.describe_binding(Key(original: bound.key.original, own arguments), original.member, records)
+    let pays_for_argument = self.may_pay(bound, saved_steps: bound.saved_steps - without.saved_steps, original)
+    if !pays_for_argument && self.may_pay(without, saved_steps: without.saved_steps, original) { bound = own without }
   }
   own bound
 }
 
-type Copies(
-  benefits: Benefits, families: Map[symbol.Symbol, Family], bindings: Map[Key, Binding], worths: Map[Key, Float64], created: Set[Key],
-)
-
-fn Copies.request(mut self, call: Call, original: Member, records: known_values.Records) -> Option[Target]
+fn Copies.request(mut self, call: Call, place: price.Place, original: Original, records: known_values.Records) -> Option[Target]
   uses Panic
 {
-  let place = call.place?
   let arguments = list_received(call.arguments.length(), fn(parameter) {
     let position = Position(function: call.callee, parameter)
     let has_benefit = self.benefits.within.contains(position) || self.benefits.beneath.contains(position)
@@ -362,18 +417,18 @@ fn Copies.request(mut self, call: Call, original: Member, records: known_values.
   if arguments.all(fn(argument) { argument is Varying }) { return None }
   let passed = Key(original: call.callee, own arguments)
   if !self.bindings.contains(passed) {
-    let chosen = self.benefits.choose_binding(copy passed, original, records)
+    let chosen = self.choose_binding(copy passed, original, records)
     mut self.bindings.insert(copy passed, own chosen)
   }
   let binding = copy self.bindings[passed]
-  let copied = binding.copied()
-  let (key, bytes, ..) = own binding
+  let (key, bytes, bytes_beneath, saved_steps) = own binding
+  let copied = original.price(bytes: bytes + bytes_beneath, saved_steps)
   if self.created.contains(key) { return None }
   let worth = mut self.worths.get_or_insert(copy key, default: 0.0)
   worth += copied.measure_worth(place)
   let family = mut self.families.get_or_insert(call.callee, default: Family(targets: [], growth: 0.0))
   let grown = family.growth + bytes
-  if grown > copy_price.limit_growth(original.bill.bytes) || copied.measure_surplus(worth) is None { return None }
+  if grown > copy_price.limit_growth(original.member.bill.bytes) || copied.measure_surplus(worth) is None { return None }
   let target = Target(arguments: copy key.arguments, function: symbol.derive_symbol("specialize", call.callee, offset: family.targets.length()))
   mut family.targets.push(copy target)
   family.growth = grown
@@ -397,10 +452,12 @@ fn retarget_calls(member: own Member, families: Map[symbol.Symbol, List[Target]]
   (own draft).finish()
 }
 
+public type Shared(functions: Map[symbol.Symbol, program_optimization.Definition], times: Map[symbol.Symbol, Float64])
+
 public fn share_copies(
   functions: own Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand], worker_count: UInt64,
   clean: (fn(symbol.Symbol, own program_optimization.Definition) -> Result[program_optimization.Definition, malformed.MalformedFunction] uses Panic),
-) -> Result[Map[symbol.Symbol, program_optimization.Definition], malformed.MalformedFunction]
+) -> Result[Shared, malformed.MalformedFunction]
   uses Panic, RunForever, Tasks
 {
   var unclean: List[Unclean] = List.with_capacity(functions.length())
@@ -410,18 +467,24 @@ public fn share_copies(
   for (name, definition) in own (clean_all(own unclean, worker_count, clean)?) { mut members.insert(name, Member.read(own definition, name, arguments: [], mut records)) }
   let bound = list_bound(members, find_common_arguments(members, demands), records)?
   for (name, definition) in own (clean_all(own bound, worker_count, clean)?) { mut members.insert(name, Member.read(own definition, name, arguments: [], mut records)) }
-  var copies = Copies(benefits: find_benefits(members, records), families: [:], bindings: [:], worths: [:], created: [])
+  var measured = measure_members(members)
+  var copies = Copies(benefits: find_benefits(members, records), calls_passing: count_calls_passing(members), families: [:], bindings: [:], worths: [:], created: [])
   var pending: List[symbol.Symbol] = List.with_capacity(members.length())
   for name in members.keys() { mut pending.push(name) }
   var position: UInt64 = 0
   while position < pending.length() {
-    for call in copy members[pending[position]].calls {
+    let caller = pending[position]
+    for call in copy members[caller].calls {
       let Some(original) = members.get(call.callee) else { continue }
       if routines.is_buffer_routine(call.callee) { continue }
-      let Some((arguments, function: name)) = mut copies.request(call, original, records) else { continue }
+      let Some(place) = members[caller].locate(call, measured[caller]) else { continue }
+      let steps_inside = measured[call.callee].steps_inside
+      let Some((arguments, function: name)) = mut copies.request(call, place, Original(member: original, steps_inside), records) else { continue }
       let function = name_defect(original.source, binding.bind(copy original.function, arguments, records))?
       let copied = clean(name, program_optimization.Definition(source: copy original.source, own function))?
-      mut members.insert(name, Member.read(own copied, name, arguments, mut records))
+      let member = Member.read(own copied, name, arguments, mut records)
+      mut measured.insert(name, member.measure(component: [name], measured))
+      mut members.insert(name, own member)
       mut pending.push(name)
     }
     position += 1
@@ -438,5 +501,7 @@ public fn share_copies(
     let function = name_defect(source, retarget_calls(own member, families))?
     mut retargeted.insert(name, program_optimization.Definition(own source, own function))
   }
-  Ok(own retargeted)
+  var steps: Map[symbol.Symbol, Float64] = Map.with_capacity(measured.length())
+  for name, (steps_inside, ..) in measured { mut steps.insert(name, steps_inside) }
+  Ok(Shared(functions: own retargeted, times: own steps))
 }
