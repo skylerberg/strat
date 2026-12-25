@@ -1,0 +1,318 @@
+use backend.meaning
+use backend.registers
+use backend.scalar
+use backend.selection.arithmetic
+use backend.selection.computations
+use backend.selection.demand
+use backend.ssa
+use backend.x86_64.address_plans
+use backend.x86_64.bit_selection
+use backend.x86_64.encoding
+use backend.x86_64.instructions
+use backend.x86_64.machine
+use backend.x86_64.operands
+use standard.numbers.integers
+use support.tables
+use support.x86_64_level
+
+fn select_arithmetic(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], operator: encoding.Arithmetic,
+  width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node], output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let operation_width = operands.register_width(width)
+  let first = operands.use_value(point, mut demand, mut code, left)
+  let second = operands.use_source(point, mut demand, mut code, width, right, least_bytes: operation_width.bytes())
+  mut code.push(instructions.combine(operator, operation_width, machine.TiedRegisters(input: first, output), second))
+}
+
+type ScaledTerm(node: tables.Id[ssa.Node], scale: encoding.Scale)
+
+fn match_scaled_term(point: computations.Point, width: scalar.Width, term: tables.Id[ssa.Node]) -> Option[ScaledTerm]
+  uses Panic
+{
+  let (operator, left, right, ..) = point.fold_operation(term, width)?
+  match operator {
+    ShiftLeft => {
+      let amount = point.constant(right)?
+      if amount < 1 || amount > 3 { return None }
+      Some(ScaledTerm(node: left, scale: machine.scale_of(1 << amount)?))
+    }
+    Multiply => {
+      let (factor, other) = match point.constant(right) {
+        Some(bits) => (bits, left)
+        None => (point.constant(left)?, right)
+      }
+      Some(ScaledTerm(node: other, scale: machine.scale_of(meaning.truncate(width, factor))?))
+    }
+    _ => None
+  }
+}
+
+type DisplacedTerm(node: tables.Id[ssa.Node], displacement: machine.Displacement)
+
+fn displacement_of(value: Int32) -> Option[machine.Displacement]
+  cost allocations == 0
+{
+  if -machine.largest_displacement <= value && value <= machine.largest_displacement { Some(machine.Displacement(value)) } else { None }
+}
+
+fn match_displaced_term(point: computations.Point, width: scalar.Width, term: tables.Id[ssa.Node]) -> Option[DisplacedTerm]
+  uses Panic
+{
+  let (operator, left, right, ..) = point.fold_operation(term, width)?
+  let (node, addend) = match operator {
+    Add => match point.constant(right) {
+      Some(bits) => (left, operands.fits_immediate(width, bits)?)
+      None => (right, operands.fits_immediate(width, point.constant(left)?)?)
+    }
+    Subtract => (left, operands.fits_negated_immediate(width, point.constant(right)?)?)
+    _ => return None
+  }
+  Some(DisplacedTerm(node, displacement: displacement_of(addend)?))
+}
+
+type AddressedSum(base: tables.Id[ssa.Node], index: tables.Id[ssa.Node], scale: encoding.Scale, displacement: machine.Displacement)
+
+fn match_addressed_sum(
+  point: computations.Point, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+) -> Option[AddressedSum]
+  uses Panic
+{
+  for (base, term) in [(left, right), (right, left)] {
+    let Some((node: index, scale)) = match_scaled_term(point, width, term) else { continue }
+    return Some(match match_displaced_term(point, width, term: base) {
+      Some(displaced) => AddressedSum(base: displaced.node, index, scale, displacement: displaced.displacement)
+      None => AddressedSum(base, index, scale, displacement: machine.Displacement(0))
+    })
+  }
+  for (term, index) in [(left, right), (right, left)] {
+    if match_displaced_term(point, width, term) is Some((node, displacement)) {
+      return Some(AddressedSum(base: node, index, scale: encoding.Scale.One, displacement))
+    }
+  }
+  None
+}
+
+fn select_sum(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width, left: tables.Id[ssa.Node],
+  right: tables.Id[ssa.Node], output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let operation_width = operands.register_width(width)
+  if point.constant(right) is Some(bits) && operands.fits_immediate(width, bits) is Some(immediate) {
+    let first = operands.use_value(point, mut demand, mut code, left)
+    mut code.push(instructions.add_immediate(operation_width, left: first, right: immediate, target: output))
+    return
+  }
+  if width is Bits64 && match_addressed_sum(point, width, left, right) is Some((base, index, scale, displacement)) {
+    let first = operands.use_value(point, mut demand, mut code, base)
+    let second = operands.use_value(point, mut demand, mut code, index)
+    mut code.push(instructions.load_address(address_plans.indexed_by(first, second, scale, displacement), target: output))
+    return
+  }
+  let first = operands.use_value(point, mut demand, mut code, left)
+  if operands.fold_load(point, mut demand, mut code, right, least_bytes: operation_width.bytes()) is Some(loaded) {
+    let tied = machine.TiedRegisters(input: first, output)
+    mut code.push(instructions.combine(encoding.Arithmetic.Add, operation_width, tied, machine.Source.From(loaded)))
+    return
+  }
+  let second = operands.use_value(point, mut demand, mut code, right)
+  mut code.push(instructions.add(operation_width, left: first, right: second, target: output))
+}
+
+fn multiply_by_constant(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width,
+  multiplicand: tables.Id[ssa.Node], bits: UInt64, output: registers.VirtualRegister,
+) -> Bool
+  uses Panic
+{
+  let operation_width = operands.register_width(width)
+  let factor = meaning.truncate(width, bits)
+  if integers.count_ones(factor) == 1 {
+    let value = operands.use_value(point, mut demand, mut code, multiplicand)
+    let amount = integers.from_integer[UInt8, UInt64](integers.trailing_zeros(factor))
+    mut code.push(instructions.shift_left(operation_width, value, amount, target: output))
+    return true
+  }
+  if address_plans.factor_stride(factor) is Some((multiplier, shift)) {
+    let value = operands.use_value(point, mut demand, mut code, multiplicand)
+    let address = address_plans.indexed_by(value, value, multiplier, displacement: machine.Displacement(0))
+    if shift == 0 {
+      mut code.push(instructions.load_address(address, target: output))
+      return true
+    }
+    let multiple = operands.add_general(mut demand)
+    mut code.push(instructions.load_address(address, target: multiple))
+    mut code.push(instructions.shift_left(operation_width, value: multiple, amount: shift, target: output))
+    return true
+  }
+  let Some(immediate) = operands.fits_immediate(width, bits) else { return false }
+  let value = operands.use_place(point, mut demand, mut code, multiplicand, least_bytes: operation_width.bytes())
+  mut code.push(instructions.multiply_immediate(is_wide: width is Bits64, left: value, right: immediate, target: output))
+  true
+}
+
+fn select_product(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width, left: tables.Id[ssa.Node],
+  right: tables.Id[ssa.Node], output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  if point.constant(right) is Some(bits) && multiply_by_constant(point, mut demand, mut code, width, left, bits, output) { return }
+  let first = operands.use_value(point, mut demand, mut code, left)
+  let second = operands.use_place(point, mut demand, mut code, right, least_bytes: operands.register_width(width).bytes())
+  mut code.push(instructions.multiply(is_wide: width is Bits64, left: machine.TiedRegisters(input: first, output), right: second))
+}
+
+internal fn multiply_extended(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], signedness: scalar.Signedness,
+  width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node], output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let first = operands.extend(point, mut demand, mut code, signedness, width, left)
+  let second = operands.extend(point, mut demand, mut code, signedness, width, right)
+  mut code.push(instructions.multiply(
+    is_wide: false, left: machine.TiedRegisters(input: first, output), right: machine.Operand.Located(second),
+  ))
+}
+
+fn select_high_product(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
+  signedness: scalar.Signedness, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+  output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  if arithmetic.is_narrow(width) {
+    let product = operands.add_general(mut demand)
+    multiply_extended(point, mut demand, mut code, signedness, width, left, right, output: product)
+    let amount: UInt8 = if width is Bits8 { 8 } else { 16 }
+    let tied = machine.TiedRegisters(input: product, output)
+    mut code.push(instructions.shift_immediate(encoding.Shift.ShiftRight, scalar.Width.Bits32, tied, amount))
+    return
+  }
+  let first = operands.use_value(point, mut demand, mut code, left)
+  let second = operands.use_place(point, mut demand, mut code, right, least_bytes: width.bytes())
+  mut code.push(multiply_wide(level, signedness, width, first, second, low: None, high: output))
+}
+
+internal fn multiply_wide(
+  level: x86_64_level.Level, signedness: scalar.Signedness, width: scalar.Width, left: registers.VirtualRegister, right: machine.Operand,
+  low: Option[registers.VirtualRegister], high: registers.VirtualRegister,
+) -> machine.Instruction {
+  let is_wide = width is Bits64
+  if level.has_bit_manipulation() && signedness is Unsigned {
+    instructions.multiply_without_flags(is_wide, left, right, low, high)
+  } else {
+    instructions.multiply_wide(signedness, is_wide, left, right, low, high)
+  }
+}
+
+type DivisionResult = Quotient | Remainder
+
+fn select_division(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], signedness: scalar.Signedness,
+  width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node], wanted: DivisionResult, output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let is_narrow = arithmetic.is_narrow(width)
+  let dividend = if is_narrow {
+    operands.extend(point, mut demand, mut code, signedness, width, left)
+  } else {
+    operands.use_value(point, mut demand, mut code, left)
+  }
+  let divisor = if is_narrow {
+    machine.Operand.Located(operands.extend(point, mut demand, mut code, signedness, width, right))
+  } else {
+    operands.use_place(point, mut demand, mut code, right, least_bytes: width.bytes())
+  }
+  let unused = operands.add_general(mut demand)
+  let (quotient, remainder) = if wanted is Quotient { (output, unused) } else { (unused, output) }
+  mut code.push(instructions.divide(signedness, is_wide: width is Bits64, dividend, divisor, quotient, remainder))
+}
+
+fn prefers_swapped(
+  point: computations.Point, operator: meaning.IntegerBinary, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+) -> Bool
+  uses Panic
+{
+  if !arithmetic.is_commutative(operator) || point.constant(right) is Some(_) { return false }
+  if point.constant(left) is Some(_) { return true }
+  let least_bytes = operands.register_width(width).bytes()
+  if operands.can_fold_load(point, right, least_bytes) { return false }
+  operands.can_fold_load(point, left, least_bytes) || (point.folds(right) && !point.folds(left))
+}
+
+fn select_difference(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level, width: scalar.Width,
+  left: tables.Id[ssa.Node], right: tables.Id[ssa.Node], output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let operation_width = operands.register_width(width)
+  if point.constant(left) is Some(bits) && meaning.truncate(width, bits) == 0 {
+    let value = operands.use_value(point, mut demand, mut code, right)
+    mut code.push(instructions.negate(operation_width, machine.TiedRegisters(input: value, output)))
+    return
+  }
+  if point.constant(right) is Some(bits) && operands.fits_negated_immediate(width, bits) is Some(immediate) {
+    let value = operands.use_value(point, mut demand, mut code, left)
+    mut code.push(instructions.add_immediate(operation_width, left: value, right: immediate, target: output))
+    return
+  }
+  if level.has_bit_manipulation() && bit_selection.match_low_bits(point, width, left, right) is Some(matched) {
+    return bit_selection.select_low_bits(point, mut demand, mut code, width, matched, output)
+  }
+  select_arithmetic(point, mut demand, mut code, encoding.Arithmetic.Subtract, width, left, right, output)
+}
+
+internal fn select_integers(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
+  operation: computations.IntegerOperation, output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let (operator, width, left: first, right: second) = operation
+  let (left, right) = if prefers_swapped(point, operator, width, first, second) { (second, first) } else { (first, second) }
+  let arithmetic_operator = match operator {
+    Add => {
+      if bit_selection.match_double_left_shift(point, width, left, right) is Some(shifted) {
+        return bit_selection.select_double_left_shift(point, mut demand, mut code, width, shifted, output)
+      }
+      return select_sum(point, mut demand, mut code, width, left, right, output)
+    }
+    Subtract => return select_difference(point, mut demand, mut code, level, width, left, right, output)
+    Multiply => return select_product(point, mut demand, mut code, width, left, right, output)
+    MultiplyHigh(signedness) => return select_high_product(point, mut demand, mut code, level, signedness, width, left, right, output)
+    Divide(signedness) =>
+      return select_division(point, mut demand, mut code, signedness, width, left, right, DivisionResult.Quotient, output)
+    Remainder(signedness) =>
+      return select_division(point, mut demand, mut code, signedness, width, left, right, DivisionResult.Remainder, output)
+    ShiftLeft => return bit_selection.select_shift(point, mut demand, mut code, level, encoding.Shift.ShiftLeft, width, left, right, output)
+    ShiftRight(Unsigned) =>
+      return bit_selection.select_shift(point, mut demand, mut code, level, encoding.Shift.ShiftRight, width, left, right, output)
+    ShiftRight(Signed) =>
+      return bit_selection.select_shift(point, mut demand, mut code, level, encoding.Shift.ShiftRightSigned, width, left, right, output)
+    RotateLeft => return bit_selection.select_shift(point, mut demand, mut code, level, encoding.Shift.RotateLeft, width, left, right, output)
+    And => {
+      if bit_selection.select_bitwise_and(point, mut demand, mut code, level, width, left, right, output) { return }
+      encoding.Arithmetic.And
+    }
+    Or => {
+      if bit_selection.match_double_left_shift(point, width, left, right) is Some(shifted) {
+        return bit_selection.select_double_left_shift(point, mut demand, mut code, width, shifted, output)
+      }
+      encoding.Arithmetic.Or
+    }
+    ExclusiveOr => {
+      if level.has_bit_manipulation() && bit_selection.select_mask_of_lowest(point, mut demand, mut code, width, left, right, output) { return }
+      encoding.Arithmetic.ExclusiveOr
+    }
+  }
+  select_arithmetic(point, mut demand, mut code, arithmetic_operator, width, left, right, output)
+}

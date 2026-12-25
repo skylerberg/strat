@@ -1,0 +1,129 @@
+use backend.meaning
+use backend.registers
+use backend.selection.computations
+use backend.selection.demand
+use backend.ssa
+use backend.symbol
+use backend.x86_64.address_plans
+use backend.x86_64.bit_selection
+use backend.x86_64.call_selection
+use backend.x86_64.carry_chains
+use backend.x86_64.comparison_selection
+use backend.x86_64.float_selection
+use backend.x86_64.instructions
+use backend.x86_64.integer_selection
+use backend.x86_64.machine
+use backend.x86_64.memory_selection
+use backend.x86_64.operands
+use backend.x86_64.vector_selection
+use backend.x86_64.wide_products
+use support.tables
+use support.x86_64_level
+
+fn select_operation(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
+  products: wide_products.WideProducts, node: tables.Id[ssa.Node], operation: computations.IntegerOperation,
+)
+  uses Panic
+{
+  let computation = point.see(node)
+  let has_flag_reader = demand.flag_sources.contains(computation)
+  let place = if has_flag_reader { wide_products.PartnerPlace.Alone } else { products.place_partner(point, node) }
+  if place is Earlier { return }
+  if products.partners.get(node) is Some(partner) && point.find_position(partner) is Some(position) && position > point.position {
+    let partner_computation = point.see(partner)
+    if mut demand.define(partner_computation) is Some(partner_output) {
+      let Some(partner_operation) = point.integer_operation(partner) else { Panic.crash("the partner of a product is no product") }
+      if !has_flag_reader && mut demand.define(computation) is Some(output) {
+        let is_high = operation.operator is MultiplyHigh(_)
+        let high = if is_high { operation } else { partner_operation }
+        let MultiplyHigh(signedness) = high.operator else { Panic.crash("neither product is the high half") }
+        let (low_output, high_output) = if is_high { (partner_output, output) } else { (output, partner_output) }
+        return wide_products.select_wide_product(point, mut demand, mut code, level, signedness, high, low_output, high_output)
+      }
+      integer_selection.select_integers(point, mut demand, mut code, level, partner_operation, output: partner_output)
+    }
+  }
+  let Some(output) = mut demand.define(computation) else { return }
+  if has_flag_reader { return comparison_selection.select_flag_source(point, mut demand, mut code, operation, output) }
+  if operation.operator is Add && carry_chains.find_carry_chain(point, sum: node) is Some(chain) {
+    return carry_chains.select_carry_chain(point, mut demand, mut code, chain, output)
+  }
+  integer_selection.select_integers(point, mut demand, mut code, level, operation, output)
+}
+
+fn select_value(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
+  node: tables.Id[ssa.Node], output: registers.VirtualRegister,
+)
+  uses Panic
+{
+  let (operator, operands: read) = point.node(node)
+  if operands.constant_of(point, operator) is Some(constant) {
+    mut code.push(instructions.load_constant(constant, target: output))
+    return
+  }
+  match operator {
+    Constant(type, bits) => {
+      let precision = if type is Float32 { meaning.Precision.Single } else { meaning.Precision.Double }
+      mut code.push(instructions.load_float_constant(precision, bits, carrier: operands.add_general(mut demand), target: output))
+    }
+    VectorConstant(bits, ..) => vector_selection.select_vector_constant(mut demand, mut code, bits, output)
+    SymbolAddress(referent, offset) => {
+      let base = match referent {
+        Defined(item) => instructions.Constant.Address(operands.plain_address(machine.AddressBase.SymbolBase(symbol: item, index: None)))
+        Imported(imported) => instructions.Constant.Import(copy imported)
+      }
+      let start = operands.add_general(mut demand)
+      mut code.push(instructions.load_constant(base, target: start))
+      address_plans.add_constant(mut demand, mut code, start, addend: offset, output)
+    }
+    ElementAddress(_) | FieldAddress(_) => address_plans.select_address(point, mut demand, mut code, address: node, output)
+    Load(type, ..) => {
+      let address = address_plans.use_address(point, mut demand, mut code, read[0])
+      mut code.push(memory_selection.load_from(address, type, target: output))
+    }
+    Unary(operator: OnInteger(operator: integer_operator, width)) =>
+      bit_selection.select_integer(point, mut demand, mut code, level, integer_operator, width, value: read[0], output)
+    Unary(operator: OnFloat(operator: float_operator, precision)) =>
+      float_selection.select_float(point, mut demand, mut code, level, float_operator, precision, value: read[0], output)
+    Binary(operator: OnFloats(operator: float_operator, precision)) =>
+      float_selection.select_floats(point, mut demand, mut code, level, float_operator, precision, left: read[0], right: read[1], output)
+    FusedMultiplyAdd(precision) => float_selection.select_fused_multiply_add(
+      point, mut demand, mut code, level, precision, first: read[0], second: read[1], addend: read[2], output,
+    )
+    Compare(comparison) => comparison_selection.select_comparison(point, mut demand, mut code, node, comparison, output)
+    Convert(conversion) => float_selection.select_conversion(point, mut demand, mut code, conversion, value: read[0], output)
+    Select(type) =>
+      comparison_selection.select_choice(point, mut demand, mut code, type, condition: read[0], yes: read[1], no: read[2], output)
+    VectorUnary(operator: vector_operator, lane, ..) =>
+      vector_selection.select_vector_unary(point, mut demand, mut code, vector_operator, lane, operand: read[0], output)
+    VectorBinary(operator: vector_operator, lane, ..) =>
+      vector_selection.select_vector_binary(point, mut demand, mut code, vector_operator, lane, left: read[0], right: read[1], output)
+    _ => Panic.crash("node ${node.index} has no instruction that computes it")
+  }
+}
+
+internal fn select_node(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
+  products: wide_products.WideProducts, node: tables.Id[ssa.Node], callee_clobbers: Map[symbol.Symbol, UInt64],
+)
+  uses Panic
+{
+  if point.computations.source(node) != node { return }
+  match point.node(node).operator {
+    Result(..) => {}
+    Allocate(_) | Free(_) => Panic.crash("node ${node.index} allocates or frees: a call of the allocator replaces it before selection")
+    Store(type) => {
+      if !demand.performed.contains(point.see(node)) { memory_selection.select_store(point, mut demand, mut code, store: node, type) }
+    }
+    Copy => memory_selection.select_copy(point, mut demand, mut code, copied: node)
+    Exchange(bytes) => memory_selection.select_exchange(point, mut demand, mut code, exchange: node, count: bytes)
+    Atomic(operator) => memory_selection.select_atomic(point, mut demand, mut code, atomic: node, operator)
+    Call(callee, site) => call_selection.select_call(point, mut demand, mut code, call: node, callee, site, callee_clobbers)
+    _ => match point.integer_operation(node) {
+      Some(operation) => select_operation(point, mut demand, mut code, level, products, node, operation)
+      None => if mut demand.define(point.see(node)) is Some(output) { select_value(point, mut demand, mut code, level, node, output) }
+    }
+  }
+}
