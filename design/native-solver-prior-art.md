@@ -137,12 +137,24 @@ estimate. Z3 needs about a tenth of its limit on these queries.
 
 An early instance helps only if its cost is small when it is irrelevant.
 
+Those results rested on depths that were too small, for four reasons, which
+are corrected:
+
+- A witness started again at the distance of its nearest constant.
+- A match was as deep as its nearest term. It is as deep as its farthest.
+- A literal that the goal mentions brought every term with it near the goal.
+- A shared path condition linked every fact to the goal.
+
+With correct depths, instances of depth 2 before the first decision fail 7.25
+queries instead of 20.75, with 14% less work than without them. They are adopted.
+
 ## Order of work
 
 Values that differ, incremental matching and the repair of products are done.
 
-1. Find why queries are lost when only violated clauses are decided.
-2. Draw instances during the search.
+1. Make the case split of a table lookup cheap. `h-3954` needs 36 cases and no
+   instance.
+2. Decide only the clauses that the model violates.
 
 ## Tests of prior art
 
