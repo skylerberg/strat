@@ -1,0 +1,301 @@
+use prover.congruence
+use prover.logic
+use prover.solver.native.budget
+use prover.solver.native.formula
+use prover.solver.native.matching
+use prover.solver.native.quantifiers
+use prover.solver.native.world
+
+let places_per_effort: UInt64 = 4
+let matches_per_effort: UInt64 = 10
+
+type Site(quantifier: logic.Term, trigger: UInt64, pattern: UInt64)
+
+type Edge(head: matching.Head, position: UInt64)
+
+type Requirement =
+  | Contains(head: matching.Head)
+  | Equals(term: logic.Term)
+  | HasLiteral
+  | Repeats
+
+type Dependency(site: Site, requirement: Requirement, path: List[Edge])
+
+type Index(by_head: Map[matching.Head, List[Site]], by_edge: Map[Edge, List[Dependency]])
+
+fn Index.add_pattern(
+  mut self,
+  arena: logic.Arena,
+  site: Site,
+  repeated: List[UInt64],
+  path: List[Edge],
+  pattern: matching.Pattern,
+)
+  uses Panic, RunForever
+{
+  let Compound(term, operands) = pattern else { return }
+  let Some(head) = matching.head_of(arena, term) else { return }
+  if path.is_empty() { mut self.by_head.get_or_insert(copy head, default: []).push(site) }
+  for position, operand in operands.enumerate() {
+    let edge = Edge(head: copy head, position)
+    let requirement = match operand {
+      Variable(position: variable) if repeated.contains(variable) => Some(Requirement.Repeats)
+      Variable(_) => None
+      Ground(term: expected) => Some(Requirement.Equals(term: expected))
+      Shifted(position: variable, ..) =>
+        Some(if repeated.contains(variable) { Requirement.Repeats } else { Requirement.HasLiteral })
+      Compound(term: nested, ..) => match matching.head_of(arena, nested) {
+        Some(nested_head) => Some(Requirement.Contains(head: copy nested_head))
+        None => None
+      }
+    }
+    if own requirement is Some(required) {
+      mut self.by_edge.get_or_insert(copy edge, default: []).push(
+        Dependency(site, requirement: copy required, path: copy path),
+      )
+    }
+    var nested_path = [own edge]
+    mut nested_path.append_items(path)
+    mut self.add_pattern(arena, site, repeated, nested_path, operand)
+  }
+}
+
+fn Index.add_quantifier(mut self, arena: logic.Arena, term: logic.Term, quantifier: quantifiers.Quantifier)
+  uses Panic, RunForever
+{
+  for position, trigger in quantifier.triggers.enumerate() {
+    var occurrences: List[UInt64] = []
+    for pattern in trigger { matching.list_variable_positions(pattern, mut occurrences) }
+    let repeated = occurrences.filter(fn(variable) { occurrences.count_where(fn(other) { other == variable }) > 1 })
+    for index, pattern in trigger.enumerate() {
+      let site = Site(quantifier: term, trigger: position, pattern: index)
+      mut self.add_pattern(arena, site, repeated, path: [], pattern)
+    }
+  }
+}
+
+fn is_met(arena: logic.Arena, requirement: Requirement, gained: congruence.Side) -> Bool
+  uses Panic
+{
+  match requirement {
+    Contains(head) => gained.members.any(fn(member) { matching.head_of(arena, member) == Some(head) })
+    Equals(term) => gained.members.contains(term)
+    HasLiteral => gained.members.any(fn(member) { arena.read_term(member) is Integer(_) })
+    Repeats => true
+  }
+}
+
+fn climb(
+  arena: logic.Arena,
+  classes: congruence.Congruence,
+  term: logic.Term,
+  path: List[Edge],
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  var reached = [term]
+  for edge in path {
+    var parents: List[logic.Term] = []
+    for part in reached {
+      mut parents.append(list_parents(arena, classes, part, classes.uses(part), edge))
+    }
+    reached = parents.distinct()
+  }
+  reached
+}
+
+fn list_parents(
+  arena: logic.Arena,
+  classes: congruence.Congruence,
+  part: logic.Term,
+  uses: List[logic.Term],
+  edge: Edge,
+) -> List[logic.Term]
+  uses Panic
+{
+  uses.filter(fn(parent) {
+    matching.head_of(arena, parent) == Some(edge.head)
+      && logic.list_operands(arena, parent).get(edge.position) is Some(operand)
+      && classes.are_equal(operand, part)
+  })
+}
+
+internal type Match(
+  quantifier: logic.Term,
+  values: List[logic.Term],
+  depth: UInt64,
+  mentions_witness: Bool,
+)
+
+type Reading(level: UInt64, scope: UInt64, change_count: UInt64, active_count: UInt64, matches: List[Match])
+
+internal type Matcher(
+  index: Index,
+  indexed: Set[logic.Term],
+  active: List[logic.Term],
+  change_count: UInt64,
+  readings: List[Reading],
+)
+
+internal fn Matcher.create() -> Matcher {
+  Matcher(
+    index: Index(by_head: [:], by_edge: [:]),
+    indexed: [],
+    active: [],
+    change_count: 0,
+    readings: [],
+  )
+}
+
+fn Matcher.withdraw(mut self, world: world.World)
+  uses Panic, RunForever
+{
+  let truths = world.assignment.truths
+  while self.readings.last() is Some(latest) && !truths.contains_scope(latest.level, latest.scope) {
+    self.change_count = latest.change_count
+    let active_count = latest.active_count
+    mut self.active.truncate(active_count)
+    let _ = mut self.readings.pop()
+  }
+}
+
+fn Index.list_places(
+  self,
+  arena: logic.Arena,
+  classes: congruence.Congruence,
+  growth: congruence.Growth,
+) -> List[(Site, logic.Term)]
+  uses Panic, RunForever
+{
+  match growth {
+    Entered(term) => {
+      let Some(head) = matching.head_of(arena, term) else { return [] }
+      copy self.by_head.get(head).unwrap_or([]).map(fn(site) { (site, term) })
+    }
+    Joined(earlier, added) => {
+      var places = self.list_dependents(arena, classes, uses: added.uses, gained: earlier)
+      mut places.append(self.list_dependents(arena, classes, uses: earlier.uses, gained: added))
+      places
+    }
+  }
+}
+
+fn Index.list_dependents(
+  self,
+  arena: logic.Arena,
+  classes: congruence.Congruence,
+  uses: List[logic.Term],
+  gained: congruence.Side,
+) -> List[(Site, logic.Term)]
+  uses Panic, RunForever
+{
+  var places: List[(Site, logic.Term)] = []
+  let Some(member) = gained.members.first() else { return places }
+  var met: Map[Requirement, Bool] = [:]
+  for parent in uses {
+    let Some(head) = matching.head_of(arena, parent) else { continue }
+    for position, operand in logic.list_operands(arena, parent).enumerate() {
+      if !classes.are_equal(operand, member) {
+        continue
+      }
+      for dependency in copy self.by_edge.get(Edge(head: copy head, position)).unwrap_or([]) {
+        let requirement = dependency.requirement
+        let is_known = copy met.get(requirement)
+        let holds = is_known.unwrap_or(is_met(arena, requirement, gained))
+        mut met.insert(copy requirement, value: holds)
+        if holds {
+          for term in climb(arena, classes, parent, dependency.path) { mut places.push((dependency.site, term)) }
+        }
+      }
+    }
+  }
+  places
+}
+
+fn find_matches(
+  world: world.World,
+  formulas: mut formula.Formulas,
+  site: Site,
+  places: List[logic.Term],
+) -> List[Match]
+  uses Panic, RunForever
+{
+  let quantifier = world.quantifiers.by_term[site.quantifier]
+  let trigger = quantifier.triggers[site.trigger]
+  let applications = world.universe.applications
+  let classes = world.assignment.classes
+  let has_only_facts = world.assignment.truths.level() == 0
+  let arity = quantifier.variables.length()
+  let start = matching.Start(pattern: site.pattern, terms: places)
+  var matches: List[Match] = []
+  for found in applications.match_trigger(mut formulas, classes, trigger, start, arity, world.universe.depths) {
+    let arguments: List[logic.Term] = found.substitution.filter_map(fn(value) { copy value })
+    if arguments.length() == arity {
+      mut matches.push(Match(
+        quantifier: site.quantifier,
+        values: if has_only_facts { arguments.map(fn(argument) { classes.root(argument) }) } else { own arguments },
+        depth: found.distance + 1 + quantifier.delay,
+        mentions_witness: found.applications.any(fn(application) {
+          logic.mentions(formulas.arena, world.universe.witnesses, application)
+        }),
+      ))
+    }
+  }
+  matches
+}
+
+internal fn Matcher.read(
+  mut self,
+  world: world.World,
+  formulas: mut formula.Formulas,
+  budget: mut budget.Budget,
+)
+  uses Panic, RunForever
+{
+  mut self.withdraw(world)
+  let truths = world.assignment.truths
+  let classes = world.assignment.classes
+  let growth = classes.list_growth_since(self.change_count)
+  var activated: List[logic.Term] = []
+  for term, quantifier in world.quantifiers.by_term {
+    if truths.value(quantifier.literal) == Some(true) && !self.active.contains(term) { mut activated.push(term) }
+  }
+  if growth.is_empty() && activated.is_empty() {
+    return
+  }
+  var places: Map[Site, List[logic.Term]] = [:]
+  for change in growth {
+    for (site, term) in self.index.list_places(formulas.arena, classes, change) {
+      if self.active.contains(site.quantifier) { mut places.get_or_insert(site, default: []).push(term) }
+    }
+  }
+  var matches: List[Match] = []
+  for site, terms in places {
+    mut budget.charge(terms.length() / places_per_effort)
+    mut matches.append(find_matches(world, mut formulas, site, terms.distinct()))
+  }
+  for term in activated {
+    let quantifier = world.quantifiers.by_term[term]
+    if mut self.indexed.insert_new(term) { mut self.index.add_quantifier(formulas.arena, term, quantifier) }
+    for position, trigger in quantifier.triggers.enumerate() {
+      let terms = copy world.universe.applications.list_candidates(formulas.arena, trigger[0])
+      mut budget.charge(terms.length() / places_per_effort)
+      let site = Site(quantifier: term, trigger: position, pattern: 0)
+      mut matches.append(find_matches(world, mut formulas, site, terms))
+    }
+  }
+  mut budget.charge(matches.length() / matches_per_effort)
+  mut self.readings.push(Reading(
+    level: truths.level(),
+    scope: truths.current_scope(),
+    change_count: self.change_count,
+    active_count: self.active.length(),
+    matches: matches.distinct(),
+  ))
+  self.change_count = classes.change_count()
+  mut self.active.append(own activated)
+}
+
+internal fn Matcher.list_matches(self) -> List[Match] {
+  self.readings.flat_map(fn(reading) { copy reading.matches })
+}
