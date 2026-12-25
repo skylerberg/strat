@@ -81,21 +81,21 @@ cat SHA256SUMS
 linux_archive="strat-${tag}-linux-x86_64.tar.gz"
 linux_sha256=$(awk -v archive="$linux_archive" '$2 == archive { print $1 }' SHA256SUMS)
 [ -n "$linux_sha256" ] || fail "missing $linux_archive"
-warm_run=$(gh api -X POST "repos/$repository/actions/workflows/ci.yml/dispatches" \
+gate_run=$(gh api -X POST "repos/$repository/actions/workflows/ci.yml/dispatches" \
   -H "X-GitHub-Api-Version: 2026-03-10" \
   -f ref=main \
   -f "inputs[release_run]=$run_id" \
   -f "inputs[tag]=$tag" \
   -f "inputs[linux_sha256]=$linux_sha256" \
   --jq .workflow_run_id)
-[ -n "$warm_run" ] || fail "CI returned no workflow run ID"
-echo "Warming CI caches at https://github.com/$repository/actions/runs/$warm_run"
+[ -n "$gate_run" ] || fail "CI returned no workflow run ID"
+echo "Running the release gate at https://github.com/$repository/actions/runs/$gate_run"
 while true; do
-  conclusion=$(gh api "repos/$repository/actions/runs/$warm_run" --jq '.conclusion // "pending"')
+  conclusion=$(gh api "repos/$repository/actions/runs/$gate_run" --jq '.conclusion // "pending"')
   case "$conclusion" in
     success) break ;;
     pending) sleep 10 ;;
-    *) fail "CI cache preparation ended with $conclusion" ;;
+    *) fail "the release gate ended with $conclusion" ;;
   esac
 done
 
