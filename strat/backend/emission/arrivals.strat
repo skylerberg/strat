@@ -1,0 +1,559 @@
+use backend.emission.block_hotness
+use backend.emission.function_bodies
+use backend.emission.hot_sides
+use backend.emission.instructions
+use backend.emission.naming
+use backend.emission.origins
+use backend.emission.prices
+use backend.emission.shapes
+use backend.meaning
+use backend.ssa
+use backend.ssa.dominance
+use backend.ssa.frequencies
+use backend.ssa.graph_walks
+use backend.ssa.loop_nests
+use backend.symbol
+use standard.numbers.integers
+use standard.ordering
+
+public type Fact = Unknown | Known(shape: shapes.Shape) | AnyConstant | PrivateSlot
+
+public type Arrival(size: UInt64, saved_steps: Float64)
+
+type StepPosition(block: UInt64, step: UInt64)
+
+public opaque type Reading(
+  known: origins.Origins,
+  outputs: Map[ssa.ValueId, StepPosition],
+  likelihoods: List[frequencies.Likelihood],
+  exposes: List[Bool],
+  size: UInt64,
+)
+
+public fn Reading.size(self) -> UInt64
+  cost allocations == 0
+{
+  self.size
+}
+
+public fn Reading.exposes(self, parameter: UInt64) -> Bool
+  cost allocations == 0
+{
+  parameter >= self.exposes.length() || self.exposes[parameter]
+}
+
+fn index_outputs(blocks: List[instructions.Block]) -> Map[ssa.ValueId, StepPosition] {
+  var outputs: Map[ssa.ValueId, StepPosition] = [:]
+  for index, block in blocks.enumerate() {
+    for position, step in block.steps.enumerate() {
+      if step is Load(output, ..) | Trap(output, ..) { mut outputs.insert(output, StepPosition(block: index, step: position)) }
+    }
+  }
+  own outputs
+}
+
+fn list_moved_as_bytes(body: function_bodies.Body) -> List[ssa.ValueId] {
+  var moved: List[ssa.ValueId] = []
+  for block in body.blocks {
+    for step in block.steps {
+      if step is Copy(..) | Free(..) { for position in 0..step.operand_count() { mut moved.push(step.operand(position)) } }
+    }
+  }
+  own moved
+}
+
+fn find_exposed_parameters(body: function_bodies.Body, known: origins.Origins) -> List[Bool] {
+  var exposes: List[Bool] = List.filled(false, count: body.parameters.length())
+  let expose = fn(value: ssa.ValueId) modifies exposes {
+    let (base, ..) = instructions.split_address(body.values, replacements: [:], value)
+    if known.find_parameter(base) is Some(parameter) { mark(mut exposes, parameter) }
+  }
+  for value in body.list_passed_on() { expose(value) }
+  for value in list_moved_as_bytes(body) { expose(value) }
+  own exposes
+}
+
+public fn read(body: function_bodies.Body, known: own origins.Origins) -> Option[Reading] {
+  Some(Reading(
+    outputs: index_outputs(body.blocks),
+    likelihoods: body.blocks.map(fn(block) { block_hotness.judge_block(body.names.header, block) }),
+    exposes: find_exposed_parameters(body, known),
+    size: body.inline_cost()?,
+    own known,
+  ))
+}
+
+type Held =
+  | Varying
+  | Unnamed
+  | Number(bits: UInt64)
+  | Address(shape: shapes.Shape, offset: UInt64)
+  | InPrivateSlot
+
+type Meaning(held: Held, is_told: Bool)
+
+let varying: Meaning = Meaning(held: Held.Varying, is_told: false)
+
+fn hold_shape(shape: shapes.Shape) -> Held {
+  match shape {
+    Constant(bits, ..) => Held.Number(bits)
+    Static(_) | Record(_) => Held.Address(shape: copy shape, offset: 0)
+  }
+}
+
+fn hold_fact(fact: Fact) -> Meaning {
+  match fact {
+    Unknown => copy varying
+    Known(shape) => Meaning(held: hold_shape(shape), is_told: true)
+    AnyConstant => Meaning(held: Held.Unnamed, is_told: true)
+    PrivateSlot => Meaning(held: Held.InPrivateSlot, is_told: true)
+  }
+}
+
+type Loaded = Stays | Vanishes(held: Held)
+
+fn Held.load(self, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol]) -> Loaded {
+  match self {
+    Varying | Number(_) => Loaded.Stays
+    Unnamed => Loaded.Vanishes(Held.Unnamed)
+    InPrivateSlot => Loaded.Vanishes(Held.Varying)
+    Address(shape: Static(target), offset) => match read_static(target, offset) {
+      Some(function) => Loaded.Vanishes(Held.Address(shape: shapes.Shape.Static(function), offset: 0))
+      None => Loaded.Stays
+    }
+    Address(shape: Record(words), offset) if offset % slot_word_bytes == 0 => match words.get(offset / slot_word_bytes) {
+      Some(Some(shape)) => Loaded.Vanishes(hold_shape(shape))
+      Some(None) => Loaded.Vanishes(Held.Varying)
+      None => Loaded.Stays
+    }
+    Address(..) => Loaded.Stays
+  }
+}
+
+let slot_word_bytes: UInt64 = 8
+
+fn Held.moved(self, distance: UInt64) -> Held {
+  match self {
+    Address(shape, offset) => Held.Address(shape: copy shape, offset: integers.wrapping_add(offset, distance))
+    Unnamed | InPrivateSlot => copy self
+    Varying | Number(_) => Held.Varying
+  }
+}
+
+fn compare_held(comparison: meaning.Comparison, left: Held, right: Held) -> Held {
+  let decided = match left, right {
+    Number(first), Number(second) => Some(meaning.evaluate_comparison(comparison, first, second))
+    Number(0), Address(..) => if comparison is OfPointers(is_equal) { Some(!is_equal) } else { None }
+    Address(..), Number(0) => if comparison is OfPointers(is_equal) { Some(!is_equal) } else { None }
+    _, _ => None
+  }
+  match decided {
+    Some(holds) => Held.Number(if holds { 1 } else { 0 })
+    None => if is_constant(left) && is_constant(right) { Held.Unnamed } else { Held.Varying }
+  }
+}
+
+fn is_constant(held: Held) -> Bool
+  cost allocations == 0
+{
+  held is Unnamed | Number(_) | Address(..)
+}
+
+fn has_only_constants(operation: ssa.Operation, held_by: fn(ssa.ValueId) -> Held) -> Bool {
+  for position in 0..operation.operand_count() {
+    if !is_constant(held_by(operation.operand(position))) { return false }
+  }
+  operation.operand_count() > 0
+}
+
+fn evaluate(operation: ssa.Operation, held_by: fn(ssa.ValueId) -> Held) -> Held {
+  match operation {
+    Compare(comparison, left, right) => compare_held(comparison, held_by(left), held_by(right))
+    Unary(operator, value) if held_by(value) is Number(bits) => Held.Number(meaning.evaluate_unary(operator, bits))
+    Binary(operator: OnIntegers(operator, width), left, right) if !(operator is Divide(_) | Remainder(_))
+      && held_by(left) is Number(first) && held_by(right) is Number(second) =>
+      Held.Number(meaning.evaluate_integers(operator, width, first, second))
+    Convert(conversion, value) if !(conversion is FloatToInteger(..)) && held_by(value) is Number(bits) =>
+      Held.Number(meaning.evaluate_conversion(conversion, bits))
+    ElementAddress(base, index, stride, offset) if held_by(index) is Number(bits) =>
+      held_by(base).moved(integers.wrapping_add(integers.wrapping_multiply(bits, stride), offset.to_unsigned_bits()))
+    Select(condition, yes, no, ..) if held_by(condition) is Number(bits) => held_by(if bits != 0 { yes } else { no })
+    _ => if has_only_constants(operation, held_by) { Held.Unnamed } else { Held.Varying }
+  }
+}
+
+type Question(
+  body: view function_bodies.Body, reading: view Reading, facts: view List[Fact], meanings: List[Option[Meaning]],
+)
+
+fn Question.producer(self, value: ssa.ValueId) -> Option[view instructions.Step]
+  views in self
+{
+  let position = self.reading.outputs.get(value)?
+  self.body.blocks.get(position.block)?.steps.get(position.step)
+}
+
+fn Question.list_operands(self, value: ssa.ValueId) -> List[ssa.ValueId] {
+  if self.reading.known.find_source(value) is Some(_) { return [] }
+  if self.body.values.get(value.index) is Some(Computed(operation)) {
+    return List.generate(operation.operand_count(), fn(position) { operation.operand(position) })
+  }
+  match self.producer(value) {
+    Some(Load(source, ..)) => [source.address]
+    Some(Trap(operation, ..)) => List.generate(operation.operand_count(), fn(position) { operation.operand(position) })
+    _ => []
+  }
+}
+
+fn Question.recall(self, value: ssa.ValueId) -> Meaning {
+  match self.meanings.get(value.index) {
+    Some(Some(meaning)) => copy meaning
+    _ => copy varying
+  }
+}
+
+fn Question.derive(self, value: ssa.ValueId, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol]) -> Meaning {
+  match self.reading.known.find_source(value) {
+    Some(Shaped(shape)) => return Meaning(held: hold_shape(shape), is_told: false)
+    Some(Parameter(parameter)) => return match self.facts.get(parameter) {
+      Some(fact) => hold_fact(fact)
+      None => copy varying
+    }
+    None => {}
+  }
+  let is_told = self.list_operands(value).any(fn(operand) { self.recall(operand).is_told })
+  let held_by = fn(operand: ssa.ValueId) { (self.recall(operand)).held }
+  let held = match self.body.values.get(value.index), self.producer(value) {
+    Some(Computed(operation)), _ => evaluate(operation, held_by)
+    _, Some(Trap(operation, ..)) => evaluate(operation.expression(), held_by)
+    _, Some(Load(source, ..)) => match held_by(source.address).load(read_static) {
+      Vanishes(loaded) => own loaded
+      Stays => Held.Varying
+    }
+    _, _ => Held.Varying
+  }
+  Meaning(own held, is_told)
+}
+
+fn Question.ask(
+  mut self, value: ssa.ValueId, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Meaning
+  uses RunForever
+{
+  var pending = [value]
+  while pending.last() is Some(last) {
+    let current = last
+    let unread = self.list_operands(current).find(fn(operand) { self.meanings.get(operand.index) is Some(None) })
+    if unread is Some(operand) && self.meanings.get(current.index) is Some(None) {
+      mut pending.push(operand)
+      continue
+    }
+    if self.meanings.get(current.index) is Some(None) { self.meanings[current.index] = Some(self.derive(current, read_static)) }
+    let _ = mut pending.try_pop()
+  }
+  self.recall(value)
+}
+
+type Decision = Open | Takes(target: UInt64, is_told: Bool) | OneOf(is_told: Bool)
+
+fn Question.decide(
+  mut self, block: instructions.Block, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Decision
+  uses RunForever
+{
+  let decided = match block.ending {
+    Branch(condition: value, ..) | Switch(value, ..) => value
+    Jump(..) | Return(_) | Unreachable => return Decision.Open
+  }
+  let (held, is_told) = mut self.ask(decided, read_static)
+  match held {
+    Number(bits) => Decision.Takes(target: block.ending.follow(bits), is_told)
+    Unnamed => Decision.OneOf(is_told)
+    Varying | Address(..) | InPrivateSlot => Decision.Open
+  }
+}
+
+fn measure_dominated_sizes(body: function_bodies.Body) -> Option[List[UInt64]] {
+  let dominators = dominance.list_immediate_dominators(instructions.list_successors(body.blocks))
+  var sizes: List[UInt64] = List.with_capacity(body.blocks.length())
+  for block in body.blocks { mut sizes.push(prices.measure_block(body.names, body.values, block)?) }
+  let count = sizes.length()
+  for processed in 1..count
+    invariant sizes.length() == count
+  {
+    let index = count - processed
+    let dominator = dominators.get(index)?
+    if dominator < count { sizes[dominator] = integers.checked_add(sizes[dominator], sizes[index])? }
+  }
+  Some(own sizes)
+}
+
+let entry_block: UInt64 = 0
+
+type Flow(decisions: List[Decision], successors: graph_walks.Rows[UInt64], is_reached: List[Bool], remains: List[Bool])
+
+fn mark(marks: mut List[Bool], index: UInt64)
+  cost allocations == 0
+{
+  if index < marks.length() { marks[index] = true }
+}
+
+fn list_targets(successors: graph_walks.Rows[UInt64], block: UInt64, decision: Decision, left_out: Option[UInt64]) -> List[UInt64] {
+  if decision is Takes(target, ..) { return [target] }
+  if block >= successors.length() { return [] }
+  successors.at(block).filter(fn(target) { Some(target) != left_out })
+}
+
+fn Question.passes_facts_on(self, arguments: List[naming.Argument]) -> Bool {
+  for position, fact in self.facts.enumerate() {
+    let Some(argument) = arguments.get(position) else { return false }
+    let is_same = self.reading.known.find_source(argument.value()) is Some(Parameter(parameter)) && parameter == position
+    if !(fact is Unknown) && !is_same { return false }
+  }
+  true
+}
+
+fn Question.repeats(self, block: instructions.Block) -> Bool {
+  block.steps.any(fn(step) {
+    step is Call(callee, arguments, ..)
+      && block_hotness.calls_itself(self.body.names.header, callee)
+      && self.passes_facts_on(arguments)
+  })
+}
+
+fn Question.follow(
+  mut self, side: Option[view hot_sides.HotSide], read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[Flow]
+  uses RunForever
+{
+  let written = instructions.list_successors(self.body.blocks)
+  let sizes = if self.facts.any(fn(fact) { fact is AnyConstant }) { measure_dominated_sizes(self.body)? } else { [] }
+  let size_of = fn(target: UInt64) { sizes.get(target).unwrap_or(0) }
+  let count = self.body.blocks.length()
+  var flow = Flow(
+    decisions: [], successors: graph_walks.Rows.with_capacity(count), is_reached: List.filled(false, count),
+    remains: List.filled(false, count),
+  )
+  mark(mut flow.is_reached, 0)
+  mark(mut flow.remains, 0)
+  for index in 0..count {
+    let left_out = if side is Some(hot) { hot.leaves_out(index) } else { None }
+    let is_reached = flow.is_reached.get(index) == Some(true)
+    let decision = if is_reached && self.body.blocks.get(index) is Some(block) { mut self.decide(block, read_static) } else { Decision.Open }
+    let targets = list_targets(written, index, decision, left_out)
+    let smallest = if decision is OneOf(_) { targets.min_by(fn(first, second) { ordering.compare(size_of(first), size_of(second)) }) } else { None }
+    for target in targets {
+      mut flow.successors.push(target)
+      if !is_reached { continue }
+      mark(mut flow.is_reached, target)
+      if flow.remains.get(index) == Some(true) && (smallest is None || smallest == Some(target)) { mark(mut flow.remains, target) }
+    }
+    if self.body.blocks.get(index) is Some(block) && self.repeats(block) { mut flow.successors.push(entry_block) }
+    mut flow.successors.end_row()
+    mut flow.decisions.push(decision)
+  }
+  Some(own flow)
+}
+
+type Ways = Shared | EachAlone
+
+fn iterate(depth: UInt64) -> Float64
+  cost allocations == 0
+{
+  var iterations: Float64 = 1.0
+  for _ in 0..depth { iterations = iterations * integers.to_float64(frequencies.iterations_per_entry) }
+  iterations
+}
+
+type Runs(of_blocks: List[Float64], entering_loops: List[Float64])
+
+fn Flow.measure_runs(self, likelihoods: List[frequencies.Likelihood], ways: Ways) -> Runs {
+  let loops = loop_nests.find_loop_nest(self.successors)
+  let iterations = loops.depths().map(iterate)
+  match ways {
+    EachAlone => Runs(of_blocks: copy iterations, entering_loops: List.filled(1.0, count: iterations.length()))
+    Shared => {
+      let stated = List.generate(self.successors.length(), fn(index) {
+        likelihoods.get(index).unwrap_or(frequencies.Likelihood.Likely)
+      })
+      let measured = frequencies.measure(self.successors, loops, own stated)
+      let of_blocks = List.generate(measured.block_count(), fn(index) { measured.at(ssa.BlockId(index)) })
+      let entering_loops = List.generate(measured.block_count(), fn(index) {
+        measured.at(ssa.BlockId(index)) / iterations.get(index).unwrap_or(1.0)
+      })
+      Runs(own of_blocks, own entering_loops)
+    }
+  }
+}
+
+type Tally(arrival: Arrival, needed: List[Option[Float64]], remains: List[Bool], greatest_size: Float64)
+
+fn Tally.add_size(mut self, size: UInt64) -> Option[Unit] {
+  self.arrival.size = integers.checked_add(self.arrival.size, size)?
+  if integers.to_float64(self.arrival.size) > self.greatest_size { None } else { Some(Unit) }
+}
+
+fn Tally.save(mut self, steps: UInt64, runs: Float64) {
+  self.arrival.saved_steps += integers.to_float64(steps) * runs
+}
+
+fn Tally.need(mut self, value: ssa.ValueId, runs: Float64, remains: Bool) {
+  if mut self.needed.get_mut(value.index) is Some(needed) { needed = Some(ordering.max(needed.unwrap_or(0.0), runs)) }
+  if remains { mark(mut self.remains, value.index) }
+}
+
+type Place(runs: Float64, entries: Float64, remains: Bool)
+
+fn Question.is_known_code(self, address: ssa.ValueId) -> Bool {
+  let (held, is_told) = self.recall(address)
+  if is_told { return is_constant(held) }
+  match self.reading.known.find_loaded_parameter(address) {
+    Some(parameter) => self.facts.get(parameter) is Some(AnyConstant | Known(Static(_) | Record(_)))
+    None => false
+  }
+}
+
+fn Question.count_step(
+  mut self, step: instructions.Step, size: UInt64, place: Place, tally: mut Tally,
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[Unit]
+  uses RunForever
+{
+  let vanishes = match step {
+    Load(source: memory, ..) | Store(target: memory, ..) => {
+      let (held, is_told) = mut self.ask(memory.address, read_static)
+      is_told && held.load(read_static) is Vanishes(_)
+    }
+    Trap(output, ..) => {
+      let (held, is_told) = mut self.ask(output, read_static)
+      is_told && is_constant(held)
+    }
+    _ => false
+  }
+  if vanishes {
+    mut tally.save(size, place.runs)
+    if step is Store(value, ..) { mut tally.need(value, place.entries, place.remains) }
+    return Some(Unit)
+  }
+  var remaining = size
+  if step is Copy(bytes, ..) {
+    let (held, is_told) = mut self.ask(bytes, read_static)
+    let known_length: Option[UInt64] = match held {
+      Number(length) => Some(length)
+      Unnamed => Some(0)
+      _ => None
+    }
+    if is_told && known_length is Some(_) {
+      let known = prices.measure_copy(known_length)?
+      let unknown = prices.measure_copy(None)?
+      remaining = known.size
+      if unknown.steps > known.steps { mut tally.save(unknown.steps - known.steps, place.runs) }
+    }
+  }
+  if step is Call(callee: Address(address, ..), arguments, results, ..) {
+    let _ = mut self.ask(address, read_static)
+    if self.is_known_code(address) {
+      let passed = integers.checked_add(arguments.length(), results.length())?
+      mut tally.save(prices.measure_call(passed)?.steps, place.runs)
+    }
+    mut tally.need(address, place.entries, place.remains)
+  }
+  if place.remains { mut tally.add_size(remaining)? }
+  for position in 0..step.operand_count() { mut tally.need(step.operand(position), place.entries, place.remains) }
+  if step is Copy(bytes, ..) | Allocate(bytes, ..) | Free(bytes, ..) { mut tally.need(bytes, place.entries, place.remains) }
+  Some(Unit)
+}
+
+fn Question.count_value(
+  mut self, value: ssa.ValueId, tally: mut Tally, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[Unit]
+  uses RunForever
+{
+  let Some(Some(runs)) = copy tally.needed.get(value.index) else { return Some(Unit) }
+  let remains = tally.remains.get(value.index) == Some(true)
+  let Some(Computed(operation)) = self.body.values.get(value.index) else { return Some(Unit) }
+  let size = prices.measure_value(self.body.values, instructions.Value.Computed(copy operation))
+  let (held, is_told) = mut self.ask(value, read_static)
+  if operation is Select(condition, yes, no, ..) && mut self.ask(condition, read_static) is (held: Number(bits), is_told: true) {
+    mut tally.save(size, runs)
+    mut tally.need(condition, runs, remains)
+    mut tally.need(if bits != 0 { yes } else { no }, runs, remains)
+    return Some(Unit)
+  }
+  if is_told && (is_constant(held) || held is InPrivateSlot) {
+    mut tally.save(size, runs)
+  } else if remains {
+    mut tally.add_size(size)?
+  }
+  for position in 0..operation.operand_count() { mut tally.need(operation.operand(position), runs, remains) }
+  Some(Unit)
+}
+
+fn Question.answer(
+  mut self, side: Option[view hot_sides.HotSide], ways: Ways, greatest_size: Float64,
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[Arrival]
+  uses RunForever
+{
+  let flow = mut self.follow(side, read_static)?
+  let runs = flow.measure_runs(self.reading.likelihoods, ways)
+  let value_count = self.body.values.length()
+  var tally = Tally(
+    arrival: Arrival(size: 0, saved_steps: 0.0), needed: List.filled(None, count: value_count),
+    remains: List.filled(false, count: value_count), greatest_size,
+  )
+  if side is Some(_) { mut tally.add_size(prices.measure_call_of(self.body.function().signature)?.size)? }
+  let body = self.body
+  for index in 0..body.blocks.length() {
+    if flow.is_reached.get(index) != Some(true) { continue }
+    let place = Place(
+      runs: runs.of_blocks.get(index).unwrap_or(0.0), entries: runs.entering_loops.get(index).unwrap_or(0.0),
+      remains: flow.remains.get(index) == Some(true),
+    )
+    for position in 0..body.blocks[index].steps.length() {
+      let step = body.blocks[index].steps[position]
+      let size = prices.measure_step(body.names, body.values, step)?
+      mut self.count_step(step, size, place, mut tally, read_static)?
+    }
+    let ending = body.blocks[index].ending
+    match flow.decisions.get(index) {
+      Some(Takes(is_told: true, ..) | OneOf(is_told: true)) => mut tally.save(steps: 1, runs: place.runs)
+      _ => if place.remains { mut tally.add_size(prices.measure_ending(ending))? }
+    }
+    for position in 0..ending.operand_count() { mut tally.need(ending.operand(position), place.entries, place.remains) }
+  }
+  for processed in 1..value_count + 1 {
+    mut self.count_value(ssa.ValueId(value_count - processed), mut tally, read_static)?
+  }
+  Some(tally.arrival)
+}
+
+fn ask_about(body: view function_bodies.Body, reading: view Reading, facts: view List[Fact]) -> Question
+  views body, reading, facts
+{
+  Question(body, reading, facts, meanings: List.filled(None, count: body.values.length()))
+}
+
+public fn arrive(
+  body: function_bodies.Body, reading: Reading, facts: List[Fact], greatest_size: Float64,
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[Arrival]
+  uses RunForever
+{
+  if facts.all(fn(fact) { fact is Unknown }) {
+    let is_small = integers.to_float64(reading.size) <= greatest_size
+    return if is_small { Some(Arrival(size: reading.size, saved_steps: 0.0)) } else { None }
+  }
+  var question = ask_about(body, reading, facts)
+  mut question.answer(side: None, Ways.Shared, greatest_size, read_static)
+}
+
+public fn arrive_at_best(
+  body: function_bodies.Body, reading: Reading, side: Option[view hot_sides.HotSide],
+) -> Option[Arrival]
+  uses RunForever
+{
+  let facts = List.filled(Fact.AnyConstant, count: body.parameters.length())
+  var question = ask_about(body, reading, facts)
+  mut question.answer(side, Ways.EachAlone, greatest_size: Float64.infinity, read_static: fn(_, _) { None })
+}

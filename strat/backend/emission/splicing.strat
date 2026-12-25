@@ -2,6 +2,9 @@ use backend.emission.block_hotness
 use backend.emission.function_bodies
 use backend.emission.instructions
 use backend.emission.naming
+use backend.emission.origins
+use backend.emission.prices
+use backend.emission.shapes
 use backend.signature
 use backend.ssa
 use backend.symbol
@@ -533,32 +536,74 @@ type Plan(blocks: List[PlannedBlock], written: List[ssa.BlockId], total_blocks: 
   invariant forall i in 1..written.length() => 1 <= written[i].index && written[i].index < total_blocks
   invariant forall i in 0..blocks.length() => instructions.ending_targets_blocks(blocks[i].ending, blocks.length())
 
-public type ArgumentFact = Unknown | Constant | KnownFunction | SlotAddress | ConstantSlot
+public type Argued = Unknown | Known(shape: shapes.Shape) | SlotAddress(slot: ssa.SlotId)
 
 public type CopyChoice = KeepCall | CopyWhole | CopyHotSide
 
 fn describe_argument(
-  values: List[instructions.Value], constant_slots: Set[ssa.SlotId], value: ssa.ValueId,
-) -> ArgumentFact {
-  match values.get(value.index) {
-    Some(Computed(Constant(..))) => ArgumentFact.Constant
-    Some(Computed(SymbolAddress(..))) => ArgumentFact.KnownFunction
-    Some(Computed(SlotAddress(slot))) if constant_slots.contains(slot) => ArgumentFact.ConstantSlot
-    _ => if instructions.extract_slot_offset(values, value) is Some(_) { ArgumentFact.SlotAddress } else { ArgumentFact.Unknown }
+  body: function_bodies.Body, known: origins.Origins, constant_slots: Map[ssa.SlotId, List[Option[ssa.ValueId]]],
+  value: ssa.ValueId,
+) -> Argued {
+  if instructions.extract_slot_offset(body.values, value) is Some((slot, offset)) {
+    return match constant_slots.get(slot) {
+      Some(words) if offset == 0 => Argued.Known(shapes.Shape.Record(words.map(fn(word) { known.find_shape(word?) })))
+      Some(_) => Argued.Unknown
+      None => Argued.SlotAddress(slot)
+    }
+  }
+  match known.find_shape(value) {
+    Some(shape) => Argued.Known(copy shape)
+    None => Argued.Unknown
   }
 }
 
-public type CallSite(hotness: block_hotness.Hotness, arguments: List[ArgumentFact])
+public type CallSite(callee: symbol.Symbol, hotness: block_hotness.Hotness, arguments: List[Argued])
+
+public fn list_sites(
+  body: function_bodies.Body, known: origins.Origins, is_offered: fn(symbol.Symbol) -> Bool,
+) -> List[CallSite] {
+  let constant_slots = origins.index_constant_slots(body)
+  var sites: List[CallSite] = []
+  for block, hotness in body.blocks.zip(block_hotness.classify_blocks(body.names, body.blocks)) {
+    for step in block.steps {
+      if step is Call(callee, arguments, ..) && body.names.header.find_defined(callee) is Some(called) && is_offered(called) {
+        mut sites.push(CallSite(
+          callee: called, hotness,
+          arguments: arguments.map(fn(argument) { describe_argument(body, known, constant_slots, argument.value()) }),
+        ))
+      }
+    }
+  }
+  own sites
+}
+
+public type Filling(slot: ssa.SlotId, steps: Float64)
+
+public fn list_copies_into_slots(body: function_bodies.Body) -> List[Filling] {
+  var fillings: List[Filling] = []
+  for block, hotness in body.blocks.zip(block_hotness.classify_blocks(body.names, body.blocks)) {
+    for step in block.steps {
+      if step is Copy(target, bytes, ..)
+        && instructions.extract_slot_offset(body.values, target.address) is Some((slot, ..))
+        && prices.measure_copy(instructions.constant_bits(body.values, bytes)) is Some(copying)
+      {
+        mut fillings.push(Filling(slot, steps: hotness.runs() * integers.to_float64(copying.steps)))
+      }
+    }
+  }
+  own fillings
+}
+
+public fn list_slots_passed_on(body: function_bodies.Body) -> List[ssa.SlotId] {
+  body.list_passed_on().filter_map(fn(value) { Some(instructions.extract_slot_offset(body.values, value)?.slot) })
+}
 
 fn plan_step(
   names: naming.Names,
-  values: List[instructions.Value],
-  constant_slots: Set[ssa.SlotId],
   step: own instructions.Step,
-  hotness: block_hotness.Hotness,
   whole: Map[symbol.Symbol, view function_bodies.Body],
   hot_sides: Map[symbol.Symbol, view function_bodies.Body],
-  choose: (fn(symbol.Symbol, CallSite) -> CopyChoice uses generic Granted modifies captures),
+  choose: (fn(symbol.Symbol) -> CopyChoice uses generic Granted modifies captures),
   offset: mut UInt64,
   total: mut UInt64,
 ) -> PlannedStep
@@ -572,8 +617,7 @@ fn plan_step(
   let Call(callee: named, arguments, ..) = step else { return PlannedStep.Retained(own step) }
   let Some(called) = names.header.find_defined(named) else { return PlannedStep.Retained(own step) }
   if !whole.contains_key(called) && !hot_sides.contains_key(called) { return PlannedStep.Retained(own step) }
-  let call_site = CallSite(hotness, arguments: arguments.map(fn(argument) { describe_argument(values, constant_slots, argument.value()) }))
-  let bodies = match choose(called, call_site) {
+  let bodies = match choose(called) {
     KeepCall => return PlannedStep.Retained(own step)
     CopyWhole => whole
     CopyHotSide => hot_sides
@@ -595,13 +639,10 @@ fn plan_step(
 
 fn plan_block(
   names: naming.Names,
-  values: List[instructions.Value],
-  constant_slots: Set[ssa.SlotId],
   block: own instructions.Block,
-  hotness: block_hotness.Hotness,
   whole: Map[symbol.Symbol, view function_bodies.Body],
   hot_sides: Map[symbol.Symbol, view function_bodies.Body],
-  choose: (fn(symbol.Symbol, CallSite) -> CopyChoice uses generic Granted modifies captures),
+  choose: (fn(symbol.Symbol) -> CopyChoice uses generic Granted modifies captures),
   offset: mut UInt64,
   total: mut UInt64,
 ) -> PlannedBlock
@@ -622,7 +663,7 @@ fn plan_block(
     invariant forall i in 0..steps.length() => is_planned_in(names, steps[i], total)
   {
     proof let before = total
-    let planned = plan_step(names, values, constant_slots, own step, hotness, whole, hot_sides, choose, mut offset, mut total)
+    let planned = plan_step(names, own step, whole, hot_sides, choose, mut offset, mut total)
     proof {
       assert forall i in 0..steps.length() =>
         {
@@ -643,12 +684,10 @@ fn plan_block(
 
 fn plan_blocks(
   names: naming.Names,
-  values: List[instructions.Value],
-  constant_slots: Set[ssa.SlotId],
   blocks: own List[instructions.Block],
   whole: Map[symbol.Symbol, view function_bodies.Body],
   hot_sides: Map[symbol.Symbol, view function_bodies.Body],
-  choose: (fn(symbol.Symbol, CallSite) -> CopyChoice uses generic Granted modifies captures),
+  choose: (fn(symbol.Symbol) -> CopyChoice uses generic Granted modifies captures),
 ) -> Plan
   views whole, hot_sides
   uses generic Granted
@@ -659,7 +698,6 @@ fn plan_blocks(
   ensures forall i in 0..result.blocks.length() => block_is_planned_in(names, result.blocks[i], result.total_blocks)
 {
   let count = blocks.length()
-  let hotness = block_hotness.classify_blocks(names, blocks)
   var total = count
   var extra: UInt64 = 0
   var written: List[ssa.BlockId] = List.with_capacity(count)
@@ -680,10 +718,7 @@ fn plan_blocks(
     proof let before = total
     let planned_block = plan_block(
       names,
-      values,
-      constant_slots,
       own block,
-      hotness[index],
       whole,
       hot_sides,
       choose,
@@ -922,14 +957,12 @@ public fn inline(
   body: own function_bodies.Body,
   whole: Map[symbol.Symbol, view function_bodies.Body],
   hot_sides: Map[symbol.Symbol, view function_bodies.Body],
-  choose: (fn(symbol.Symbol, CallSite) -> CopyChoice uses generic Granted modifies captures),
+  choose: (fn(symbol.Symbol) -> CopyChoice uses generic Granted modifies captures),
 ) -> function_bodies.Body
   uses generic Granted
 {
   let names = own body.names
-  let plan = plan_blocks(
-    names, body.values, Set.from_elements(copy body.constant_slots), own body.blocks, whole, hot_sides, choose,
-  )
+  let plan = plan_blocks(names, own body.blocks, whole, hot_sides, choose)
   var splicer = Splicer(
     own names,
     written: own plan.written,
