@@ -1328,8 +1328,7 @@ test "custom and narrowing capability" {
   the function. Local variables shadow imports. Two imports in one file
   cannot introduce the same name. Modules in a package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
-  `String`, `ExitCode`, core bounds (`Equal`, `Ordered`, `Hash`,
-  `Copyable`, `Plain`), and standard capabilities are always
+  `String`, `ExitCode`, core bounds (`Comparable`, `Copyable`, `Plain`), and standard capabilities are always
   in scope and cannot be redefined. Other types and bounds (`core.Range`,
   `files.Path`, `binary.Encoder`, `text.FromTemplate`) are referenced through
   their module.
@@ -1506,7 +1505,7 @@ test "tagged templates" {
 ### Maps, sets, and `standard.collections`
 
 `Map[Key, Value]` and `Set[Element]` preserve insertion order and require
-`Hash` on keys and elements.
+`Comparable` on keys and elements.
 
 - **Map literals and indexing:** `[:]` is an empty map; `["http": 80]` is a
   non-empty map. `ports[key] = value` inserts or replaces, `ports[key]`
@@ -1516,7 +1515,7 @@ test "tagged templates" {
 - **Iteration:** `for key, value in map` unpacks `map.Entry` tuple types;
   `keys()` and `values()` iterate one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
-  is expected. `Map` and `Set` do not implement `Equal`, `Ordered`, or `Hash`;
+  is expected. `Map` and `Set` do not implement `Comparable`;
   compare two `Map`s with `has_equal_entries` and two `Set`s with
   `has_same_elements`. `standard.collections` also provides `Deque`, `Heap`,
   `SortedMap`, `SortedSet`, `BitSet`, and `LruCache`. Compare the elements of
@@ -1564,18 +1563,19 @@ test "maps, sets, and deque" uses Panic {
 ### Generic functions and generic types
 
 - **Type parameters** go in brackets with optional bounds
-  (`[Element: Ordered + Copyable]`) and are monomorphized per instantiation.
+  (`[Element: Comparable + Copyable]`) and are monomorphized per instantiation.
   A type parameter shadows a module type of the same name in its scope.
   Explicit type arguments are written on types
   (`List[String].with_capacity(8)`), not on functions or methods. Calls to
   generic functions and methods infer their type arguments from the expected
   result type (such as a `let` type annotation) and the call arguments.
 - Methods inherit the bounds of the type's parameters by position. For
-  `Map[Key: Hash, Value]`, a method on `Map[K, V]` can hash a `K`. A method
-  can add bounds. For example, `Map[K, V: Equal]` also permits equality on `V`.
+  `Map[Key: Comparable, Value]`, a method on `Map[K, V]` can hash and compare a
+  `K`. A method can add bounds. For example, `Map[K, V: Comparable]` also
+  permits comparing `V`.
 
 ```strat
-fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
+fn largest[Element: Comparable + Copyable](items: List[Element]) -> Option[Element] {
   var best: Option[Element] = None
   for item in items {
     if best is Some(current) && current >= item {
@@ -1588,7 +1588,7 @@ fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element]
 
 type Pair[Value](first: Value, second: Value)
 
-fn Pair[Value: Ordered].larger(self) -> view Value {
+fn Pair[Value: Comparable].larger(self) -> view Value {
   if self.first >= self.second { self.first } else { self.second }
 }
 
@@ -1600,8 +1600,8 @@ test "generics" {
 
 ### Structural operations and named methods
 
-Strat infers `Equal`, `Ordered`, and `Hash` for records, tuples, and sums
-from the types of their runtime fields (including all variants of a sum).
+Strat infers `Comparable` for records, tuples, and sums from the types of their
+runtime fields (including all variants of a sum).
 
 Structural equality compares each field. Structural ordering compares fields
 in declaration order and stops at the first difference. Sums compare variant
@@ -1611,8 +1611,8 @@ by a particular field, use `sort_by_key`.
 
 `==` compares the runtime fields of every record, including the fields of an
 opaque type, and no type can replace it. `Map` and `Set` do not implement
-`Equal`, `Ordered`, or `Hash`; use `Map.has_equal_entries` and
-`Set.has_same_elements` to compare them by logical contents.
+`Comparable`; use `Map.has_equal_entries` and `Set.has_same_elements` to
+compare them by logical contents.
 
 Some types of the standard library have several representations of one value.
 For them, `==` compares the representations, and a method compares the values:
@@ -1629,10 +1629,6 @@ numerical order matters. Pass `compare` to `sort_by` instead.
 A `Decimal`, a `Deque`, or a `Heap` is a poor key of a map, because two keys with
 the same value can be unequal.
 
-Both `Ordered` and `Hash` imply `Equal`, so either bound lets generic code
-use `==`. A bound permits an operation. A generic function can use `==` on a
-`Hash` parameter without calling `hash`.
-
 Method lookup uses the carrier type’s namespace. Bounds constrain type
 arguments and never add methods. For example, import `standard.numbers.signed`
 and call `signed.absolute(x)` for a signed integer. For a floating-point
@@ -1646,9 +1642,7 @@ format themselves through ordinary methods.
 
 | Bound | Operations | How a type satisfies the bound |
 |---|---|---|
-| `Equal` | `==`, `!=` | Structural equality |
-| `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | Structural ordering |
-| `Hash` | `hash`, proof-only `encoding`, map keys and set elements | Structural hashing |
+| `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp`, `hash`, proof-only `encoding`, map keys and set elements | Structural equality, ordering, and hashing |
 | `Decomposable` | Inspect a value with `reflect` | Each runtime field, or the base of a refinement, is decomposable |
 | `Constructible` | Initialize fields or a base with `construct` | Each field, or the base, is constructible and construction can check the invariants |
 
@@ -2083,13 +2077,12 @@ clauses (any function called from a cost-bounded function must also state a
 `potential(value)`, and `time(callback)`.
 
 An operation on a type parameter can have a variable cost. In a cost bound,
-`Equal[Element].time` bounds the time for one equality comparison. For
-example, a linear search has time bound
-`O(items.length() * Equal[Element].time)`. The caller can omit the comparison
-factor when the element type has constant-time equality.
+`Comparable[Element].time` bounds the time for one structural equality,
+ordering, or hash operation. For example, a linear search has time bound
+`O(items.length() * Comparable[Element].time)`. The caller can omit the
+comparison factor when the element type has constant-time comparison.
 
-`Ordered[T].time`, `Hash[T].time`, and `Copyable[T].time` bound the time for
-one comparison, hash, and copy respectively. Each bound also supports
+`Copyable[T].time` bounds the time for one copy. Each bound also supports
 `allocations` and `allocated_bytes` for the corresponding resource. A
 callback parameter uses `time(visit)`, `allocations(visit)`, or
 `allocated_bytes(visit)`.
@@ -2236,8 +2229,8 @@ test "cost bounds" {
   chosen binding.
 - **`proof` fields**: erased fields on records and sum-type variants (for
   example `type Counter(value: Int64, proof steps: Integer)`). They occupy
-  no runtime memory, are ignored by `Plain`, `Copyable`, `Equal`, `Hash`,
-  `Ordered`, and `Decomposable`, may be omitted in patterns without
+  no runtime memory, are ignored by `Plain`, `Copyable`, `Comparable`,
+  and `Decomposable`, may be omitted in patterns without
   `..`, and may be read or mutated only in specifications and `proof` blocks.
 - **`proof` parameters**: erased parameters on functions, function types, and
   lambdas (for example `fn step(x: UInt64, proof witness: Integer, proof log: mut Sequence[Integer])`).
