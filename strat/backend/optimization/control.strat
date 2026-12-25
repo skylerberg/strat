@@ -5,6 +5,7 @@ use backend.optimization.exposure
 use backend.optimization.expressions
 use backend.optimization.if_conversion
 use backend.optimization.memory_walks
+use backend.optimization.parameter_uses
 use backend.optimization.recurrences
 use backend.optimization.substitution
 use backend.optimization.test_chains
@@ -19,7 +20,6 @@ use backend.ssa.loop_nests
 use backend.ssa.memory_flow
 use backend.ssa.value_replacement
 use backend.ssa.value_table
-use standard.numbers.integers
 
 fn choose_case(cases: List[ssa.SwitchCase], bits: UInt64) -> Option[ssa.Edge] {
   match cases.find(fn(case) { case.value == bits }) {
@@ -233,67 +233,6 @@ fn find_outside_uses(values: List[ssa.Value], blocks: List[ssa.Block]) -> List[B
   own outside
 }
 
-type LiveNodes(dependents: graph_walks.Links[UInt64], value_count: UInt64, walk: graph_walks.MarkedWalk)
-
-fn LiveNodes.node_of(self, block: ssa.BlockId) -> Option[UInt64]
-  cost time O(1)
-  cost allocations == 0
-{
-  integers.checked_add(self.value_count, block.index)
-}
-
-fn LiveNodes.depend(mut self, node: UInt64, dependent: UInt64) {
-  if node < self.dependents.owner_count() { mut self.dependents.add(node, dependent) }
-}
-
-fn link_dependents(values: List[ssa.Value], blocks: List[ssa.Block]) -> Option[LiveNodes] {
-  let value_count = values.length()
-  let node_count = integers.checked_add(value_count, blocks.length())?
-  var live = LiveNodes(dependents: graph_walks.Links.over(node_count), value_count, walk: graph_walks.MarkedWalk.over(node_count))
-  for index, value in values.enumerate() {
-    if value is Computed(operation) {
-      for position in 0..operation.operand_count() { mut live.depend(operation.operand(position).index, dependent: index) }
-    }
-  }
-  for index, block in blocks.enumerate() {
-    let user = live.node_of(ssa.BlockId(index))?
-    for used in list_block_uses(block) { mut live.depend(used.index, dependent: user) }
-    for position in 0..block.terminator.edge_count() {
-      let edge = block.terminator.edge(position)
-      let target = live.node_of(edge.target)?
-      mut live.depend(target, dependent: user)
-      for argument in edge.arguments { mut live.depend(argument.index, dependent: user) }
-    }
-  }
-  Some(own live)
-}
-
-fn LiveNodes.walk_from(mut self, parameters: List[ssa.ValueId], barrier: UInt64, round: UInt64) {
-  for parameter in parameters { mut self.walk.enter(parameter.index, mark: round) }
-  while mut self.walk.advance(mark: round) is Some(node)
-    decreases self.walk.remaining(mark: round)
-  {
-    if node == barrier || node >= self.dependents.owner_count() { continue }
-    proof let remaining = self.walk.remaining(mark: round)
-    var cursor = self.dependents.first(node)
-    while cursor > 0
-      invariant cursor <= self.dependents.link_count() && self.walk.remaining(mark: round) == remaining
-      decreases cursor
-    {
-      let (item: dependent, next) = self.dependents.at(cursor)
-      mut self.walk.enter(dependent, mark: round)
-      cursor = next
-    }
-  }
-}
-
-fn LiveNodes.contains(self, node: UInt64, round: UInt64) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  node < self.walk.marks.length() && self.walk.marks[node] == Some(round)
-}
-
 fn is_empty_jump(block: ssa.Block) -> Bool {
   test_chains.holds_only_assumptions(block) && block.terminator is Jump(_)
 }
@@ -480,14 +419,27 @@ fn find_dispatch(values: List[ssa.Value], block: ssa.Block) -> Option[Dispatch] 
   Some(Dispatch(position: block.parameters.index_of(test.tested)?, test))
 }
 
-fn select_exit(terminator: ssa.Terminator, bits: UInt64) -> Option[ssa.Edge] {
+type ExitIndex(positions: Map[UInt64, UInt64])
+
+fn ExitIndex.of(terminator: ssa.Terminator) -> ExitIndex {
+  var positions: Map[UInt64, UInt64] = [:]
+  if terminator is Switch(cases, ..) {
+    for position, case in cases.enumerate() { let _ = mut positions.get_or_insert(case.value, default: position) }
+  }
+  ExitIndex(own positions)
+}
+
+fn ExitIndex.select(self, terminator: ssa.Terminator, bits: UInt64) -> Option[view ssa.Edge]
+  views terminator
+  cost allocations == 0
+{
   match terminator {
-    Branch(yes, no, ..) => Some(if bits != 0 { copy yes } else { copy no })
-    Switch(cases, otherwise, ..) => match choose_case(cases, bits) {
-      Some(selected) => Some(own selected)
-      None => Some(copy otherwise)
+    Branch(yes, no, ..) => Some(if bits != 0 { yes } else { no })
+    Switch(cases, otherwise, ..) => match self.positions.get(bits) {
+      Some(position) => if position < cases.length() { Some(cases[position].edge) } else { None }
+      None => Some(otherwise)
     }
-    _ => None
+    Jump(_) | Return(..) | TailCall(..) | Unreachable(_) => None
   }
 }
 
@@ -500,26 +452,27 @@ fn find_choices(
   identifier: ssa.BlockId,
   dispatch: Dispatch,
   incoming: graph_walks.Links[ssa.ValueId],
-  live: mut LiveNodes,
-) -> Option[Route] {
-  let block = blocks.get(identifier.index)?
+  uses: mut parameter_uses.ParameterUses,
+) -> Option[Route]
+  requires identifier.index < blocks.length() && uses.flow.block_count() == blocks.length()
+  ensures uses.flow.block_count() == old(uses).flow.block_count()
+{
+  let block = blocks[identifier.index]
   let position = dispatch.position
   let selection_depth = find_selection_depth(block.terminator)
   let arguments = list_arguments(incoming, block.parameters.get(position)?)
-  let round = identifier.index
-  let barrier = live.node_of(identifier)?
-  mut live.walk_from(block.parameters, barrier, round)
+  let exits = ExitIndex.of(block.terminator)
+  mut uses.trace(join: identifier, block.parameters)
   var choices: Map[UInt64, ssa.Edge] = [:]
   for bits in arguments.flat_map(fn(argument) { list_selected_bits(values, argument, depth: selection_depth) }) {
     if choices.contains(bits) { continue }
-    let leaving = select_exit(block.terminator, dispatch.test.resolve_bits(bits))?
+    let leaving = exits.select(block.terminator, dispatch.test.resolve_bits(bits))?
     if leaving.target != identifier
-      && live.node_of(leaving.target) is Some(target)
-      && !live.contains(target, round)
+      && !uses.are_read_from(join: identifier, leaving.target)
       && forwards_contents(values, block, leaving)
-      && leaving.arguments.all(fn(value) { !live.contains(value.index, round) || block.parameters.contains(value) })
+      && leaving.arguments.all(fn(value) { !uses.determine(join: identifier, value) || block.parameters.contains(value) })
     {
-      mut choices.insert(bits, own leaving)
+      mut choices.insert(bits, copy leaving)
     }
   }
   if choices.is_empty() { None } else { Some(Route.Dispatch(position, own choices, selection_depth)) }
@@ -575,13 +528,13 @@ fn isolate_joins(code: own ssa.Code, decided: List[ssa.BlockId]) -> Result[ssa.C
 fn thread_joins(code: own ssa.Code, decided: List[ssa.BlockId]) -> Result[ssa.Code, ssa.Violation] {
   let exposed = isolate_joins(own code, decided)?
   let incoming = compaction.link_incoming_arguments(exposed.blocks, value_count: exposed.values.length(), is_linked: fn(_) { true })
-  Ok(compaction.compact(thread_jumps(own exposed, incoming)))
+  Ok(compaction.compact(thread_jumps(own exposed, incoming)?))
 }
 
-fn find_threading(values: List[ssa.Value], blocks: List[ssa.Block], incoming: graph_walks.Links[ssa.ValueId]) -> List[Option[Forwarding]] {
+fn find_threading(values: List[ssa.Value], blocks: List[ssa.Block], incoming: graph_walks.Links[ssa.ValueId]) -> Result[List[Option[Forwarding]], ssa.Violation] {
   let block_count = blocks.length()
   if block_count <= 1 {
-    return []
+    return Ok([])
   }
   let nest = loop_nests.find_loop_nest(graph.list_successors(blocks))
   var has_jump = false
@@ -606,13 +559,19 @@ fn find_threading(values: List[ssa.Value], blocks: List[ssa.Block], incoming: gr
     }
   }
   if !has_jump && !has_dispatch {
-    return []
+    return Ok([])
   }
   let outside: List[Bool] = if needs_uses { find_outside_uses(values, blocks) } else { [] }
-  var live: Option[LiveNodes] = if has_dispatch { link_dependents(values, blocks) } else { None }
+  var uses: Option[parameter_uses.ParameterUses] = if has_dispatch {
+    Some(parameter_uses.ParameterUses.index(values, blocks)?)
+  } else {
+    None
+  }
   var has_route = false
   var routes: List[Option[Forwarding]] = []
-  for distance in 0..block_count {
+  for distance in 0..block_count
+    invariant uses is Some(indexed) ==> indexed.flow.block_count() == block_count
+  {
     let index = block_count - 1 - distance
     let identifier = ssa.BlockId(index)
     let block = blocks[index]
@@ -626,8 +585,8 @@ fn find_threading(values: List[ssa.Value], blocks: List[ssa.Block], incoming: gr
         routes[index] = Some(Forwarding(parameters: copy block.parameters, route: Route.Direct(own followed)))
       }
     } else if dispatches.get(index) is Some(Some(dispatch))
-      && mut live is Some(nodes)
-      && find_choices(values, blocks, identifier, dispatch, incoming, mut nodes) is Some(route)
+      && mut uses is Some(indexed)
+      && find_choices(values, blocks, identifier, dispatch, incoming, mut indexed) is Some(route)
     {
       if !has_route {
         routes = List.filled(None, count: block_count)
@@ -638,7 +597,7 @@ fn find_threading(values: List[ssa.Value], blocks: List[ssa.Block], incoming: gr
       }
     }
   }
-  own routes
+  Ok(own routes)
 }
 
 fn tests_selection(values: List[ssa.Value], terminator: ssa.Terminator) -> Bool {
@@ -650,8 +609,8 @@ fn tests_any_selection(values: List[ssa.Value], blocks: List[ssa.Block]) -> Bool
   blocks.any(fn(block) { tests_selection(values, block.terminator) })
 }
 
-fn may_thread(values: List[ssa.Value], blocks: List[ssa.Block], incoming: graph_walks.Links[ssa.ValueId]) -> Bool {
-  tests_any_selection(values, blocks) || !find_threading(values, blocks, incoming).is_empty()
+fn may_thread(values: List[ssa.Value], blocks: List[ssa.Block], incoming: graph_walks.Links[ssa.ValueId]) -> Result[Bool, ssa.Violation] {
+  Ok(tests_any_selection(values, blocks) || !find_threading(values, blocks, incoming)?.is_empty())
 }
 
 fn thread_terminator(
@@ -668,10 +627,14 @@ fn thread_terminator(
       ssa.Terminator.Branch(condition, yes: own chosen, no: own other)
     }
     Switch(value, cases, otherwise) => {
-      let exits = find_exits(values, value, depth: find_selection_depth(terminator), lead: fn(_, bits) {
-        Some(follow(routes, values, select_exit(terminator, bits)?))
-      })
-      if own exits is Some(passed) { return passed.end_block(mut blocks) }
+      let selection_depth = find_selection_depth(terminator)
+      if !list_selected_bits(values, value, selection_depth).is_empty() {
+        let index = ExitIndex.of(terminator)
+        let exits = find_exits(values, value, selection_depth, lead: fn(_, bits) {
+          Some(follow(routes, values, index.select(terminator, bits)?))
+        })
+        if own exits is Some(passed) { return passed.end_block(mut blocks) }
+      }
       var followed: List[ssa.SwitchCase] = List.with_capacity(cases.length())
       for case in cases {
         mut followed.push(ssa.SwitchCase(value: case.value, edge: follow(routes, values, case.edge).enter(mut blocks)))
@@ -684,10 +647,10 @@ fn thread_terminator(
   }
 }
 
-fn thread_jumps(code: own ssa.Code, incoming: graph_walks.Links[ssa.ValueId]) -> ssa.Code {
-  let routes = find_threading(code.values, code.blocks, incoming)
+fn thread_jumps(code: own ssa.Code, incoming: graph_walks.Links[ssa.ValueId]) -> Result[ssa.Code, ssa.Violation] {
+  let routes = find_threading(code.values, code.blocks, incoming)?
   if routes.is_empty() && !tests_any_selection(code.values, code.blocks) {
-    return own code
+    return Ok(own code)
   }
   var changed = false
   var blocks = own code.blocks
@@ -700,7 +663,7 @@ fn thread_jumps(code: own ssa.Code, incoming: graph_walks.Links[ssa.ValueId]) ->
     }
   }
   let threaded = ssa.Code(values: own code.values, own blocks)
-  if changed { restore_blocks(own threaded) } else { own threaded }
+  Ok(if changed { restore_blocks(own threaded) } else { own threaded })
 }
 
 fn find_mergeable_predecessor(
@@ -774,28 +737,28 @@ fn replace_parameters(code: own ssa.Code) -> ssa.Code {
   if replacements.is_empty() { own code } else { substitution.substitute(own code, replacements) }
 }
 
-fn is_settled(values: List[ssa.Value], blocks: List[ssa.Block]) -> Bool {
-  if !find_hosts(blocks).is_empty() { return false }
+fn is_settled(values: List[ssa.Value], blocks: List[ssa.Block]) -> Result[Bool, ssa.Violation] {
+  if !find_hosts(blocks).is_empty() { return Ok(false) }
   let incoming = compaction.link_incoming_arguments(blocks, value_count: values.length(), is_linked: fn(_) { true })
-  value_replacement.find_replacements(incoming).is_empty()
-    && !may_thread(values, blocks, incoming)
+  Ok(value_replacement.find_replacements(incoming).is_empty()
+    && !may_thread(values, blocks, incoming)?
     && list_decided_joins(values, blocks, incoming).is_empty()
     && !may_fold_any(values, blocks)
     && test_chains.find_joined_tests(values, blocks).is_empty()
-    && compaction.is_compact(values, blocks)
+    && compaction.is_compact(values, blocks))
 }
 
 fn simplify(code: own ssa.Code, recursive: Option[ssa.Callee]) -> Result[ssa.Code, ssa.Violation] {
-  let threaded = thread_and_replace(own code)
+  let threaded = thread_and_replace(own code)?
   let incoming = compaction.link_incoming_arguments(threaded.blocks, value_count: threaded.values.length(), is_linked: fn(_) { true })
   let decided = list_decided_joins(threaded.values, threaded.blocks, incoming)
-  let settled = if decided.is_empty() { own threaded } else { thread_and_replace(thread_joins(own threaded, decided)?) }
+  let settled = if decided.is_empty() { own threaded } else { thread_and_replace(thread_joins(own threaded, decided)?)? }
   Ok(compaction.compact(merge_blocks(replace_parameters(fold_terminators(join_tests(own settled), recursive)))))
 }
 
-fn thread_and_replace(code: own ssa.Code) -> ssa.Code {
+fn thread_and_replace(code: own ssa.Code) -> Result[ssa.Code, ssa.Violation] {
   let incoming = compaction.link_incoming_arguments(code.blocks, value_count: code.values.length(), is_linked: fn(_) { true })
-  replace_parameters(thread_jumps(own code, incoming))
+  Ok(replace_parameters(thread_jumps(own code, incoming)?))
 }
 
 fn is_slot_place(place: ssa.Place) -> Bool {
@@ -1389,7 +1352,7 @@ fn find_recursive_callee(draft: ssa.Draft) -> Option[ssa.Callee] {
 }
 
 internal fn simplify_control_flow(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
-  let simplified = if is_settled(function.draft().values, function.draft().blocks) {
+  let simplified = if is_settled(function.draft().values, function.draft().blocks)? {
     own function
   } else {
     let recursive = find_recursive_callee(function.draft())

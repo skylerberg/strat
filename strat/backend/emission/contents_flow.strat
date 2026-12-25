@@ -1,4 +1,3 @@
-use backend.emission
 use backend.emission.block_flow
 use backend.emission.coverage
 use backend.emission.histories
@@ -7,9 +6,11 @@ use backend.emission.region_owners
 use backend.emission.tracing
 use backend.regions
 use backend.ssa
-use standard.collections
+use backend.ssa.block_flow as dataflow
+use backend.ssa.graph_walks
 
 internal type CrossingRegions(positions: List[Option[UInt64]], count: UInt64)
+  invariant forall i in 0..positions.length() => positions[i] is Some(position) ==> position < count
 
 internal fn list_crossing(facts: List[histories.RegionFacts], uses: RegionUses, flow: block_flow.BlockFlow) -> CrossingRegions {
   var is_in_loop: List[Bool] = List.filled(false, count: flow.loops.length())
@@ -20,6 +21,7 @@ internal fn list_crossing(facts: List[histories.RegionFacts], uses: RegionUses, 
   var count: UInt64 = 0
   for index, described in facts.enumerate()
     invariant count <= visited.length()
+    invariant forall i in 0..positions.length() => positions[i] is Some(position) ==> position < count
   {
     let is_crossing = uses.by_region.get(index) is Some(Some(used))
       && (used.first != used.last || is_in_loop.get(used.first) == Some(true) || described.is_initialized_by_caller())
@@ -29,166 +31,171 @@ internal fn list_crossing(facts: List[histories.RegionFacts], uses: RegionUses, 
   CrossingRegions(own positions, count)
 }
 
-internal fn CrossingRegions.find(self, region: ssa.RegionId) -> Option[UInt64] {
-  copy self.positions.get(region.index)?
-}
-
-internal type BlockEffect(left: collections.BitSet, ended: collections.BitSet)
-
-internal type RegionFlow(entering: collections.BitSet, effect: BlockEffect)
-  invariant entering.length() == effect.left.length() && entering.length() == effect.ended.length()
-
-transparent proof fn BlockEffect.has_the_size_of(self, other: BlockEffect) -> Bool {
-  self.left.length() == other.left.length() && self.ended.length() == other.ended.length()
-}
-
-internal fn CrossingRegions.mark(self, marked: mut collections.BitSet, region: ssa.RegionId, is_marked: Bool)
-  ensures marked.length() == old(marked).length()
+fn CrossingRegions.find(self, region: ssa.RegionId) -> Option[UInt64]
+  ensures result is Some(position) ==> position < self.count
+  cost allocations == 0
 {
-  if self.find(region) is Some(position) && position < marked.length() { marked[position] = is_marked }
+  if region.index < self.positions.length() { self.positions[region.index] } else { None }
 }
 
-fn BlockEffect.mark_accessed(
-  mut self, owned: region_owners.OwnedRegions, crossing: CrossingRegions, locations: List[naming.Location],
+let regions_per_word: UInt64 = 64
+
+type BlockEffect(block: UInt64, left: UInt64, ended: UInt64)
+
+fn mask_of(position: UInt64) -> UInt64
+  cost time O(1)
+  cost allocations == 0
+{
+  1 << (position % regions_per_word)
+}
+
+type RegionEffects(crossing: CrossingRegions, by_word: List[List[BlockEffect]], block_count: UInt64)
+  invariant by_word.length() == crossing.count / regions_per_word + 1
+  invariant forall i in 0..by_word.length() => forall j in 0..by_word[i].length() => by_word[i][j].block < block_count
+
+fn RegionEffects.over(crossing: own CrossingRegions, block_count: UInt64) -> RegionEffects
+  ensures result.block_count == block_count
+{
+  let word_count = crossing.count / regions_per_word + 1
+  RegionEffects(own crossing, by_word: List.filled([], count: word_count), block_count)
+}
+
+fn RegionEffects.pass(mut self, block: UInt64, region: ssa.RegionId, is_left: Bool)
+  requires block < self.block_count
+  ensures self.block_count == old(self).block_count
+{
+  let Some(position) = self.crossing.find(region) else { return }
+  let word = position / regions_per_word
+  let mask = mask_of(position)
+  var (crossing, by_word, block_count) = own self
+  let count = by_word[word].length()
+  var effect = BlockEffect(block, left: 0, ended: 0)
+  let continues = count > 0 && by_word[word][count - 1].block == block
+  if continues { effect = by_word[word][count - 1] }
+  effect = if is_left {
+    BlockEffect(block, left: effect.left | mask, ended: effect.ended & ~mask)
+  } else {
+    BlockEffect(block, left: effect.left & ~mask, ended: effect.ended | mask)
+  }
+  if continues { by_word[word][count - 1] = effect } else { mut by_word[word].push(effect) }
+  self = RegionEffects(own crossing, own by_word, block_count)
+}
+
+fn RegionEffects.access(
+  mut self, block: UInt64, owned: region_owners.OwnedRegions, locations: List[naming.Location],
 )
-  ensures self.has_the_size_of(old(self))
+  requires block < self.block_count
+  ensures self.block_count == old(self).block_count
 {
   for location in locations
-    invariant self.has_the_size_of(old(self))
+    invariant self.block_count == old(self).block_count
   {
     for region in owned.overlapping_regions(location)
-      invariant self.has_the_size_of(old(self))
+      invariant self.block_count == old(self).block_count
     {
-      mut self.pass(crossing, region, is_left: true)
+      mut self.pass(block, region, is_left: true)
     }
   }
 }
 
-internal fn BlockEffect.pass(mut self, crossing: CrossingRegions, region: ssa.RegionId, is_left: Bool)
-  ensures self.has_the_size_of(old(self))
-{
-  crossing.mark(mut self.left, region, is_marked: is_left)
-  crossing.mark(mut self.ended, region, is_marked: !is_left)
-}
-
-fn BlockEffect.release(
-  mut self, owned: region_owners.OwnedRegions, crossing: CrossingRegions, traced: tracing.TracedStep,
-)
-  requires coverage.step_is_covered(owned.partition, owned.sets, traced.step)
-  ensures self.has_the_size_of(old(self))
+fn RegionEffects.release(mut self, block: UInt64, owned: region_owners.OwnedRegions, traced: tracing.TracedStep)
+  requires block < self.block_count && coverage.step_is_covered(owned.partition, owned.sets, traced.step)
+  ensures self.block_count == old(self).block_count
 {
   match traced.step {
     Discard(One(place)) => for region in owned.contained_regions(place)
-      invariant self.has_the_size_of(old(self))
+      invariant self.block_count == old(self).block_count
     {
-      if owned.has_ending(region) { mut self.pass(crossing, region, is_left: false) }
+      if owned.has_ending(region) { mut self.pass(block, region, is_left: false) }
     }
     Free(memory, ..) => if owned.ends_alone(memory.location) {
-      mut self.pass(crossing, owned.find_region(memory.location), is_left: false)
+      mut self.pass(block, owned.find_region(memory.location), is_left: false)
     }
     Adopt(memory, owner) => {
       let source = owned.find_region(memory)
-      if source != owned.find_region(owner) { mut self.pass(crossing, source, is_left: false) }
+      if source != owned.find_region(owner) { mut self.pass(block, source, is_left: false) }
     }
     Call(..) => for region in owned.list_consumed(traced.effects)
-      invariant self.has_the_size_of(old(self))
+      invariant self.block_count == old(self).block_count
     {
-      mut self.pass(crossing, region, is_left: false)
+      mut self.pass(block, region, is_left: false)
     }
     Discard(OneOf(_)) | Assume(..) | Trap(..) | Load(..) | Store(..) | Copy(..) | Exchange(..) | Allocate(..) | AccessAtomically(..) => {}
   }
 }
 
-internal fn BlockEffect.follow(mut self, owned: region_owners.OwnedRegions, crossing: CrossingRegions, block: tracing.TracedBlock)
-  requires coverage.block_is_covered(owned.partition, owned.sets, block)
-  ensures self.has_the_size_of(old(self))
+fn RegionEffects.follow(mut self, block: UInt64, owned: region_owners.OwnedRegions, traced: tracing.TracedBlock)
+  requires block < self.block_count && coverage.block_is_covered(owned.partition, owned.sets, traced)
+  ensures self.block_count == old(self).block_count
 {
-  for index in 0..block.steps.length()
-    invariant self.has_the_size_of(old(self))
+  for index in 0..traced.steps.length()
+    invariant self.block_count == old(self).block_count
   {
-    let traced = block.steps[index]
-    if !(traced.step is Discard(_)) {
-      mut self.mark_accessed(owned, crossing, traced.effects.reads)
-      mut self.mark_accessed(owned, crossing, traced.effects.writes)
-      mut self.mark_accessed(owned, crossing, traced.effects.consumes)
-      mut self.mark_accessed(owned, crossing, traced.effects.creates)
+    let step = traced.steps[index]
+    if !(step.step is Discard(_)) {
+      mut self.access(block, owned, step.effects.reads)
+      mut self.access(block, owned, step.effects.writes)
+      mut self.access(block, owned, step.effects.consumes)
+      mut self.access(block, owned, step.effects.creates)
     }
-    mut self.release(owned, crossing, traced)
+    mut self.release(block, owned, step)
   }
 }
 
-fn RegionFlow.leaving(self) -> collections.BitSet
-  ensures result.length() == self.entering.length()
-{
-  var leaving = copy self.entering
-  mut leaving.difference_with(self.effect.ended)
-  mut leaving.union_with(self.effect.left)
-  own leaving
-}
+type ArrivalKey(block: UInt64, word: UInt64)
 
-transparent proof fn count_absent(flow: Sequence[RegionFlow]) -> Integer {
-  flow.sum(fn(described) { described.entering.count_zeros() })
-}
+internal type Arrivals(crossing: CrossingRegions, by_word: Map[ArrivalKey, UInt64])
 
-fn propagate_contents(flow: mut List[RegionFlow], order: block_flow.BlockOrder) -> Bool
-  ensures flow.length() == old(flow).length()
-  ensures count_absent(flow.model()) <= count_absent(old(flow).model())
-  ensures result ==> count_absent(flow.model()) < count_absent(old(flow).model())
+internal fn Arrivals.contains(self, region: ssa.RegionId, block: UInt64) -> Bool
+  cost allocations == 0
 {
-  var has_changed = false
-  for block in 0..order.successors.length()
-    invariant flow.length() == old(flow).length()
-    invariant count_absent(flow.model()) <= count_absent(old(flow).model())
-    invariant has_changed ==> count_absent(flow.model()) < count_absent(old(flow).model())
-  {
-    let successors = order.successors[block]
-    if block >= flow.length() || successors.is_empty() { continue }
-    let leaving = flow[block].leaving()
-    for successor in successors
-      invariant flow.length() == old(flow).length()
-      invariant count_absent(flow.model()) <= count_absent(old(flow).model())
-      invariant has_changed ==> count_absent(flow.model()) < count_absent(old(flow).model())
-    {
-      if successor >= flow.length() || flow[successor].entering.length() != leaving.length() { continue }
-      var entering = copy flow[successor].entering
-      mut entering.union_with(leaving)
-      if entering.count_zeros() < flow[successor].entering.count_zeros() {
-        flow[successor].entering = own entering
-        has_changed = true
-      }
-    }
-  }
-  has_changed
+  self.crossing.find(region) is Some(position)
+    && self.by_word.get(ArrivalKey(block, word: position / regions_per_word)) is Some(arriving)
+    && (arriving & mask_of(position)) != 0
 }
 
 internal fn list_arrivals(
-  owned: region_owners.OwnedRegions, blocks: List[tracing.TracedBlock], crossing: CrossingRegions, order: block_flow.BlockOrder,
-) -> List[collections.BitSet]
+  owned: region_owners.OwnedRegions, blocks: List[tracing.TracedBlock], crossing: own CrossingRegions,
+  successors: graph_walks.Rows[UInt64],
+) -> Arrivals
+  requires !blocks.is_empty() && successors.length() == blocks.length()
   requires coverage.blocks_are_covered(owned.partition, owned.sets, blocks)
-  ensures result.length() == blocks.length()
 {
-  var flow: List[RegionFlow] = List.with_capacity(blocks.length())
-  for index in 0..blocks.length()
-    invariant flow.length() == index
+  if crossing.count == 0 { return Arrivals(own crossing, by_word: [:]) }
+  let block_count = blocks.length()
+  var effects = RegionEffects.over(own crossing, block_count)
+  for index, facts in owned.facts.enumerate()
+    invariant effects.block_count == block_count
   {
-    var effect = BlockEffect(
-      left: if index == 0 { emission.mark_initialized(owned, crossing) } else { collections.BitSet.new(crossing.count) },
-      ended: collections.BitSet.new(crossing.count),
-    )
-    if crossing.count > 0 { mut effect.follow(owned, crossing, blocks[index]) }
-    mut flow.push(RegionFlow(entering: collections.BitSet.new(crossing.count), own effect))
+    if facts.is_initialized_by_caller() { mut effects.pass(block: 0, ssa.RegionId(index), is_left: true) }
   }
-  while propagate_contents(mut flow, order)
-    invariant flow.length() == blocks.length()
-    decreases count_absent(flow.model())
-  {}
-  var arrivals: List[collections.BitSet] = List.with_capacity(blocks.length())
-  for described in own flow
-    invariant arrivals.length() == visited.length()
+  for index in 0..block_count
+    invariant effects.block_count == block_count
   {
-    mut arrivals.push(own described.entering)
+    mut effects.follow(index, owned, blocks[index])
   }
-  own arrivals
+  let flow = dataflow.BlockFlow.of(successors, dataflow.Direction.Forward)
+  var words = dataflow.BlockWords.over(block_count)
+  var by_word: Map[ArrivalKey, UInt64] = [:]
+  for word in 0..effects.by_word.length()
+    invariant words.block_count() == block_count
+  {
+    for index in 0..effects.by_word[word].length()
+      invariant words.block_count() == block_count
+    {
+      let (block, left, ended) = effects.by_word[word][index]
+      mut words.end(block, mask: ended)
+      mut words.begin(block, mask: left)
+    }
+    flow.settle(mut words, blocked: [:])
+    for block in words.touched() {
+      let entered = words.at(block).entered
+      if entered != 0 { mut by_word.insert(ArrivalKey(block, word), entered) }
+    }
+    mut words.clear()
+  }
+  let (crossing: numbered, ..) = own effects
+  Arrivals(crossing: own numbered, own by_word)
 }
 
 internal type Touched(reads: List[ssa.RegionId], changes: List[ssa.RegionId])
