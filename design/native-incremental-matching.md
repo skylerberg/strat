@@ -1,6 +1,9 @@
 # Incremental matching for the native solver
 
-Status: proposal. Nothing here is implemented.
+Status: steps 1 and 2 are implemented. Of step 3, the two bindings and the
+instances before the first decision are removed. The assessment of instances
+against a model and the second search remain. "Result" at the end says where the
+implementation differs from the proposal.
 
 ## Purpose
 
@@ -163,3 +166,38 @@ limits of the first round, `Binding`, and perhaps the second search.
   cost, which step 1 measures.
 - A trigger of several patterns can have many candidates to join. Z3 delays such
   triggers. Step 1 counts the joins before anything is delayed.
+
+## Result
+
+The matcher agrees with matching every candidate on 46 million matches of 212
+queries.
+
+| Full comparison | Library misses | Compiler misses | Compiler time |
+|---|---|---|---|
+| Before | 0 | 2 | 316 s |
+| After | 0 | 1 | 260 s |
+
+The associativity of the bitwise operators is proven in 6 of 6 orders. The
+product of two ranges is the remaining miss.
+
+- **Relevancy was necessary.** Depth alone lost two proofs. A term is now a
+  candidate once a literal with a value mentions it, and a selection is one with
+  its construction. Law 3 is weaker than proposed: the matcher reads the trail,
+  through a cursor like the others. Before the search gives up, every term is a
+  candidate.
+- **An instance that the model satisfies is not drawn at once.** Drawing them
+  loses queries to the size of the search.
+- **The depth limit is 3, by measurement and not by a reason.** Of 89 sensitive
+  queries it proves 77, and 4, 6, 8 and 10 prove 73, 76, 74 and 74. Z3 uses 10.
+- **Walks of shared terms were the cost.** Three functions visited a shared
+  subterm once for each path to it: `logic.mentions`, the choice of triggers, and
+  `Congruence.find_representative`. Together they took a check of the compiler
+  from minutes to a time limit. None of them stated a bound of its time.
+- **The budget is 4,000,000, and 8,000,000 for the second search.** With half of
+  that, proofs depended on the order of the facts. A larger budget did not help
+  before this change.
+
+One further defect was unrelated to matching. The product theory multiplied only
+the bounds that were stated. `a <= h` and `h <= A` gave no bound of `a * b` by
+`A * B`. `projection.strat` eliminates an unknown between two factors if no more
+inequalities remain than before.
