@@ -1,0 +1,167 @@
+use backend.profile
+use backend.registers
+use backend.scalar
+use backend.selection.frame_layout
+use backend.ssa.frame_size
+use backend.x86_64.conventions
+use backend.x86_64.encoding
+use backend.x86_64.machine
+use standard.numbers.integers
+
+let some_register: registers.VirtualRegister = registers.VirtualRegister(0)
+
+test "a block whose exit compares with a stack slot accesses the stack" {
+  let slot: machine.Address = machine.Address(
+    base: machine.AddressBase.SlotBase(offset: frame_layout.Offset(0), index: None),
+    displacement: machine.Displacement(0),
+  )
+  let check: machine.OperandCheck = machine.Check(
+    comparison: machine.Comparison.WithImmediate(width: scalar.Width.Bits64, right: 5), operands: [machine.Operand.Loaded(own slot)],
+  )
+  let exits = [
+    machine.CodeExit.Branch(
+      check: copy check, test: machine.FlagTest.When(encoding.Condition.Equal), yes: 1, no: 2,
+    ),
+    machine.CodeExit.BranchOrder(check: copy check, equal: 1, below: 2, above: 3),
+  ]
+  assert exits.all(fn(exit) { describe_need(machine.CodeBlock(steps: [], exit: copy exit)).accesses_stack })
+}
+
+test "a frame that is never restored saves no register and keeps the stack aligned" uses Panic {
+  let frame = frame_of(slot_bytes: 16, saved: [registers.PhysicalRegister(3)]).expect("the frame is arranged")
+  assert enter_frame(frame, is_restored: false).bytes
+    == [0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20]
+}
+
+test "a function saves the callee-saved registers that it writes" uses Panic {
+  let frame = frame_of(slot_bytes: 0, saved: [registers.PhysicalRegister(3)]).expect("the frame is arranged")
+  assert enter_frame(frame, is_restored: true).bytes[4] == 0x53
+  let restored = restore_frame(frame).bytes
+  assert restored[restored.length() - 2..] == [0x5B, 0x5D]
+}
+
+let no_storage: frame_layout.Frame = frame_layout.Frame(
+  spills: [], saved: [], saved_bytes: 0, bytes: 0,
+)
+
+fn frame_of(
+  slot_bytes: UInt64, saved: List[registers.PhysicalRegister],
+) -> Result[frame_layout.Frame, frame_size.FrameTooLarge]
+  uses Panic
+  requires slot_bytes <= frame_size.greatest_stack_bytes
+{
+  let writing = registers.Step(registers: [], places: [], fixed: [], clobbers: registers.mask_of_registers(saved))
+  let leaving = registers.Step(registers: [], places: [], fixed: [], clobbers: 0)
+  let problem = registers.Problem.create(
+    classes: [],
+    constants: [],
+    blocks: [registers.Block.leave(parameters: [], steps: [own writing, own leaving], heat: profile.once)],
+    needs: [registers.no_need with (accesses_stack: true, leaves: true)],
+    regions: profile.RegionTree.new(),
+    general: conventions.general_registers, floating_point: conventions.vector_registers, callee_saved: conventions.native.preserved,
+  ).expect("the step fits")
+  arrange_frame(slots_end: slot_bytes, registers.allocate(problem).expect("the allocation succeeds"))
+}
+
+test "a frame keeps the stack aligned below an odd number of saved registers" uses Panic {
+  let frame = frame_of(slot_bytes: 16, saved: [registers.PhysicalRegister(3)]).expect("the frame is arranged")
+  assert frame.bytes == 32 && frame.saved_bytes == 8
+}
+
+test "slots that fill the greatest stack still have a frame" uses Panic {
+  assert frame_of(slot_bytes: frame_size.greatest_stack_bytes, saved: []) is Ok(_)
+}
+
+test "slots that leave no room for a saved register are refused with the bytes that the frame needs" uses Panic {
+  assert frame_of(slot_bytes: frame_size.greatest_stack_bytes, saved: [registers.PhysicalRegister(3)])
+    is Err((bytes: 0x4000_0010))
+}
+
+test "a copy at the largest displacement from the highest slot fits in 32 bits" uses Panic {
+  let highest = frame_layout.Offset(frame_size.greatest_stack_bytes)
+  let frame = frame_layout.Frame(
+    spills: [],
+    saved: [],
+    saved_bytes: 0,
+    bytes: highest.bytes,
+  )
+  let index = machine.AddressIndex(register: some_register, scale: encoding.Scale.One)
+  let end = machine.Address(
+    base: machine.AddressBase.SlotBase(offset: highest, index: Some(index)),
+    displacement: machine.Displacement(machine.largest_displacement),
+  )
+  let locations = registers.StepLocations(registers: [conventions.rcx], places: [])
+  let located = locate(
+    frame, is_framed: true, [machine.Operand.Loaded(end)], locations,
+  ).expect("the frame has the slot")
+  let Some(InMemory(memory)) = located.places.first() else { Panic.crash("the slot is in a register") }
+  assert memory.displacement() == machine.largest_displacement + 0x4000_0000
+}
+
+fn locate_beside_register(displacement: Int32, index: Option[encoding.Index]) -> encoding.Memory
+  requires 0 <= displacement && displacement <= 1000
+{
+  let frame = (copy no_storage) with (saved: [registers.PhysicalRegister(3)], saved_bytes: 8, bytes: 1008)
+  locate_in_frame(frame, displacement, index)
+}
+
+test "an address near the stack pointer has it as its base" {
+  assert locate_beside_register(120, index: None) == encoding.Memory.Based(base: encoding.rsp, index: None, displacement: 120)
+}
+
+test "an address near the frame pointer has it as its base, below the saved registers" {
+  assert locate_beside_register(992, index: None) == encoding.Memory.Based(base: encoding.rbp, index: None, displacement: -16)
+}
+
+test "an address far from both ends of the frame needs no index byte below the frame pointer" {
+  assert locate_beside_register(500, index: None) == encoding.Memory.Based(base: encoding.rbp, index: None, displacement: -508)
+}
+
+test "an indexed address far from both ends of the frame keeps the stack pointer as its base" {
+  let index = Some(encoding.Index(register: encoding.rax, scale: encoding.Scale.One))
+  assert locate_beside_register(500, index) == encoding.Memory.Based(base: encoding.rsp, index, displacement: 500)
+}
+
+test "a frame that is never restored has its slots at the same distance from the frame pointer" uses Panic {
+  let frame = frame_of(slot_bytes: 16, saved: [registers.PhysicalRegister(3)]).expect("the frame is arranged")
+  assert enter_frame(frame, is_restored: false).bytes.last()
+    == Some(integers.try_from_integer[UInt8, UInt64](frame.bytes).expect("the frame is small"))
+}
+
+fn touches_stack(frame: frame_layout.Frame) -> Bool
+  uses Panic
+{
+  let touch: List[UInt8] = [0x83, 0x0C, 0x24, 0x00]
+  for window in enter_frame(frame, is_restored: true).bytes.windows(4) {
+    if window == touch {
+      return true
+    }
+  }
+  false
+}
+
+test "a frame of more than the unprobed limit touches each page" uses Panic {
+  let unprobed = frame_of(slot_bytes: 3072, saved: []).expect("the frame is arranged")
+  let near_page = frame_of(slot_bytes: 4080, saved: []).expect("the frame is arranged")
+  let full_page = frame_of(slot_bytes: 4096, saved: []).expect("the frame is arranged")
+  assert !touches_stack(unprobed) && touches_stack(near_page) && touches_stack(full_page)
+}
+
+test "a probed frame with a non-zero remainder touches the stack after lowering the remainder" uses Panic {
+  let touch: List[UInt8] = [0x83, 0x0C, 0x24, 0x00]
+  let partial = frame_of(slot_bytes: 3088, saved: []).expect("the frame is arranged")
+  let partial_bytes = enter_frame(partial, is_restored: true).bytes
+  assert partial_bytes.length() >= 4 && partial_bytes[partial_bytes.length() - 4..] == touch
+  let page_plus = frame_of(slot_bytes: 4112, saved: []).expect("the frame is arranged")
+  let page_plus_bytes = enter_frame(page_plus, is_restored: true).bytes
+  assert page_plus_bytes.length() >= 4 && page_plus_bytes[page_plus_bytes.length() - 4..] == touch
+}
+
+test "a probed frame counts its pages below the registers that it saves" uses Panic {
+  let frame = frame_of(slot_bytes: 12288, saved: [registers.PhysicalRegister(3)]).expect("the frame is arranged")
+  let entered = enter_frame(frame, is_restored: true).bytes
+  assert entered[..21] == [
+    0x55, 0x48, 0x89, 0xE5, 0x53, 0x48, 0x83, 0xEC, 0x08, 0x48, 0xC7, 0x45, 0xF0, 0x03, 0x00, 0x00, 0x00, 0x48, 0x81,
+    0xEC, 0x00,
+  ]
+}

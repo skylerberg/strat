@@ -1,0 +1,527 @@
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.operators
+use backend.ssa.sites
+use support.tables
+
+fn receives(signature: signature.Signature, operator: ssa.Operator) -> Bool
+  ensures !(operator is Argument(..) | ResultAddress) ==> result
+  cost allocations == 0
+{
+  match operator {
+    Argument(position, type) => {
+      let types = signature.parameters()
+      position < types.length() && types[position] == type && !(position == 0 && signature.has_indirect_result())
+    }
+    ResultAddress => signature.has_indirect_result()
+    _ => true
+  }
+}
+
+fn is_consistent(operator: ssa.Operator) -> Bool
+  ensures !(operator is Constant(..) | Convert(_)) ==> result
+  cost allocations == 0
+{
+  match operator {
+    Constant(type, bits) => match type {
+      Integer(width) => bits <= meaning.maximum_of(width)
+      Float32 => bits <= meaning.maximum_of(scalar.Width.Bits32)
+      Float64 | Pointer => true
+      Vector(..) => false
+    }
+    Convert(conversion: TruncateInteger(source, target)) => target.bytes() < source.bytes()
+    Convert(conversion: ZeroExtend(source, target) | SignExtend(source, target)) => source.bytes() < target.bytes()
+    _ => true
+  }
+}
+
+fn keeps_result_apart(described: signature.Signature) -> Bool
+  cost allocations == 0
+{
+  !described.has_indirect_result() || !described.entry_aliases().any(fn(alias) {
+    alias.first.root is Parameter(0) || alias.second.root is Parameter(0)
+  })
+}
+
+fn declares_its_result(callee: ssa.Callee) -> Bool
+  cost allocations == 0
+{
+  let described = callee.signature()
+  !described.has_indirect_result() || described.effects().any(fn(effect) {
+    effect.place.root is Parameter(0) && effect.access is Create | Write
+  })
+}
+
+proof fn list_scalars(results: List[signature.ScalarResult], count: Integer) -> Sequence[scalar.Scalar]
+  requires 0 <= count && count <= results.length()
+  ensures result.length() == count && forall i in 0..count => identical(result[i], results[i].scalar())
+  decreases count
+{
+  if count == 0 { Sequence[scalar.Scalar].empty() } else { list_scalars(results, count - 1).append(results[count - 1].scalar()) }
+}
+
+proof fn returned_scalars(outcome: signature.Outcome) -> Sequence[scalar.Scalar]
+  ensures result.length() == signature.result_count(outcome)
+  ensures outcome is Returns(results) ==> forall i in 0..results.length() => identical(result[i], results[i].scalar())
+{
+  match outcome {
+    Diverges => Sequence[scalar.Scalar].empty()
+    Returns(results) => list_scalars(results, results.length())
+  }
+}
+
+fn scalar_at(outcome: signature.Outcome, position: UInt64) -> Option[scalar.Scalar]
+  ensures identical(result, if position < returned_scalars(outcome).length() { Some(returned_scalars(outcome)[position]) } else { None })
+  cost allocations == 0
+{
+  if outcome is Returns(results) && position < results.length() { Some(results[position].scalar()) } else { None }
+}
+
+fn return_the_same_types(first: signature.Outcome, second: signature.Outcome) -> Bool
+  ensures result ==> identical(returned_scalars(first), returned_scalars(second))
+  cost allocations == 0
+{
+  let count = signature.result_count(first)
+  if signature.result_count(second) != count { return false }
+  for position in 0..count
+    invariant forall i in 0..position => identical(returned_scalars(first)[i], returned_scalars(second)[i])
+    cost allocations == 0
+  {
+    if scalar_at(first, position) != scalar_at(second, position) { return false }
+  }
+  true
+}
+
+internal proof fn scalars_of_call(operator: ssa.Operator) -> Sequence[scalar.Scalar]
+  ensures operator is Call(callee, ..) ==> identical(result, returned_scalars(callee.signature().outcome()))
+  ensures !(operator is Call(..)) ==> identical(result, Sequence[scalar.Scalar].empty())
+{
+  if operator is Call(callee, ..) { returned_scalars(callee.signature().outcome()) } else { Sequence[scalar.Scalar].empty() }
+}
+
+fn result_of_call(operator: ssa.Operator, position: UInt64) -> Option[scalar.Scalar]
+  ensures identical(result, if position < scalars_of_call(operator).length() { Some(scalars_of_call(operator)[position]) } else { None })
+  cost allocations == 0
+{
+  if operator is Call(callee, ..) { scalar_at(callee.signature().outcome(), position) } else { None }
+}
+
+transparent proof fn has_type_of_operand(nodes: tables.Table[ssa.Node, ssa.Node], node: ssa.Node, position: UInt64) -> Bool
+  requires position < node.operands.length()
+{
+  nodes.knows(node.operands[position])
+    && operators.result_type_of(nodes.at(node.operands[position]).operator) == operators.operand_type_of(node.operator, position)
+    && (node.operator is Result(position: index, type) ==> result_of_call(nodes.at(node.operands[position]).operator, index) == Some(type))
+}
+
+internal transparent proof fn names_declared(operator: ssa.Operator, slot_count: UInt64, site_count: UInt64) -> Bool {
+  (operator is SlotAddress(slot) | Begin(slot) | End(slot) ==> slot.index < slot_count)
+    && (operator is Call(site: Some(site), ..) | Allocate(site: Some(site)) | Free(site: Some(site)) ==> site.index < site_count)
+}
+
+internal transparent proof fn is_node_typed(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, nodes: tables.Table[ssa.Node, ssa.Node], node: ssa.Node,
+) -> Bool {
+  names_declared(node.operator, slot_count, site_count) && receives(described, node.operator) && is_consistent(node.operator)
+    && (node.operator is Call(callee, ..) ==> declares_its_result(callee))
+    && forall i in 0..node.operands.length() => has_type_of_operand(nodes, node, position: i)
+}
+
+fn knows_site(site: Option[tables.Id[sites.Site]], site_count: UInt64) -> Bool
+  ensures result == (site is Some(named) ==> named.index < site_count)
+  cost allocations == 0
+{
+  if site is Some(named) { named.index < site_count } else { true }
+}
+
+fn takes_the_types(nodes: tables.Table[ssa.Node, ssa.Node], node: ssa.Node) -> Bool
+  ensures result ==> forall i in 0..node.operands.length() => has_type_of_operand(nodes, node, position: i)
+{
+  for position in 0..node.operands.length()
+    invariant forall i in 0..position => has_type_of_operand(nodes, node, position: i)
+  {
+    let operand = node.operands[position]
+    if !nodes.has(operand) || operators.result_type_of(nodes.at(operand).operator) != operators.operand_type_of(node.operator, position) { return false }
+    if node.operator is Result(position: index, type) && result_of_call(nodes.at(operand).operator, index) != Some(type) { return false }
+  }
+  true
+}
+
+fn check_node(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, nodes: tables.Table[ssa.Node, ssa.Node], key: tables.Id[ssa.Node],
+) -> Result[Unit, checking.Defect]
+  requires nodes.knows(key)
+  ensures result is Ok(_) ==> is_node_typed(described, slot_count, site_count, nodes, nodes.at(key))
+{
+  let node = nodes.at(key)
+  if node.operator is SlotAddress(slot) | Begin(slot) | End(slot) && slot.index >= slot_count { return Err(checking.Defect.UnknownSlot(key)) }
+  if !is_consistent(node.operator) { return Err(checking.Defect.WrongOperator(key)) }
+  if !receives(described, node.operator) { return Err(checking.Defect.WrongArgument(key)) }
+  if node.operator is Call(site, ..) | Allocate(site) | Free(site) && !knows_site(site, site_count) { return Err(checking.Defect.UnknownSite(key)) }
+  if node.operator is Call(callee, ..) && !declares_its_result(callee) { return Err(checking.Defect.WrongOperator(key)) }
+  if !takes_the_types(nodes, node) { return Err(checking.Defect.WrongOperands(key)) }
+  Ok(Unit)
+}
+
+internal fn check_nodes(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, nodes: tables.Table[ssa.Node, ssa.Node],
+) -> Result[Unit, checking.Defect]
+  ensures result is Ok(_) ==> forall key: tables.Id[ssa.Node] => nodes.knows(key) ==>
+    is_node_typed(described, slot_count, site_count, nodes, nodes.at(key))
+{
+  for position in 0..nodes.length()
+    invariant forall key: tables.Id[ssa.Node] => key.index < position ==> is_node_typed(described, slot_count, site_count, nodes, nodes.at(key))
+  {
+    check_node(described, slot_count, site_count, nodes, nodes.key(position))?
+  }
+  Ok(Unit)
+}
+
+fn type_of_exit_operand(described: signature.Signature, kind: ssa.ExitKind, position: UInt64) -> Option[scalar.Scalar]
+  cost allocations == 0
+{
+  match kind {
+    Branch => Some(meaning.truth)
+    Switch(cases) => Some(scalar.Scalar.Integer(cases.width()))
+    Return => scalar_at(described.outcome(), position)
+    TailCall(callee, ..) => operators.type_of_passed(callee, position)
+    Jump | Unreachable => None
+  }
+}
+
+fn ends_as_declared(described: signature.Signature, site_count: UInt64, kind: ssa.ExitKind) -> Bool
+  cost allocations == 0
+{
+  match kind {
+    Return => described.outcome() is Returns(_)
+    TailCall(callee, site) => knows_site(site, site_count) && declares_its_result(callee)
+      && (callee.signature().outcome() is Diverges || return_the_same_types(callee.signature().outcome(), described.outcome()))
+    Branch | Switch(_) | Jump | Unreachable => true
+  }
+}
+
+transparent proof fn has_type(nodes: tables.Table[ssa.Node, ssa.Node], node: tables.Id[ssa.Node], type: Option[scalar.Scalar]) -> Bool {
+  nodes.knows(node) && operators.result_type_of(nodes.at(node).operator) == type
+}
+
+transparent proof fn agree(nodes: tables.Table[ssa.Node, ssa.Node], first: tables.Id[ssa.Node], second: tables.Id[ssa.Node]) -> Bool {
+  nodes.knows(first) && nodes.knows(second)
+    && operators.result_type_of(nodes.at(first).operator) == operators.result_type_of(nodes.at(second).operator)
+}
+
+transparent proof fn fills(
+  nodes: tables.Table[ssa.Node, ssa.Node], arguments: List[tables.Id[ssa.Node]], parameters: List[tables.Id[ssa.Node]],
+) -> Bool {
+  arguments.length() == parameters.length() && forall i in 0..arguments.length() => agree(nodes, arguments[i], parameters[i])
+}
+
+internal transparent proof fn is_exit_typed(
+  described: signature.Signature, site_count: UInt64, nodes: tables.Table[ssa.Node, ssa.Node], blocks: tables.Table[ssa.Block, ssa.Block], exit: ssa.Exit,
+) -> Bool {
+  ends_as_declared(described, site_count, exit.kind)
+    && (forall i in 0..exit.operands.length() => has_type(nodes, exit.operands[i], type_of_exit_operand(described, exit.kind, i)))
+    && forall i in 0..exit.edges.length() => blocks.knows(exit.edges[i].target)
+      && fills(nodes, exit.edges[i].arguments, blocks.at(exit.edges[i].target).parameters)
+}
+
+internal transparent proof fn begins_right(described: signature.Signature, blocks: tables.Table[ssa.Block, ssa.Block]) -> Bool {
+  keeps_result_apart(described) && blocks.length() > 0 && blocks.at(tables.Id(0)).parameters.length() == 0
+}
+
+fn is_filled(nodes: tables.Table[ssa.Node, ssa.Node], arguments: List[tables.Id[ssa.Node]], parameters: List[tables.Id[ssa.Node]]) -> Bool
+  ensures result ==> fills(nodes, arguments, parameters)
+{
+  if arguments.length() != parameters.length() { return false }
+  for position in 0..arguments.length()
+    invariant forall i in 0..position => agree(nodes, arguments[i], parameters[i])
+  {
+    let (first, second) = (arguments[position], parameters[position])
+    if !nodes.has(first) || !nodes.has(second) { return false }
+    let passed = operators.result_type_of(nodes.at(first).operator)
+    if passed is None || passed != operators.result_type_of(nodes.at(second).operator) { return false }
+  }
+  true
+}
+
+fn has_types_of_exit(described: signature.Signature, nodes: tables.Table[ssa.Node, ssa.Node], exit: ssa.Exit) -> Bool
+  ensures result ==> forall i in 0..exit.operands.length() => has_type(nodes, exit.operands[i], type_of_exit_operand(described, exit.kind, i))
+{
+  for position in 0..exit.operands.length()
+    invariant forall i in 0..position => has_type(nodes, exit.operands[i], type_of_exit_operand(described, exit.kind, i))
+  {
+    let operand = exit.operands[position]
+    let expected = type_of_exit_operand(described, exit.kind, position)
+    if expected is None || !nodes.has(operand) || operators.result_type_of(nodes.at(operand).operator) != expected { return false }
+  }
+  true
+}
+
+fn check_exit(
+  described: signature.Signature, site_count: UInt64, nodes: tables.Table[ssa.Node, ssa.Node], blocks: tables.Table[ssa.Block, ssa.Block],
+  key: tables.Id[ssa.Block],
+) -> Result[Unit, checking.Defect]
+  requires blocks.knows(key)
+  ensures result is Ok(_) ==> is_exit_typed(described, site_count, nodes, blocks, blocks.at(key).exit)
+{
+  let exit = blocks.at(key).exit
+  let is_right = ends_as_declared(described, site_count, exit.kind) && has_types_of_exit(described, nodes, exit)
+  if !is_right { return Err(checking.Defect.WrongExit(key)) }
+  for position in 0..exit.edges.length()
+    invariant forall i in 0..position => blocks.knows(exit.edges[i].target)
+      && fills(nodes, exit.edges[i].arguments, blocks.at(exit.edges[i].target).parameters)
+  {
+    let (target, arguments) = exit.edges[position]
+    if !blocks.has(target) || !is_filled(nodes, arguments, blocks.at(target).parameters) { return Err(checking.Defect.WrongArguments(source: key, target)) }
+  }
+  Ok(Unit)
+}
+
+internal fn check_blocks(
+  described: signature.Signature, site_count: UInt64, nodes: tables.Table[ssa.Node, ssa.Node], blocks: tables.Table[ssa.Block, ssa.Block],
+) -> Result[Unit, checking.Defect]
+  ensures result is Ok(_) ==> begins_right(described, blocks)
+  ensures result is Ok(_) ==> forall key: tables.Id[ssa.Block] => blocks.knows(key) ==>
+    is_exit_typed(described, site_count, nodes, blocks, blocks.at(key).exit)
+{
+  if !keeps_result_apart(described) || blocks.length() == 0 || !blocks.at(blocks.key(0)).parameters.is_empty() { return Err(checking.Defect.WrongEntry) }
+  for position in 0..blocks.length()
+    invariant forall key: tables.Id[ssa.Block] => key.index < position ==> is_exit_typed(described, site_count, nodes, blocks, blocks.at(key).exit)
+  {
+    check_exit(described, site_count, nodes, blocks, blocks.key(position))?
+  }
+  Ok(Unit)
+}
+
+internal transparent proof fn has_the_same_types(first: ssa.Operator, second: ssa.Operator) -> Bool {
+  identical(operators.result_type_of(first), operators.result_type_of(second)) && identical(scalars_of_call(first), scalars_of_call(second))
+}
+
+internal fn can_replace(name: ssa.Operator, original: ssa.Operator) -> Bool
+  ensures result ==> has_the_same_types(name, original)
+{
+  let type = operators.result_type_of(original)
+  type is Some(_) && operators.result_type_of(name) == type
+}
+
+fn site_of(operator: ssa.Operator) -> Option[tables.Id[sites.Site]] {
+  match operator {
+    Allocate(site) | Free(site) | Call(site, ..) => site
+    _ => None
+  }
+}
+
+internal fn can_restate(restated: ssa.Operator, original: ssa.Operator) -> Bool
+  ensures result ==> has_the_same_types(restated, original)
+{
+  let has_same_results = match restated, original {
+    Call(callee: one, ..), Call(callee: other, ..) => {
+      let (first, second) = (one.signature().outcome(), other.signature().outcome())
+      (first is Diverges) == (second is Diverges) && return_the_same_types(first, second)
+    }
+    Call(..), _ => false
+    _, Call(..) => false
+    _, _ => true
+  }
+  has_same_results && operators.result_type_of(restated) == operators.result_type_of(original) && site_of(restated) == site_of(original)
+}
+
+internal transparent proof fn is_sound(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, nodes: tables.Table[ssa.Node, ssa.Node], node: ssa.Node,
+) -> Bool
+  ensures result ==> ssa.is_well_formed(node) && is_node_typed(described, slot_count, site_count, nodes, node)
+  ensures result ==> names_declared(node.operator, slot_count, site_count)
+{
+  ssa.is_well_formed(node) && is_node_typed(described, slot_count, site_count, nodes, node)
+}
+
+internal transparent proof fn are_sound(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, nodes: tables.Table[ssa.Node, ssa.Node],
+) -> Bool {
+  forall key: tables.Id[ssa.Node] => nodes.knows(key) ==> is_sound(described, slot_count, site_count, nodes, nodes.at(key))
+}
+
+internal transparent proof fn is_written_soundly(written: ssa.UncheckedFunction) -> Bool {
+  are_sound(written.signature, written.slots.length(), written.sites.length(), written.nodes)
+}
+
+theorem a_sound_node_stays_sound(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, later_slot_count: UInt64, later_site_count: UInt64,
+  before: tables.Table[ssa.Node, ssa.Node], after: tables.Table[ssa.Node, ssa.Node], node: ssa.Node,
+)
+  requires is_sound(described, slot_count, site_count, before, node)
+  requires slot_count <= later_slot_count && site_count <= later_site_count && before.length() <= after.length()
+  requires forall other: tables.Id[ssa.Node] => before.knows(other) ==> has_the_same_types(after.at(other).operator, before.at(other).operator)
+  ensures is_sound(described, later_slot_count, later_site_count, after, node)
+{
+  assert forall i in 0..node.operands.length() => {
+    assert has_type_of_operand(before, node, position: i)
+    assert has_the_same_types(after.at(node.operands[i]).operator, before.at(node.operands[i]).operator)
+    has_type_of_operand(after, node, position: i)
+  }
+}
+
+internal theorem writing_a_node_keeps_the_others(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, later_slot_count: UInt64, later_site_count: UInt64,
+  before: tables.Table[ssa.Node, ssa.Node], after: tables.Table[ssa.Node, ssa.Node], written: tables.Id[ssa.Node],
+)
+  requires are_sound(described, slot_count, site_count, before)
+  requires slot_count <= later_slot_count && site_count <= later_site_count && before.length() <= after.length()
+  requires forall other: tables.Id[ssa.Node] => before.knows(other) ==> has_the_same_types(after.at(other).operator, before.at(other).operator)
+  requires forall other: tables.Id[ssa.Node] => after.knows(other) && other != written ==> before.knows(other) && identical(after.at(other), before.at(other))
+  requires after.knows(written) ==> is_sound(described, later_slot_count, later_site_count, after, after.at(written))
+  ensures are_sound(described, later_slot_count, later_site_count, after)
+{
+  assert forall key: tables.Id[ssa.Node] => {
+    if after.knows(key) && key != written {
+      assert is_sound(described, slot_count, site_count, before, before.at(key))
+      a_sound_node_stays_sound(described, slot_count, site_count, later_slot_count, later_site_count, before, after, before.at(key))
+    }
+    after.knows(key) ==> is_sound(described, later_slot_count, later_site_count, after, after.at(key))
+  }
+}
+
+internal transparent proof fn is_joined(
+  before: tables.Table[ssa.Node, ssa.Node], after: tables.Table[ssa.Node, ssa.Node], moved: ssa.Node, name: tables.Id[ssa.Node],
+) -> Bool {
+  after.knows(name) && before.length() <= after.length()
+    && (forall other: tables.Id[ssa.Node] => before.knows(other) ==> identical(after.at(other), before.at(other)))
+    && (before.knows(name) ==> after.length() == before.length())
+    && (!before.knows(name) ==> identical(after.at(name), moved) && after.length() == before.length() + 1)
+}
+
+internal theorem a_node_joins_the_others(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, before: tables.Table[ssa.Node, ssa.Node],
+  after: tables.Table[ssa.Node, ssa.Node], joined: ssa.Node, name: tables.Id[ssa.Node],
+)
+  requires are_sound(described, slot_count, site_count, before) && is_sound(described, slot_count, site_count, before, joined)
+  requires is_joined(before, after, joined, name)
+  ensures are_sound(described, slot_count, site_count, after)
+{
+  a_sound_node_stays_sound(described, slot_count, site_count, slot_count, site_count, before, after, joined)
+  assert forall key: tables.Id[ssa.Node] => {
+    if before.knows(key) {
+      assert is_sound(described, slot_count, site_count, before, before.at(key))
+      a_sound_node_stays_sound(described, slot_count, site_count, slot_count, site_count, before, after, before.at(key))
+    }
+    after.knows(key) ==> is_sound(described, slot_count, site_count, after, after.at(key))
+  }
+}
+
+theorem equal_outcomes_return_the_same(first: signature.Outcome, second: signature.Outcome)
+  requires first == second
+  ensures identical(returned_scalars(first), returned_scalars(second))
+{
+  if first is Returns(results) && second is Returns(others) {
+    assert results == others
+    assert forall i in 0..results.length() => {
+      assert results[i] == others[i]
+      identical(results[i].scalar(), others[i].scalar())
+    }
+    assert forall i in 0..results.length() => identical(returned_scalars(first)[i], returned_scalars(second)[i])
+  }
+}
+
+theorem equal_callees_return_the_same(first: ssa.Callee, second: ssa.Callee)
+  requires first == second
+  ensures identical(returned_scalars(first.signature().outcome()), returned_scalars(second.signature().outcome()))
+{
+  assert first.signature() == second.signature()
+  signature.equal_signatures_have_equal_outcomes(first.signature(), second.signature())
+  equal_outcomes_return_the_same(first.signature().outcome(), second.signature().outcome())
+}
+
+internal theorem equal_operators_have_the_same_types(first: ssa.Operator, second: ssa.Operator)
+  requires first == second
+  ensures has_the_same_types(first, second)
+{
+  if first is Call(callee, ..) && second is Call(callee: other, ..) { equal_callees_return_the_same(callee, other) }
+  let has_a_known_type = first is SymbolAddress(..) | VectorConstant(..) | Assume(_) | Call(..)
+  if !has_a_known_type { assert identical(first, second) }
+}
+
+internal transparent proof fn has_a_label(operator: ssa.Operator) -> Bool {
+  operator is SlotAddress(_) | Begin(_) | End(_) | Allocate(_) | Free(_) | Call(..)
+}
+
+internal transparent proof fn is_relabelled(moved: ssa.Operator, operator: ssa.Operator) -> Bool {
+  (has_a_label(operator) || identical(moved, operator)) && (operator is SlotAddress(_) ==> moved is SlotAddress(_))
+    && (operator is Begin(_) ==> moved is Begin(_)) && (operator is End(_) ==> moved is End(_))
+    && (operator is Allocate(_) ==> moved is Allocate(_)) && (operator is Free(_) ==> moved is Free(_))
+    && (operator is Call(callee, ..) ==> moved is Call(callee: other, ..) && identical(other, callee))
+}
+
+internal theorem a_relabelled_operator_has_the_same_types(moved: ssa.Operator, operator: ssa.Operator)
+  requires is_relabelled(moved, operator)
+  ensures has_the_same_types(moved, operator)
+{
+}
+
+internal theorem a_moved_node_is_sound(
+  described: signature.Signature, slot_count: UInt64, site_count: UInt64, later_slot_count: UInt64, later_site_count: UInt64,
+  original: tables.Table[ssa.Node, ssa.Node], nodes: tables.Table[ssa.Node, ssa.Node], node: ssa.Node, moved: ssa.Node,
+)
+  requires is_sound(described, slot_count, site_count, original, node) && is_relabelled(moved.operator, node.operator)
+  requires names_declared(moved.operator, later_slot_count, later_site_count) && moved.operands.length() == node.operands.length()
+  requires forall i in 0..moved.operands.length() => original.knows(node.operands[i]) ==> nodes.knows(moved.operands[i])
+    && has_the_same_types(nodes.at(moved.operands[i]).operator, original.at(node.operands[i]).operator)
+  ensures is_sound(described, later_slot_count, later_site_count, nodes, moved)
+{
+  assert forall i in 0..moved.operands.length() => {
+    assert has_type_of_operand(original, node, position: i)
+    has_type_of_operand(nodes, moved, position: i)
+  }
+}
+
+internal theorem an_exit_stays_typed(
+  described: signature.Signature, site_count: UInt64, before: tables.Table[ssa.Node, ssa.Node], after: tables.Table[ssa.Node, ssa.Node],
+  blocks: tables.Table[ssa.Block, ssa.Block], exit: ssa.Exit,
+)
+  requires is_exit_typed(described, site_count, before, blocks, exit) && before.length() <= after.length()
+  requires forall other: tables.Id[ssa.Node] => before.knows(other) ==> has_the_same_types(after.at(other).operator, before.at(other).operator)
+  ensures is_exit_typed(described, site_count, after, blocks, exit)
+{
+  assert forall i in 0..exit.operands.length() => {
+    assert has_type(before, exit.operands[i], type_of_exit_operand(described, exit.kind, i))
+    has_type(after, exit.operands[i], type_of_exit_operand(described, exit.kind, i))
+  }
+  assert forall i in 0..exit.edges.length() => {
+    let (target, arguments) = exit.edges[i]
+    assert fills(before, arguments, blocks.at(target).parameters)
+    assert forall j in 0..arguments.length() => {
+      assert agree(before, arguments[j], blocks.at(target).parameters[j])
+      agree(after, arguments[j], blocks.at(target).parameters[j])
+    }
+    fills(after, arguments, blocks.at(target).parameters)
+  }
+}
+
+internal fn find_defect(written: ssa.UncheckedFunction, key: tables.Id[ssa.Node], known_count: UInt64) -> Option[checking.Defect]
+  requires written.nodes.knows(key) && known_count <= written.nodes.length()
+  ensures result is None ==> is_sound(written.signature, written.slots.length(), written.sites.length(), written.nodes, written.nodes.at(key))
+  ensures result is None ==> ssa.names_nodes(written.nodes.at(key).operands, count: known_count)
+{
+  let (signature: described, slots, sites: located, nodes, ..) = written
+  if !ssa.are_below(nodes.at(key).operands, count: known_count) { return Some(checking.Defect.UnknownOperand(key)) }
+  if !ssa.takes_its_operands(nodes.at(key)) { return Some(checking.Defect.WrongOperands(key)) }
+  if !ssa.exchanges_few_bytes(nodes.at(key).operator) { return Some(checking.Defect.WrongOperator(key)) }
+  match check_node(described, slots.length(), located.length(), nodes, key) {
+    Ok(_) => None
+    Err(defect) => Some(copy defect)
+  }
+}
+
+internal fn find_any_defect(written: ssa.UncheckedFunction) -> Option[checking.Defect]
+  ensures result is None ==> is_written_soundly(written)
+{
+  for position in 0..written.nodes.length()
+    invariant forall key: tables.Id[ssa.Node] => key.index < position ==>
+      is_sound(written.signature, written.slots.length(), written.sites.length(), written.nodes, written.nodes.at(key))
+  {
+    let refused = find_defect(written, written.nodes.key(position), known_count: written.nodes.length())
+    if refused is Some(_) { return refused }
+  }
+  None
+}

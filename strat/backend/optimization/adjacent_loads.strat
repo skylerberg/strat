@@ -1,17 +1,19 @@
 use backend.meaning
-use backend.optimization.addresses
-use backend.optimization.substitution
+use backend.optimization.described_words
 use backend.rules.words
 use backend.scalar
 use backend.ssa
-use backend.ssa.checker
-use backend.ssa.dominance
+use backend.ssa.checking
+use backend.ssa.drafts
+use backend.ssa.exposure
+use backend.ssa.latest_changes
+use backend.ssa.memory
 use standard.numbers.integers
+use support.tables
 
 type ByteOrder = LittleEndian | BigEndian
 
-fn ByteOrder.reverse(self) -> ByteOrder
-  cost time O(1)
+fn ByteOrder.reversed(self) -> ByteOrder
   cost allocations == 0
 {
   match self {
@@ -20,242 +22,140 @@ fn ByteOrder.reverse(self) -> ByteOrder
   }
 }
 
-type LoadedBytes(
-  location: addresses.Address, address: ssa.ValueId, width: scalar.Width, contents: ssa.ValueId, loaded_at: dominance.Point,
-  order: Option[ByteOrder],
-)
+type LoadedPart(load: tables.Id[ssa.Node], address: tables.Id[ssa.Node], place: memory.Address, width: scalar.Width, order: ByteOrder)
 
-type JoinedLoad(
-  address: ssa.ValueId, width: scalar.Width, contents: ssa.ValueId, loaded_at: dominance.Point, order: ByteOrder,
-)
+fn LoadedPart.area(self) -> memory.Area { memory.Area.Bytes(address: copy self.place, count: self.width.bytes()) }
 
-type Loads(
-  values: view List[ssa.Value], loaded: Map[ssa.ValueId, LoadedBytes], described: Map[ssa.ValueId, words.Word],
-)
+type LoadedWord(address: tables.Id[ssa.Node], width: scalar.Width, order: ByteOrder, last: tables.Id[ssa.Node])
 
-fn find_loads(draft: view ssa.Draft) -> Loads
-  views draft
+fn describe_part(function: ssa.Function, source: tables.Id[ssa.Node]) -> Option[LoadedPart]
+  requires function.nodes().knows(source)
+  decreases source.index
 {
-  var loads = Loads(values: draft.values, loaded: [:], described: [:])
-  for index, block in draft.blocks.enumerate() {
-    for position, step in block.steps.enumerate() {
-      if step is Load(output, address, contents) && ssa.width_of(draft.values, output) is Some(width) && !(width is Bits64) {
-        mut loads.loaded.insert(output, LoadedBytes(
-          location: addresses.locate(draft.values, address), address, width, contents,
-          loaded_at: dominance.Point(block: ssa.BlockId(index), position: position + 1),
-          order: if width is Bits8 { None } else { Some(ByteOrder.LittleEndian) },
-        ))
-      }
+  let (operator, operands) = function.node(source)
+  match operator {
+    Load(Number(Integer(width))) if !(width is Bits64) => Some(LoadedPart(
+      load: source, address: operands[0], place: function.describe_address(operands[0]), width, order: ByteOrder.LittleEndian,
+    ))
+    Unary(OnInteger(operator: SwapBytes, ..)) => {
+      let part = describe_part(function, operands[0])?
+      let order = part.order.reversed()
+      Some((own part) with (order: order))
     }
-  }
-  own loads
-}
-
-fn Loads.word_of(self, value: ssa.ValueId) -> Option[words.Word] {
-  if self.described.get(value) is Some(word) { return Some(copy word) }
-  if self.loaded.contains_key(value) { return Some(words.Word.whole(value, ssa.width_of(self.values, value)?)) }
-  if ssa.constant_of(self.values, value) == Some(0) { return Some(words.Word(parts: [])) }
-  None
-}
-
-fn Loads.find_swapped(self, operation: ssa.Operation) -> Option[LoadedBytes] {
-  let Unary(operator: OnInteger(operator: SwapBytes, ..), value) = operation else { return None }
-  let loaded = copy self.loaded.get(value)?
-  let reversed = loaded.order.map(fn(order) { order.reverse() })
-  Some((own loaded) with (order: reversed))
-}
-
-fn LoadedBytes.continues(self, first: LoadedBytes, offset: UInt64, order: ByteOrder) -> Bool {
-  if self.contents != first.contents || (self.order is Some(own_order) && own_order != order) { return false }
-  match order {
-    LittleEndian => self.location == first.location.displaced(offset)
-    BigEndian => first.location.displaced(first.width.bytes()) == self.location.displaced(integers.wrapping_add(offset, self.width.bytes()))
+    _ => None
   }
 }
 
-type JoinedParts(loads: List[LoadedBytes], bits: UInt64)
-
-fn Loads.list_parts(self, word: words.Word) -> Option[JoinedParts] {
-  var parts: List[LoadedBytes] = List.with_capacity(word.parts.length())
+fn list_parts(function: ssa.Function, word: words.Word) -> Option[List[LoadedPart]] {
+  var parts: List[LoadedPart] = List.with_capacity(word.parts.length())
   var end: UInt64 = 0
-  for part in word.parts {
-    let loaded = self.loaded.get(part.source)?
-    if part.offset != end || part.start != 0 || part.bits != words.bit_count(loaded.width) { return None }
-    end = integers.checked_add(end, part.bits)?
-    mut parts.push(copy loaded)
+  for (offset, bits, source, ..) in word.parts {
+    if !function.nodes().has(source) { return None }
+    let part = describe_part(function, source)?
+    if offset != end || bits != words.bit_count(part.width) { return None }
+    end = integers.checked_add(end, bits)?
+    mut parts.push(own part)
   }
-  Some(JoinedParts(loads: own parts, bits: end))
+  if parts.length() < 2 { None } else { Some(own parts) }
 }
 
-fn find_last_load(dominators: dominance.Dominators, parts: List[LoadedBytes]) -> Option[dominance.Point] {
-  var last = parts.first()?.loaded_at
-  for part in parts { if dominance.precedes(dominators, last, part.loaded_at) { last = part.loaded_at } }
-  if parts.all(fn(part) { dominance.precedes(dominators, part.loaded_at, last) }) { Some(last) } else { None }
+fn continues(place: memory.Address, first: memory.Address, distance: UInt64) -> Bool {
+  place.object == first.object && place.element == first.element && place.offset == integers.wrapping_add(first.offset, distance)
 }
 
-fn is_in_order(parts: List[LoadedBytes], order: ByteOrder) -> Bool {
+fn have_order(parts: List[LoadedPart], order: ByteOrder) -> Bool {
+  parts.all(fn(part) { part.width is Bits8 || part.order == order })
+}
+
+fn follow_in_memory(parts: List[LoadedPart]) -> Bool {
   let Some(first) = parts.first() else { return false }
-  var offset: UInt64 = 0
+  var distance: UInt64 = 0
   for part in parts {
-    if !part.continues(first, offset, order) { return false }
-    offset = integers.wrapping_add(offset, part.width.bytes())
+    if !continues(part.place, first.place, distance) { return false }
+    distance = integers.wrapping_add(distance, part.width.bytes())
   }
   true
 }
 
-fn Loads.join(self, dominators: dominance.Dominators, word: words.Word) -> Option[JoinedLoad] {
-  if word.parts.length() < 2 { return None }
-  let (loads: parts, bits) = self.list_parts(word)?
-  let width = words.width_of_bits(bits)?
-  let first = parts.first()?
-  let loaded_at = find_last_load(dominators, parts)?
-  if is_in_order(parts, ByteOrder.LittleEndian) {
-    Some(JoinedLoad(address: first.address, width, contents: first.contents, loaded_at, order: ByteOrder.LittleEndian))
-  } else if is_in_order(parts, ByteOrder.BigEndian) {
-    Some(JoinedLoad(address: parts.last()?.address, width, contents: first.contents, loaded_at, order: ByteOrder.BigEndian))
-  } else {
-    None
-  }
+fn find_order(parts: List[LoadedPart]) -> Option[ByteOrder] {
+  if have_order(parts, ByteOrder.LittleEndian) && follow_in_memory(parts) { return Some(ByteOrder.LittleEndian) }
+  if have_order(parts, ByteOrder.BigEndian) && follow_in_memory(parts.reversed().map(fn(part) { copy part })) { Some(ByteOrder.BigEndian) } else { None }
 }
 
-fn reads_word(loads: Loads, operation: ssa.Operation) -> Bool
+fn are_unchanged_until(changes: latest_changes.LatestChanges, parts: List[LoadedPart], last: tables.Id[ssa.Node]) -> Bool {
+  parts.all(fn(part) { changes.before(part.load, part.area()) == changes.before(last, part.area()) })
+}
+
+fn find_loaded_word(function: ssa.Function, changes: latest_changes.LatestChanges, joining: tables.Id[ssa.Node], word: words.Word) -> Option[LoadedWord]
+  requires function.nodes().knows(joining)
+{
+  let parts = list_parts(function, word)?
+  let order = find_order(parts)?
+  let last = parts.find(fn(part) { function.nodes().has(part.load) && function.definition(part.load) == function.definition(joining) })?.load
+  if !are_unchanged_until(changes, parts, last) { return None }
+  let width = words.width_of_bits(parts.fold[UInt64](0, fn(bits, part) { integers.wrapping_add(bits, words.bit_count(part.width)) }))?
+  let lowest = if order is LittleEndian { parts.first()? } else { parts.last()? }
+  Some(LoadedWord(address: lowest.address, width, order, last))
+}
+
+fn joins_words(operator: ssa.Operator) -> Bool
   cost allocations == 0
 {
-  for position in 0..operation.operand_count() {
-    let operand = operation.operand(position)
-    if loads.loaded.contains_key(operand) || loads.described.contains_key(operand) { return true }
-  }
-  false
+  operator is Binary(OnIntegers(operator: Or | ExclusiveOr, ..))
 }
 
-fn find_adjacent_loads(function: checker.Function) -> Map[ssa.ValueId, JoinedLoad] {
-  let draft = function.draft()
-  var joined: Map[ssa.ValueId, JoinedLoad] = [:]
-  var loads = find_loads(draft)
-  if loads.loaded.length() < 2 { return own joined }
-  for index, value in draft.values.enumerate() {
-    let Computed(operation) = value else { continue }
-    if !reads_word(loads, operation) { continue }
-    let result = ssa.ValueId(index)
-    if loads.find_swapped(operation) is Some(swapped) {
-      mut loads.loaded.insert(result, own swapped)
-      continue
-    }
-    let described = words.describe(
-      operation, word_of: fn(operand) { loads.word_of(operand) },
-      constant_of: fn(operand) { ssa.constant_of(draft.values, operand) },
-    )
-    let Some(word) = own described else { continue }
-    if operation is Binary(operator: OnIntegers(operator: Or | ExclusiveOr, ..), ..)
-      && loads.join(function.graph().dominators(), word) is Some(load)
-    {
-      mut joined.insert(result, load)
-    }
-    mut loads.described.insert(result, own word)
+type JoinedWord(joining: tables.Id[ssa.Node], width: scalar.Width, loaded: LoadedWord)
+
+fn list_joined_words(
+  function: ssa.Function, described: described_words.DescribedWords, changes: latest_changes.LatestChanges,
+) -> List[JoinedWord] {
+  var joined: List[JoinedWord] = []
+  for index in 0..function.nodes().length() {
+    let node = function.nodes().key(index)
+    if !joins_words(function.nodes().at(node).operator) || !described.is_described(node) { continue }
+    let Some(word) = described.find(function.nodes(), node) else { continue }
+    let Some(width) = described_words.width_of(function.nodes(), node) else { continue }
+    if find_loaded_word(function, changes, joining: node, word) is Some(loaded) { mut joined.push(JoinedWord(joining: node, width, loaded)) }
   }
   own joined
 }
 
-fn mark_needed(needed: mut List[Bool], value: ssa.ValueId)
-  cost allocations == 0
+fn write_word(draft: mut drafts.Draft, word: LoadedWord, target: scalar.Width, loads: mut Map[tables.Id[ssa.Node], List[tables.Id[ssa.Node]]]) -> tables.Id[ssa.Node] {
+  let load = mut draft.compute(ssa.Operator.Load(ssa.Loaded.weakest(scalar.Scalar.Integer(word.width))), [word.address])
+  mut loads.get_or_insert(word.last, default: []).push(load)
+  let ordered = match word.order {
+    LittleEndian => load
+    BigEndian => mut draft.compute(ssa.Operator.Unary(meaning.Unary.OnInteger(operator: meaning.IntegerUnary.SwapBytes, width: word.width)), [load])
+  }
+  if word.width == target { return ordered }
+  mut draft.compute(ssa.Operator.Convert(meaning.Conversion.ZeroExtend(source: word.width, target)), [ordered])
+}
+
+fn joins_any(function: ssa.Function) -> Bool {
+  function.nodes().entries().any(fn(node) { joins_words(node.operator) })
+    && function.nodes().entries().count_where(fn(node) { node.operator is Load(Number(Integer(Bits8 | Bits16 | Bits32))) }) > 1
+}
+
+public fn join_adjacent_loads(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
+  uses Panic
 {
-  if value.index < needed.length() { needed[value.index] = true }
-}
-
-fn list_needed(draft: ssa.Draft, joined: Map[ssa.ValueId, JoinedLoad]) -> List[ssa.ValueId] {
-  let count = draft.values.length()
-  var needed: List[Bool] = List.filled(false, count)
-  for block in draft.blocks {
-    for step in block.steps { for position in 0..step.operand_count() { mark_needed(mut needed, step.operand(position)) } }
-    for position in 0..block.terminator.operand_count() { mark_needed(mut needed, block.terminator.operand(position)) }
-    for position in 0..block.terminator.edge_count() {
-      for argument in block.terminator.edge(position).arguments { mark_needed(mut needed, argument) }
-    }
+  if !joins_any(function) { return Ok(drafts.Edited.Unchanged(own function)) }
+  let described = described_words.describe_words(function)
+  let changes = latest_changes.find_latest_changes(function, exposure.Exposures.of(function), counts: fn(kind) { !(kind is Read) })
+  let joined = list_joined_words(function, described, changes)
+  if joined.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
+  var draft = (own function).edit()
+  var loads: Map[tables.Id[ssa.Node], List[tables.Id[ssa.Node]]] = [:]
+  for (joining, width, loaded) in joined { mut draft.replace(joining, write_word(mut draft, loaded, width, mut loads)) }
+  for position in 0..draft.blocks().length() {
+    let block: tables.Id[ssa.Block] = tables.Id(position)
+    if !draft.blocks().has(block) { break }
+    let written = mut draft.edit_block(block)
+    written.effects = written.effects.flat_map(fn(effect) {
+      var listed = [effect]
+      mut listed.append_items(loads.get(effect).unwrap_or([]))
+      own listed
+    })
   }
-  var replaced: List[ssa.ValueId] = []
-  for distance in 0..count {
-    let value = ssa.ValueId(count - 1 - distance)
-    if !needed.get(value.index).unwrap_or(false) { continue }
-    if joined.contains_key(value) {
-      mut replaced.push(value)
-    } else if draft.values[value.index] is Computed(operation) {
-      for position in 0..operation.operand_count() { mark_needed(mut needed, operation.operand(position)) }
-    }
-  }
-  own replaced
-}
-
-fn define(values: mut List[ssa.Value], value: own ssa.Value) -> ssa.ValueId {
-  let identifier = ssa.ValueId(values.length())
-  mut values.push(own value)
-  identifier
-}
-
-type AddedLoad(position: UInt64, step: ssa.Step)
-
-fn add_load(
-  values: mut List[ssa.Value], added: mut Map[ssa.BlockId, List[AddedLoad]], load: JoinedLoad, target: scalar.Width,
-) -> ssa.ValueId {
-  let (address, width, contents, loaded_at, order) = load
-  let output = define(mut values, ssa.Value.Output(ssa.ValueType.Scalar(scalar.Scalar.Integer(width))))
-  let step = ssa.Step.Load(output, address, contents)
-  mut added.get_or_insert(loaded_at.block, default: []).push(AddedLoad(position: loaded_at.position, step))
-  let ordered = match order {
-    LittleEndian => output
-    BigEndian => {
-      let swap = meaning.Unary.OnInteger(operator: meaning.IntegerUnary.SwapBytes, width)
-      define(mut values, ssa.Value.Computed(ssa.Operation.Unary(operator: swap, value: output)))
-    }
-  }
-  if width == target { return ordered }
-  let conversion = meaning.Conversion.ZeroExtend(source: width, target)
-  define(mut values, ssa.Value.Computed(ssa.Operation.Convert(conversion, value: ordered)))
-}
-
-fn insert_loads(steps: own List[ssa.Step], added: own List[AddedLoad]) -> List[ssa.Step] {
-  var pending = own added
-  mut pending.sort_by_key(fn(load) { load.position })
-  var inserted: List[ssa.Step] = List.with_capacity(steps.length())
-  var next: UInt64 = 0
-  for step in own steps
-    invariant next <= inserted.length()
-  {
-    mut inserted.push(own step)
-    while next < pending.length() && pending[next].position == inserted.length() - next
-      invariant next <= inserted.length()
-      decreases pending.length() - next
-    {
-      mut inserted.push(copy pending[next].step)
-      next += 1
-    }
-  }
-  own inserted
-}
-
-internal fn join_loads(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
-  let joined = find_adjacent_loads(function)
-  if joined.is_empty() { return Ok(own function) }
-  let replaced = list_needed(function.draft(), joined)
-  if replaced.is_empty() { return Ok(own function) }
-  let (shell, code) = (own function).open()
-  let (values: described, blocks) = own code
-  var values = own described
-  var replacements = ssa.Renaming.empty()
-  var added: Map[ssa.BlockId, List[AddedLoad]] = [:]
-  for value in replaced {
-    if joined.get(value) is Some(load) && ssa.width_of(values, value) is Some(width) {
-      mut replacements.insert(value, add_load(mut values, mut added, load, width))
-    }
-  }
-  var extended: List[ssa.Block] = List.with_capacity(blocks.length())
-  for block in own blocks {
-    match mut added.take(ssa.BlockId(extended.length())) {
-      Some(loads) => {
-        let (parameters, steps, terminator) = own block
-        mut extended.push(ssa.Block(own parameters, steps: insert_loads(own steps, own loads), own terminator))
-      }
-      None => mut extended.push(own block)
-    }
-  }
-  (own shell).close(substitution.substitute(ssa.Code(own values, blocks: own extended), replacements))
+  (own draft).finish()
 }

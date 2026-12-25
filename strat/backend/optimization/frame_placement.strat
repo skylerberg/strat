@@ -1,0 +1,98 @@
+use backend.signature
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.drafts
+use backend.ssa.exposure
+use backend.ssa.frame_size
+use backend.ssa.memory
+use support.tables
+
+let largest_object: UInt64 = 512
+
+let alignment_of_allocation: UInt64 = 16
+
+type SmallAllocation(node: tables.Id[ssa.Node], bytes: UInt64)
+  invariant bytes <= largest_object
+
+fn list_freed_by_callees(function: ssa.Function) -> Set[memory.Object] {
+  var freed: Set[memory.Object] = []
+  for (operator, operands) in function.nodes().entries() {
+    let Call(callee, ..) = operator else { continue }
+    for position, operand in operands.enumerate() {
+      if callee.signature().use_of_argument(position) is Freed && function.nodes().has(operand) {
+        mut freed.insert(copy function.describe_address(operand).object)
+      }
+    }
+  }
+  own freed
+}
+
+fn describe_allocation(function: ssa.Function, effect: tables.Id[ssa.Node]) -> Option[SmallAllocation] {
+  if !function.nodes().has(effect) { return None }
+  let (operator, operands) = function.node(effect)
+  if !(operator is Allocate(_)) { return None }
+  let Constant(bits: bytes, ..) = function.nodes().at(operands[0]).operator else { return None }
+  if bytes <= largest_object { Some(SmallAllocation(node: effect, bytes)) } else { None }
+}
+
+fn choose_for_frame(function: ssa.Function, may_recur: Bool) -> List[SmallAllocation]
+  uses Panic
+{
+  var small: List[SmallAllocation] = []
+  for block in function.blocks().entries() { mut small.append(block.effects.filter_map(fn(effect) { describe_allocation(function, effect) })) }
+  if small.is_empty() { return [] }
+  let exposures = exposure.Exposures.of(function).of_addresses
+  let freed = list_freed_by_callees(function)
+  var room = frame_size.find_room(function, may_recur)
+  var chosen: List[SmallAllocation] = []
+  for allocation in small {
+    let is_reached = !exposures.has(allocation.node) || exposures.at(allocation.node) is Known
+    if is_reached || freed.contains(memory.Object.Allocated(allocation.node)) || allocation.bytes > room { continue }
+    room -= allocation.bytes
+    mut chosen.push(allocation)
+  }
+  own chosen
+}
+
+type Release(free: tables.Id[ssa.Node], allocation: tables.Id[ssa.Node])
+
+fn list_releases(function: ssa.Function, chosen: List[SmallAllocation]) -> List[Release] {
+  let placed = Set.from_elements(chosen.map(fn(allocation) { allocation.node }))
+  var releases: List[Release] = []
+  for block in function.blocks().entries() {
+    for effect in block.effects {
+      if !function.nodes().has(effect) { continue }
+      let (operator, operands) = function.node(effect)
+      if operator is Free(_) && function.describe_address(operands[0]).object is Allocated(allocation) && placed.contains(allocation) {
+        mut releases.push(Release(free: effect, allocation))
+      }
+    }
+  }
+  own releases
+}
+
+public fn place_in_frame(function: own ssa.Function, may_recur: Bool) -> Result[drafts.Edited, checking.Defect]
+  uses Panic
+{
+  let chosen = choose_for_frame(function, may_recur)
+  if chosen.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
+  let releases = list_releases(function, chosen)
+  var draft = (own function).edit()
+  var slots: Map[tables.Id[ssa.Node], tables.Id[ssa.Slot]] = [:]
+  var bounds: Map[tables.Id[ssa.Node], ssa.Operator] = [:]
+  for (node, bytes) in chosen {
+    let slot = mut draft.add_slot(ssa.Slot(bytes, alignment: alignment_of_allocation))
+    mut bounds.insert(node, ssa.Operator.Begin(slot))
+    mut slots.insert(node, slot)
+    mut draft.replace(node, mut draft.compute(ssa.Operator.SlotAddress(slot), []))
+  }
+  for (free, allocation) in releases { mut bounds.insert(free, ssa.Operator.End(slots[allocation])) }
+  for index in 0..draft.blocks().length() {
+    let block: tables.Id[ssa.Block] = tables.Id(index)
+    if !draft.blocks().has(block) { continue }
+    var effects = copy draft.blocks().at(block).effects
+    for effect in mut effects { if bounds.get(effect) is Some(bound) { effect = mut draft.compute(copy bound, []) } }
+    if draft.blocks().has(block) { mut draft.edit_block(block).effects = own effects }
+  }
+  (own draft).finish()
+}

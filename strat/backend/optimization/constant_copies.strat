@@ -1,0 +1,123 @@
+use backend.optimization.copy_removal
+use backend.ssa
+use backend.ssa.checking
+use backend.ssa.drafts
+use backend.ssa.exposure
+use backend.ssa.memory
+use backend.symbol
+use support.tables
+
+type Contents =
+  | Unwritten
+  | CopyOf(constant: tables.Id[ssa.Node])
+  | Changed
+
+type OwnObjects(contents: Map[memory.Object, Contents])
+
+fn list_unreached(function: ssa.Function) -> OwnObjects
+  uses Panic
+{
+  let exposures = exposure.Exposures.of(function).of_addresses
+  var contents: Map[memory.Object, Contents] = [:]
+  for index in 0..function.nodes().length() {
+    let node = function.nodes().key(index)
+    let object = match function.nodes().at(node).operator {
+      SlotAddress(slot) => memory.Object.Slot(slot)
+      Allocate(_) => memory.Object.Allocated(node)
+      _ => continue
+    }
+    if !exposures.has(node) || exposures.at(node) is Known {
+      mut contents.insert(own object, Contents.Changed)
+    } else if !contents.contains(object) {
+      mut contents.insert(own object, Contents.Unwritten)
+    }
+  }
+  OwnObjects(own contents)
+}
+
+fn find_copied_constant(
+  function: ssa.Function, is_constant: fn(symbol.Symbol) -> Bool, written: memory.Access, operands: List[tables.Id[ssa.Node]],
+) -> Option[tables.Id[ssa.Node]] {
+  let Bytes(address, ..) = written.area else { return None }
+  if address.offset != 0 || address.element is Some(_) { return None }
+  let source = copy operands.get(1)?
+  if !function.nodes().has(source) { return None }
+  let (object, element, ..) = function.describe_address(source)
+  if object is Static(Defined(symbol)) && is_constant(symbol) && element is None { Some(source) } else { None }
+}
+
+fn OwnObjects.record_write(mut self, object: memory.Object, copied: Option[tables.Id[ssa.Node]]) {
+  let Some(known) = mut self.contents.get_mut(object) else { return }
+  known = match (known, copied) {
+    (Unwritten, Some(constant)) => Contents.CopyOf(constant)
+    (CopyOf(constant), Some(other)) if constant == other => Contents.CopyOf(constant)
+    _ => Contents.Changed
+  }
+}
+
+fn find_constant_objects(function: ssa.Function, is_constant: fn(symbol.Symbol) -> Bool) -> OwnObjects
+  uses Panic
+{
+  var objects = list_unreached(function)
+  for block in function.blocks().entries() {
+    for effect in block.effects {
+      if !function.nodes().has(effect) { continue }
+      let (operator, operands) = function.nodes().at(effect)
+      for access in memory.list_accesses(function, effect) {
+        let copied = if operator is Copy { find_copied_constant(function, is_constant, access, operands) } else { None }
+        match access.kind {
+          Read => {}
+          Begin | End if operator is Allocate(_) | Free(_) | Begin(_) | End(_) => {}
+          Write | Begin | End => mut objects.record_write(access.area.object(), copied)
+        }
+      }
+    }
+  }
+  own objects
+}
+
+fn OwnObjects.find_constant(self, object: memory.Object) -> Option[tables.Id[ssa.Node]] {
+  if self.contents.get(object) is Some(CopyOf(constant)) { Some(constant) } else { None }
+}
+
+fn OwnObjects.have_constant(self) -> Bool {
+  for contents in self.contents.values() { if contents is CopyOf(_) { return true } }
+  false
+}
+
+fn read_constants_once(function: own ssa.Function, objects: OwnObjects) -> Result[drafts.Edited, checking.Defect] {
+  var replaced: Map[tables.Id[ssa.Node], tables.Id[ssa.Node]] = [:]
+  var removed: Set[tables.Id[ssa.Node]] = []
+  for index in 0..function.nodes().length() {
+    let node = function.nodes().key(index)
+    let (operator, operands) = function.nodes().at(node)
+    let object = match operator {
+      SlotAddress(slot) => memory.Object.Slot(slot)
+      Allocate(_) => memory.Object.Allocated(node)
+      Copy | Free(_) | Assume(_) => {
+        if operands.first() is Some(address) && function.nodes().has(address)
+          && objects.find_constant(function.describe_address(address).object) is Some(_) { mut removed.insert(node) }
+        continue
+      }
+      _ => continue
+    }
+    if objects.find_constant(object) is Some(constant) {
+      mut replaced.insert(node, constant)
+      if operator is Allocate(_) { mut removed.insert(node) }
+    }
+  }
+  var draft = (own function).edit()
+  for original, name in replaced { mut draft.replace(original, name) }
+  mut draft.remove_effects(removed)
+  (own draft).finish()
+}
+
+public fn read_constants(function: own ssa.Function, is_constant: fn(symbol.Symbol) -> Bool) -> Result[drafts.Edited, checking.Defect]
+  uses Panic
+{
+  copy_removal.repeat_while_copies_decrease(own function, fn(current) {
+    let objects = find_constant_objects(current, is_constant)
+    if !objects.have_constant() { return Ok(drafts.Edited.Unchanged(own current)) }
+    read_constants_once(own current, objects)
+  })
+}

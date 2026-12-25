@@ -1,40 +1,48 @@
 use backend.layout
-use backend.lowering.places
-use backend.type_layouts
+use backend.shapes
 use core.types
 use mir.mir
-use mir.task_accesses
+use mir.moves as liveness
+use mir.storage_roles
 use standard.collections
+use standard.ordering
+use support.tables
 
-internal type Owner = Local(local: UInt64) | Result
-
-internal type Residence(owner: Owner, offset: UInt64)
+type Residence(owner: storage_roles.Owner, offset: UInt64)
 
 internal type Step(block: UInt64, index: UInt64)
 
-internal type SharedStorage(residences: Map[UInt64, Residence], ends: Map[Step, List[UInt64]])
+internal type Position(storage: storage_roles.Storage, offset: UInt64)
 
-type Span(owner: Owner, offset: UInt64, type: types.Type)
+type Span(storage: storage_roles.Storage, offset: UInt64, shape: tables.Id[shapes.Shape])
 
 type Move(source: Span, target: Span)
 
-type Homes(residences: Map[UInt64, Residence])
+type Homes(residences: Map[UInt64, Residence], owners: Set[UInt64])
 
-type Extent(start: UInt64, end: UInt64)
-type Effect(step: UInt64, moves: List[Move], reads: List[UInt64], vacated: List[UInt64], written: Option[Owner], ended: List[UInt64])
-type Tracked(locals: collections.Interner[UInt64], extents: List[Extent], read_through: Map[UInt64, List[UInt64]])
+type Extent(storage: storage_roles.Storage, start: UInt64, end: UInt64)
 
-fn find_span(layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], place: mir.Place) -> Option[Span]
+type Placement(extents: List[Extent], occupants: Map[storage_roles.Storage, List[UInt64]])
+
+type Effect(
+  moves: List[Move], reads: List[UInt64], vacated: List[UInt64], written: Option[storage_roles.Storage],
+)
+
+type Tracked(locals: collections.Interner[UInt64], sizes: List[UInt64], read_through: Map[UInt64, List[UInt64]])
+
+type Lives(tracked: Tracked, traced: List[List[Effect]], exit_flips: List[List[UInt64]])
+
+fn find_span(shapes: shapes.Shapes, body: mir.Body[mir.Executable], place: mir.Place) -> Option[Span]
   uses Panic, RunForever
 {
   let Local(local) = place.root else { return None }
   if !(body.locals[local].holding is Value) { return None }
-  var span = Span(owner: Owner.Local(local), offset: 0, type: copy body.locals[local].local_type)
+  var span = Span(storage: storage_roles.Storage.Local(local), offset: 0, shape: shapes.find(body.locals[local].local_type))
   for projection in place.projections {
     span = match projection {
-      Field(field) => own find_part(layouts, span, None, field.index)?
-      TupleElement(index) => own find_part(layouts, span, None, index)?
-      VariantField(variant, field) => own find_part(layouts, span, Some(variant), field.index)?
+      Field(field) => own find_part(shapes, span, None, field.index)?
+      TupleElement(index) => own find_part(shapes, span, None, index)?
+      VariantField(variant, field) => own find_part(shapes, span, Some(variant), field.index)?
       DerefMut | DerefView | Element(..) | Range(..) => return None
     }
   }
@@ -42,46 +50,47 @@ fn find_span(layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], 
 }
 
 fn find_part(
-  layouts: type_layouts.TypeLayouts, whole: Span, variant: Option[types.VariantIndex], index: UInt64,
+  shapes: shapes.Shapes, whole: Span, variant: Option[types.VariantIndex], index: UInt64,
 ) -> Option[Span]
   uses Panic, RunForever
 {
-  let held = if whole.type is View(viewed) { viewed } else { whole.type }
-  let part = own places.find_inline_part(layouts, held, variant, index)?
-  Some(Span(owner: whole.owner, offset: whole.offset + part.offset, type: own part.type))
+  let held = shapes.forget_borrow(whole.shape)
+  if variant is Some(selected) && shapes.find_variant(held, selected) is Boxed(..) { return None }
+  let part = shapes.list_parts(held, variant)[index]
+  Some(Span(storage: whole.storage, offset: whole.offset + part.offset, shape: part.shape))
 }
 
 fn add_move(
-  layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], moves: mut List[Move], operand: mir.Operand, target: own Span,
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], moves: mut List[Move], operand: mir.Operand, target: own Span,
 )
   uses Panic, RunForever
 {
   let Use(place, ..) = operand else { return }
-  if own find_span(layouts, body, place) is Some(source) { mut moves.push(Move(own source, own target)) }
+  if own find_span(shapes, body, place) is Some(source) { mut moves.push(Move(own source, own target)) }
 }
 
 fn list_moves(
-  layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], written: mir.Place, value: mir.Rvalue,
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], written: mir.Place, value: mir.Rvalue,
 ) -> List[Move]
   uses Panic, RunForever
 {
   if !(value is Operand(Use(..)) | Construct(..) | Tuple(_)) { return [] }
-  let Some(target) = find_span(layouts, body, written) else { return [] }
-  if !is_large(layouts, target.type) { return [] }
+  let Some(target) = find_span(shapes, body, written) else { return [] }
+  if !is_large(shapes, target.shape) { return [] }
   var moves: List[Move] = []
   match value {
-    Operand(operand) => add_move(layouts, body, mut moves, operand, copy target)
+    Operand(operand) => add_move(shapes, body, mut moves, operand, copy target)
     Construct(variant, fields, constructed_type) => {
-      let constructed = (copy target) with (type: copy constructed_type)
+      let constructed = (copy target) with (shape: shapes.find(constructed_type))
       for (field, value: stored) in fields {
-        if find_part(layouts, constructed, variant, field.index) is Some(part) {
-          add_move(layouts, body, mut moves, stored, copy part)
+        if find_part(shapes, constructed, variant, field.index) is Some(part) {
+          add_move(shapes, body, mut moves, stored, copy part)
         }
       }
     }
     Tuple(elements) => for index, element in elements.enumerate() {
-      if find_part(layouts, target, None, index) is Some(part) {
-        add_move(layouts, body, mut moves, element, copy part)
+      if find_part(shapes, target, None, index) is Some(part) {
+        add_move(shapes, body, mut moves, element, copy part)
       }
     }
     _ => {}
@@ -89,51 +98,30 @@ fn list_moves(
   own moves
 }
 
-fn is_large(layouts: type_layouts.TypeLayouts, type: types.Type) -> Bool
+fn is_large(shapes: shapes.Shapes, shape: tables.Id[shapes.Shape]) -> Bool
   uses Panic
 {
-  !(type is Primitive(_) | Mut(_) | Function(_)) && layouts.find(type).size > layout.maximum_register_bytes
+  shapes.layout_of(shape).size > layout.maximum_register_bytes
 }
 
 fn list_returned_moves(
-  layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], returned: Option[types.Type], terminator: mir.Terminator,
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], returned: Option[tables.Id[shapes.Shape]], terminator: mir.Terminator,
 ) -> List[Move]
   uses Panic, RunForever
 {
   var moves: List[Move] = []
-  if terminator is Return(Some(operand)) && returned is Some(type) {
-    add_move(layouts, body, mut moves, operand, Span(owner: Owner.Result, offset: 0, type: copy type))
+  if terminator is Return(Some(operand)) && returned is Some(shape) {
+    add_move(shapes, body, mut moves, operand, Span(storage: storage_roles.Storage.Result, offset: 0, shape))
   }
   own moves
 }
 
-fn list_unshareable(body: mir.Body[mir.Executable]) -> Set[UInt64]
-  uses Panic
+fn Homes.find_outermost(self, storage: storage_roles.Storage) -> storage_roles.Storage
+  uses RunForever
 {
-  var unshareable: Set[UInt64] = []
-  for local, info in body.locals.enumerate() {
-    if !(info.kind is Temporary | Variable(_)) { mut unshareable.insert(local) }
-  }
-  for block in body.blocks {
-    for statement in block.statements {
-      let Added(Close(captures, ..)) = statement.kind else { continue }
-      for capture in captures { if capture.place.root is Local(local) { mut unshareable.insert(local) } }
-    }
-  }
-  for task in task_accesses.list_task_accesses(body) {
-    unshareable = unshareable.union(task.inside.intersection(task.outside))
-  }
-  own unshareable
-}
-
-fn Homes.find_top(self, owner: Owner) -> Residence
-  uses Panic, RunForever
-{
-  var top = Residence(owner, offset: 0)
-  while top.owner is Local(local) && self.residences.get(local) is Some(home) {
-    top = Residence(owner: home.owner, offset: top.offset + home.offset)
-  }
-  top
+  var reached = storage
+  while reached is Local(local) && self.residences.get(local) is Some(home) { reached = home.owner.storage() }
+  reached
 }
 
 fn Homes.resides_in(self, local: UInt64, owner: UInt64) -> Bool
@@ -141,100 +129,153 @@ fn Homes.resides_in(self, local: UInt64, owner: UInt64) -> Bool
 {
   var reached = local
   while self.residences.get(reached) is Some(home) {
-    let Local(next) = home.owner else { return false }
+    let Local(next) = home.owner.storage() else { return false }
     if next == owner { return true }
     reached = next
   }
   false
 }
 
-fn Homes.find_new_home(
-  self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], returned: Option[types.Type], move: Move,
+fn Homes.list_owners_first(self) -> List[UInt64]
+  uses RunForever
+{
+  var ordered: List[UInt64] = List.with_capacity(self.residences.length())
+  var seen: Set[UInt64] = []
+  for resident in self.residences.keys() {
+    var chain: List[UInt64] = []
+    var reached = resident
+    while self.residences.get(reached) is Some(home) && mut seen.insert_new(reached) {
+      mut chain.push(reached)
+      let Local(next) = home.owner.storage() else { break }
+      reached = next
+    }
+    mut chain.reverse()
+    mut ordered.append(own chain)
+  }
+  own ordered
+}
+
+type Positions(residents: Map[UInt64, Position])
+
+fn Positions.find(self, storage: storage_roles.Storage) -> Position {
+  if storage is Local(local) && self.residents.get(local) is Some(position) { position } else { Position(storage, offset: 0) }
+}
+
+fn Homes.locate_residents(self) -> Positions
+  uses Panic, RunForever
+{
+  var positions = Positions(residents: [:])
+  for resident in self.list_owners_first() {
+    let (owner, offset) = self.residences[resident]
+    let whole = positions.find(owner.storage())
+    mut positions.residents.insert(resident, Position(storage: whole.storage, offset: whole.offset + offset))
+  }
+  own positions
+}
+
+fn Homes.find_destination(
+  self, shapes: shapes.Shapes, body: mir.Body[mir.Executable], returned: Option[tables.Id[shapes.Shape]],
+  roles: storage_roles.Roles, move: Move,
 ) -> Option[Residence]
   uses Panic
 {
-  let Local(moved) = move.source.owner else { return None }
-  let source_type = body.locals[moved].local_type
-  if move.source.type == source_type { return Some(Residence(owner: move.target.owner, offset: move.target.offset)) }
-  var destination = Residence(owner: move.target.owner, offset: move.target.offset)
-  if destination.owner is Local(local) && move.target.type == body.locals[local].local_type
+  let Local(moved) = move.source.storage else { return None }
+  let source = shapes.find(body.locals[moved].local_type)
+  var destination = Residence(owner: roles.find_owner(move.target.storage)?, offset: move.target.offset)
+  if move.source.shape == source { return Some(destination) }
+  if move.target.storage is Local(local) && move.target.shape == shapes.find(body.locals[local].local_type)
     && self.residences.get(local) is Some(home)
   {
     destination = home
   }
-  let owner_type = match destination.owner {
-    Local(local) => body.locals[local].local_type
+  let owner = match destination.owner.storage() {
+    Local(local) => shapes.find(body.locals[local].local_type)
     Result => returned?
   }
-  if destination.offset == move.source.offset && layouts.find(owner_type) == layouts.find(source_type) {
+  if destination.offset == move.source.offset && shapes.layout_of(owner) == shapes.layout_of(source) {
     Some(Residence(owner: destination.owner, offset: 0))
   } else {
     None
   }
 }
 
-fn Homes.move_on(
-  mut self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], returned: Option[types.Type],
-  unshareable: Set[UInt64], moves: List[Move],
+fn Homes.reside_in_destinations(
+  mut self, shapes: shapes.Shapes, body: mir.Body[mir.Executable], returned: Option[tables.Id[shapes.Shape]],
+  roles: storage_roles.Roles, moves: List[Move],
 )
   uses Panic, RunForever
 {
   for move in moves {
-    if move.source.owner is Local(moved) && is_large(layouts, body.locals[moved].local_type)
-      && self.find_new_home(layouts, body, returned, move) is Some(home)
+    if move.source.storage is Local(moved) && is_large(shapes, shapes.find(body.locals[moved].local_type))
+      && roles.find_resident(moved) is Some(resident)
+      && self.find_destination(shapes, body, returned, roles, move) is Some(home)
     {
-      mut self.admit(body, unshareable, moved, home)
+      let _ = mut self.admit(resident, home)
     }
   }
 }
 
-fn Homes.stay(
-  mut self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], unshareable: Set[UInt64], moves: List[Move],
-)
+fn Homes.reside_in_sources(
+  mut self, shapes: shapes.Shapes, body: mir.Body[mir.Executable], roles: storage_roles.Roles, moves: List[Move],
+) -> Bool
   uses Panic, RunForever
 {
+  var has_admitted = false
+  let positions = self.locate_residents()
   for move in moves {
-    if move.target.owner is Local(created) && move.target.type == body.locals[created].local_type
-      && move.source.owner is Local(whole)
-      && (body.parameters.contains(whole) || move.source.type != body.locals[whole].local_type)
-      && self.find_top(move.target.owner) is (owner: Local(named), offset: 0)
-      && layouts.find(body.locals[named].local_type) == layouts.find(move.target.type)
+    if move.target.storage is Local(created) && move.target.shape == shapes.find(body.locals[created].local_type)
+      && move.source.storage is Local(whole)
+      && (body.parameters.contains(whole) || move.source.shape != shapes.find(body.locals[whole].local_type))
+      && positions.find(move.target.storage) is (storage: Local(outermost), offset: 0)
+      && shapes.layout_of(shapes.find(body.locals[outermost].local_type)) == shapes.layout_of(move.target.shape)
+      && roles.find_resident(outermost) is Some(resident)
+      && roles.find_owner(move.source.storage) is Some(owner)
     {
-      mut self.admit(body, unshareable, named, Residence(owner: move.source.owner, offset: move.source.offset))
+      if mut self.admit(resident, Residence(owner, offset: move.source.offset)) { has_admitted = true }
     }
   }
+  has_admitted
 }
 
-fn Homes.admit(
-  mut self, body: mir.Body[mir.Executable], unshareable: Set[UInt64], local: UInt64, home: Residence,
-)
-  uses Panic, RunForever
+fn Homes.admit(mut self, resident: storage_roles.Resident, home: Residence) -> Bool
+  uses RunForever
 {
-  if body.parameters.contains(local) || self.residences.contains(local) || unshareable.contains(local) { return }
-  if home.owner is Local(owner) && (unshareable.contains(owner) || self.find_top(home.owner).owner == Owner.Local(local)) { return }
+  let local = resident.local()
+  if self.residences.contains(local) { return false }
+  let storage = home.owner.storage()
+  if self.owners.contains(local) && self.find_outermost(storage) == storage_roles.Storage.Local(local) { return false }
+  if storage is Local(owner) {
+    if owner == local { return false }
+    mut self.owners.insert(owner)
+  }
   mut self.residences.insert(local, home)
+  true
 }
 
-fn Homes.leave_result(mut self, body: mir.Body[mir.Executable])
+fn Homes.evict_assignable_from_result(mut self, body: mir.Body[mir.Executable])
   uses Panic, RunForever
 {
-  for local in 0..body.locals.length() {
-    if self.residences.contains(local) && body.locals[local].is_assignable() && self.find_top(Owner.Local(local)).owner is Result {
-      mut self.residences.remove(local)
+  var in_result: Set[UInt64] = []
+  for resident in self.list_owners_first() {
+    let is_in_result = match self.residences[resident].owner.storage() {
+      Local(owner) => in_result.contains(owner)
+      Result => true
     }
+    if !is_in_result { continue }
+    if body.locals[resident].is_assignable() { mut self.residences.remove(resident) } else { mut in_result.insert(resident) }
   }
 }
 
 fn list_all_moves(
-  layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], returned: Option[types.Type],
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], returned: Option[tables.Id[shapes.Shape]],
 ) -> List[Move]
   uses Panic, RunForever
 {
   var moves: List[Move] = []
   for block in body.blocks.reversed() {
-    mut moves.append(list_returned_moves(layouts, body, returned, block.terminator))
+    mut moves.append(list_returned_moves(shapes, body, returned, block.terminator))
     for statement in block.statements.reversed() {
-      if statement.kind is Run(Assign(target, value, ..)) { mut moves.append(list_moves(layouts, body, target, value)) }
+      if statement.kind is Run(Assign(target, value, ..)) { mut moves.append(list_moves(shapes, body, target, value)) }
     }
   }
   own moves
@@ -291,38 +332,65 @@ fn list_provided(body: mir.Body[mir.Executable]) -> List[UInt64] {
   own provided
 }
 
-fn Homes.measure(
-  self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies,
+fn track_locals(
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies,
+  roles: storage_roles.Roles, moves: List[Move],
 ) -> Tracked
   uses Panic, RunForever
 {
   var locals: collections.Interner[UInt64] = collections.Interner.default()
-  for local, home in self.residences {
-    let _ = mut locals.intern(local)
-    if home.owner is Local(owner) { let _ = mut locals.intern(owner) }
+  var sizes: List[UInt64] = []
+  for move in moves {
+    for span in [move.source, move.target] {
+      if span.storage is Local(local) && roles.find_owner(span.storage) is Some(_) && locals.index_of(local) is None
+        && is_large(shapes, shapes.find(body.locals[local].local_type))
+      {
+        let _ = mut locals.intern(local)
+        mut sizes.push(shapes.layout_of(shapes.find(body.locals[local].local_type)).size)
+      }
+    }
   }
   let holders = list_holders(body, dependencies)
-  var extents: List[Extent] = List.with_capacity(locals.length())
   var read_through: Map[UInt64, List[UInt64]] = [:]
   for index in 0..locals.length() {
-    let local = locals[index]
-    let start = self.find_top(Owner.Local(local)).offset
-    mut extents.push(Extent(start, end: start + layouts.find(body.locals[local].local_type).size))
     var reached: Set[UInt64] = []
-    var pending = [local]
+    var pending = [locals[index]]
     while mut pending.try_pop() is Some(holder) {
       if !mut reached.insert_new(holder) { continue }
       mut read_through.get_or_insert(holder, default: []).push(index)
       if holders.get(holder) is Some(beyond) { mut pending.append_items(beyond) }
     }
   }
-  Tracked(own locals, own extents, own read_through)
+  Tracked(own locals, own sizes, own read_through)
+}
+
+fn Tracked.place(self, homes: Homes) -> Placement
+  uses Panic, RunForever
+{
+  let positions = homes.locate_residents()
+  var extents: List[Extent] = List.with_capacity(self.locals.length())
+  var occupants: Map[storage_roles.Storage, List[UInt64]] = [:]
+  for index in 0..self.locals.length() {
+    let (storage, offset: start) = positions.find(storage_roles.Storage.Local(self.locals[index]))
+    mut extents.push(Extent(storage, start, end: start + self.sizes[index]))
+    mut occupants.get_or_insert(storage, default: []).push(index)
+  }
+  Placement(own extents, own occupants)
+}
+
+fn Placement.list_live(self, storage: storage_roles.Storage, live: collections.BitSet) -> List[UInt64]
+  uses Panic
+{
+  match self.occupants.get(storage) {
+    Some(indices) => indices.filter(fn(index) { live[index] })
+    None => []
+  }
 }
 
 fn Effect.is_empty(self) -> Bool
   cost time O(1)
 {
-  self.moves.is_empty() && self.reads.is_empty() && self.vacated.is_empty() && self.written is None && self.ended.is_empty()
+  self.moves.is_empty() && self.reads.is_empty() && self.vacated.is_empty() && self.written is None
 }
 
 fn Tracked.read(self, place: mir.Place, reads: mut List[UInt64]) {
@@ -332,7 +400,7 @@ fn Tracked.read(self, place: mir.Place, reads: mut List[UInt64]) {
 fn Tracked.select_moves(self, moves: List[Move], reads: mut List[UInt64]) -> List[Move] {
   var selected: List[Move] = []
   for move in moves {
-    if move.source.owner is Local(moved) && self.locals.index_of(moved) is Some(index)
+    if move.source.storage is Local(moved) && self.locals.index_of(moved) is Some(index)
       && reads.find_index(fn(read) { read == index }) is Some(position)
     {
       let _ = mut reads.remove_at(position)
@@ -342,30 +410,30 @@ fn Tracked.select_moves(self, moves: List[Move], reads: mut List[UInt64]) -> Lis
   own selected
 }
 
-fn Tracked.track(self, local: UInt64) -> Option[Owner] {
-  if self.locals.index_of(local) is Some(_) { Some(Owner.Local(local)) } else { None }
+fn Tracked.track(self, local: UInt64) -> Option[storage_roles.Storage] {
+  if self.locals.index_of(local) is Some(_) { Some(storage_roles.Storage.Local(local)) } else { None }
 }
 
 fn frees_nothing(
-  layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], statement: mir.Statement[mir.Executable],
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], statement: mir.Statement[mir.Executable],
 ) -> Bool
   uses Panic, RunForever
 {
   let Added(DropVariantStorage(place, variant)) = statement.kind else { return false }
-  find_span(layouts, body, place) is Some(sum) && places.holds_inline(layouts, sum.type, variant)
+  find_span(shapes, body, place) is Some(sum) && shapes.find_variant(sum.shape, variant) is Inline(_)
 }
 
-fn Tracked.vacate(self, layouts: type_layouts.TypeLayouts, operand: mir.Operand, vacated: mut List[UInt64])
+fn Tracked.vacate(self, shapes: shapes.Shapes, operand: mir.Operand, vacated: mut List[UInt64])
   uses Panic
 {
   if operand is Use(place, operand_type, consumption: MayMove, ..) && place.whole_local() is Some(local)
-    && self.locals.index_of(local) is Some(index) && !layouts.is_plain(operand_type)
+    && self.locals.index_of(local) is Some(index) && !shapes.read(shapes.find(operand_type)).is_plain
   {
     mut vacated.push(index)
   }
 }
 
-fn Tracked.list_vacated(self, layouts: type_layouts.TypeLayouts, statement: mir.Statement[mir.Executable]) -> List[UInt64]
+fn Tracked.list_vacated(self, shapes: shapes.Shapes, statement: mir.Statement[mir.Executable]) -> List[UInt64]
   uses Panic
 {
   var vacated: List[UInt64] = []
@@ -376,11 +444,11 @@ fn Tracked.list_vacated(self, layouts: type_layouts.TypeLayouts, statement: mir.
       mut vacated.push(index)
     }
     Run(Assign(value, ..)) => value.visit_inputs(
-      visit_operand: fn(operand, role) modifies vacated { if role is Stored { self.vacate(layouts, operand, mut vacated) } },
+      visit_operand: fn(operand, role) modifies vacated { if role is Stored { self.vacate(shapes, operand, mut vacated) } },
       visit_capture: fn(_) {},
     )
     Run(Call(call, ..)) => for argument in call.arguments {
-      if argument.mode is Own { self.vacate(layouts, argument.value, mut vacated) }
+      if argument.mode is Own { self.vacate(shapes, argument.value, mut vacated) }
     }
     _ => {}
   }
@@ -388,31 +456,28 @@ fn Tracked.list_vacated(self, layouts: type_layouts.TypeLayouts, statement: mir.
 }
 
 fn Tracked.trace_statement(
-  self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], provided: List[UInt64],
-  step: UInt64, statement: mir.Statement[mir.Executable],
+  self, shapes: shapes.Shapes, body: mir.Body[mir.Executable], provided: List[UInt64],
+  statement: mir.Statement[mir.Executable],
 ) -> Effect
   uses Panic, RunForever
 {
   var reads: List[UInt64] = []
-  if !frees_nothing(layouts, body, statement) {
+  if !frees_nothing(shapes, body, statement) {
     mir.visit_input_places(statement, fn(place) modifies reads { self.read(place, mut reads) })
   }
   if statement.kind is Run(ProvideEnd) { for local in provided { self.read(mir.Place.local(local), mut reads) } }
-  var written: Option[Owner] = None
+  var written: Option[storage_roles.Storage] = None
   if mir.find_written_place(statement) is Some(place) {
     if place.whole_local() is Some(local) { written = self.track(local) } else { self.read(place, mut reads) }
   }
   let moves = if statement.kind is Run(Assign(target, value, ..)) && !reads.is_empty() {
-    self.select_moves(list_moves(layouts, body, target, value), mut reads)
+    self.select_moves(list_moves(shapes, body, target, value), mut reads)
   } else { [] }
-  let ended: List[UInt64] = if statement.kind is Added(EndStorage(locals)) && locals.any(fn(local) { self.track(local) is Some(_) }) {
-    copy locals
-  } else { [] }
-  Effect(step, own moves, own reads, vacated: self.list_vacated(layouts, statement), own written, own ended)
+  Effect(own moves, own reads, vacated: self.list_vacated(shapes, statement), own written)
 }
 
 fn Tracked.trace_terminator(
-  self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], returned: Option[types.Type], step: UInt64,
+  self, shapes: shapes.Shapes, body: mir.Body[mir.Executable], returned: Option[tables.Id[shapes.Shape]],
   terminator: mir.Terminator,
 ) -> Effect
   uses Panic, RunForever
@@ -420,17 +485,17 @@ fn Tracked.trace_terminator(
   let executed: view mir.Terminator = if terminator is IterationEnd(loop_block) { body.blocks[loop_block].terminator } else { terminator }
   var reads: List[UInt64] = []
   executed.visit_places(fn(place) modifies reads { self.read(place, mut reads) })
-  let moves = self.select_moves(list_returned_moves(layouts, body, returned, executed), mut reads)
+  let moves = self.select_moves(list_returned_moves(shapes, body, returned, executed), mut reads)
   let written = match executed {
     For(head) => self.track(head.part)
-    Return(_) if returned is Some(_) => Some(Owner.Result)
+    Return(_) if returned is Some(_) => Some(storage_roles.Storage.Result)
     _ => None
   }
-  Effect(step, own moves, own reads, vacated: [], own written, ended: [])
+  Effect(own moves, own reads, vacated: [], own written)
 }
 
 fn Tracked.trace(
-  self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], returned: Option[types.Type],
+  self, shapes: shapes.Shapes, body: mir.Body[mir.Executable], returned: Option[tables.Id[shapes.Shape]],
 ) -> List[List[Effect]]
   uses Panic, RunForever
   ensures result.length() == body.blocks.length()
@@ -441,72 +506,64 @@ fn Tracked.trace(
     invariant traced.length() == visited.length()
   {
     var effects: List[Effect] = []
-    for step, statement in block.statements.enumerate() {
-      mut effects.push(self.trace_statement(layouts, body, provided, step, statement))
+    for statement in block.statements {
+      mut effects.push(self.trace_statement(shapes, body, provided, statement))
     }
-    mut effects.push(self.trace_terminator(layouts, body, returned, step: block.statements.length(), block.terminator))
+    mut effects.push(self.trace_terminator(shapes, body, returned, block.terminator))
     mut effects.retain(fn(effect) { !effect.is_empty() })
     mut traced.push(own effects)
   }
   own traced
 }
 
+fn Tracked.list_read(self, effect: Effect) -> List[UInt64] {
+  var read = copy effect.reads
+  for move in effect.moves {
+    if move.source.storage is Local(local) && self.locals.index_of(local) is Some(index) { mut read.push(index) }
+  }
+  own read
+}
+
+fn Tracked.list_killed(self, effect: Effect) -> List[UInt64] {
+  var killed = copy effect.vacated
+  if effect.written is Some(Local(local)) && self.locals.index_of(local) is Some(index) { mut killed.push(index) }
+  own killed
+}
+
 fn Tracked.step_back(self, live: mut collections.BitSet, effect: Effect)
   uses Panic
 {
-  if effect.written is Some(Local(local)) && self.locals.index_of(local) is Some(index) { live[index] = false }
-  for index in effect.vacated { live[index] = false }
-  for index in effect.reads { live[index] = true }
-  for move in effect.moves {
-    if move.source.owner is Local(local) && self.locals.index_of(local) is Some(index) { live[index] = true }
-  }
+  for index in self.list_killed(effect) { live[index] = false }
+  for index in self.list_read(effect) { live[index] = true }
 }
 
-fn Tracked.find_live(self, successors: mir.BlockSuccessors, traced: List[List[Effect]]) -> List[collections.BitSet]
-  requires successors.block_count() == traced.length()
+fn Tracked.list_exit_flips(self, traced: List[List[Effect]], successors: mir.BlockSuccessors) -> List[List[UInt64]]
   uses Panic, RunForever
 {
-  let count = traced.length()
-  var entering = List.filled(collections.BitSet.new(self.locals.length()), count)
-  var has_changed = true
-  while has_changed {
-    has_changed = false
-    for distance in 0..count {
-      let block = count - 1 - distance
-      var live = self.join(successors.of(block), entering)
-      for effect in traced[block].reversed() { self.step_back(mut live, effect) }
-      if live != entering[block] {
-        entering[block] = own live
-        has_changed = true
-      }
-    }
+  var exposed = liveness.ExposedReads.over(self.locals.length())
+  for block, effects in traced.enumerate() {
+    for effect in effects { mut exposed.record(block, reads: self.list_read(effect), writes: self.list_killed(effect)) }
   }
-  own entering
+  liveness.list_exit_flips(own exposed, successors.reversed())
 }
 
-fn Tracked.join(self, successors: List[UInt64], entering: List[collections.BitSet]) -> collections.BitSet
+fn Tracked.find_start(self, extents: List[Extent], span: Span) -> UInt64
   uses Panic
 {
-  var live = collections.BitSet.new(self.locals.length())
-  for successor in successors { mut live.union_with(entering[successor]) }
-  live
+  if span.storage is Local(local) && self.locals.index_of(local) is Some(index) { extents[index].start + span.offset } else { span.offset }
 }
 
-fn Tracked.find_start(self, span: Span) -> UInt64
+fn Tracked.list_occupied(
+  self, placement: Placement, storage: storage_roles.Storage, live: collections.BitSet, effect: Effect,
+) -> List[UInt64]
   uses Panic
 {
-  if span.owner is Local(local) && self.locals.index_of(local) is Some(index) { self.extents[index].start + span.offset } else { span.offset }
-}
-
-fn Tracked.list_occupied(self, live: collections.BitSet, effect: Effect) -> List[UInt64]
-  uses Panic
-{
-  var occupied = live.ones()
+  var occupied = placement.list_live(storage, live)
   mut occupied.retain(fn(index) { !effect.vacated.contains(index) })
   mut occupied.append_items(effect.reads)
   for move in effect.moves {
-    if move.source.owner is Local(local) && self.locals.index_of(local) is Some(index)
-      && self.find_start(move.source) != self.find_start(move.target)
+    if move.source.storage is Local(local) && self.locals.index_of(local) is Some(index)
+      && self.find_start(placement.extents, move.source) != self.find_start(placement.extents, move.target)
     {
       mut occupied.push(index)
     }
@@ -514,119 +571,94 @@ fn Tracked.list_occupied(self, live: collections.BitSet, effect: Effect) -> List
   own occupied
 }
 
-fn Tracked.overlaps(self, written: Owner, occupied: UInt64) -> Bool
+fn Tracked.find_written(self, extents: List[Extent], written: storage_roles.Storage) -> Option[Extent]
   uses Panic
 {
-  let Local(local) = written else { return true }
-  let Some(index) = self.locals.index_of(local) else { return false }
-  let (first, second) = (self.extents[index], self.extents[occupied])
-  first.start < second.end && second.start < first.end
+  match written {
+    Result => Some(Extent(storage: written, start: 0, end: UInt64.maximum))
+    Local(local) => Some(extents[self.locals.index_of(local)?])
+  }
 }
 
-fn Homes.separate(mut self, tracked: Tracked, live: collections.BitSet, effect: Effect)
+fn Extent.overlaps(self, other: Extent) -> Bool
+  cost time O(1)
+{
+  self.storage == other.storage && self.start < other.end && other.start < self.end
+}
+
+fn Homes.separate(mut self, tracked: Tracked, placement: Placement, live: collections.BitSet, effect: Effect)
   uses Panic, RunForever
 {
   let Some(written) = effect.written else { return }
-  for index in tracked.list_occupied(live, effect) {
+  let Some(overwritten) = tracked.find_written(placement.extents, written) else { return }
+  for index in tracked.list_occupied(placement, overwritten.storage, live, effect) {
     let occupied = tracked.locals[index]
-    if written == Owner.Local(occupied) || !tracked.overlaps(written, index) { continue }
-    if self.find_top(written).owner != self.find_top(Owner.Local(occupied)).owner { continue }
-    let moved_out = if written is Local(local) && !self.resides_in(occupied, owner: local) { local } else { occupied }
-    mut self.residences.remove(moved_out)
+    let storage = storage_roles.Storage.Local(occupied)
+    if written == storage || !overwritten.overlaps(placement.extents[index]) { continue }
+    if self.find_outermost(written) != self.find_outermost(storage) { continue }
+    let evicted = if written is Local(local) && !self.resides_in(occupied, owner: local) { local } else { occupied }
+    mut self.residences.remove(evicted)
   }
 }
 
-fn Homes.separate_from_parameter(mut self, tracked: Tracked, parameter: UInt64, live: collections.BitSet)
-  uses Panic, RunForever
-{
-  for index in live.ones() {
-    if self.resides_in(tracked.locals[index], owner: parameter) { mut self.residences.remove(tracked.locals[index]) }
-  }
-}
-
-fn Homes.list_ended_owners(self, tracked: Tracked, live: collections.BitSet, ended: List[UInt64]) -> List[UInt64]
-  uses Panic, RunForever
-{
-  let occupied: Set[Owner] = Set.from_elements(live.ones().map(fn(index) { self.find_top(Owner.Local(tracked.locals[index])).owner }))
-  var owners: List[UInt64] = []
-  for local in ended {
-    let top = self.find_top(Owner.Local(local)).owner
-    if top is Local(owner) && !occupied.contains(top) && !owners.contains(owner) { mut owners.push(owner) }
-  }
-  own owners
-}
-
-internal fn SharedStorage.list_ended(self, block: UInt64, index: UInt64, ended: List[UInt64]) -> List[UInt64] {
-  copy self.ends.get(Step(block, index)).unwrap_or(ended)
-}
-
-type Lives(tracked: Tracked, traced: List[List[Effect]], leaving: List[collections.BitSet])
-
-fn Homes.find_lives(
-  self, layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies,
-  returned: Option[types.Type],
+fn find_lives(
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies,
+  returned: Option[tables.Id[shapes.Shape]], roles: storage_roles.Roles, moves: List[Move],
 ) -> Lives
   uses Panic, RunForever
 {
-  let tracked = self.measure(layouts, body, dependencies)
-  let traced = tracked.trace(layouts, body, returned)
-  let successors = body.dataflow_successors()
-  let entering = tracked.find_live(successors, traced)
-  let leaving = List.generate(body.blocks.length(), fn(block) { tracked.join(successors.of(block), entering) })
-  Lives(own tracked, own traced, own leaving)
+  let tracked = track_locals(shapes, body, dependencies, roles, moves)
+  let traced = tracked.trace(shapes, body, returned)
+  let exit_flips = tracked.list_exit_flips(traced, body.dataflow_successors())
+  Lives(own tracked, own traced, own exit_flips)
 }
 
-fn Homes.separate_all(mut self, body: mir.Body[mir.Executable], lives: Lives)
-  uses Panic, RunForever
+fn Lives.visit_effects(
+  self, visit: (fn(UInt64, Effect, collections.BitSet) uses generic Granted modifies captures),
+)
+  uses Panic, generic Granted
 {
-  for block, effects in lives.traced.enumerate() {
-    var live = copy lives.leaving[block]
+  var leaving = collections.BitSet.new(self.tracked.locals.length())
+  for block, effects in self.traced.enumerate() {
+    for index in self.exit_flips[block] { mut leaving.flip(index) }
+    if effects.is_empty() { continue }
+    var live = copy leaving
     for effect in effects.reversed() {
-      mut self.separate(lives.tracked, live, effect)
-      lives.tracked.step_back(mut live, effect)
-    }
-    if block == mir.entry_block {
-      for parameter in body.parameters { mut self.separate_from_parameter(lives.tracked, parameter, live) }
+      visit(block, effect, live)
+      self.tracked.step_back(mut live, effect)
     }
   }
 }
 
-fn Homes.list_ends(self, lives: Lives) -> Map[Step, List[UInt64]]
+fn Homes.separate_all(mut self, lives: Lives)
   uses Panic, RunForever
 {
-  var ends: Map[Step, List[UInt64]] = [:]
-  for block, effects in lives.traced.enumerate() {
-    var live = copy lives.leaving[block]
-    for effect in effects.reversed() {
-      if !effect.ended.is_empty() {
-        mut ends.insert(Step(block, index: effect.step), self.list_ended_owners(lives.tracked, live, effect.ended))
-      }
-      lives.tracked.step_back(mut live, effect)
-    }
-  }
-  own ends
+  let placement = lives.tracked.place(self)
+  lives.visit_effects(fn(_, effect, live) modifies self { mut self.separate(lives.tracked, placement, live, effect) })
 }
 
 internal fn share_storage(
-  layouts: type_layouts.TypeLayouts, body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies,
-  returned: Option[types.Type],
-) -> SharedStorage
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], dependencies: mir.BodyDependencies,
+  returned: Option[tables.Id[shapes.Shape]],
+) -> Map[UInt64, Position]
   uses Panic, RunForever
 {
-  let moves = list_all_moves(layouts, body, returned)
-  if moves.is_empty() { return SharedStorage(residences: [:], ends: [:]) }
-  let unshareable = list_unshareable(body)
-  var homes = Homes(residences: [:])
-  mut homes.move_on(layouts, body, returned, unshareable, moves)
-  mut homes.leave_result(body)
-  if !homes.residences.is_empty() { mut homes.separate_all(body, homes.find_lives(layouts, body, dependencies, returned)) }
-  mut homes.stay(layouts, body, unshareable, moves)
-  mut homes.leave_result(body)
-  if homes.residences.is_empty() { return SharedStorage(residences: [:], ends: [:]) }
-  let lives = homes.find_lives(layouts, body, dependencies, returned)
-  mut homes.separate_all(body, lives)
-  let ends = homes.list_ends(lives)
-  var residences: Map[UInt64, Residence] = [:]
-  for local in homes.residences.keys() { mut residences.insert(local, homes.find_top(Owner.Local(local))) }
-  SharedStorage(own residences, own ends)
+  let moves = list_all_moves(shapes, body, returned)
+  if moves.is_empty() { return [:] }
+  let roles = storage_roles.Roles.of_body(body)
+  var homes = Homes(residences: [:], owners: [])
+  mut homes.reside_in_destinations(shapes, body, returned, roles, moves)
+  mut homes.evict_assignable_from_result(body)
+  let has_destinations = !homes.residences.is_empty()
+  if !has_destinations && !(mut homes.reside_in_sources(shapes, body, roles, moves)) {
+    return [:]
+  }
+  let lives = find_lives(shapes, body, dependencies, returned, roles, moves)
+  mut homes.separate_all(lives)
+  if has_destinations && mut homes.reside_in_sources(shapes, body, roles, moves) {
+    mut homes.evict_assignable_from_result(body)
+    mut homes.separate_all(lives)
+  }
+  let positions = homes.locate_residents()
+  own positions.residents
 }

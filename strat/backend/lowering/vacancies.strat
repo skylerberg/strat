@@ -1,0 +1,282 @@
+use backend.emission
+use backend.expansion
+use backend.lowering.shared_storage
+use backend.shapes
+use backend.ssa
+use backend.values
+use core.types
+use mir.mir
+use mir.typing
+use standard.collections
+use type_properties
+
+type Size(region: UInt64, bytes: UInt64)
+
+type Event = Vacates(step: shared_storage.Step, size: Size) | Builds(step: shared_storage.Step, size: Size)
+
+type Vacated(step: shared_storage.Step, size: UInt64)
+
+type NumberedEvent = Vacates(vacated: Vacated) | Builds(step: shared_storage.Step, size: UInt64)
+
+type SizedEvents(numbers: collections.Interner[Size], events: List[List[NumberedEvent]])
+
+internal type Plan(
+  reused: Set[shared_storage.Step],
+  sources: Map[shared_storage.Step, shared_storage.Step],
+  entering: Map[UInt64, List[shared_storage.Step]],
+)
+
+fn find_place_type(
+  shapes: shapes.Shapes, body: mir.Body[mir.Executable], place: mir.Place,
+) -> types.Type
+  uses Panic, RunForever
+{
+  typing.Typing(definitions: shapes.definitions, bounds: type_properties.Bounds.none(), reflects: false, hides_views: false)
+    .find_place_type(body.locals, place).expect("a vacated place selects a part that its value does not have")
+}
+
+fn list_events(shapes: shapes.Shapes, body: mir.Body[mir.Executable]) -> List[List[Event]]
+  uses Panic, RunForever
+{
+  body.blocks.enumerate().map(fn((index, block)) {
+    let find_size = fn(sum: types.Type, variant: types.VariantIndex) {
+      match shapes.find_variant(shapes.find(sum), variant) {
+        Boxed(contents, ..) => Some(Size(region: block.region.entry, bytes: shapes.layout_of(contents).size))
+        Inline(_) => None
+      }
+    }
+    var events: List[Event] = []
+    for position, statement in block.statements.enumerate() {
+      let step = shared_storage.Step(block: index, index: position)
+      match statement.kind {
+        Added(DropVariantStorage(place, variant)) =>
+          if find_size(find_place_type(shapes, body, place), variant) is Some(size) { mut events.push(Event.Vacates(step, size)) }
+        Run(Assign(value: Construct(variant: Some(variant), constructed_type, ..), ..)) =>
+          if find_size(constructed_type, variant) is Some(size) { mut events.push(Event.Builds(step, size)) }
+        _ => {}
+      }
+    }
+    events
+  })
+}
+
+fn number_event(numbers: collections.Interner[Size], event: Event) -> Option[NumberedEvent] {
+  match event {
+    Vacates(step, size) => Some(NumberedEvent.Vacates(Vacated(step, size: numbers.index_of(size)?)))
+    Builds(step, size) => Some(NumberedEvent.Builds(step, size: numbers.index_of(size)?))
+  }
+}
+
+fn number_sizes(events: List[List[Event]]) -> SizedEvents
+  uses Panic
+{
+  var vacated: Set[Size] = []
+  for listed in events { for event in listed { if event is Vacates(size, ..) { mut vacated.insert(size) } } }
+  var numbers: collections.Interner[Size] = collections.Interner.default()
+  for listed in events {
+    for event in listed { if event is Builds(size, ..) && vacated.contains(size) { let _ = mut numbers.intern(size) } }
+  }
+  let numbered = events.map(fn(listed) { listed.filter_map(fn(event) { number_event(numbers, event) }) })
+  SizedEvents(own numbers, events: own numbered)
+}
+
+fn precede(demand: mut List[UInt64], event: NumberedEvent)
+  uses Panic
+{
+  match event {
+    Vacates(vacated) => if demand[vacated.size] > 0 { demand[vacated.size] -= 1 }
+    Builds(size, ..) => demand[size] += 1
+  }
+}
+
+fn SizedEvents.join_demands(
+  self, body: mir.Body[mir.Executable], successors: List[UInt64], entering: List[List[UInt64]],
+) -> List[UInt64]
+  uses Panic
+{
+  var demand: List[UInt64] = List.filled(0, count: self.numbers.length())
+  for target in successors {
+    let begun = body.blocks[target].region.entry
+    for size in 0..demand.length() {
+      let begins_again = begun == target && self.numbers[size].region == begun
+      if !begins_again && entering[target][size] > demand[size] { demand[size] = entering[target][size] }
+    }
+  }
+  own demand
+}
+
+type Demands(entering: List[List[UInt64]], leaving: List[List[UInt64]])
+
+fn SizedEvents.find_demands(self, body: mir.Body[mir.Executable]) -> Demands
+  uses Panic, RunForever
+{
+  let successors = body.dataflow_successors()
+  let count = body.blocks.length()
+  var entering: List[List[UInt64]] = List.filled(List.filled(0, count: self.numbers.length()), count)
+  var leaving = copy entering
+  var has_changed = true
+  while has_changed {
+    has_changed = false
+    for distance in 0..count {
+      let block = count - 1 - distance
+      let after = self.join_demands(body, successors.of(block), entering)
+      var before = copy after
+      for event in self.events[block].reversed() { precede(mut before, event) }
+      leaving[block] = own after
+      if before != entering[block] {
+        entering[block] = own before
+        has_changed = true
+      }
+    }
+  }
+  Demands(own entering, own leaving)
+}
+
+fn list_demands_behind(events: List[NumberedEvent], leaving: List[UInt64]) -> List[List[UInt64]]
+  uses Panic
+{
+  var demand = copy leaving
+  var behind: List[List[UInt64]] = List.with_capacity(events.length())
+  for event in events.reversed() {
+    mut behind.push(copy demand)
+    precede(mut demand, event)
+  }
+  mut behind.reverse()
+  own behind
+}
+
+fn retain_demanded(held: mut List[Vacated], demand: List[UInt64])
+  uses Panic
+{
+  var remaining = copy demand
+  var retained: List[Vacated] = []
+  for vacated in held.reversed() {
+    if remaining[vacated.size] == 0 { continue }
+    remaining[vacated.size] -= 1
+    mut retained.push(vacated)
+  }
+  mut retained.reverse()
+  held = own retained
+}
+
+fn take_latest(held: mut List[Vacated], size: UInt64) -> Option[Vacated]
+  uses Panic
+{
+  for distance in 1..=held.length() {
+    let position = held.length() - distance
+    if held[position].size == size { return Some(mut held.remove_at(position)) }
+  }
+  None
+}
+
+fn meet(arriving: mut Map[UInt64, List[Vacated]], target: UInt64, held: List[Vacated]) {
+  if mut arriving.get_mut(target) is Some(known) {
+    mut known.retain(fn(vacated) { held.contains(vacated) })
+  } else {
+    mut arriving.insert(target, copy held)
+  }
+}
+
+fn SizedEvents.place(self, body: mir.Body[mir.Executable], demands: Demands) -> Plan
+  uses Panic, RunForever
+{
+  let tasks = Set.from_elements(body.list_task_regions().map(fn(region) { region.entry }))
+  var plan = Plan(reused: [], sources: [:], entering: [:])
+  var arriving: Map[UInt64, List[Vacated]] = [:]
+  for block, basic in body.blocks.enumerate() {
+    var held = (mut arriving.take(block)).unwrap_or([])
+    retain_demanded(mut held, demands.entering[block])
+    if !held.is_empty() { mut plan.entering.insert(block, held.map(fn(vacated) { vacated.step })) }
+    let events = self.events[block]
+    for event, demand in events.zip(list_demands_behind(events, demands.leaving[block])) {
+      match event {
+        Vacates(vacated) => if demand[vacated.size] > 0 {
+          mut held.push(vacated)
+          mut plan.reused.insert(vacated.step)
+        }
+        Builds(step, size) =>
+          if take_latest(mut held, size) is Some(source) { mut plan.sources.insert(step, source.step) }
+      }
+    }
+    basic.terminator.visit_direct_successors(fn(target) modifies arriving {
+      if target > block && !tasks.contains(target) { meet(mut arriving, target, held) }
+    })
+  }
+  own plan
+}
+
+internal fn plan(shapes: shapes.Shapes, body: mir.Body[mir.Executable]) -> Plan
+  uses Panic, RunForever
+{
+  let sized = number_sizes(list_events(shapes, body))
+  if sized.numbers.length() == 0 { return Plan(reused: [], sources: [:], entering: [:]) }
+  sized.place(body, sized.find_demands(body))
+}
+
+type Held(step: shared_storage.Step, vacancy: expansion.Vacancy)
+
+internal type HeldVacancies(plan: view Plan, held: List[Held], passed: Map[UInt64, List[Held]])
+
+internal fn HeldVacancies.none(plan: view Plan) -> HeldVacancies {
+  HeldVacancies(plan, held: [], passed: [:])
+}
+
+internal fn HeldVacancies.enter(mut self, block: UInt64) {
+  self.held = (mut self.passed.take(block)).unwrap_or([])
+}
+
+internal fn HeldVacancies.vacate(
+  mut self,
+  shapes: shapes.Shapes,
+  builder: mut emission.Builder,
+  step: shared_storage.Step,
+  sum: values.Place,
+  variant: types.VariantIndex,
+)
+  uses Panic, RunForever
+{
+  let Boxed(pointer, contents: boxed) = shapes.find_variant(sum.shape(), variant) else { return }
+  let contents = shapes.layout_of(boxed)
+  let box = sum.load_word(mut builder, pointer.offset, ssa.Loaded.Outward)
+  if self.plan.reused.contains(step) {
+    mut self.held.push(Held(step, vacancy: expansion.vacate_box(box, contents)))
+  } else {
+    expansion.free_box(mut builder, box, contents)
+  }
+}
+
+internal fn HeldVacancies.take(mut self, step: shared_storage.Step) -> Option[expansion.Vacancy]
+  uses Panic
+{
+  let source = self.plan.sources.get(step)?
+  let position = self.held.find_index(fn(held) { held.step == source }).expect("compiler bug: a planned vacancy is not held")
+  Some((mut self.held.remove_at(position)).vacancy)
+}
+
+fn HeldVacancies.release_unpassed(self, builder: mut emission.Builder, target: UInt64) -> List[Held]
+  uses Panic
+{
+  let entering = (copy self.plan.entering.get(target)).unwrap_or([])
+  var passed: List[Held] = []
+  for held in self.held {
+    if entering.contains(held.step) { mut passed.push(held) } else { held.vacancy.release(mut builder) }
+  }
+  if passed.length() != entering.length() { Panic.crash("compiler bug: a block begins with a vacancy that an edge into it does not hold") }
+  own passed
+}
+
+internal fn HeldVacancies.pass(mut self, builder: mut emission.Builder, target: UInt64)
+  uses Panic
+{
+  mut self.passed.insert(target, self.release_unpassed(mut builder, target))
+}
+
+internal fn HeldVacancies.repeat(self, builder: mut emission.Builder, target: UInt64)
+  uses Panic
+{
+  let _ = self.release_unpassed(mut builder, target)
+}
+
+internal fn HeldVacancies.release_all(self, builder: mut emission.Builder) {
+  for held in self.held { held.vacancy.release(mut builder) }
+}

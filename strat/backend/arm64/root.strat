@@ -1,59 +1,78 @@
-use backend.arm64.address_plans
-use backend.arm64.assembly as assembly_module
-use backend.arm64.bit_selection
-use backend.arm64.block_drafts
+use backend.arm64.assembly
 use backend.arm64.call_selection
 use backend.arm64.comparison_selection
 use backend.arm64.conventions
-use backend.arm64.demands
 use backend.arm64.exit_selection
-use backend.arm64.flags
-use backend.arm64.float_selection
-use backend.arm64.integer_selection
-use backend.arm64.joined_values
 use backend.arm64.machine
-use backend.arm64.memory_selection
-use backend.arm64.rematerializable as rematerializable_module
+use backend.arm64.node_selection
 use backend.arm64.rendering
 use backend.arm64.routines
 use backend.arm64.stack_frame
-use backend.arm64.value_definitions
-use backend.arm64.vector_selection
 use backend.object
 use backend.registers
-use backend.scalar.pieces
-use backend.selection.calls
-use backend.selection.control_flow
-use backend.selection.frame_layout
+use backend.selection
+use backend.selection.alignment
+use backend.selection.arithmetic
+use backend.selection.computations
+use backend.selection.demand
 use backend.selection.spills
-use backend.ssa
+use backend.selection.switch_positions
+use backend.selection.walk
+use backend.ssa.addressing
 use backend.ssa.frame_size
-use backend.ssa.lowered_forms
-use backend.stack_slots.placed_functions
 use backend.symbol
-use standard.numbers.integers
-use standard.ordering
 use support.platform
 
-public fn generate_with_clobbers(
-  placed: placed_functions.PlacedFunction,
-  name: String,
-  system: platform.Os,
-  features: machine.Features,
+public let foldable_strides: addressing.Addressing = addressing.Addressing.ScaleOfAccess
+
+let upper_bits: arithmetic.UpperBits = arithmetic.UpperBits.Zero
+
+let fewest_table_cases: UInt64 = 4
+
+type Selection(
+  blocks: List[walk.SelectedBlock[machine.Instruction, machine.Exit]], classes: List[registers.RegisterClass], slots_end: UInt64,
+  callee_saved: UInt64,
+)
+  invariant slots_end <= frame_size.greatest_stack_bytes
+
+fn select(
+  scheduled: selection.ScheduledFunction, system: platform.Os, features: machine.Features, callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Result[Selection, frame_size.FrameTooLarge]
+  uses Panic
+  ensures result is Ok(selected) ==> walk.lie_in_regions(selected.blocks, scheduled.heat().regions().regions.length())
+{
+  let used_conventions = conventions.conventions_on(system)
+  let (layout, slots) = walk.place_contents(scheduled, used_conventions)?
+  let computations = computations.Computations.of(scheduled, slots.offsets, upper_bits)
+  let (blocks, classes) = own walk.select_backward(
+    computations, fewest_table_cases,
+    select_exit: fn(
+      point, demanded: mut demand.Demand, code: mut List[machine.Instruction], positions: mut switch_positions.Positions, exit,
+    ) {
+      exit_selection.select_exit(point, mut demanded, mut code, mut positions, system, layout, exit, callee_clobbers)
+    },
+    select_node: fn(point, demanded: mut demand.Demand, code: mut List[machine.Instruction], node, has_flag_reader) {
+      node_selection.select_node(point, mut demanded, mut code, system, features, node, callee_clobbers, has_flag_reader)
+    },
+    repeat_flags: comparison_selection.repeat_flags,
+    sets_flags: fn(instruction) { instruction.sets_flags() },
+    receive_arguments: fn(demanded: mut demand.Demand) { call_selection.receive_arguments(computations, mut demanded, system, layout) },
+  )
+  let callee_saved = used_conventions.of(scheduled.function().signature()).saved_registers(layout)
+  Ok(Selection(own blocks, own classes, slots_end: slots.end, callee_saved))
+}
+
+public fn generate(
+  scheduled: selection.ScheduledFunction, name: String, system: platform.Os, features: machine.Features,
   callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> Result[object.Generated, frame_size.FrameTooLarge]
   uses Panic
 {
-  let function = placed.function()
-  let identity = function.symbol()
-  let program = select_program_with_clobbers(placed, system, features, callee_clobbers)?
-  let convention = conventions.convention_of(function.header().function.signature, system)
-  let slots_end = program.slots_end
-  let callee_saved = convention.saved_registers(program.layout)
-  let separated = rendering.separate(own program, callee_saved)
+  let (blocks, classes, slots_end, callee_saved) = own select(scheduled, system, features, callee_clobbers)?
+  let separated = rendering.separate(own blocks, own classes, regions: copy scheduled.heat().regions(), callee_saved)
   let (problem, code, constants) = match own separated {
     Ok(separation) => own separation
-    Err(redefinition) => Panic.crash("instruction selection for arm64: ${redefinition.describe()} in ${name}")
+    Err(defect) => Panic.crash("instruction selection for arm64: ${defect.describe()} in ${name}")
   }
   let allocation = match registers.allocate(problem) {
     Ok(allocation) => own allocation
@@ -61,19 +80,13 @@ public fn generate_with_clobbers(
   }
   let frame = stack_frame.lay_out_frame(slots_end, spills.plan_spills(allocation), allocation.list_saved())?
   let clobbers = frame.find_clobbers(allocation.occupied()) | conventions.written_by_each_function
-  let assembly = match assembly_module.emit_program(allocation, own code, constants, frame, identity) {
-    Ok(assembly) => own assembly
+  match assembly.emit_program(allocation, own code, constants, frame, scheduled.symbol()) {
+    Ok(emitted) => {
+      let alignment = alignment.align_function(scheduled.function().signature(), machine.instruction_alignment)
+      Ok(object.Generated(fragment: rendering.seal(own emitted, scheduled.symbol(), name, alignment), clobbers))
+    }
     Err(excess) => Panic.crash("${name} has no machine code: ${excess.describe()}")
   }
-  Ok(object.Generated(fragment: rendering.seal(own assembly, identity, name), clobbers))
-}
-
-public fn generate(
-  placed: placed_functions.PlacedFunction, name: String, system: platform.Os, features: machine.Features,
-) -> Result[object.Fragment, frame_size.FrameTooLarge]
-  uses Panic
-{
-  Ok(generate_with_clobbers(placed, name, system, features, callee_clobbers: [:])?.fragment)
 }
 
 public fn generate_machine_routine(
@@ -81,303 +94,9 @@ public fn generate_machine_routine(
 ) -> object.Fragment {
   let identity = symbol.Symbol.Machine(routine)
   match routine {
-    SwitchStack => rendering.seal(rendering.assemble_words(routines.encode_stack_switch()), identity, "strat_switch_stack")
-    StartStack => rendering.seal(rendering.assemble_words(routines.encode_stack_start()), identity, "strat_start_stack")
+    SwitchStack => rendering.seal(rendering.assemble_words(routines.encode_stack_switch()), identity, "strat_switch_stack", alignment.of_frequent_code)
+    StartStack => rendering.seal(rendering.assemble_words(routines.encode_stack_start()), identity, "strat_start_stack", machine.instruction_alignment)
     ReadFramePointer =>
-      rendering.seal(rendering.assemble_words([routines.read_frame_pointer, stack_frame.return_to_caller]), identity, "strat_read_frame_pointer")
-  }
-}
-
-fn select_operation(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  output: ssa.ValueId,
-  operation: ssa.Operation,
-)
-  requires !(operation is SlotAddress(_) | SymbolAddress(..))
-  requires values.knows(output) && ssa.operation_refers_below(operation, count: values.count())
-{
-  let destination = registers.VirtualRegister(output.index)
-  match operation {
-    Constant(type, bits) => demands.select_constant(mut supply, mut code, destination, type, bits)
-    SymbolAddress(..) | SlotAddress(_) => unreachable
-    Unary(operator: OnInteger(operator, width), value) =>
-      bit_selection.select_integer_unary(values, mut supply, mut code, operator, width, destination, value)
-    Unary(operator: OnFloat(operator, precision), value) => {
-      let source = demands.use_value(values, mut supply, mut code, value)
-      float_selection.select_float_unary(mut code, operator, precision, destination, source)
-    }
-    Binary(operator: OnIntegers(operator, width), left, right) =>
-      integer_selection.select_integers(values, mut supply, mut code, operator, width, destination, first: left, second: right)
-    Binary(operator: OnFloats(operator, precision), left, right) =>
-      float_selection.select_floats(values, mut supply, mut code, operator, precision, destination, left, right)
-    FusedMultiplyAdd(precision, first, second, addend) => {
-      let first_register = demands.use_value(values, mut supply, mut code, value: first)
-      let second_register = demands.use_value(values, mut supply, mut code, value: second)
-      let third_register = demands.use_value(values, mut supply, mut code, value: addend)
-      mut code.push(
-        machine.ternary(
-          float_selection.encode_precision(precision) | float_selection.float_multiply_add,
-          destination,
-          first: first_register,
-          second: second_register,
-          third: third_register,
-        ),
-      )
-    }
-    Compare(comparison, left, right) => {
-      let computed = values.product_of(check: output)
-      let condition = comparison_selection.select_comparison(values, mut supply, mut code, comparison, left, right, computed)
-      mut code.push(machine.encode_sequence(destination, [machine.set_condition | (condition.inverted().code << 12)]))
-    }
-    Convert(conversion, value) => float_selection.select_conversion(values, mut supply, mut code, conversion, destination, value)
-    Select(type, condition, yes, no) =>
-      comparison_selection.select_choice(values, mut supply, mut code, type, destination, condition, yes, no)
-    ElementAddress(base, index, stride, offset) =>
-      address_plans.select_element_address(values, mut supply, mut code, destination, base, index, stride, offset)
-    VectorConstant(bits, ..) => rematerializable_module.select_vector_constant(mut supply, mut code, destination, bits)
-    VectorUnary(operator, lane, value, ..) =>
-      vector_selection.select_vector_unary(values, mut supply, mut code, operator, lane, destination, value)
-    VectorBinary(operator, lane, left, right, ..) =>
-      vector_selection.select_vector_binary(values, mut supply, mut code, operator, lane, destination, left, right)
-  }
-}
-
-fn select_definition(values: value_definitions.Values, supply: mut machine.RegisterSupply, code: mut List[machine.Instruction], value: ssa.ValueId)
-  requires values.knows(value)
-{
-  let destination = registers.VirtualRegister(value.index)
-  match values.definition(value) {
-    Pure(operation) => select_operation(values, mut supply, mut code, output: value, operation)
-    StackAddress(offset) => demands.add_displacement(
-      mut supply,
-      mut code,
-      destination,
-      base: machine.Base.StackPointer,
-      displacement: integers.from_integer[Int64, UInt64](offset.bytes),
-    )
-    StaticAddress(target, offset) => demands.select_symbol_address(mut supply, mut code, destination, target, offset)
-    Pinned(_) => {}
-  }
-}
-
-fn select_steps(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  pieces: mut List[List[machine.LocatedInstruction]],
-  header: ssa.Header,
-  layouts: calls.CallLayouts,
-  steps: List[lowered_forms.LoweredStep],
-  schedule: mut List[value_definitions.Scheduled],
-  system: platform.Os,
-  features: machine.Features,
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-)
-  requires forall i in 0..steps.length() =>
-    lowered_forms.lowered_step_is_declared(header, steps[i])
-      && lowered_forms.lowered_step_refers_below(steps[i], count: values.count())
-  requires layouts.describe(header)
-  requires forall i in 0..schedule.length() => values.knows(schedule[i].value)
-  ensures forall i in 0..schedule.length() => values.knows(schedule[i].value)
-{
-  mut schedule.sort_by_stable(fn(first, second) { ordering.compare(second.position, first.position) })
-  var next: UInt64 = 0
-  var position = steps.length()
-  var paired_store_operands: List[List[machine.Instruction]] = []
-  var joined_loads: Map[UInt64, UInt64] = [:]
-  while true
-    invariant position <= steps.length() && next <= schedule.length()
-    invariant forall i in 0..schedule.length() => values.knows(schedule[i].value)
-    decreases position
-  {
-    while next < schedule.length()
-      invariant next <= schedule.length()
-    {
-      let scheduled = schedule[next]
-      if scheduled.position < position {
-        break
-      }
-      next += 1
-      if supply.demanded.contains(scheduled.value) {
-        var code: List[machine.Instruction] = []
-        select_definition(values, mut supply, mut code, scheduled.value)
-        mut pieces.push(stack_frame.locate(own code, origins: []))
-      }
-    }
-    if position == 0 {
-      break
-    }
-    if mut paired_store_operands.try_pop() is Some(operands) {
-      mut pieces.push(stack_frame.locate(own operands, origins: []))
-      position -= 1
-      continue
-    }
-    if memory_selection.find_zero_store_run(values, steps, end: position) is Some((start, base, start_offset, total_bytes)) {
-      var code: List[machine.Instruction] = []
-      memory_selection.select_zero_run(values, mut supply, mut code, base_value: base, start_offset, total_bytes)
-      mut pieces.push(stack_frame.locate(own code, origins: []))
-      position = start
-      continue
-    }
-    position -= 1
-    let step = steps[position]
-    if position > 0
-      && memory_selection.find_zero_store_run(values, steps, end: position) is None
-      && memory_selection.select_store_pair(values, mut supply, first: steps[position - 1], second: step) is Some(pair)
-    {
-      mut pieces.push(stack_frame.locate(own pair.stores, origins: []))
-      mut pieces.push(stack_frame.locate(own pair.second_operands, origins: []))
-      mut paired_store_operands.push(own pair.first_operands)
-      continue
-    }
-    let joined = mut joined_loads.take(position)
-    if joined is None
-      && memory_selection.find_adjacent_load(values, steps, position) is Some(earlier)
-      && !joined_loads.contains_key(earlier)
-    {
-      mut joined_loads.insert(earlier, position)
-      continue
-    }
-    var code: List[machine.Instruction] = []
-    select_step(values, mut supply, mut code, system, features, header, layouts, step, callee_clobbers)
-    if joined is Some(later) && later < steps.length() {
-      select_step(values, mut supply, mut code, system, features, header, layouts, step: steps[later], callee_clobbers)
-    }
-    mut pieces.push(stack_frame.locate(own code, origins: step.trace(header)))
-  }
-}
-
-let fewest_table_cases: UInt64 = 4
-
-fn select_program_with_clobbers(
-  placed: placed_functions.PlacedFunction,
-  system: platform.Os,
-  features: machine.Features,
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[machine.Program, frame_size.FrameTooLarge] {
-  let function = placed.function()
-  let header = function.header()
-  let defined_values = function.values()
-  let source_blocks = function.blocks()
-  let count = source_blocks.length()
-  let flow = control_flow.lower(function, fewest_table_cases)
-  let checked_products = joined_values.find_checked_products(defined_values)
-  var schedule = joined_values.schedule_operations(function, checked_products)
-  let described = header.function.signature
-  let layout = conventions.convention_of(described, system).lay_out(described)?
-  let layouts = calls.lay_out_calls(
-    header, convention_of: fn(called) { copy conventions.convention_of(called, system) },
-  )?
-  let outgoing_bytes = calls.measure_outgoing(
-    function, layout, layouts, convention_of: fn(called) { copy conventions.convention_of(called, system) },
-  )
-  let slots = frame_layout.place_slots(placed.placement(), outgoing_bytes)?
-  var values = value_definitions.define_values(function, slots.offsets, own checked_products)
-  block_drafts.count_users(mut values, function, schedule)
-  values.flag_sources = flags.select_flag_sources(values, function, flow.shared_targets, mut schedule)
-  var supply = machine.RegisterSupply(
-    classes: List.generate(defined_values.length(), fn(index) {
-      calls.class_of(lowered_forms.type_of(defined_values, ssa.ValueId(index)))
-    }),
-    rematerializable: [:],
-    demanded: [],
-    copies_static_values: false,
-  )
-  var positions: Map[control_flow.Position, registers.VirtualRegister] = [:]
-  let regions = function.profile().regions()
-  let region_count = regions.regions.length()
-  var blocks: List[machine.MachineBlock] = List.with_capacity(flow.blocks.length())
-  for distance in 0..flow.blocks.length()
-    invariant schedule.length() == source_blocks.length() && blocks.length() == distance
-    invariant forall i in 0..blocks.length() => blocks[i].heat.region.index < region_count
-    invariant value_definitions.are_scheduled_below(schedule, count: values.count())
-  {
-    let (source, is_added, exit: lowered_exit, heat) = flow.blocks[flow.blocks.length() - 1 - distance]
-    let index = source.index
-    let block = source_blocks[index]
-    supply.copies_static_values = block.terminator is Unreachable(_)
-    var ending: List[machine.Instruction] = []
-    let exit = exit_selection.select_exit(
-      values,
-      mut supply,
-      code: mut ending,
-      mut positions,
-      system,
-      header,
-      layout,
-      layouts,
-      block,
-      lowered_exit,
-      callee_clobbers,
-    )
-    var pieces = [stack_frame.locate(own ending, origins: [])]
-    var parameters: List[registers.VirtualRegister] = []
-    if !is_added {
-      select_steps(
-        values,
-        mut supply,
-        mut pieces,
-        header,
-        layouts,
-        block.steps,
-        mut schedule[index],
-        system,
-        features,
-        callee_clobbers,
-      )
-      if index == 0 {
-        let entry = call_selection.select_parameters(values, mut supply, system, described, layout, block.parameters)
-        mut pieces.push(stack_frame.locate(own entry, origins: []))
-      } else {
-        parameters = block.parameters.map(fn(parameter) { registers.VirtualRegister(parameter.index) })
-      }
-    }
-    mut blocks.push(machine.MachineBlock(own parameters, code: block_drafts.join_reversed(own pieces), own exit, heat))
-  }
-  mut blocks.reverse()
-  Ok(
-    machine.Program(
-      classes: own supply.classes,
-      rematerializable: own supply.rematerializable,
-      blocks: flow.arrange(own blocks),
-      regions: copy regions,
-      slots_end: slots.end,
-      own layout,
-    ),
-  )
-}
-
-fn select_program(
-  placed: placed_functions.PlacedFunction,
-  system: platform.Os,
-  features: machine.Features,
-) -> Result[machine.Program, frame_size.FrameTooLarge] {
-  select_program_with_clobbers(placed, system, features, callee_clobbers: [:])
-}
-
-fn select_step(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  system: platform.Os,
-  features: machine.Features,
-  header: ssa.Header,
-  layouts: calls.CallLayouts,
-  step: lowered_forms.LoweredStep,
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-)
-  requires lowered_forms.lowered_step_is_declared(header, step) && layouts.describe(header)
-  requires lowered_forms.lowered_step_refers_below(step, count: values.count())
-{
-  match step {
-    Trap(output, operation) => {
-      if supply.demanded.contains(output) {
-        select_operation(values, mut supply, mut code, output: values.root(output), operation.expression())
-      }
-    }
-    _ => memory_selection.select_effect(
-      values, mut supply, mut code, system, features, header, layouts, step, callee_clobbers,
-    )
+      rendering.seal(rendering.assemble_words([routines.read_frame_pointer, stack_frame.return_to_caller]), identity, "strat_read_frame_pointer", machine.instruction_alignment)
   }
 }

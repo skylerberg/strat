@@ -1,0 +1,411 @@
+use backend.interpreter.faults
+use backend.symbol
+use standard.numbers.integers
+use standard.ordering
+use support.rounding
+use support.tables
+
+public type Storage =
+  | Heap
+  | Slot
+  | Static(is_writable: Bool)
+  | Code(referent: symbol.Referent)
+
+public type Lifetime = NotBegun | Live | Ended
+
+type StoredByte(byte: Option[UInt8], written_at: UInt64)
+
+public opaque type Object(
+  start: UInt64, storage: Storage, lifetime: Lifetime, length: UInt64, untouched: Option[UInt8], pages: List[List[StoredByte]],
+)
+
+let page_bytes: UInt64 = 4096
+
+fn Object.create(start: UInt64, storage: own Storage, lifetime: Lifetime, length: UInt64, untouched: Option[UInt8]) -> Object {
+  let page_count = length / page_bytes + (if length % page_bytes == 0 { 0 } else { 1 })
+  Object(start, own storage, lifetime, length, untouched, pages: List.generate(page_count, fn(_) { [] }))
+}
+
+public fn Object.start(self) -> UInt64
+  cost allocations == 0
+{
+  self.start
+}
+
+public fn Object.length(self) -> UInt64
+  cost allocations == 0
+{
+  self.length
+}
+
+public fn Object.is_live(self) -> Bool
+  cost allocations == 0
+{
+  self.lifetime is Live
+}
+
+public fn Object.is_heap(self) -> Bool
+  cost allocations == 0
+{
+  self.storage is Heap
+}
+
+public fn Object.byte(self, offset: UInt64) -> Option[UInt8] {
+  if self.pages.get(offset / page_bytes) is Some(page) && page.get(offset % page_bytes) is Some(stored) { stored.byte } else { self.untouched }
+}
+
+fn Object.written_at(self, offset: UInt64) -> UInt64 {
+  if self.pages.get(offset / page_bytes) is Some(page) && page.get(offset % page_bytes) is Some(stored) { stored.written_at } else { 0 }
+}
+
+fn Object.set(mut self, offset: UInt64, stored: StoredByte)
+  uses Panic
+{
+  let index = offset / page_bytes
+  if self.pages[index].is_empty() {
+    self.pages[index] = List.filled(StoredByte(byte: self.untouched, written_at: 0), count: ordering.min(page_bytes, self.length - index * page_bytes))
+  }
+  self.pages[index][offset % page_bytes] = stored
+}
+
+fn Object.forget(mut self) {
+  for page in mut self.pages { page = [] }
+}
+
+public type Pointer(address: UInt64, object: Option[tables.Id[Object]])
+
+public type Place(object: tables.Id[Object], offset: UInt64)
+
+public opaque type Memory(
+  objects: tables.Table[Object, Object],
+  next_address: UInt64,
+  symbols: Map[symbol.Referent, tables.Id[Object]],
+  watched_count: UInt64,
+  overwritten: Map[Place, Option[UInt8]],
+  write_count: UInt64,
+)
+
+public type Change(place: Place, earlier: Option[UInt8], byte: Option[UInt8])
+
+type AccessKind = Read | Write
+
+let first_address: UInt64 = 0x4000_0000
+
+let gap: UInt64 = 16
+
+let largest_object: UInt64 = 0x1000_0000
+
+public fn at_address(address: UInt64) -> Pointer
+  cost allocations == 0
+{
+  Pointer(address, object: None)
+}
+
+public fn Memory.empty() -> Memory {
+  Memory(objects: tables.Table.from([]), next_address: first_address, symbols: [:], watched_count: 0, overwritten: [:], write_count: 0)
+}
+
+internal fn Memory.watch(mut self) -> UInt64 {
+  self.watched_count = self.objects.length()
+  self.overwritten = [:]
+  self.watched_count
+}
+
+internal fn Memory.take_changes(mut self) -> List[Change]
+  uses Panic
+{
+  let overwritten = own self.overwritten
+  self.overwritten = [:]
+  var changes: List[Change] = []
+  for place, earlier in overwritten {
+    let byte = self.object(place.object).byte(place.offset)
+    if byte != earlier { mut changes.push(Change(place, earlier, byte)) }
+  }
+  mut changes.sort_by_key_stable(fn(change) { (change.place.object.index, change.place.offset) })
+  own changes
+}
+
+fn Memory.create(
+  mut self, storage: own Storage, lifetime: Lifetime, count: UInt64, untouched: Option[UInt8], alignment: UInt64,
+) -> tables.Id[Object]
+  uses Panic
+{
+  let start = rounding.round_up(self.next_address, alignment: ordering.max(alignment, 1))
+  self.next_address = start + count + gap
+  mut self.objects.add(Object.create(start, own storage, lifetime, length: count, untouched))
+}
+
+public fn Memory.allocate(mut self, count: UInt64) -> Result[Pointer, faults.Fault]
+  uses Panic
+{
+  if count > largest_object { return Err(faults.Fault.OutOfMemory(count)) }
+  let object = mut self.create(Storage.Heap, Lifetime.Live, count, untouched: None, alignment: 16)
+  Ok(Pointer(address: self.object(object).start, object: Some(object)))
+}
+
+public fn Memory.define(mut self, referent: symbol.Referent, bytes: List[UInt8], is_writable: Bool) -> Pointer
+  uses Panic
+{
+  let pointer = mut self.define_zeroed(referent, count: bytes.length(), is_writable)
+  mut self.initialize(pointer, bytes)
+  pointer
+}
+
+public fn Memory.define_zeroed(mut self, referent: symbol.Referent, count: UInt64, is_writable: Bool) -> Pointer
+  uses Panic
+{
+  mut self.name(referent, Storage.Static(is_writable), count)
+}
+
+public fn Memory.initialize(mut self, pointer: Pointer, bytes: List[UInt8])
+  uses Panic
+{
+  let place = self.find_place(pointer).expect("the initialized bytes belong to no object")
+  if bytes.length() > self.object(place.object).length - place.offset { Panic.crash("the initialized bytes leave their object") }
+  mut self.replace(place, bytes.map(fn(byte) { Some(byte) }))
+}
+
+public fn Memory.define_code(mut self, referent: symbol.Referent) -> Pointer
+  uses Panic
+{
+  mut self.name(referent, Storage.Code(copy referent), count: 0)
+}
+
+fn Memory.name(mut self, referent: symbol.Referent, storage: own Storage, count: UInt64) -> Pointer
+  uses Panic
+{
+  let object = mut self.create(own storage, Lifetime.Live, count, untouched: Some(0), alignment: 16)
+  mut self.symbols.insert(copy referent, object)
+  Pointer(address: self.object(object).start, object: Some(object))
+}
+
+internal fn Memory.reserve_slot(mut self, count: UInt64, alignment: UInt64) -> tables.Id[Object]
+  uses Panic
+{
+  mut self.create(Storage.Slot, Lifetime.NotBegun, count, untouched: None, alignment)
+}
+
+public fn Memory.object_count(self) -> UInt64
+  cost allocations == 0
+{
+  self.objects.length()
+}
+
+public fn Memory.object(self, object: tables.Id[Object]) -> view Object
+  views self
+  uses Panic
+{
+  self.objects.entries()[object.index]
+}
+
+fn Memory.object_mut(mut self, object: tables.Id[Object]) -> mut Object
+  uses Panic
+{
+  if !self.objects.has(object) { Panic.crash("object ${object.index} belongs to another memory") }
+  mut self.objects.at_mut(object)
+}
+
+public fn Memory.find_symbol(self, referent: symbol.Referent) -> Option[Pointer]
+  uses Panic
+{
+  let object = copy self.symbols.get(referent)?
+  Some(Pointer(address: self.object(object).start, object: Some(object)))
+}
+
+public fn Memory.find_place(self, pointer: Pointer) -> Option[Place]
+  uses Panic
+{
+  let object = match pointer.object {
+    Some(named) => named
+    None => self.find_object(pointer.address)?
+  }
+  let (start, length, ..) = self.object(object)
+  let offset = integers.wrapping_subtract(pointer.address, start)
+  if offset <= length { Some(Place(object, offset)) } else { None }
+}
+
+fn Memory.find_object(self, address: UInt64) -> Option[tables.Id[Object]]
+  uses Panic
+  cost allocations == 0
+{
+  let objects = self.objects.entries()
+  var low: UInt64 = 0
+  var high = objects.length()
+  while low < high
+    invariant low <= high && high <= objects.length()
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    if objects[middle].start <= address { low = middle + 1 } else { high = middle }
+  }
+  if low == 0 { None } else { Some(tables.Id(low - 1)) }
+}
+
+public fn Memory.find_code(self, pointer: Pointer) -> Result[symbol.Referent, faults.Fault]
+  uses Panic
+{
+  if self.find_place(pointer) is Some(place) && place.offset == 0 && self.object(place.object).storage is Code(referent) {
+    return Ok(copy referent)
+  }
+  Err(faults.Fault.NotCode(pointer.address))
+}
+
+public fn Memory.require_readable(self, pointer: Pointer, count: UInt64) -> Result[Unit, faults.Fault]
+  uses Panic
+{
+  let address = pointer.address
+  let Some(place) = self.find_place(pointer) else { return Err(faults.Fault.OutsideObject(address)) }
+  let (storage, lifetime, length, ..) = self.object(place.object)
+  if count > length - place.offset { return Err(faults.Fault.OutsideObject(address)) }
+  if storage is Heap && lifetime is Ended { return Err(faults.Fault.AfterFree(address)) }
+  Ok(Unit)
+}
+
+fn Memory.require_access(self, pointer: Pointer, count: UInt64, kind: AccessKind) -> Result[Place, faults.Fault]
+  uses Panic
+{
+  let address = pointer.address
+  let Some(place) = self.find_place(pointer) else { return Err(faults.Fault.OutsideObject(address)) }
+  let (storage, lifetime, length, ..) = self.object(place.object)
+  if count > length - place.offset { return Err(faults.Fault.OutsideObject(address)) }
+  match lifetime {
+    NotBegun => return Err(faults.Fault.BeforeBeginning(address))
+    Ended => return Err(if storage is Heap { faults.Fault.AfterFree(address) } else { faults.Fault.AfterEnd(address) })
+    Live => {}
+  }
+  if kind is Write && storage is Static(is_writable) && !is_writable { return Err(faults.Fault.ReadOnly(address)) }
+  Ok(place)
+}
+
+public fn Memory.read(self, pointer: Pointer, count: UInt64) -> Result[List[UInt8], faults.Fault]
+  uses Panic
+  ensures result is Ok(bytes) ==> bytes.length() == count
+{
+  let (object, offset) = self.require_access(pointer, count, AccessKind.Read)?
+  let stored = self.object(object)
+  var bytes: List[UInt8] = List.with_capacity(count)
+  for position in 0..count
+    invariant bytes.length() == position
+  {
+    let Some(byte) = stored.byte(offset + position) else {
+      return Err(faults.Fault.Unwritten(integers.wrapping_add(pointer.address, position)))
+    }
+    mut bytes.push(byte)
+  }
+  Ok(own bytes)
+}
+
+internal fn Memory.load(self, pointer: Pointer, count: UInt64) -> Result[List[Option[UInt8]], faults.Fault]
+  uses Panic
+{
+  let place = self.require_access(pointer, count, AccessKind.Read)?
+  Ok(self.list_bytes(place, count))
+}
+
+internal fn Memory.store(mut self, pointer: Pointer, cell: List[Option[UInt8]]) -> Result[Unit, faults.Fault]
+  uses Panic
+{
+  let place = self.require_access(pointer, count: cell.length(), AccessKind.Write)?
+  mut self.replace(place, cell)
+  Ok(Unit)
+}
+
+public fn Memory.write(mut self, pointer: Pointer, bytes: List[UInt8]) -> Result[Unit, faults.Fault]
+  uses Panic
+{
+  mut self.store(pointer, bytes.map(fn(byte) { Some(byte) }))
+}
+
+fn Memory.replace(mut self, place: Place, bytes: List[Option[UInt8]])
+  uses Panic
+{
+  if place.object.index < self.watched_count {
+    for position in 0..bytes.length() {
+      let written = Place(object: place.object, offset: place.offset + position)
+      if !self.overwritten.contains(written) {
+        mut self.overwritten.insert(written, self.object(place.object).byte(written.offset))
+      }
+    }
+  }
+  self.write_count += 1
+  let written_at = self.write_count
+  let object = mut self.object_mut(place.object)
+  for position, byte in bytes.enumerate() { mut object.set(place.offset + position, StoredByte(byte, written_at)) }
+}
+
+internal fn Memory.write_count(self) -> UInt64
+  cost allocations == 0
+{
+  self.write_count
+}
+
+internal fn Memory.is_written_after(self, pointer: Pointer, count: UInt64, write_count: UInt64) -> Bool
+  uses Panic
+{
+  let Some((object, offset)) = self.find_place(pointer) else { return false }
+  let stored = self.object(object)
+  for position in 0..count { if stored.written_at(offset + position) > write_count { return true } }
+  false
+}
+
+fn Memory.list_bytes(self, place: Place, count: UInt64) -> List[Option[UInt8]]
+  uses Panic
+{
+  let object = self.object(place.object)
+  List.generate(count, fn(position) { object.byte(place.offset + position) })
+}
+
+public fn Memory.move_bytes(mut self, target: Pointer, source: Pointer, count: UInt64) -> Result[Unit, faults.Fault]
+  uses Panic
+{
+  if count == 0 { return Ok(Unit) }
+  let read = self.require_access(source, count, AccessKind.Read)?
+  let written = self.require_access(target, count, AccessKind.Write)?
+  mut self.replace(written, self.list_bytes(read, count))
+  Ok(Unit)
+}
+
+public fn Memory.exchange_bytes(mut self, first: Pointer, second: Pointer, count: UInt64) -> Result[Unit, faults.Fault]
+  uses Panic
+{
+  if count == 0 { return Ok(Unit) }
+  let one = self.require_access(first, count, AccessKind.Write)?
+  let other = self.require_access(second, count, AccessKind.Write)?
+  let distance = ordering.max(one.offset, other.offset) - ordering.min(one.offset, other.offset)
+  if one.object == other.object && 0 < distance && distance < count {
+    return Err(faults.Fault.PartialOverlap(first: first.address, second: second.address))
+  }
+  let one_bytes = self.list_bytes(one, count)
+  mut self.replace(one, self.list_bytes(other, count))
+  mut self.replace(other, one_bytes)
+  Ok(Unit)
+}
+
+public fn Memory.free(mut self, pointer: Pointer, count: UInt64) -> Result[Unit, faults.Fault]
+  uses Panic
+{
+  let invalid = faults.Fault.InvalidFree(pointer.address)
+  let Some(place) = self.find_place(pointer) else { return Err(invalid) }
+  let object = mut self.object_mut(place.object)
+  if !(object.storage is Heap) || place.offset != 0 || object.length != count { return Err(invalid) }
+  if object.lifetime is Ended { return Err(faults.Fault.DoubleFree(pointer.address)) }
+  object.lifetime = Lifetime.Ended
+  mut object.forget()
+  Ok(Unit)
+}
+
+internal fn Memory.begin(mut self, slot: tables.Id[Object])
+  uses Panic
+{
+  let object = mut self.object_mut(slot)
+  object.lifetime = Lifetime.Live
+  mut object.forget()
+}
+
+internal fn Memory.end(mut self, slot: tables.Id[Object])
+  uses Panic
+{
+  let object = mut self.object_mut(slot)
+  if object.lifetime is Live { object.lifetime = Lifetime.Ended }
+  mut object.forget()
+}
