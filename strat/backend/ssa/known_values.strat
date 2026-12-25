@@ -1,0 +1,259 @@
+use backend.meaning
+use backend.scalar
+use backend.ssa
+use backend.ssa.evaluation
+use backend.ssa.graph
+use backend.symbol
+use standard.numbers.integers
+use support.tables
+
+public type Record(words: List[Word])
+
+fn Record.find_word(self, offset: UInt64) -> Option[view Word]
+  views self
+  cost allocations == 0
+{
+  var low: UInt64 = 0
+  var high = self.words.length()
+  while low < high
+    invariant high <= self.words.length()
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    let start = self.words[middle].offset
+    if start == offset { return Some(self.words[middle]) }
+    if start < offset { low = middle + 1 } else { high = middle }
+  }
+  None
+}
+
+public opaque type Records(listed: tables.Table[Record, Record], numbers: Map[Record, tables.Id[Record]])
+
+public fn Records.empty() -> Records { Records(listed: tables.Table.from([]), numbers: [:]) }
+
+public fn Records.add(mut self, record: own Record) -> tables.Id[Record] {
+  if self.numbers.get(record) is Some(number) { return copy number }
+  let number = mut self.listed.add(copy record)
+  mut self.numbers.insert(own record, number)
+  number
+}
+
+public fn Records.is_empty(self, record: tables.Id[Record]) -> Bool
+  cost allocations == 0
+{
+  !self.listed.has(record) || self.listed.at(record).words.length() == 0
+}
+
+fn Records.read(self, record: tables.Id[Record], offset: UInt64, type: scalar.Scalar) -> Known {
+  if !self.listed.has(record) { return Known.Varying }
+  match self.listed.at(record).find_word(offset) {
+    Some(word) if word.type == type => copy word.value
+    _ => Known.Varying
+  }
+}
+
+public type Word(offset: UInt64, type: scalar.Scalar, value: Known)
+
+public type Known =
+  | Varying
+  | Constant
+  | Number(bits: UInt64)
+  | Static(referent: symbol.Referent, offset: UInt64)
+  | Slot(slot: tables.Id[ssa.Slot], offset: UInt64)
+  | Allocated(allocation: tables.Id[ssa.Node], offset: UInt64)
+  | Record(record: tables.Id[Record], offset: UInt64, is_private: Bool)
+
+public fn Known.is_constant(self) -> Bool
+  cost allocations == 0
+{
+  self is Constant | Number(_) | Static(..)
+}
+
+fn Known.move_by(self, distance: UInt64) -> Known {
+  match self {
+    Static(referent, offset) => Known.Static(referent: copy referent, offset: integers.wrapping_add(offset, distance))
+    Slot(slot, offset) => Known.Slot(slot, offset: integers.wrapping_add(offset, distance))
+    Allocated(allocation, offset) => Known.Allocated(allocation, offset: integers.wrapping_add(offset, distance))
+    Record(record, offset, is_private) => Known.Record(record, offset: integers.wrapping_add(offset, distance), is_private)
+    Constant => Known.Constant
+    Varying | Number(_) => Known.Varying
+  }
+}
+
+fn Known.load(self, type: scalar.Scalar, records: Records) -> Known {
+  match self {
+    Constant => Known.Constant
+    Record(record, offset, ..) => records.read(record, offset, type)
+    Varying | Number(_) | Static(..) | Slot(..) | Allocated(..) => Known.Varying
+  }
+}
+
+fn compare(comparison: meaning.Comparison, left: Known, right: Known) -> Known {
+  match left, right {
+    Number(0), Static(..) if comparison is OfPointers(is_equal) => Known.Number(if is_equal { 0 } else { 1 })
+    Static(..), Number(0) if comparison is OfPointers(is_equal) => Known.Number(if is_equal { 0 } else { 1 })
+    _, _ => if left.is_constant() && right.is_constant() { Known.Constant } else { Known.Varying }
+  }
+}
+
+fn Known.join(self, other: Known) -> Known { if self == other { copy self } else { Known.Varying } }
+
+fn evaluate_node(
+  node: tables.Id[ssa.Node], operator: ssa.Operator, operands: List[tables.Id[ssa.Node]], known: List[Known], records: Records,
+) -> Known {
+  let read = fn(position: UInt64) {
+    match operands.get(position) {
+      Some(operand) => (copy known.get(operand.index)).unwrap_or(Known.Varying)
+      None => Known.Varying
+    }
+  }
+  let read_number = fn(position: UInt64) { if read(position) is Number(bits) { Some(bits) } else { None } }
+  if evaluation.evaluate(operator, read_number) is Some(bits) { return Known.Number(bits) }
+  match operator {
+    SymbolAddress(referent, offset) => Known.Static(referent: copy referent, offset)
+    SlotAddress(slot) => Known.Slot(slot, offset: 0)
+    FieldAddress(offset) => read(0).move_by(offset.to_unsigned_bits())
+    ElementAddress(stride) => match read(1) {
+      Number(index) => read(0).move_by(integers.wrapping_multiply(index, stride))
+      Constant => if read(0).is_constant() { Known.Constant } else { Known.Varying }
+      _ => Known.Varying
+    }
+    Load(type, ..) => read(0).load(type, records)
+    Select(_) => match read(0) {
+      Number(condition) => read(if condition != 0 { 1 } else { 2 })
+      _ => Known.Varying
+    }
+    Compare(comparison) => compare(comparison, read(0), read(1))
+    Constant(..) | VectorConstant(..) => Known.Constant
+    Unary(_) | Binary(_) | Convert(_) | FusedMultiplyAdd(_) | VectorUnary(..) | VectorBinary(..) =>
+      if operands.all(fn(operand) { known.get(operand.index) is Some(value) && value.is_constant() }) { Known.Constant } else { Known.Varying }
+    Allocate(_) => Known.Allocated(allocation: node, offset: 0)
+    Argument(..) | ResultAddress | Parameter(_) | Store(_) | Copy | Exchange(_) | Assume(_) | Free(_) | Begin(_) | End(_) | Atomic(_) | Call(..) | Result(..) =>
+      Known.Varying
+  }
+}
+
+public type Way = All | Only(edge: UInt64) | OneOf
+
+public fn Way.may_take(self, edge: UInt64) -> Bool
+  cost allocations == 0
+{
+  !(self is Only(chosen) && chosen != edge)
+}
+
+fn choose_way(exit: ssa.Exit, known: List[Known]) -> Way {
+  let Some(decided) = exit.operands.first() else { return Way.All }
+  match known.get(decided.index) {
+    Some(Number(bits)) => match exit.kind {
+      Branch => Way.Only(if bits != 0 { 0 } else { 1 })
+      Switch(values, ..) => Way.Only(values.index_of(bits).unwrap_or(values.length()))
+      Jump | Return | TailCall(..) | Unreachable => Way.All
+    }
+    Some(Constant) if exit.kind is Branch | Switch(..) => Way.OneOf
+    _ => Way.All
+  }
+}
+
+public fn list_blocks(function: ssa.Function) -> List[tables.Id[ssa.Block]] {
+  List.generate(function.blocks().length(), fn(index) { tables.Id(index) })
+}
+
+public fn group_by_definition(function: ssa.Function) -> tables.Rows[ssa.Block, tables.Id[ssa.Node]]
+  uses Panic
+{
+  let nodes: List[tables.Id[ssa.Node]] = List.generate(function.nodes().length(), fn(index) { tables.Id(index) })
+  tables.group(
+    function.blocks().length(), nodes,
+    key: fn(node) { if function.nodes().has(node) && function.definition(node) is From((block, ..)) { block } else { 0 } },
+  )
+}
+
+public type Evaluation(values: List[Known], ways: List[Option[Way]], is_entered: List[Bool])
+
+fn Evaluation.start(function: ssa.Function, values: own List[Known]) -> Evaluation {
+  let block_count = function.blocks().length()
+  Evaluation(own values, ways: List.filled(None, count: block_count), is_entered: List.filled(false, count: block_count))
+}
+
+fn list_received(function: ssa.Function, arguments: List[Known]) -> List[Known] {
+  function.nodes().entries().map(fn((operator, ..)) {
+    match operator {
+      Argument(position, ..) if position < arguments.length() => copy arguments[position]
+      ResultAddress if arguments.length() > 0 => copy arguments[0]
+      _ => Known.Varying
+    }
+  })
+}
+
+public fn evaluate(
+  function: ssa.Function, defined_in: tables.Rows[ssa.Block, tables.Id[ssa.Node]], arguments: List[Known], records: Records,
+) -> Evaluation
+  uses Panic
+{
+  var evaluation = Evaluation.start(function, list_received(function, arguments))
+  mut evaluation.follow(function, defined_in, list_blocks(function), decided: [:], records)
+  own evaluation
+}
+
+public fn Evaluation.is_taken(self, edge: graph.IncomingEdge) -> Bool
+  uses Panic
+{
+  self.ways[edge.source.index] is Some(way) && way.may_take(edge.position)
+}
+
+public fn Evaluation.join_arguments(self, function: ssa.Function, edges: List[graph.IncomingEdge], position: UInt64) -> Option[Known]
+  uses Panic
+{
+  var joined: Option[Known] = None
+  for edge in edges {
+    if !self.is_taken(edge) { continue }
+    let value = match edge.find_argument(function.blocks().entries(), position) {
+      Some(argument) => copy self.values[argument.index]
+      None => Known.Varying
+    }
+    joined = Some(match joined {
+      Some(earlier) => earlier.join(value)
+      None => own value
+    })
+  }
+  own joined
+}
+
+fn Evaluation.enter(mut self, function: ssa.Function, block: tables.Id[ssa.Block])
+  uses Panic
+{
+  if block.index >= function.flow().block_count() { Panic.crash("the block is not one of the function") }
+  let incoming = function.flow().incoming(block)
+  let is_header = incoming.any(fn(edge) { edge.source.index >= block.index })
+  for position, parameter in function.blocks().entries()[block.index].parameters.enumerate() {
+    let value: Option[Known] = if is_header { None } else { self.join_arguments(function, incoming, position) }
+    self.values[parameter.index] = own value.unwrap_or(Known.Varying)
+  }
+}
+
+public fn Evaluation.follow(
+  mut self, function: ssa.Function, defined_in: tables.Rows[ssa.Block, tables.Id[ssa.Node]], blocks: List[tables.Id[ssa.Block]],
+  decided: Map[tables.Id[ssa.Block], UInt64], records: Records,
+)
+  uses Panic
+{
+  for block in blocks {
+    self.ways[block.index] = None
+    self.is_entered[block.index] = false
+  }
+  self.is_entered[blocks[0].index] = true
+  for order, block in blocks.enumerate() {
+    if !self.is_entered[block.index] { continue }
+    if order > 0 { mut self.enter(function, block) }
+    for node in defined_in.row(block.index) {
+      let (operator, operands) = function.nodes().entries()[node.index]
+      if operator is Argument(..) | ResultAddress | Parameter(_) { continue }
+      let value = evaluate_node(node, operator, operands, self.values, records)
+      self.values[node.index] = own value
+    }
+    let exit = function.blocks().entries()[block.index].exit
+    let way = if decided.get(block) is Some(edge) { Way.Only(edge) } else { choose_way(exit, self.values) }
+    for edge, (target, ..) in exit.edges.enumerate() { if way.may_take(edge) { self.is_entered[target.index] = true } }
+    self.ways[block.index] = Some(way)
+  }
+}
