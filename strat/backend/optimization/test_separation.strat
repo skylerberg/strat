@@ -1,0 +1,154 @@
+use backend.optimization.counters
+use backend.optimization.crash_tests
+use backend.optimization.expressions
+use backend.optimization.loop_copies
+use backend.optimization.loop_ends
+use backend.optimization.loop_work
+use backend.optimization.loops
+use backend.ssa
+use backend.ssa.block_copies
+use backend.ssa.checking
+use backend.ssa.copy_price
+use backend.ssa.frequencies
+use backend.symbol
+use standard.numbers.integers
+use support.tables
+
+let greatest_block_count: UInt64 = 64
+
+type Question =
+  | AtEachEntry(all_pass: tables.Id[ssa.Node])
+  | BeforeOuterLoop(always_pass: tables.Id[ssa.Node], all_pass: tables.Id[ssa.Node])
+
+type Candidate(loop: loops.Loop, counted: counters.CountedTest, tests: List[crash_tests.CrashTest])
+
+type SeparatedLoop(loop: loops.Loop, entrance: tables.Id[ssa.Block], tests: List[crash_tests.CrashTest], question: Question)
+
+type Budget(remaining: UInt64)
+
+fn Budget.pay(mut self, saved_steps: UInt64, growth: UInt64) -> Bool {
+  if growth > self.remaining || copy_price.measure_surplus(saved_steps: integers.to_float64(saved_steps), growth) is None { return false }
+  self.remaining -= growth
+  true
+}
+
+fn list_candidates(
+  function: ssa.Function, listed: List[loops.Loop], crashes: crash_tests.Crashes, runs: frequencies.Frequencies,
+) -> List[Candidate] {
+  var candidates: List[Candidate] = []
+  for loop in listed {
+    if loop.blocks.length() > greatest_block_count || !loop.is_innermost(function) { continue }
+    let Some(counted) = counters.describe_counted_test(function, loop, loop.header) else { continue }
+    let tests = crashes.list_tests(function, loop).filter(fn(test) { !(test.block.index < runs.block_count() && runs.is_cold(test.block)) })
+    if counted.stops_at_limit() && !tests.is_empty() { mut candidates.push(Candidate(loop: copy loop, counted, own tests)) }
+  }
+  own candidates
+}
+
+fn count_saved_steps(
+  function: ssa.Function, loop: loops.Loop, runs: frequencies.Frequencies, tests: List[crash_tests.CrashTest], condition_count: UInt64,
+) -> Option[loop_work.LoopWork] {
+  var decisions = loop_work.Decisions.none()
+  for test in tests { mut decisions.continuations.insert(test.block, test.continuation) }
+  let written = loop_work.measure_loop(function, loop, runs, loop_work.Decisions.none())
+  let separated = loop_work.measure_loop(function, loop, runs, decisions)
+  let saved = integers.checked_multiply(frequencies.iterations_per_entry, integers.checked_subtract(written.repeated, separated.repeated)?)?
+  Some(loop_work.LoopWork(repeated: integers.checked_subtract(saved, condition_count)?, size: integers.checked_add(separated.size, condition_count)?))
+}
+
+fn ask_before_outer_loop(
+  function: ssa.Function, expressions: own expressions.Expressions, crashes: crash_tests.Crashes, outer: loops.Loop, inner: loops.Loop,
+  conditions: List[tables.Id[ssa.Node]], all_pass: tables.Id[ssa.Node], budget: mut Budget,
+) -> (expressions.Expressions, Question) {
+  let at_each_entry = Question.AtEachEntry(all_pass)
+  let known_count = function.nodes().length()
+  let varying_beyond = loop_work.find_varying_beyond(function, outer, expressions.draft.nodes, root: all_pass)
+  let Some(counted) = counters.describe_counted_test(function, outer, outer.header) else { return (own expressions, at_each_entry) }
+  if !varying_beyond.contains(all_pass) || !counted.stops_at_limit() || outer.entries.length() != 1 { return (own expressions, at_each_entry) }
+  let (source, position) = outer.entries[0]
+  let entering = function.blocks().entries().get(source.index).and_then(fn(block) { block.exit.edges.get(position).map(fn(edge) { copy edge.arguments }) })
+  let Some(received) = own entering else { return (own expressions, at_each_entry) }
+  let block = if inner.entries.length() == 1 { inner.entries[0].source } else { inner.header }
+  let tests = conditions.map(fn(condition) { crash_tests.CrashTest(block, condition, passes_when: true, continuation: block) })
+  let first = expressions.draft.nodes.length()
+  let condition_count = loop_work.list_added_nodes(expressions.draft.nodes, root: all_pass, first: known_count).length()
+  let rounds = loop_ends.Rounds(function, loop: outer, crashes, counted, entering: own received, own varying_beyond)
+  var search = loop_ends.search_ends(own expressions, rounds)
+  let settled = mut search.settle_all(rounds, tests)
+  let always_pass = mut search.join_conditions()
+  let common_count = loop_work.list_added_nodes(search.expressions.draft.nodes, root: always_pass, first).length()
+  let saved = integers.checked_multiply(frequencies.iterations_per_entry, condition_count).and_then(fn(steps) {
+    integers.checked_subtract(steps, common_count)
+  })
+  let is_worth_it = settled.length() == tests.length() && saved is Some(steps) && mut budget.pay(saved_steps: steps, growth: common_count)
+  (own search.expressions, if is_worth_it { Question.BeforeOuterLoop(always_pass, all_pass) } else { at_each_entry })
+}
+
+type Plan(expressions: expressions.Expressions, separated: List[SeparatedLoop])
+
+fn plan_separation(function: ssa.Function, itself: symbol.Symbol) -> Option[Plan] {
+  let listed = loops.list_loops(function)
+  if listed.is_empty() { return None }
+  let crashes = crash_tests.Crashes.of(function)
+  let runs = frequencies.measure_blocks(function, own_symbol: itself)
+  let candidates = list_candidates(function, listed, crashes, runs)
+  if candidates.is_empty() { return None }
+  var budget = Budget(remaining: copy_price.limit_growth(loop_work.measure_function(function)))
+  var plan = Plan(expressions: expressions.Expressions.over((copy function).edit()), separated: [])
+  for (loop, counted, tests) in candidates {
+    let entrance = loop.enter_once(mut plan.expressions.draft)
+    let first = plan.expressions.draft.nodes.length()
+    let rounds = loop_ends.Rounds(function, loop, crashes, counted, entering: copy entrance.arguments, varying_beyond: [])
+    var search = loop_ends.search_ends(own plan.expressions, rounds)
+    let settled = mut search.settle_all(rounds, tests)
+    let all_pass = mut search.join_conditions()
+    let conditions = copy search.conditions
+    plan.expressions = own search.expressions
+    if settled.is_empty() { continue }
+    let condition_count = loop_work.list_added_nodes(plan.expressions.draft.nodes, root: all_pass, first).length()
+    let Some((repeated: saved_steps, size)) = count_saved_steps(function, loop, runs, settled, condition_count) else { continue }
+    if !mut budget.pay(saved_steps, growth: size) { continue }
+    var question = Question.AtEachEntry(all_pass)
+    if loop.enclosing is Some(header) && listed.find(fn(outer) { outer.header == header }) is Some(outer) {
+      let (extended, asked) = own ask_before_outer_loop(
+        function, own plan.expressions, crashes, outer, inner: loop, conditions, all_pass, mut budget,
+      )
+      plan.expressions = own extended
+      question = asked
+    }
+    mut plan.separated.push(SeparatedLoop(loop: copy loop, entrance: entrance.block, tests: own settled, question))
+  }
+  if plan.separated.is_empty() { None } else { Some(own plan) }
+}
+
+fn copy_without_tests(copies: mut block_copies.BlockCopies, separated: SeparatedLoop) {
+  let (loop, entrance, tests, question) = separated
+  if !copies.draft.blocks.has(entrance) { return }
+  let Some(entering) = copy copies.draft.blocks.at(entrance).exit.edges.first() else { return }
+  let copied = loop_copies.copy_blocks(mut copies, loop.blocks)
+  let Some(header) = copy copied.get(loop.header) else { return }
+  for test in tests { if copied.get(test.block) is Some(block) { loop_copies.decide(mut copies, block, position: test.passing_position()) } }
+  loop_copies.lead_edges(mut copies, sources: loop.blocks.filter_map(fn(block) { copy copied.get(block) }), targets: copied)
+  let without_tests = ssa.Edge(target: header, arguments: copy entering.arguments)
+  let enter_when = fn(condition: tables.Id[ssa.Node], otherwise: ssa.Edge) {
+    ssa.Exit(kind: ssa.ExitKind.Branch, operands: [condition], edges: [copy without_tests, copy otherwise])
+  }
+  let exit = match question {
+    AtEachEntry(all_pass) => enter_when(all_pass, entering)
+    BeforeOuterLoop(always_pass, all_pass) => {
+      let asking = mut copies.draft.blocks.add(ssa.Block(parameters: [], effects: [], exit: enter_when(all_pass, entering)))
+      enter_when(always_pass, ssa.Edge(target: asking, arguments: []))
+    }
+  }
+  if copies.draft.blocks.has(entrance) {
+    let left = mut copies.draft.blocks.at_mut(entrance)
+    left.exit = own exit
+  }
+}
+
+public fn separate_loop_tests(function: own ssa.Function, itself: symbol.Symbol) -> Result[ssa.Function, checking.Defect] {
+  let Some((expressions, separated)) = own plan_separation(function, itself) else { return Ok(own function) }
+  var copies = block_copies.BlockCopies.of(own expressions.draft)
+  for loop in separated { copy_without_tests(mut copies, loop) }
+  (own copies).finish()
+}
