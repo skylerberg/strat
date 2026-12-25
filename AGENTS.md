@@ -286,35 +286,38 @@ so changing them never reuses a stale object.
 ## The code database
 
 `strat` keeps the results of each workspace in a database of its own. A
-workspace is a project's root, or a program that is one file, checked by one version of the compiler with one
-standard library. Its directory is under `workspaces/` in
-`~/Library/Application Support/strat/` on macOS, and in `strat/` under
-`$XDG_DATA_HOME`, else under `~/.local/share`, on Linux. `STRAT_DATABASE` names
-another directory to hold the workspaces.
+workspace is a project's root, or a program that is one file. The database is
+`code.db` in a directory under `_build/database/`, in the project's root or
+beside the file, so removing a worktree removes its databases. The directory is
+named after the workspace, the path of the compiler, and the versions of the
+compiler and the standard library. A command that creates a database removes
+those of the other versions, so a rebuilt compiler replaces its database.
 
-The directory of a workspace holds `workspace`, which describes it, and
-`code.db`. The database holds one version of each package, keyed by the hash of
-each definition's path, and an edit changes it in place. The check of an edit
+The database holds one version of each package, keyed by the hash of each
+definition's path, and an edit changes it in place. The check of an edit
 invalidates only the declarations that depend on the edit.
 
-A new workspace starts from a clone of the latest workspace of its project. A
-project is a set of package names, so the worktrees of a repository share one.
-The directory of a project holds a copy of the `workspace` of its latest
-workspace, which each command replaces. Without a latest workspace, a new
-workspace starts from a clone of `standard.db`, which a release installs beside
-the standard library, and else it starts empty.
-A clone shares its blocks with its source on a file system that supports
-copy-on-write, such as APFS, so a new worktree reuses the results of its
-siblings without copying them. No two workspaces share a lock.
+Each database has a pointer, a file that contains the database's path. A command
+writes the pointer of the database that it opens, so the latest pointer names
+the database that was used last. The pointers of a project are in one directory
+for each pair of versions, under `~/Library/Application Support/strat/pointers/`
+on macOS, and under `strat/pointers/` in `$XDG_DATA_HOME`, else in
+`~/.local/share`, on Linux. A project is a set of package names, so the worktrees
+of a repository share one.
 
-No command removes or lists the other workspaces, so the time of a command does
-not depend on their number. The `workspace` file of a workspace names its root
-and its compiler. Any workspace directory can be deleted by hand while no
-command uses it.
+A new workspace follows the pointers of its project from the latest, removes
+each one whose database is gone, and starts from a clone of the first database
+that exists. Without one, it starts from a clone of `standard.db`, which a
+release installs beside the standard library, and else it starts empty. A clone
+shares its blocks with its source on a file system that supports copy-on-write,
+such as APFS, so a new worktree reuses the results of its siblings without
+copying them. No two workspaces share a lock.
+
+`STRAT_DATABASE` names a directory to hold every database and the pointers
+instead.
 
 The compiler version is the path, size, and modification time of the
-`strat` executable, or `STRAT_COMPILER_VERSION` when it is set. An upgraded
-compiler starts every workspace from `standard.db`.
+`strat` executable, or `STRAT_COMPILER_VERSION` when it is set.
 
 `strat/database` defines the tables over the interface of `strat/kv`. A
 transaction changes every table or none. `STRAT_KV_BACKEND` selects the store:
