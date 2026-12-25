@@ -1,22 +1,11 @@
 use backend.meaning
 use backend.optimization.addresses
+use backend.optimization.memory_changes
 use backend.scalar
 use backend.ssa
 use backend.ssa.block_states
 use backend.ssa.footprints
 use backend.ssa.graph
-
-internal type Predecessor =
-  | Stored(range: addresses.Range, type: scalar.Scalar, value: ssa.ValueId, input: ssa.ValueId, is_zero: Bool)
-  | Copied(
-      target: addresses.Range,
-      source: addresses.Address,
-      source_value: ssa.ValueId,
-      input: ssa.ValueId,
-      source_contents: ssa.ValueId,
-    )
-  | Moved(input: ssa.ValueId)
-  | Ended(slot: addresses.Range, input: ssa.ValueId)
 
 internal type CopyOrigin(source: addresses.Address, base: ssa.ValueId, offset: UInt64, source_contents: ssa.ValueId)
 
@@ -29,49 +18,17 @@ internal fn CopyOrigin.is_readable(self, values: List[ssa.Value], live_contents:
   !(self.source.origin is Slot(_)) && self.is_live(values, live_contents)
 }
 
-type Overwrite(input: ssa.ValueId, is_disjoint: Bool)
-
-fn Predecessor.relate(self, range: addresses.Range) -> Overwrite {
-  match self {
-    Stored(range: written, input, ..) | Copied(target: written, input, ..) | Ended(slot: written, input) =>
-      Overwrite(input, is_disjoint: range.is_disjoint_from(written))
-    Moved(input) => Overwrite(input, is_disjoint: true)
-  }
-}
-
-let max_crossed_writes: UInt64 = 256
-
-fn skip_disjoint_writes(
-  predecessors: Map[ssa.ValueId, Predecessor],
-  range: addresses.Range,
-  contents: ssa.ValueId,
-  barrier: Option[ssa.ValueId],
-  remaining: mut UInt64,
-) -> ssa.ValueId
-  ensures result.index <= contents.index && remaining <= old(remaining)
-{
-  var position = contents
-  while remaining > 0
-    invariant position.index <= contents.index && remaining <= old(remaining)
-    decreases remaining
-  {
-    remaining -= 1
-    if barrier == Some(position) { break }
-    let Some(predecessor) = predecessors.get(position) else { break }
-    let (input, is_disjoint) = predecessor.relate(range)
-    if !is_disjoint || input.index >= position.index { break }
-    position = input
-  }
-  position
-}
+internal let max_crossed_writes: UInt64 = 256
 
 internal fn find_copy_origin(
-  predecessors: Map[ssa.ValueId, Predecessor],
+  predecessors: Map[ssa.ValueId, memory_changes.Predecessor],
   range: addresses.Range,
   contents: ssa.ValueId,
 ) -> Option[CopyOrigin] {
   var remaining = max_crossed_writes
-  let written = skip_disjoint_writes(predecessors, range, contents, barrier: None, mut remaining)
+  let written = memory_changes.find_earliest_equal_contents(
+    predecessors, range, contents, memory_changes.Motion.Downward, barrier: None, mut remaining,
+  )
   let Copied(target, source, source_value, source_contents, ..) = predecessors.get(written)? else {
     return None
   }
@@ -151,16 +108,8 @@ fn read_stored_value(
   None
 }
 
-fn is_zero(values: List[ssa.Value], value: ssa.ValueId) -> Bool {
-  match values.get(value.index) {
-    Some(Computed(Constant(bits, ..))) => bits == 0
-    Some(Computed(VectorConstant(bits, ..))) => bits == meaning.VectorBits.zero()
-    _ => false
-  }
-}
-
 internal fn find_loaded_value(
-  predecessors: Map[ssa.ValueId, Predecessor],
+  predecessors: Map[ssa.ValueId, memory_changes.Predecessor],
   values: List[ssa.Value],
   live_contents: block_states.BlockStates,
   range: own addresses.Range,
@@ -175,8 +124,8 @@ internal fn find_loaded_value(
     decreases remaining
   {
     remaining -= 1
-    let written = skip_disjoint_writes(
-      predecessors, sought, contents: position, barrier: None, mut remaining,
+    let written = memory_changes.find_earliest_equal_contents(
+      predecessors, sought, contents: position, memory_changes.Motion.Downward, barrier: None, mut remaining,
     )
     position = written
     let earlier = match predecessors.get(written) {
@@ -198,78 +147,10 @@ internal fn find_loaded_value(
         source_contents
       }
       Some(Ended(input, ..)) => input
-      Some(Moved(_)) | None => break
+      Some(Moved(_) | Unmeasured(..)) | None => break
     }
     if earlier.index >= written.index { break }
     position = earlier
   }
   LoadedValue.HeldBy(read: Read(range: own sought, type, contents: position), origin: own readable_origin)
-}
-
-internal fn contents_equivalent_for_access(
-  predecessors: Map[ssa.ValueId, Predecessor],
-  range: addresses.Range,
-  target_contents: ssa.ValueId,
-  original_contents: ssa.ValueId,
-) -> Bool {
-  var remaining = max_crossed_writes
-  let reached = skip_disjoint_writes(
-    predecessors,
-    range,
-    contents: target_contents,
-    barrier: Some(original_contents), mut remaining,
-  )
-  reached == original_contents
-}
-
-internal type DescribedWrite(output: ssa.ValueId, predecessor: Predecessor)
-
-fn describe_predecessor(header: ssa.Header, values: List[ssa.Value], access: footprints.Access) -> Option[Predecessor] {
-  match access {
-    Write(contents, memory) => {
-      let Scalar(value, ..) = memory else { return None }
-      Some(Predecessor.Stored(
-        range: addresses.locate_range(values, memory)?, type: ssa.find_scalar_type(values, value)?, value,
-        input: contents.input, is_zero: is_zero(values, value),
-      ))
-    }
-    EndSlot(slot, contents) =>
-      Some(Predecessor.Ended(slot: addresses.locate_ended_slot(header, slot, contents), input: contents.input))
-    Move(source, ..) => Some(Predecessor.Moved(input: source))
-    Read(..) | Synchronize(..) | Create(..) | Consume(..) | Begin(_) | End(_) => None
-  }
-}
-
-fn describe_copied(values: List[ssa.Value], source: footprints.Access.Read, target: footprints.Access.Write) -> Option[Predecessor] {
-  let Block(address: source_value, ..) = source.memory else { return None }
-  Some(Predecessor.Copied(
-    target: addresses.locate_range(values, target.memory)?, source: addresses.locate(values, address: source_value),
-    source_value, input: target.contents.input, source_contents: source.contents,
-  ))
-}
-
-internal fn describe_write(
-  header: ssa.Header, values: List[ssa.Value], step: ssa.Step,
-) -> Option[DescribedWrite] {
-  match footprints.trace(step) {
-    Single(access) =>
-      Some(DescribedWrite(output: access.defined()?, predecessor: describe_predecessor(header, values, access)?))
-    Copying(source, target) =>
-      Some(DescribedWrite(output: target.contents.output, predecessor: describe_copied(values, source, target)?))
-    Nothing | Calling(_) => None
-  }
-}
-
-internal fn collect_predecessors(
-  draft: ssa.Draft,
-) -> Map[ssa.ValueId, Predecessor] {
-  var predecessors: Map[ssa.ValueId, Predecessor] = [:]
-  for block in draft.blocks {
-    for step in block.steps {
-      if describe_write(draft.header, draft.values, step) is Some(write) {
-        mut predecessors.insert(write.output, copy write.predecessor)
-      }
-    }
-  }
-  predecessors
 }
