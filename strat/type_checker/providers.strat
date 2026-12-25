@@ -16,32 +16,22 @@ use type_checker.records
 use type_checker.requirements
 use type_checker.resolve
 
-internal fn system_provider(declaration: core.Header[identity.DefinitionId]) -> Option[core.SystemProvider] {
-  let provider = well_known.find_system_provider(declaration.path)?
-  Some(core.SystemProvider(
-    implementation: identity.DefinitionId.Implementation(identity.make_definition_key(provider.implementation)),
-    constructor: (own provider.constructor).map(fn(path) { identity.DefinitionId.Function(identity.make_definition_key(path)) }),
-  ))
-}
-
-internal fn mutable_receivers(
-  ids: Set[identity.DefinitionId],
-  declarations: names.DeclarationTable,
-  files: parsed.Files,
-  loaded: core.Program,
-) -> Set[identity.DefinitionId.Implementation] {
-  var mutable: Set[identity.DefinitionId.Implementation] = []
-  for id in ids {
-    if !(id is ImplementationMethod(_)) { continue }
-    if declarations.find_declaration(id) is Some((container: Some(owner), ..)) && owner is Implementation(_)
-      && files.find_definition(id) is Some((syntax: Function(definition: (signature, ..), ..), ..))
-      && signature.parameters.first() is Some((syntax: SelfParameter(mode: Mut, ..), ..))
-    { mut mutable.insert(owner) }
+internal fn default_provider(
+  callees: type_checker.Callees, cache: mut type_checker.Inputs, header: core.Header[identity.DefinitionId], body: mut type_checker.Body,
+) -> Result[core.DefaultProvider, type_checker.Failure]
+  uses RunForever, type_checker.CoreInput
+{
+  let Some(provider) = well_known.find_default_provider(header.path) else { return Ok(core.DefaultProvider.ExplicitOnly) }
+  let method = identity.DefinitionId.Function(identity.make_definition_key(provider.method))
+  if !callees.pending.contains(method) {
+    if (mut cache.load(method.stable_key())) is Err(_) { return Err(type_checker.Failure.MissingInput) }
+    if !cache.program.functions.contains(method) { return Ok(core.DefaultProvider.ExplicitOnly) }
   }
-  for id, method in loaded.implementation_methods {
-    if method.receiver.mode is Mut && !ids.contains(id) { mut mutable.insert(method.owner) }
-  }
-  own mutable
+  mut body.selected.body.insert(method)
+  let Some(constructor_path) = provider.constructor else { return Ok(core.DefaultProvider.Stateless(method)) }
+  let constructor = identity.DefinitionId.Function(identity.make_definition_key(constructor_path))
+  mut body.selected.body.insert(constructor)
+  Ok(core.DefaultProvider.Constructed(method, constructor))
 }
 
 internal fn implementation(
@@ -50,21 +40,20 @@ internal fn implementation(
   header: core.Header[identity.DefinitionId],
   written: syntax.Definition.CapabilityImpl,
   resolved: resolve.Resolved,
-  mutable: Bool,
 ) -> Result[core.Definition.Implementation, type_checker.Failure] {
-  let capability = requirements.capability_id(resolved, written.capability)?
-  if identity.find_builtin_capability(capability.stable_key()) is Some(builtin) {
-    return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.ImplementsBuiltInCapability(
-      origin: written.capability.id, builtin_capability: builtin,
-    )))
-  }
+  let implemented: identity.DefinitionId.Capability | identity.DefinitionId.CapabilitySet =
+    match resolved.find_target(written.capability.syntax.name) {
+      Some(CapabilitySet(definition, ..)) => definition
+      Some(Definition(kind: Capability, definition)) if definition is Capability(_) => definition
+      _ => return Err(requirements.not_a_capability(resolved, written.capability))
+    }
   let head = written.type.syntax
   let Some(Definition(kind: Type, definition)) = resolved.find_target(head.path.last) else {
     return Err(type_checker.Failure.MissingInput)
   }
   if !(definition is Type(_)) { return Err(type_checker.Failure.MissingInput) }
   let Some(record) = available.find(definition) else { return Err(type_checker.Failure.MissingInput) }
-  let generics = records.check_generics(id, resolved, head.generics)?
+  let generics = records.check_generics(definition, resolved, head.generics)?
   if generics.parameters.length() != record.generics.parameters.length() {
     return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.TypeArgumentCount(
       origin: written.type.id, expected: record.generics.parameters.length(), supplied: generics.parameters.length(),
@@ -73,15 +62,12 @@ internal fn implementation(
   let type = records.self_type(definition, generics)?
   if record.header.module != header.module || record.header.test_only != header.test_only {
     return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.ImplLocation(
-      capability, for_type: own type,
+      capability: implemented, for_type: own type,
     )))
   }
-  let receiver = if mutable {
-    types.ReceiverAccess.Mutable(parts: [types.Modified(input: types.Input.Receiver, path: [], elements: false)])
-  } else { types.ReceiverAccess.Shared }
   Ok(core.Definition.Implementation(
-    header: records.typed_header(id, header), capability, for_type: own type.applied,
-    own generics, own receiver, uses: requirements.requirements(resolved, written.uses)?,
+    header: records.typed_header(id, header), implemented, for_type: own type.applied,
+    capabilities: requirements.requirements(resolved, written.uses)?,
   ))
 }
 
@@ -95,9 +81,9 @@ internal fn runner_parameter(
   var members = [types.Requirement(capability: types.Capability.Parameter(granted), condition: types.Condition.Always)]
   var provided: List[identity.DefinitionId.Capability] = []
   for path in paths {
-    let capability = requirements.capability_id(resolved, path)?
+    for capability in requirements.list_atoms(resolved, path)? {
     if identity.find_builtin_capability(capability.stable_key()) is Some(_)
-      || (identity.find_known_path(capability.stable_key()) is Some(item) && well_known.find_system_provider(item) is Some(_))
+      || (identity.find_known_path(capability.stable_key()) is Some(item) && well_known.find_default_provider(item) is Some(_))
     {
       return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.TestProvidesRealCapability(
         origin: path.id, written: diagnostic.NodeRange(first: path.id, rest: []),
@@ -110,9 +96,10 @@ internal fn runner_parameter(
     }
     mut provided.push(capability)
     mut members.push(types.Requirement(capability: types.Capability.Named(capability), condition: types.Condition.Always))
+    }
   }
   var effects = records.effects(modifies_captures: false)
-  effects.uses = types.capability_set(members)
+  effects.capabilities = types.capability_set(members)
   let type = types.Type.Function(types.FunctionType(
     parameters: [], result: types.Type.Primitive(language.Primitive.Unit), own effects, costs: [],
   ))
@@ -177,7 +164,7 @@ internal fn test_providers(
     let Some(provider) = pending.get(id).or(loaded.get(id)) else {
       return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)])
     }
-    let required = providers.required(provider.header.module, provider.uses)
+    let required = providers.required(provider.header.module, provider.capabilities)
     mut providers.dependencies.insert(id, own required)
   }
   for component in graph.strongly_connected_components(ids, fn(id) { copy providers.dependencies[id] }) {
@@ -196,9 +183,9 @@ internal fn test_providers(
 internal fn TestProviders.select(self, declaration: core.Definition.Test) -> List[identity.DefinitionId.TestProvider]
   uses Panic, RunForever
 {
-  var required = self.required(declaration.header.module, declaration.uses)
+  var required = self.required(declaration.header.module, declaration.capabilities)
   if self.modules.get(declaration.header.module) is Some(available)
-    && available.get(identity.DefinitionId.Capability(identity.make_well_known_key(well_known.Item.Tasks))) is Some(scheduler)
+    && available.get(identity.DefinitionId.Capability(identity.make_well_known_key(well_known.Item.Tasks(well_known.TaskOperation.Open)))) is Some(scheduler)
     && required.index_of(scheduler) is Some(position)
   {
     mut required.swap(0, position)
@@ -210,34 +197,33 @@ internal fn TestProviders.select(self, declaration: core.Definition.Test) -> Lis
   own providers
 }
 
-fn operation_type(operation: core.Definition.Operation) -> types.FunctionType {
+fn signature_type(capability: core.CapabilityBody.Callable) -> types.FunctionType {
   types.FunctionType(
-    parameters: operation.parameters.map(fn(parameter) { copy parameter.type }),
-    result: copy operation.result, effects: copy operation.effects, costs: [],
+    parameters: capability.parameters.map(fn(parameter) { copy parameter.type }),
+    result: copy capability.result, effects: copy capability.effects, costs: [],
   )
 }
 
 fn implements(
-  owner: core.Definition.Implementation,
-  operation: core.Definition.Operation,
-  method: core.Definition.ImplementationMethod,
+  id: identity.DefinitionId.Capability, capability: core.CapabilityBody.Callable, method: core.Definition.Function,
 ) -> Bool {
-  if operation.generics.parameters.length() != method.generics.parameters.length()
-    || operation.parameters.length() != method.parameters.length()
-    || (operation.phase is Proof) != (method.body is Written(phase: Proof, ..) | TransparentProof(_))
-    || types.substitute(method.inherited, operation.result) != method.result
+  let inherited = method.generics.bind_to(id)
+  if capability.generics.parameters.length() != method.generics.parameters.length()
+    || capability.parameters.length() != method.parameters.length()
+    || (capability.phase is Proof) != (method.body is Written(phase: Proof, ..) | TransparentProof(_))
+    || types.substitute(inherited, capability.result) != method.result
   { return false }
-  for declared, implemented in operation.parameters.zip(method.parameters) {
+  for declared, implemented in capability.parameters.zip(method.parameters) {
     if declared.type.mode != implemented.type.mode || declared.type.is_proof != implemented.type.is_proof
-      || types.substitute(method.inherited, declared.type.type) != implemented.type.type
+      || types.substitute(inherited, declared.type.type) != implemented.type.type
     { return false }
   }
-  if !operation.effects.modifies.is_empty() {
+  if !capability.effects.modifies.is_empty() {
     for entry in method.effects.modifies {
-      if !operation.effects.modifies.any(fn(allowed) { allowed.covers(entry) }) { return false }
+      if !capability.effects.modifies.any(fn(allowed) { allowed.covers(entry) }) { return false }
     }
   }
-  if operation.effects.views is Some(allowed) {
+  if capability.effects.views is Some(allowed) {
     let Some(actual) = method.effects.views else { return false }
     for entry in actual {
       if !allowed.any(fn(container) {
@@ -245,85 +231,48 @@ fn implements(
       }) { return false }
     }
   }
-  for entry in method.effects.uses.members {
-    let allowed_by_owner = owner.uses.members.any(fn(allowed) {
-      entry.capability == allowed.capability && (entry.condition == allowed.condition || allowed.condition is Always)
-    })
-    let allowed_by_operation = operation.effects.uses.members.any(fn(allowed) {
-      entry.capability == allowed.capability && (entry.condition == allowed.condition || allowed.condition is Always)
-    })
-    if !allowed_by_owner && !allowed_by_operation { return false }
-  }
   true
 }
 
-internal fn check_implementations(
-  current: core.Program,
-  loaded: core.Program,
-) -> Result[Map[identity.DefinitionId.Implementation, List[identity.DefinitionId]], List[type_checker.CheckFailure]] {
-  var required: Map[identity.DefinitionId.Implementation, List[identity.DefinitionId]] = [:]
-  if current.implementations.is_empty() && current.implementation_methods.is_empty() { return Ok(own required) }
-  var errors: List[type_checker.CheckFailure] = []
-  var operations: Map[identity.DefinitionId.Capability, List[identity.DefinitionId.Operation]] = [:]
-  for id, operation in current.operations {
-    mut operations.get_or_insert(operation.owner, []).push(id)
+fn check_implementation(
+  current: core.Program, loaded: core.Program, method: core.Definition.Function,
+) -> Result[Unit, type_checker.Failure] {
+  let CapabilityMethod(implemented, ..) = method.kind else { return Ok(Unit) }
+  let Some(definition) = current.capabilities.get(implemented).or(loaded.capabilities.get(implemented)) else {
+    return Err(type_checker.Failure.MissingInput)
   }
-  for id, operation in loaded.operations {
-    if !current.operations.contains(id) { mut operations.get_or_insert(operation.owner, []).push(id) }
-  }
-  var methods = current.implementation_index()
-  for id, method in loaded.implementation_methods {
-    if !current.implementation_methods.contains(id) { mut methods.insert((method.owner, method.operation), id) }
-  }
-  var selected: Set[identity.DefinitionId.ImplementationMethod] = []
-  for id, _ in current.implementation_methods { mut selected.insert(id) }
-  for id, implementation in current.implementations {
-    let capability = implementation.capability
-    if !current.capabilities.contains(capability) && !loaded.capabilities.contains(capability) {
-      mut errors.push(type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput))
-      continue
-    }
-    let Some(members) = operations.get(capability) else { continue }
-    var dependencies: List[identity.DefinitionId] = []
-    for member in members {
-      let Some(method) = methods.get((id, member)) else {
-        let Some(operation) = current.operations.get(member).or(loaded.operations.get(member)) else {
-          return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)])
-        }
-        mut errors.push(type_checker.CheckFailure(id, reason: type_checker.Failure.InvalidDeclaration(
-          interface.InterfaceDiagnostic.MissingMethod(
-            origin: implementation.header.origin.node(), name: operation.header.path.show_name(),
-            signature: operation_type(operation), owner_id: capability,
-          ),
-        )))
-        continue
-      }
-      mut selected.insert(method)
-      mut dependencies.push(member)
-      mut dependencies.push(method)
-    }
-    mut required.insert(id, own dependencies)
-  }
-  for id in selected {
-    let Some(method) = current.implementation_methods.get(id).or(loaded.implementation_methods.get(id)) else {
-      return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)])
-    }
-    let Some(operation) = current.operations.get(method.operation).or(loaded.operations.get(method.operation)) else {
-      return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)])
-    }
-    let Some(owner) = current.implementations.get(method.owner).or(loaded.implementations.get(method.owner)) else {
-      return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)])
-    }
-    if owner.capability != operation.owner { return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)]) }
-    if !implements(owner, operation, method) {
-      mut errors.push(type_checker.CheckFailure(id, reason: type_checker.Failure.InvalidDeclaration(
-        interface.InterfaceDiagnostic.ImplSignatureMismatch(
-          origin: method.header.origin.node(), name: operation.header.path.show_name(),
-          signature: operation_type(operation), owner_id: operation.owner,
-        ),
+  let origin = method.header.origin.node()
+  match definition.body {
+    Marker => Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.ImplementsMarker(
+      origin, capability: implemented,
+    )))
+    Callable as capability => if implements(implemented, capability, method) { Ok(Unit) } else {
+      Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.ImplSignatureMismatch(
+        origin, name: definition.header.path.show_name(), signature: signature_type(capability), owner_id: implemented,
       )))
     }
   }
-  if !errors.is_empty() { return Err(own errors) }
-  Ok(own required)
+}
+
+internal fn check_implementations(current: core.Program, loaded: core.Program) -> Result[Unit, List[type_checker.CheckFailure]] {
+  var methods: Map[(identity.DefinitionId.Type, identity.DefinitionId.Capability), identity.DefinitionId.Function] = [:]
+  for id, method in loaded.functions {
+    if !current.functions.contains(id) && method.kind is CapabilityMethod(owner, implemented, ..) {
+      mut methods.insert((owner, implemented), id)
+    }
+  }
+  var errors: List[type_checker.CheckFailure] = []
+  for id, method in current.functions {
+    let CapabilityMethod(owner, implemented, ..) = method.kind else { continue }
+    if methods.contains((owner, implemented)) {
+      mut errors.push(type_checker.CheckFailure(id, reason: type_checker.Failure.InvalidDeclaration(
+        interface.InterfaceDiagnostic.ImplementedTwice(origin: method.header.origin.node(), owner, capability: implemented),
+      )))
+    }
+    mut methods.insert((owner, implemented), id)
+    if check_implementation(current, loaded, method) is Err(reason) {
+      mut errors.push(type_checker.CheckFailure(id, own reason))
+    }
+  }
+  if errors.is_empty() { Ok(Unit) } else { Err(own errors) }
 }

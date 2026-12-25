@@ -14,6 +14,7 @@ use support.path
 use support.source
 use syntax
 use type_checker.assertions
+use type_checker.capabilities
 use type_checker.constraints
 use type_checker.contract_types
 use type_checker.contracts
@@ -54,13 +55,13 @@ public type Failure =
 
 public type CheckFailure(id: identity.DefinitionId, reason: Failure)
 
-type Target: identity.DefinitionId.Function | identity.DefinitionId.Theorem | identity.DefinitionId.Operation
-  | identity.DefinitionId.ImplementationMethod | identity.DefinitionId.Helper
+type Target: identity.DefinitionId.Function | identity.DefinitionId.Theorem | identity.DefinitionId.Capability
 
 type PendingCallable(
   declaration: view names.Declaration,
   owner: Option[identity.DefinitionId.Type],
   receiver: Option[core.Receiver],
+  implemented: Option[identity.DefinitionId.Capability],
   foreign: Option[core.ForeignBinding],
   generics: core.Generics,
   parameters: List[core.Parameter],
@@ -107,7 +108,7 @@ public capability CoreInput {
   fn read(key: identity.StableKey) -> Result[Option[core.Definition], Unit]
     uses RunForever
 
-  fn list_operations(capability: identity.DefinitionId.Capability) -> Result[List[identity.DefinitionId.Operation], Unit]
+  fn list_capability_methods(owner: identity.DefinitionId.Type) -> Result[List[identity.DefinitionId.Function], Unit]
     uses RunForever
 }
 
@@ -272,11 +273,14 @@ public fn check_batch(
   pending: List[identity.DefinitionId],
   declarations: names.DeclarationTable,
   files: parsed.Files,
-  resolutions: resolve.ResolutionTable,
+  resolutions: mut resolve.ResolutionTable,
   inputs: mut Inputs,
 ) -> CheckedBatch
   uses Panic, RunForever, CoreInput
 {
+  if capabilities.expand_sets(pending, declarations, files, mut resolutions, mut inputs) is Err(errors) {
+    return CheckedBatch(program: Err(own errors), selections: [:])
+  }
   let ids = Set.from_elements(copy pending)
   var selections: Map[identity.DefinitionId, Selections] = [:]
   for id in ids {
@@ -299,14 +303,13 @@ public fn check_batch(
   var prepared: Map[identity.DefinitionId, Result[PendingCallable, Failure]] = [:]
   var constants: Map[identity.DefinitionId.Constant, Constant] = [:]
   var failures: List[CheckFailure] = []
-  let mutable = providers.mutable_receivers(ids, declarations, files, inputs.program)
   var implementations: List[core.Definition.Implementation] = []
   let available = records.Records(types: inputs.program.types, counts: integers.Counts(pending: counts, loaded: inputs.program.constants))
   for id in ids {
     if !(id is Implementation(_)) { continue }
     let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
       Some(declaration), Some(definition), Some(resolution) if definition.syntax is CapabilityImpl(..) =>
-        providers.implementation(available, id, declaration.header, definition.syntax, resolution.resolved, mutable.contains(id))
+        providers.implementation(available, id, declaration.header, definition.syntax, resolution.resolved)
       _, _, _ => Err(Failure.MissingInput)
     }
     match own outcome {
@@ -316,6 +319,10 @@ public fn check_batch(
   }
   if !failures.is_empty() { return CheckedBatch(program: Err(own failures), selections: [:]) }
   let implementation_ids = implementations.map(fn(implementation) { implementation.header.id })
+  let implemented = match capabilities.list_implemented(ids, declarations, files, resolutions, mut inputs, mut selections) {
+    Ok(targets) => own targets
+    Err(errors) => return CheckedBatch(program: Err(own errors), selections: [:])
+  }
   for implementation in own implementations { mut inputs.program.insert(own implementation) }
   let available = records.Records(types: inputs.program.types, counts: integers.Counts(pending: counts, loaded: inputs.program.constants))
   for id in ids {
@@ -331,10 +338,10 @@ public fn check_batch(
       }
       continue
     }
-    if !(id is Function(_) | Operation(_) | Theorem(_) | ImplementationMethod(_) | Helper(_)) { continue }
+    if !is_callable(id, files) { continue }
     let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
       Some(declaration), Some(definition), Some(resolution) =>
-        prepare_callable(available, declarations, inputs.program.implementations, id, declaration, definition.syntax, resolution.resolved)
+        prepare_callable(available, declarations, inputs.program.implementations, implemented, id, declaration, definition.syntax, resolution.resolved)
       _, _, _ => Err(Failure.MissingInput)
     }
     mut prepared.insert(id, own outcome)
@@ -371,9 +378,10 @@ public fn check_batch(
     mut selections.insert(id, own body.selected)
   }
   var program = core.Program.empty()
-  var bodies: List[(Target, core.Contract, List[(UInt64, core.CallbackContract)], Option[core.Block])] = []
+  var capability_bodies: List[(identity.DefinitionId, core.Contract, List[(UInt64, core.CallbackContract)], Option[core.Block], core.DefaultProvider)] = []
+  var bodies: List[(identity.DefinitionId, core.Contract, List[(UInt64, core.CallbackContract)], Option[core.Block], core.DefaultProvider)] = []
   for id, outcome in prepared {
-    if !(id is Function(_) | Operation(_) | Theorem(_) | ImplementationMethod(_) | Helper(_)) { continue }
+    if !is_callable(id, files) { continue }
     match outcome {
       Err(reason) => mut failures.push(CheckFailure(id, reason: copy reason))
       Ok(function) => {
@@ -385,7 +393,14 @@ public fn check_batch(
           return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
         }
         match check_block(callees, mut inputs, function, definition.syntax, mut body) {
-          Ok((contract, callbacks, block)) => mut bodies.push((id, own contract, own callbacks, own block))
+          Ok((contract, callbacks, block)) => if id is Capability(_) {
+            match providers.default_provider(callees, mut inputs, function.declaration.header, mut body) {
+              Ok(provider) => mut capability_bodies.push((id, own contract, own callbacks, own block, own provider))
+              Err(reason) => mut failures.push(CheckFailure(id, own reason))
+            }
+          } else {
+            mut bodies.push((id, own contract, own callbacks, own block, core.DefaultProvider.ExplicitOnly))
+          }
           Err(MissingInput) => return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
           Err(reason) => mut failures.push(CheckFailure(id, own reason))
         }
@@ -393,15 +408,15 @@ public fn check_batch(
       }
     }
   }
-  for id in ids {
-    if !(id is Capability(_) | Constant(_) | Test(_) | TestProvider(_)) { continue }
+  for id in list_items(ids) {
+    if is_callable(id, files) { continue }
     let Some(selected) = mut selections.take(id) else {
       return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), selections: [:])
     }
     var body = Body(next_node: 0, owner: id, part: resolve.DefinitionPart.Body, own selected, locals: locals.Locals.empty(), callbacks: [:], invocation: None)
     let outcome = match declarations.find_declaration(id), files.find_definition(id), resolutions.find(id) {
       Some(declaration), Some(definition), Some(resolution) => check_item(
-        callees, mut inputs, declaration.header, definition, resolution.resolved, files, mut body,
+        callees, mut inputs, declaration.header, declaration.container, definition, resolution.resolved, files, program, mut body,
       )
       _, _, _ => Err(Failure.MissingInput)
     }
@@ -415,18 +430,19 @@ public fn check_batch(
   if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
   for id in type_ids { mut program.insert(copy inputs.program.types[id]) }
   for id in implementation_ids { mut program.insert(copy inputs.program.implementations[id]) }
-  for id, contract, callbacks, body in own bodies {
+  mut capability_bodies.append(own bodies)
+  for id, contract, callbacks, body, default_provider in own capability_bodies {
     let Some(Ok(function)) = mut prepared.take(id) else {
       return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
     }
     var function = own function
-    if id is ImplementationMethod(_) && resolve.provider_method_target(function.declaration) is Some(operation)
-      && program.operations.get(operation).or(inputs.program.operations.get(operation)) is Some(declared)
+    if function.implemented is Some(target)
+      && program.capabilities.get(target).or(inputs.program.capabilities.get(target)) is Some((body: Callable(effects: declared, ..), ..))
     {
-      if function.effects.modifies.is_empty() { function.effects.modifies = copy declared.effects.modifies }
-      if function.effects.views is None { function.effects.views = copy declared.effects.views }
+      if function.effects.modifies.is_empty() { function.effects.modifies = copy declared.modifies }
+      if function.effects.views is None { function.effects.views = copy declared.views }
     }
-    match complete_callable(id, own function, own contract, own callbacks, own body) {
+    match complete_callable(id, own function, own contract, own callbacks, own body, own default_provider) {
       Ok(item) => mut program.insert(own item)
       Err(reason) => mut failures.push(CheckFailure(id, own reason))
     }
@@ -436,18 +452,16 @@ public fn check_batch(
     let Some(caller) = program.find(id) else {
       return CheckedBatch(program: Err([CheckFailure(id, reason: Failure.MissingInput)]), own selections)
     }
-    if requirements.check(program, inputs.program, caller) is Err(reason) {
+    let describe = fn(binding: core.CapabilityBinding) { describe_binding(program, inputs.program, binding) }
+    if requirements.check(program, inputs.program, describe, caller) is Err(reason) {
       mut failures.push(CheckFailure(id, own reason))
     } else if check_public_clauses(program, inputs.program, declarations, caller) is Err(reason) {
       mut failures.push(CheckFailure(id, own reason))
     }
   }
   if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
-  match providers.check_implementations(program, inputs.program) {
-    Err(errors) => return CheckedBatch(program: Err(own errors), own selections)
-    Ok(required) => for id, members in required {
-      for member in members { mut selections[id].signature.insert(member) }
-    }
+  if providers.check_implementations(program, inputs.program) is Err(errors) {
+    return CheckedBatch(program: Err(own errors), own selections)
   }
   if !program.tests.is_empty() || !program.test_providers.is_empty() {
     let result = providers.test_providers(program.test_providers, inputs.program.test_providers)
@@ -464,8 +478,9 @@ public fn check_batch(
       for provider in providers_for_test { mut selections[id].signature.insert(provider) }
       program.tests[id].providers = own providers_for_test
       let declaration = program.tests[id]
+      if declaration.membership is Grouped(_) { continue }
       if check_entry_uses(
-        declaration.uses, declaration.header.origin.node(), interface.Recipient.Test,
+        declaration.capabilities, declaration.header.origin.node(), interface.Recipient.Test,
         program, inputs.program, groups.modules.get(declaration.header.module),
       ) is Err(reason) {
         mut failures.push(CheckFailure(id, own reason))
@@ -473,10 +488,17 @@ public fn check_batch(
     }
     if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
   }
+  for id, group in program.test_groups {
+    if check_entry_uses(
+      group.capabilities, group.header.origin.node(), interface.Recipient.Test, program, inputs.program, None,
+    ) is Err(reason) {
+      mut failures.push(CheckFailure(id, own reason))
+    }
+  }
   for id, function in program.functions {
     if !function.header.path.is_entry_point() { continue }
     if check_entry_uses(
-      function.effects.uses, function.header.origin.node(), interface.Recipient.Main,
+      function.effects.capabilities, function.header.origin.node(), interface.Recipient.Main,
       program, inputs.program, None,
     ) is Err(reason) {
       mut failures.push(CheckFailure(id, own reason))
@@ -484,6 +506,31 @@ public fn check_batch(
   }
   if !failures.is_empty() { return CheckedBatch(program: Err(own failures), own selections) }
   CheckedBatch(program: Ok(own program), own selections)
+}
+
+fn is_callable(id: identity.DefinitionId, files: parsed.Files) -> Bool {
+  match id {
+    Function(_) | Theorem(_) => true
+    Capability(_) => files.find_definition(id) is Some((syntax: AtomicCapability(..) | MethodDeclaration(..), ..))
+    _ => false
+  }
+}
+
+fn list_items(ids: Set[identity.DefinitionId]) -> List[identity.DefinitionId] {
+  var items = ids.map(fn(id) { id })
+  mut items.retain(fn(id) { !(id is Type(_) | Implementation(_)) })
+  mut items.sort_by_key(fn(id) { id is Test(_) })
+  own items
+}
+
+fn describe_binding(
+  program: core.Program, loaded: core.Program, binding: core.CapabilityBinding,
+) -> Result[(identity.DefinitionId.Capability, types.CapabilitySet), Failure] {
+  let Some((kind: CapabilityMethod(implemented, ..), effects, ..)) =
+    program.functions.get(binding.method).or(loaded.functions.get(binding.method)) else { return Err(Failure.MissingInput) }
+  let Some((body: Callable(effects: declared, ..), ..)) =
+    program.capabilities.get(implemented).or(loaded.capabilities.get(implemented)) else { return Err(Failure.MissingInput) }
+  Ok((implemented, effects.capabilities.beyond(declared.capabilities)))
 }
 
 fn method_owner(
@@ -550,8 +597,6 @@ fn hidden_in_expression(
     let Expression(item) = part else { return }
     let target: Option[identity.DefinitionId] = match item.kind {
       Call(call: (callee: Direct(target: Function(id), ..), ..)) => Some(identity.DefinitionId.Function(id))
-      Call(call: (callee: Direct(target: Helper(id), ..), ..)) => Some(identity.DefinitionId.Helper(id))
-      Call(call: (callee: Direct(target: ImplementationMethod(id), ..), ..)) => Some(identity.DefinitionId.ImplementationMethod(id))
       FunctionValue(target: Function(id), ..) => Some(identity.DefinitionId.Function(id))
       Read((root: Static(value: Constant(id), ..), ..)) => Some(id)
       _ => None
@@ -585,7 +630,7 @@ fn check_public_clauses(
 {
   if !visibility.is_public(caller.visibility()) { return Ok(Unit) }
   let preconditions: Option[view List[core.Expression]] = match caller {
-    Function(contract, ..) | Operation(contract, ..) | ImplementationMethod(contract, ..) | Helper(contract, ..) =>
+    Function(contract, ..) | Capability(body: Callable(contract, ..), ..) =>
       Some(contract.preconditions)
     _ => None
   }
@@ -679,9 +724,9 @@ fn has_real_implementation(
   loaded: core.Program,
 ) -> Bool {
   if identity.find_builtin_capability(capability.stable_key()) is Some(_) { return true }
-  if program.capabilities.get(capability) is Some((system_provider: Some(_), ..)) { return true }
-  if loaded.capabilities.get(capability) is Some((system_provider: Some(_), ..)) { return true }
-  false
+  program.capabilities.get(capability).or(loaded.capabilities.get(capability)) is Some((
+    body: Callable(default_provider: Stateless(_) | Constructed(..), ..), ..,
+  ))
 }
 
 fn check_entry_uses(
@@ -737,7 +782,8 @@ fn prepare_callable(
   available: view records.Records,
   declarations: names.DeclarationTable,
   implementations: Map[identity.DefinitionId.Implementation, core.Definition.Implementation],
-  id: Target,
+  implemented: Map[identity.DefinitionId.Function, identity.DefinitionId.Capability],
+  id: identity.DefinitionId,
   declaration: view names.Declaration,
   definition: view syntax.Definition,
   resolved: view resolve.Resolved,
@@ -752,15 +798,15 @@ fn prepare_callable(
       mut parameters.push(check_parameter(available, resolved, None, parameter, index, records.TypeUsage.Erased)?)
     }
     return Ok(PendingCallable(
-      declaration, owner: None, receiver: None, foreign: None, generics: callable_generics(declaration, resolved, generics)?,
+      declaration, owner: None, receiver: None, implemented: None, foreign: None, generics: callable_generics(declaration, resolved, generics)?,
       own parameters, result: unit_type(), effects: records.effects(modifies_captures: false),
       phase: syntax.FunctionKind.Proof, narrowings: [], clauses, body: Some(body), resolved,
     ))
   }
   let (signature, block): (view syntax.Signature, Option[view syntax.Node[syntax.Block]]) = match definition {
-    Function(definition, ..) => (definition.signature, Some(definition.body))
+    Function(definition, ..) | CapabilityMethod(definition, ..) => (definition.signature, Some(definition.body))
     MethodDeclaration(signature, ..) => (signature, None)
-    ForeignFunction(signature, ..) => (signature, None)
+    ForeignFunction(signature, ..) | AtomicCapability(signature, ..) => (signature, None)
     _ => return Err(Failure.MissingInput)
   }
   var generics = callable_generics(declaration, resolved, signature.generics)?
@@ -798,21 +844,26 @@ fn prepare_callable(
   if header.path.is_entry_point() && (signature.kind.is_proof() || !generics.parameters.is_empty() || !valid_main(parameters, result_type)) {
     return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.MainSignature(origin: parsed.extract_signature_name(signature).id)))
   }
-  if id is ImplementationMethod(_) && !(receiver is Some((mode: Read | Mut, ..))) {
+  let target = if id is Function(_) { implemented.get(id).map(fn(capability) { capability }) } else { None }
+  if target is Some(_) && !(receiver is Some((mode: Read | Mut, ..))) {
     return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.CapabilityMethodReceiver(origin: parsed.extract_signature_name(signature).id)))
   }
-  let effects = requirements.declared_effects(
+  var effects = requirements.declared_effects(
     available, resolved, receiver,
     fn(index: UInt64) { parameters.get(index).map(fn(parameter) { parameter.type }) },
     signature.clauses, modifies_captures: false,
   )?
-  let has_run_forever = effects.uses.members.any(fn(entry) { entry.capability is Builtin(RunForever) })
+  if declaration.container is Some(container) && container is Implementation(_) && implementations.get(container) is Some(header) {
+    var members = copy effects.capabilities.members
+    mut members.append_items(header.capabilities.members)
+    effects.capabilities = types.capability_set(members)
+  }
+  let has_run_forever = effects.capabilities.members.any(fn(entry) { entry.capability is Builtin(RunForever) })
   for clause in signature.clauses {
-    if id is Operation(_) && clause.syntax is Uses(capabilities) {
+    if id is Capability(_) && clause.syntax is Can(capabilities) {
       for entry in capabilities {
         if !entry.unless_values.is_empty() {
-          let target = requirements.reference(resolved, entry.capability)?
-          if !(target is Builtin(RunForever)) {
+          if requirements.reference(resolved, entry.capability)?.any(fn(needed) { !(needed is Builtin(RunForever)) }) {
             return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.MisplacedValueCondition(origin: entry.capability.id)))
           }
         }
@@ -823,7 +874,7 @@ fn prepare_callable(
       return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.TimeOfRunForever(origin: clause.id)))
     }
   }
-  if visibility.is_public(header.visibility) && !(id is ImplementationMethod(_)) {
+  if visibility.is_public(header.visibility) {
     let is_public_type = fn(target: identity.DefinitionId.Type) { is_public_definition(available, declarations, target) }
     if receiver is Some(self_parameter) {
       records.reject_private_type(parsed.extract_signature_name(signature).id, self_parameter.type, is_public_type)?
@@ -840,11 +891,11 @@ fn prepare_callable(
       None => parsed.extract_signature_name(signature).id
     }
     records.reject_private_type(result_origin, result_type, is_public_type)?
-    for used in effects.uses.members {
-      if used.capability is Named(capability) && !is_public_definition(available, declarations, capability) {
+    for definition in requirements.list_written(resolved, signature.clauses) {
+      if !is_public_definition(available, declarations, definition) {
         return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.PrivateInPublic(
           origin: parsed.extract_signature_name(signature).id,
-          definition: capability,
+          definition,
         )))
       }
     }
@@ -879,7 +930,7 @@ fn prepare_callable(
       if signature.output is Some(output) && foreign.classify_result(find_resource, result_type) is None {
         return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.ForeignResult(origin: output.id)))
       }
-      if effects.uses.members.any(fn(used) { !(used.capability is Builtin(_)) }) {
+      if effects.capabilities.members.any(fn(used) { !(used.capability is Builtin(_)) }) {
         return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.ForeignCapability(origin: parsed.extract_signature_name(signature).id)))
       }
       Some(core.ForeignBinding(c_name: own exported_name, header: own source_header, form))
@@ -889,18 +940,19 @@ fn prepare_callable(
   let narrowings = narrowing.declared(available, resolved, receiver, parameters, signature.clauses)
   Ok(PendingCallable(
     declaration, owner: owner_id,
-    own receiver, foreign: own binding, own generics, own parameters, result: own result_type,
+    own receiver, implemented: target, foreign: own binding, own generics, own parameters, result: own result_type,
     own effects,
     phase: signature.kind, own narrowings, clauses: signature.clauses, body: block, resolved,
   ))
 }
 
 fn complete_callable(
-  id: Target,
+  id: identity.DefinitionId,
   pending: own PendingCallable,
   contract: own core.Contract,
   callbacks: own List[(UInt64, core.CallbackContract)],
   body: own Option[core.Block],
+  default_provider: own core.DefaultProvider,
 ) -> Result[core.Definition, Failure]
   uses Panic
 {
@@ -912,14 +964,15 @@ fn complete_callable(
     }
     function.parameters[position].callback = Some(own callback)
   }
-  let id: identity.DefinitionId = id
   let header = function.declaration.header
-  let container = function.declaration.container
-  if id is Operation(_) && container is Some(owner) && owner is Capability(_) {
-    return Ok(core.Definition.Operation(
-      header: records.typed_header(id, header), owner, generics: own function.generics,
-      parameters: own function.parameters, result: own function.result, effects: own function.effects,
-      own contract, phase: if function.phase.is_proof() { core.Phase.Proof } else { core.Phase.Runtime },
+  if id is Capability(_) {
+    return Ok(core.Definition.Capability(
+      header: records.typed_header(id, header),
+      body: core.CapabilityBody.Callable(
+        generics: own function.generics, parameters: own function.parameters, result: own function.result,
+        effects: own function.effects, own contract,
+        phase: if function.phase.is_proof() { core.Phase.Proof } else { core.Phase.Runtime }, own default_provider,
+      ),
     ))
   }
   if id is Function(_) && own function.foreign is Some(binding) {
@@ -945,7 +998,13 @@ fn complete_callable(
   let checked = function_body(function.phase, own block)
   if id is Function(_) {
     let kind = match function.owner, own function.receiver {
-      Some(owner), Some(receiver) => core.FunctionKind.Method(owner, own receiver)
+      Some(owner), Some(receiver) => match function.implemented {
+        Some(implemented) => {
+          if !(receiver.mode is Read | Mut) { return Err(Failure.MissingInput) }
+          core.FunctionKind.CapabilityMethod(owner, own receiver, implemented)
+        }
+        None => core.FunctionKind.Method(owner, own receiver)
+      }
       Some(owner), None => core.FunctionKind.Static(owner)
       None, None => core.FunctionKind.Free
       None, Some(_) => return Err(Failure.MissingInput)
@@ -956,38 +1015,7 @@ fn complete_callable(
       own contract, body: own checked,
     ))
   }
-  let Some(owner) = container else { return Err(Failure.MissingInput) }
-  if !(owner is Implementation(_)) { return Err(Failure.MissingInput) }
-  if id is Helper(_) {
-    return Ok(core.Definition.Helper(
-      header: records.typed_header(id, header), owner, receiver: own function.receiver, generics: own function.generics,
-      parameters: own function.parameters, result: own function.result, effects: own function.effects,
-      own contract, body: own checked,
-    ))
-  }
-  if !(id is ImplementationMethod(_)) { return Err(Failure.MissingInput) }
-  let Some(receiver) = own function.receiver else { return Err(Failure.MissingInput) }
-  if !(receiver.mode is Read | Mut) { return Err(Failure.MissingInput) }
-  let Some(operation) = resolve.provider_method_target(function.declaration) else { return Err(Failure.MissingInput) }
-  var inherited: List[types.Argument] = []
-  for index, parameter in function.generics.parameters.enumerate() {
-    let slot = parameter.id
-    match slot {
-      TypeSlot(..) => mut inherited.push(types.Argument.Type(
-        parameter: identity.GenericParameter.TypeSlot(owner: operation, index), value: types.Type.Parameter(slot),
-      ))
-      CapabilitySlot(..) => mut inherited.push(types.Argument.Capabilities(
-        parameter: identity.GenericParameter.CapabilitySlot(owner: operation, index),
-        value: types.capability_set([types.Requirement(capability: types.Capability.Parameter(slot), condition: types.Condition.Always)]),
-      ))
-    }
-  }
-  Ok(core.Definition.ImplementationMethod(
-    header: records.typed_header(id, header), owner, operation, own inherited,
-    own receiver, generics: own function.generics,
-    parameters: own function.parameters, result: own function.result, effects: own function.effects,
-    own contract, body: own checked,
-  ))
+  Err(Failure.MissingInput)
 }
 
 fn function_body(kind: syntax.FunctionKind, body: own core.Block) -> core.FunctionBody {
@@ -1031,11 +1059,11 @@ fn stored_callable(program: view core.Program, definition: view core.Definition)
   match definition {
     Function(header, kind, generics, parameters, result, effects, contract, body) => {
       let owner: Option[identity.DefinitionId.Type] = match kind {
-        Method(owner, ..) | Static(owner) => Some(owner)
+        Method(owner, ..) | CapabilityMethod(owner, ..) | Static(owner) => Some(owner)
         Free | Foreign(_) => None
       }
       let receiver: Option[view core.Receiver] = match kind {
-        Method(receiver, ..) => Some(receiver)
+        Method(receiver, ..) | CapabilityMethod(receiver, ..) => Some(receiver)
         _ => None
       }
       Some(Callable(
@@ -1044,31 +1072,13 @@ fn stored_callable(program: view core.Program, definition: view core.Definition)
         is_proof: body is Written(phase: Proof, ..) | TransparentProof(_),
       ))
     }
-    Operation(header, generics, parameters, result, effects, contract, phase, ..) => Some(Callable(
+    Capability(header, body: Callable(generics, parameters, result, effects, contract, phase, ..)) => Some(Callable(
       module: header.module, visibility: header.visibility, owner: None, receiver: None, generics, parameters,
       result: Some(result), effects: Some(effects), narrowings: contract.narrowings, is_proof: phase is Proof,
     ))
     Theorem(header, generics, parameters, contract, ..) => Some(Callable(
       module: header.module, visibility: header.visibility, owner: None, receiver: None, generics, parameters,
       result: None, effects: None, narrowings: contract.narrowings, is_proof: true,
-    ))
-    Helper(header, owner, receiver, generics, parameters, result, effects, contract, body) => {
-      let input: Option[view core.Receiver] = match receiver {
-        Some(receiver) => Some(receiver)
-        None => None
-      }
-      Some(Callable(
-        module: header.module, visibility: header.visibility,
-        owner: Some(program.implementations.get(owner)?.for_type.definition), receiver: input, generics, parameters,
-        result: Some(result), effects: Some(effects), narrowings: contract.narrowings,
-        is_proof: body is Written(phase: Proof, ..) | TransparentProof(_),
-      ))
-    }
-    ImplementationMethod(header, owner, receiver, generics, parameters, result, effects, contract, body, ..) => Some(Callable(
-      module: header.module, visibility: header.visibility,
-      owner: Some(program.implementations.get(owner)?.for_type.definition), receiver: Some(receiver), generics, parameters,
-      result: Some(result), effects: Some(effects), narrowings: contract.narrowings,
-      is_proof: body is Written(phase: Proof, ..) | TransparentProof(_),
     ))
     _ => None
   }
@@ -1085,6 +1095,69 @@ internal fn Callees.find(self, cache: Inputs, target: identity.DefinitionId) -> 
   let Some(definition) = cache.program.find(target) else { return Err(Failure.MissingInput) }
   let Some(callable) = stored_callable(cache.program, definition) else { return Err(Failure.MissingInput) }
   Ok(callable)
+}
+
+internal fn Callees.find_implemented(
+  self, cache: Inputs, method: identity.DefinitionId.Function,
+) -> Option[identity.DefinitionId.Capability] {
+  if self.pending.get(method) is Some(entry) {
+    return if entry is Ok(function) { function.implemented } else { None }
+  }
+  if cache.program.functions.get(method) is Some((kind: CapabilityMethod(implemented, ..), ..)) { Some(implemented) } else { None }
+}
+
+internal fn Callees.describe_binding(
+  self, cache: Inputs, binding: core.CapabilityBinding,
+) -> Result[(identity.DefinitionId.Capability, types.CapabilitySet), Failure] {
+  let Some(implemented) = self.find_implemented(cache, binding.method) else { return Err(Failure.MissingInput) }
+  let method = self.find(cache, binding.method)?
+  let capability = self.find(cache, implemented)?
+  match method.effects, capability.effects {
+    Some(captured), Some(declared) => Ok((implemented, captured.capabilities.beyond(declared.capabilities)))
+    _, _ => Err(Failure.MissingInput)
+  }
+}
+
+fn Callees.find_atom_name(self, cache: Inputs, id: identity.DefinitionId.Capability) -> Option[String] {
+  match self.pending.get(id) {
+    Some(Ok(entry)) => capabilities.last_name(entry.declaration.header.path)
+    _ => capabilities.last_name(cache.program.find_path(id)?)
+  }
+}
+
+fn is_sealed(
+  resolved: resolve.Resolved, path: syntax.Node[syntax.QualifiedName],
+) -> Result[Bool, Failure] {
+  Ok(requirements.list_atoms(resolved, path)?.any(fn(id) {
+    identity.find_well_known_item(id.stable_key()) is Some(Tasks(_) | Handles(_))
+  }))
+}
+
+internal fn Callees.find_member(
+  self, cache: Inputs, members: List[identity.DefinitionId.Capability], name: String,
+) -> Option[identity.DefinitionId.Capability] {
+  capabilities.find_member(fn(id) { self.find_atom_name(cache, id) }, members, name)
+}
+
+fn Callees.find_provider_method(
+  self, cache: mut Inputs, owner: identity.DefinitionId.Type, capability: identity.DefinitionId.Capability,
+) -> Result[Option[identity.DefinitionId.Function], Failure]
+  uses RunForever, CoreInput
+{
+  for id, entry in self.pending {
+    if id is Function(_) && entry is Ok(function) && function.owner == Some(owner) && function.implemented == Some(capability) {
+      return Ok(Some(id))
+    }
+  }
+  let Ok(stored) = CoreInput.list_capability_methods(owner) else { return Err(Failure.MissingInput) }
+  for id in stored {
+    if self.pending.contains(id) { continue }
+    if (mut cache.load(id.stable_key())) is Err(_) { return Err(Failure.MissingInput) }
+    if cache.program.functions.get(id) is Some((kind: CapabilityMethod(implemented, ..), ..)) && implemented == capability {
+      return Ok(Some(id))
+    }
+  }
+  Ok(None)
 }
 
 internal fn Callees.lookup(
@@ -1132,16 +1205,10 @@ fn check_block(
     mut body.locals.declare(parameter.binding, parameter.type.type, parameter.type.mode, parameter.type.is_proof)?
   }
   var bounds = type_properties.Bounds.close(function.generics)
-  var enclosing_members = copy function.effects.uses.members
-  if function.declaration.container is Some(container) && container is Implementation(_) {
-    let Some(provider) = cache.program.implementations.get(container) else { return Err(Failure.MissingInput) }
-    mut bounds.declare(provider.generics)
-    mut enclosing_members.append(copy provider.uses.members)
-  } else if function.owner is Some(owner) && identity.find_builtin_type(owner.key) is None {
+  if function.owner is Some(owner) && identity.find_builtin_type(owner.key) is None {
     let Some(record) = callees.records(cache).find(owner) else { return Err(Failure.MissingInput) }
     mut bounds.declare(record.generics)
   }
-  let enclosing_uses = types.capability_set(enclosing_members)
   let expected = normalize(callees.records(cache), bounds, function.result)
   let receiver: Option[view core.Receiver] = match function.receiver {
     Some(receiver) => Some(receiver)
@@ -1149,11 +1216,12 @@ fn check_block(
   }
   let scope = Scope(
     bounds, module: function.declaration.header.module, resolved: function.resolved, owner: function.owner, receiver, result: expected,
-    enclosing_uses, phase: if function.phase.is_proof() { Phase.Proof(element: None, can_write: true) } else { Phase.Runtime },
+    enclosing_uses: function.effects.capabilities, phase: if function.phase.is_proof() { Phase.Proof(element: None, can_write: true) } else { Phase.Runtime },
   )
   let (parameters, output): (view List[syntax.Node[syntax.Parameter]], Option[view syntax.Node[syntax.TypeExpression]]) = match definition {
     Theorem(parameters, ..) => (parameters, None)
-    Function(definition: (signature, ..), ..) | MethodDeclaration(signature, ..) | ForeignFunction(signature, ..) => {
+    Function(definition: (signature, ..), ..) | CapabilityMethod(definition: (signature, ..), ..)
+    | MethodDeclaration(signature, ..) | ForeignFunction(signature, ..) | AtomicCapability(signature, ..) => {
       let result: Option[view syntax.Node[syntax.TypeExpression]] = match signature.output {
         Some(annotation) => Some(annotation)
         None => None
@@ -1621,6 +1689,9 @@ fn infer_statement(
       let checked = infer_block(callees, mut cache, scope.in_proof_block(), block, Some(unit_type()), Tail.Inferred, mut body)?
       core.StatementKind.Proof(body: own checked)
     }
+    Test(member) => core.StatementKind.RunTest(identity.DefinitionId.Test(identity.make_definition_key(
+      path.ItemPath.Test(module_path: copy scope.module, name: copy member.definition.syntax.name.syntax.first.syntax),
+    )))
     Assert(value, by) => {
       let enclosing_locals = body.locals.declarations.length()
       let condition = if by is Some(Evaluation) {
@@ -2332,7 +2403,7 @@ internal fn infer_value(
         kind: core.ExpressionKind.Specification(core.Term.BoundCost(metric, operation, own subject)),
       ))
     }
-    Member(base, name) if resolve.find_head(scope.resolved, base) is Some((target: Definition(kind: Type | Capability, ..), ..)) =>
+    Member(base, name) if resolve.find_head(scope.resolved, base) is Some((target: Definition(kind: Type, ..) | CapabilitySet(..), ..)) =>
       method_value(callees, mut cache, scope, base, name, value.id, expected, mut body)
     Member(base, name) if body.invocation is Some(active)
       && base.syntax is ValueName(call_node) && call_node.syntax.text == active.call_name
@@ -2578,7 +2649,7 @@ fn infer_sizeof(
   let call = core.Call(
     callee: core.Callee.Direct(target, substitution: [types.Argument.Type(parameter: slot, value: own subject)]),
     arguments: [],
-    uses: types.capability_set([]),
+    capabilities: types.capability_set([]),
     proof_arguments: [],
   )
   let bit_width = core.Expression(
@@ -2799,7 +2870,7 @@ fn infer_call(
     }
     return construct(callees, mut cache, scope, owner, Some(variant), arguments, origin, expected, arguments_written, mut body)
   }
-  if resolve.find_head(resolved, callee) is Some((target: Definition(kind, definition), ..)) {
+  if resolve.find_head(resolved, callee) is Some((name, target: Definition(kind, definition), ..)) {
     if mode is Mut { return Err(Failure.Rejected([inference.InferenceDiagnostic.NotAPlace(origin)])) }
     if kind is Type && definition is Type(_) {
       if identity.find_builtin_type(definition.key) is Some(builtin) {
@@ -2808,7 +2879,8 @@ fn infer_call(
       }
       return construct(callees, mut cache, scope, definition, variant: None, arguments, origin, expected, explicit: None, mut body)
     }
-    if (kind is Function && definition is Function(_)) || (kind is Theorem && definition is Theorem(_)) {
+    if (kind is Function && definition is Function(_)) || (kind is Capability && definition is Capability(_))
+      || (kind is Theorem && definition is Theorem(_)) {
       if definition is Function(_) && identity.find_intrinsic_operation(definition.stable_key()) is Some(operation) {
         if operation is Scalar(scalar) {
           return intrinsic_calls.scalar(callees, mut cache, scope, scalar, arguments, origin, expected, mut body)
@@ -2817,6 +2889,9 @@ fn infer_call(
           return intrinsic_calls.structural(callees, mut cache, scope, structural, arguments, origin, mut body)
         }
         let _ = mut cache.intrinsic_function(operation)
+      }
+      if definition is Capability(_) && identity.find_builtin_capability(definition.stable_key()) is Some(RunForever | ForeignIo) {
+        return Err(non_value(resolved, name))
       }
       return apply_function(callees, mut cache, scope, definition, CallForm.Free, arguments, origin, expected, explicit: None, mut body)
     }
@@ -2827,17 +2902,19 @@ fn infer_call(
     let type = records.self_type(owner, record.generics)?
     return construct(callees, mut cache, scope, owner, variant: None, arguments, origin, expected, Some(type.applied.arguments), mut body)
   }
-  if callee.syntax is Member(base, name) && resolve.find_head(resolved, base) is Some((target: Definition(kind: Capability, definition), type_arguments, ..)) {
+  if callee.syntax is Member(base, name)
+    && resolve.find_head(resolved, base) is Some((target: CapabilitySet(definition, members), type_arguments, ..))
+  {
     if type_arguments is Some(items) && !items.is_empty() {
       return Err(Failure.Rejected([inference.InferenceDiagnostic.TypeArgumentCount(
         origin: base.id, expected: 0, supplied: items.length(),
       )]))
     }
-    let target = identity.DefinitionId.Operation(identity.member_key(definition.stable_key(), name.syntax.text))
-    if !callees.pending.contains(target) && !cache.program.operations.contains(target) {
-      if (mut cache.load(target.stable_key())) is Err(_) { return Err(Failure.MissingInput) }
+    let Some(target) = callees.find_member(cache, members, name.syntax.text) else {
+      return Err(Failure.Rejected([inference.InferenceDiagnostic.NoOperation(
+        origin: name.id, definition, name: copy name.syntax.text,
+      )]))
     }
-    if !callees.pending.contains(target) && !cache.program.operations.contains(target) { return Err(Failure.MissingInput) }
     mut body.select(target)
     return apply_function(callees, mut cache, scope, target, CallForm.Free, arguments, origin, expected, explicit: None, mut body)
   }
@@ -3111,23 +3188,12 @@ fn apply_function(
   let (result: result_type, effects, ..) = callees.lookup(cache, target, scope.module, origin)?
   let target: identity.DefinitionId = target
   var required = match effects {
-    Some(effects) => types.substitute_capabilities(substitution, effects.uses)
+    Some(effects) => types.substitute_capabilities(substitution, effects.capabilities)
     None => types.CapabilitySet(members: [])
   }
-  if target is Operation(_) {
-    let capability: identity.DefinitionId.Capability = match callees.pending.get(target) {
-      Some(Ok(entry)) => {
-        let Some(owner) = entry.declaration.container else { return Err(Failure.MissingInput) }
-        if !(owner is Capability(_)) { return Err(Failure.MissingInput) }
-        owner
-      }
-      _ => {
-        let Some(operation) = cache.program.operations.get(target) else { return Err(Failure.MissingInput) }
-        operation.owner
-      }
-    }
+  if target is Capability(_) {
     var members = own required.members
-    mut members.push(types.Requirement(capability: requirements.from_definition(capability), condition: types.Condition.Always))
+    mut members.push(types.Requirement(capability: requirements.from_definition(target), condition: types.Condition.Always))
     required = types.capability_set(members)
   }
   let instantiated = match result_type {
@@ -3137,14 +3203,14 @@ fn apply_function(
   callees.require_types(mut cache, instantiated, origin, mut body)?
   let result = normalize(callees.records(cache), scope.bounds, instantiated)
   let callee = match target {
-    Operation(_) => core.Callee.Capability(operation: target, substitution: own substitution)
-    Function(_) | Helper(_) | ImplementationMethod(_) | Theorem(_) => core.Callee.Direct(target, substitution: own substitution)
+    Capability(_) => core.Callee.Capability(capability: target, substitution: own substitution)
+    Function(_) | Theorem(_) => core.Callee.Direct(target, substitution: own substitution)
     _ => return Err(Failure.MissingInput)
   }
   let call = core.Call(
     own callee,
     arguments: own inputs,
-    uses: own required,
+    capabilities: own required,
     own proof_arguments,
   )
   Ok(core.Expression(
@@ -3969,8 +4035,9 @@ fn infer_lambda(
     }
     mut captures.push(core.Capture(local: capture.local, type: own capture.type, access, is_proof: capture.is_proof))
   }
+  let describe = fn(binding: core.CapabilityBinding) { callees.describe_binding(cache, binding) }
   let required = requirements.lambda(
-    cache.program, origin, signature, scope.enclosing_uses, checked, is_proof: scope.phase is Proof(..),
+    cache.program, describe, origin, signature, scope.enclosing_uses, checked, is_proof: scope.phase is Proof(..),
   )?
   monitors.check_lambda(callees, mut cache, scope, used: required, checked, mut body)?
   let result = match own returned {
@@ -3981,7 +4048,7 @@ fn infer_lambda(
     None => block_type(checked)
   }
   var effects = records.effects(modifies_captures: !modified_captures.is_empty())
-  effects.uses = own required
+  effects.capabilities = own required
   if signature is Some(expected_callback) {
     effects.views = copy expected_callback.effects.views
     effects.modifies = copy expected_callback.effects.modifies
@@ -4041,11 +4108,11 @@ fn indirect_call(
     )?)
   }
   let result = copy signature.result
-  let requirements = copy signature.effects.uses
+  let requirements = copy signature.effects.capabilities
   let call = core.Call(
     callee: core.Callee.Indirect(value: own callee),
     arguments: own inputs,
-    uses: own requirements,
+    capabilities: own requirements,
     own proof_arguments,
   )
   Ok(core.Expression(
@@ -4123,13 +4190,23 @@ fn function_value(
   ))
 }
 
+fn test_phase(files: parsed.Files, header: core.Header[identity.DefinitionId]) -> Result[Phase, Failure]
+  views files
+{
+  let Some(file) = files.sources.files.get(header.file) else { return Err(Failure.MissingInput) }
+  let Some(positions) = files.sources.find_positions(header.id) else { return Err(Failure.MissingInput) }
+  Ok(Phase.Test(file: file.file_source, positions))
+}
+
 fn check_item(
   callees: Callees,
   cache: mut Inputs,
   header: core.Header[identity.DefinitionId],
+  container: Option[identity.DefinitionId.CapabilitySet | identity.DefinitionId.Implementation | identity.DefinitionId.TestGroup],
   definition: syntax.Node[syntax.Definition],
   resolved: resolve.Resolved,
   files: parsed.Files,
+  checked_program: core.Program,
   body: mut Body,
 ) -> Result[core.Definition, Failure]
   uses Panic, RunForever, CoreInput
@@ -4160,48 +4237,62 @@ fn check_item(
         type: copy constant.type, value: own initializer, own integer,
       ))
     }
-    Capability(_), Capability(..) => {
-      var system_provider = providers.system_provider(header)
-      if system_provider is Some(provider) {
-        let implementation = provider.implementation
-        if !cache.program.implementations.contains(implementation)
-          && mut cache.load(implementation.stable_key()) is Err(_) {
-          return Err(Failure.MissingInput)
-        }
-        if cache.program.implementations.get(implementation) is Some(_) {
-          mut body.selected.body.insert(implementation)
-          if provider.constructor is Some(constructor) { mut body.selected.body.insert(constructor) }
-        } else {
-          system_provider = None
-        }
-      }
-      Ok(core.Definition.Capability(header: records.typed_header(id, header), own system_provider))
+    Capability(_), Capability(..) | MarkerCapability(..) => Ok(core.Definition.Capability(
+      header: records.typed_header(id, header), body: core.CapabilityBody.Marker,
+    ))
+    CapabilitySet(_), Capability(..) | CapabilitySet(..) => {
+      let Some(set) = cache.program.capability_sets.get(id) else { return Err(Failure.MissingInput) }
+      Ok(copy set)
     }
-    Test(_) | TestProvider(_), Test(uses, body: block, ..) | TestProvide(uses, body: block, ..) => {
-      let Some(file) = files.sources.files.get(header.file) else { return Err(Failure.MissingInput) }
-      let Some(positions) = files.sources.find_positions(id) else { return Err(Failure.MissingInput) }
-      let phase = Phase.Test(file: file.file_source, positions)
+    TestProvider(_), TestProvide(provided: paths, runner: name, uses, body: block) => {
+      let phase = test_phase(files, header)?
       let required = requirements.requirements(resolved, uses)?
-      if id is TestProvider(_) && definition.syntax is TestProvide(provided: paths, runner: name, ..) {
-        let provided, granted, runner = providers.runner_parameter(id, resolved, paths, name)?
-        if provided.is_empty() || !(runner.type.type is Function(_)) { return Err(Failure.MissingInput) }
-        var available = copy required.members
-        mut available.push(types.Requirement(capability: types.Capability.Parameter(granted), condition: types.Condition.Always))
-        let scope = Scope(
-          bounds, module: header.module, resolved, owner: None, receiver: None, result: unit,
-          enclosing_uses: types.capability_set(available), phase,
-        )
-        mut body.locals.declare(runner.binding, runner.type.type, runner.type.mode, runner.type.is_proof)?
-        let checked = infer_block(callees, mut cache, scope, block, Some(unit), Tail.Inferred, mut body)?
-        return Ok(core.Definition.TestProvider(
-          header: records.typed_header(id, header), own provided, granted, own runner, uses: own required, body: own checked,
-        ))
-      }
-      if !(id is Test(_)) { return Err(Failure.MissingInput) }
-      let scope = Scope(bounds, module: header.module, resolved, owner: None, receiver: None, result: unit, enclosing_uses: required, phase)
+      let provided, granted, runner = providers.runner_parameter(id, resolved, paths, name)?
+      if provided.is_empty() || !(runner.type.type is Function(_)) { return Err(Failure.MissingInput) }
+      var available = copy required.members
+      mut available.push(types.Requirement(capability: types.Capability.Parameter(granted), condition: types.Condition.Always))
+      let scope = Scope(
+        bounds, module: header.module, resolved, owner: None, receiver: None, result: unit,
+        enclosing_uses: types.capability_set(available), phase,
+      )
+      mut body.locals.declare(runner.binding, runner.type.type, runner.type.mode, runner.type.is_proof)?
       let checked = infer_block(callees, mut cache, scope, block, Some(unit), Tail.Inferred, mut body)?
+      Ok(core.Definition.TestProvider(
+        header: records.typed_header(id, header), own provided, granted, own runner, capabilities: own required, body: own checked,
+      ))
+    }
+    TestGroup(_), TestGroup(definition: group) => {
+      let phase = test_phase(files, header)?
+      let required = requirements.requirements(resolved, group.capabilities)?
+      let scope = Scope(bounds, module: header.module, resolved, owner: None, receiver: None, result: unit, enclosing_uses: required, phase)
+      let checked = infer_block(callees, mut cache, scope, group.body, Some(unit), Tail.Inferred, mut body)?
+      Ok(core.Definition.TestGroup(header: records.typed_header(id, header), capabilities: own required, body: own checked))
+    }
+    Test(_), Test(definition: test) => {
+      let phase = test_phase(files, header)?
+      let (membership, required) = if container is Some(group) && group is TestGroup(_) {
+        let Some(definition) = checked_program.test_groups.get(group).or(cache.program.test_groups.get(group)) else {
+          return Err(Failure.Blocked(callee: group))
+        }
+        var implemented: Map[identity.DefinitionId.Function, identity.DefinitionId.Capability] = [:]
+        let methods = capabilities.list_bound_methods(definition)
+        for method in methods {
+          if !callees.pending.contains(method) && (mut cache.load(method.stable_key())) is Err(_) { return Err(Failure.MissingInput) }
+          let Some(capability) = callees.find_implemented(cache, method) else { return Err(Failure.MissingInput) }
+          mut implemented.insert(method, capability)
+        }
+        let Some(definition) = checked_program.test_groups.get(group).or(cache.program.test_groups.get(group)) else {
+          return Err(Failure.Blocked(callee: group))
+        }
+        let Some(available) = capabilities.list_available_to_test(definition, id, implemented) else { return Err(Failure.MissingInput) }
+        (core.TestMembership.Grouped(group), own available)
+      } else {
+        (core.TestMembership.Standalone, requirements.requirements(resolved, test.capabilities)?)
+      }
+      let scope = Scope(bounds, module: header.module, resolved, owner: None, receiver: None, result: unit, enclosing_uses: required, phase)
+      let checked = infer_block(callees, mut cache, scope, test.body, Some(unit), Tail.Inferred, mut body)?
       Ok(core.Definition.Test(
-        header: records.typed_header(id, header), uses: own required, providers: [], body: own checked,
+        header: records.typed_header(id, header), own membership, capabilities: own required, providers: [], body: own checked,
       ))
     }
     _, _ => Err(Failure.MissingInput)
@@ -4262,7 +4353,7 @@ internal fn infer_contract(
           mut contract.postconditions.push(own term)
         }
       }
-      Uses(capabilities) => for entry in capabilities {
+      Can(capabilities) => for entry in capabilities {
         if entry.unless_values.is_empty() { continue }
         var values: List[core.Expression] = []
         for value in entry.unless_values
@@ -4271,9 +4362,9 @@ internal fn infer_contract(
           let term = check_expression(callees, mut cache, specification, value, bool_type(), mut body)?
           mut values.push(own term)
         }
-        mut contract.conditions.push(core.Condition(
-          capability: requirements.reference(scope.resolved, entry.capability)?, unless_values: own values,
-        ))
+        for capability in requirements.reference(scope.resolved, entry.capability)? { mut contract.conditions.push(core.Condition(
+          capability, unless_values: copy values,
+        )) }
       }
       Decreases(measures) => for measure in measures {
         mut contract.decreases.push(infer_expression(callees, mut cache, specification, measure, None, mut body)?)
@@ -4308,43 +4399,48 @@ fn infer_provide(
       Mode(mode, ..) => mode
       _ => if value.kind is Read(_) { language.Mode.Read } else { language.Mode.Own }
     }
-    var provides: List[core.Provision] = []
+    var provides: List[core.CapabilityBinding] = []
     var receiver = types.ReceiverAccess.Shared
     for path in implementation.capabilities {
-      let capability = requirements.capability_id(scope.resolved, path)?
-      if !mut selected.insert_new(capability) {
-        return Err(Failure.Rejected([inference.InferenceDiagnostic.DuplicateSelection(
+      let missing = fn(name: String) {
+        Failure.Rejected([inference.InferenceDiagnostic.MissingImplementation(
+          origin: path.id, name: copy name, type_value: copy value.type,
+        )])
+      }
+      let Named(applied) | Variants(applied, ..) = types.strip_wrappers(source_type(value)) else {
+        return Err(missing(path.syntax.name.syntax.text))
+      }
+      if !(scope.resolved.find_target(path.syntax.name) is Some(CapabilitySet(..))) && is_sealed(scope.resolved, path)? {
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.PartialProtocol(
           origin: path.id, name: copy path.syntax.name.syntax.text,
         )]))
       }
-      let Named(applied) | Variants(applied, ..) = types.strip_wrappers(source_type(value)) else {
-        return Err(Failure.Rejected([inference.InferenceDiagnostic.MissingImplementation(
-          origin: path.id, name: copy path.syntax.name.syntax.text, type_value: copy value.type,
-        )]))
-      }
-      let key = identity.provider_key(applied.definition.stable_key(), capability.stable_key())
-      let target = identity.DefinitionId.Implementation(key)
-      if cache.program.implementations.get(target) is None && (mut cache.load(key)) is Err(_) { return Err(Failure.MissingInput) }
-      let Some(provider) = cache.program.implementations.get(target) else {
-        if !(cache.selected.get(key) is Some(None)) { return Err(Failure.MissingInput) }
-        return Err(Failure.Rejected([inference.InferenceDiagnostic.MissingImplementation(
-          origin: path.id, name: copy path.syntax.name.syntax.text, type_value: copy value.type,
-        )]))
-      }
-      if provider.for_type.definition != applied.definition || provider.capability != capability {
-        return Err(Failure.MissingInput)
-      }
-      var solutions = generics.Inference.empty()
-      mut solutions.introduce(provider.generics, Some(applied.arguments), path.id)?
-      mut body.select(target)
-      if provider.receiver is Mutable(parts) {
-        match mut receiver {
-          Mutable(parts: writes) => mut writes.append(copy parts)
-          Shared => receiver = copy provider.receiver
+      for capability in requirements.list_atoms(scope.resolved, path)? {
+        if !mut selected.insert_new(capability) {
+          return Err(Failure.Rejected([inference.InferenceDiagnostic.DuplicateSelection(
+            origin: path.id, name: copy path.syntax.name.syntax.text,
+          )]))
         }
+        let Some(target) = callees.find_provider_method(mut cache, applied.definition, capability)? else {
+          let name = callees.find_atom_name(cache, capability).unwrap_or(copy path.syntax.name.syntax.text)
+          return Err(missing(name))
+        }
+        mut body.select(target)
+        mut body.select(capability)
+        let (mode, binders) = {
+          let method = callees.find(cache, target)?
+          let Some(input) = method.receiver else { return Err(Failure.MissingInput) }
+          (input.mode, callees.records(cache).find(applied.definition).map(fn(record) { copy record.generics }))
+        }
+        let Some(owner_generics) = binders else { return Err(Failure.MissingInput) }
+        if mode is Mut {
+          receiver = types.ReceiverAccess.Mutable(parts: [types.Modified(input: types.Input.Receiver, path: [], elements: false)])
+        }
+        var solutions = generics.Inference.empty()
+        mut solutions.introduce(owner_generics, Some(applied.arguments), path.id)?
+        let substitution = solutions.finish(callees, mut cache, scope.bounds, path.id, mut body)?
+        mut provides.push(core.CapabilityBinding(method: target, own substitution))
       }
-      let substitution = solutions.finish(callees, mut cache, scope.bounds, path.id, mut body)?
-      mut provides.push(core.Provision(implementation: target, own substitution))
     }
     let site = implementation.value.id
     if provides.is_empty() { return Err(Failure.MissingInput) }
@@ -4363,8 +4459,7 @@ fn infer_provide(
   }
   var inner_members = copy scope.enclosing_uses.members
   if monitors.provides_tasks(callees, cache, entries) {
-    let tasks = types.Capability.Named(identity.DefinitionId.Capability(identity.make_well_known_key(well_known.Item.Tasks)))
-    mut inner_members.push(types.Requirement(capability: tasks, condition: types.Condition.Always))
+    mut inner_members.append(types.task_requirements())
   }
   let inner_uses = types.capability_set(inner_members)
   let inner_scope = Scope(

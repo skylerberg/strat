@@ -27,14 +27,38 @@ use backend.values.calls as value_calls
 use core
 use core.identity
 use core.types
+use mir.mir
 use mir.signature as callable
 use specialization
 use standard_library.well_known
+use support.language
 use support.tables
 
-type Supplied(records: List[capabilities_module.Record], providers: List[values.Place])
+type SuppliedProvider(
+  type: types.Type, storage: values.Place, lock: Option[expansion.Lock],
+)
+
+type Supplied(records: List[capabilities_module.Record], providers: List[SuppliedProvider])
 
 type GroupArguments(commands: tables.Id[ssa.Node], reports: tables.Id[ssa.Node], is_served: tables.Id[ssa.Node])
+
+fn find_provider_type(definitions: core.Program, provision: mir.Provision) -> types.Type
+  uses Panic
+{
+  let CapabilityMethod(receiver, ..) = definitions.functions[provision.method].kind else {
+    Panic.crash("a default provider implements no capability")
+  }
+  copy receiver.type
+}
+
+fn find_constructor(definitions: core.Program, provision: mir.Provision) -> Option[identity.DefinitionId.Function]
+  uses Panic
+{
+  match definitions.capabilities[provision.capability].body {
+    Callable(default_provider: Constructed(constructor, ..), ..) => Some(constructor)
+    _ => None
+  }
+}
 
 fn learn_providers(
   known: mut shapes.ShapeTable, callees: mut callable_table.CallableTable, definitions: core.Program,
@@ -42,12 +66,13 @@ fn learn_providers(
 )
   uses Panic, RunForever
 {
-  for capability in callables.list_capabilities(uses) {
-    let Some((implementation, constructor)) = definitions.capabilities[capability].system_provider else { continue }
-    mut known.add(definitions, types.Type.Named(copy definitions.implementations[implementation].for_type))
-    if constructor is Some(function) { mut callees.add_function(mut known, definitions, specialization.root(function)) }
-    let captured = capabilities_module.find_implementation_uses(definitions, implementation, [])
-    learn_providers(mut known, mut callees, definitions, captured)
+  for slot_provision in callable.list_default_provisions(definitions, uses) {
+    for provision in slot_provision.methods {
+      mut known.add(definitions, find_provider_type(definitions, provision))
+      if find_constructor(definitions, provision) is Some(function) {
+        mut callees.add_function(mut known, definitions, specialization.root(function))
+      }
+    }
   }
 }
 
@@ -76,48 +101,73 @@ fn call_instance(
 {
   let (function, ..) = callees.find_function(instance)
   var arguments = own passed
-  for record in records { mut arguments.push(calls.pass_record(record.address)) }
+  for bundle in capabilities_module.write_bundle(mut builder, records) { mut arguments.push(calls.pass_record(bundle)) }
   let target = value_calls.CallTarget.Defined(function.symbol)
   let _ = calls.finish_call(shapes, mut builder, own target, function.callable, arguments, destination, origin)
 }
 
-fn supply_provider(
+fn store_provider(
+  shapes: shapes.Shapes,
+  callees: callable_table.CallableTable,
+  builder: mut emission.Builder,
+  provision: mir.Provision,
+  scheduler: Option[capabilities_module.Record],
+  supplied: mut Supplied,
+  origin: sites.Origin,
+) -> UInt64
+  uses Panic, RunForever
+{
+  let type = find_provider_type(shapes.definitions, provision)
+  if supplied.providers.find_index(fn(provider) { provider.type == type }) is Some(index) { return index }
+  let storage = values.begin_storage(shapes, mut builder, shapes.find(type))
+  if find_constructor(shapes.definitions, provision) is Some(constructor) {
+    call_instance(shapes, callees, mut builder, specialization.root(constructor), [], [], Some(copy storage), origin)
+  }
+  let lock = if scheduler is Some(tasks) { Some(capabilities_module.create_lock(mut builder, tasks)) } else { None }
+  mut supplied.providers.push(SuppliedProvider(own type, own storage, own lock))
+  supplied.providers.length() - 1
+}
+
+fn has_changing_method(definitions: core.Program, type: types.Type, provision: callable.SlotProvision) -> Bool
+  uses Panic
+{
+  provision.methods.any(fn(method) {
+    definitions.functions[method.method].kind is CapabilityMethod(receiver: (mode: Mut, ..), ..)
+      && find_provider_type(definitions, method) == type
+  })
+}
+
+fn supply_slot(
   shapes: shapes.Shapes,
   callees: callable_table.CallableTable,
   builder: mut emission.Builder,
   requests: mut lowered.Requests,
-  capability: identity.DefinitionId.Capability,
+  slot: callable.Slot,
   scheduler: Option[capabilities_module.Record],
-  providers: mut List[values.Place],
+  supplied: mut Supplied,
   origin: sites.Origin,
 ) -> capabilities_module.Record
   uses Panic, RunForever
 {
-  let system = copy shapes.definitions.capabilities[capability].system_provider
+  if capabilities_module.find_record(supplied.records, slot) is Some(record) { return own record }
+  let provision = callable.find_default_provision(shapes.definitions, slot)
     .expect("a program uses a capability that the system does not provide")
-  let implementation = system.implementation
-  let type = types.Type.Named(copy shapes.definitions.implementations[implementation].for_type)
-  let provider = values.begin_storage(shapes, mut builder, shapes.find(type))
-  if system.constructor is Some(constructor) {
-    let instance = specialization.root(constructor)
-    call_instance(shapes, callees, mut builder, instance, [], [], Some(copy provider), origin)
-  }
-  let uses = capabilities_module.find_implementation_uses(shapes.definitions, implementation, [])
+  let index = store_provider(shapes, callees, mut builder, provision.methods[0], scheduler, mut supplied, origin)
   var captured: List[tables.Id[ssa.Node]] = []
-  for used in callables.list_capabilities(uses) {
-    let record = supply_provider(shapes, callees, mut builder, mut requests, used, scheduler, mut providers, origin)
+  for used in provision.list_captured_slots(shapes.definitions) {
+    let record = supply_slot(shapes, callees, mut builder, mut requests, used, scheduler, mut supplied, origin)
     mut captured.push(own record.address)
   }
-  let held = expansion.address_provider(shapes, mut builder, provider)
-  let table = mut requests.generate(generated.Generated.MethodTable(implementation, arguments: []))
+  let held = expansion.address_provider(shapes, mut builder, supplied.providers[index].storage)
+  let table = mut requests.generate(generated.Generated.MethodTable(copy provision))
   let address = expansion.bind_capability(mut builder, held, table, captured)
-  mut providers.push(own provider)
-  let record = capabilities_module.Record(capability, own address, leads_to_receiver: false)
-  if scheduler is Some(tasks) && shapes.definitions.implementations[implementation].receiver is Mutable(_) {
-    return capabilities_module.lock_record(
-      mut builder, mut requests, capabilities_module.create_lock(mut builder, tasks), record,
-    )
+  var record = capabilities_module.Record(slot, own address, leads_to_receiver: false)
+  if supplied.providers[index].lock is Some(lock)
+    && has_changing_method(shapes.definitions, supplied.providers[index].type, provision)
+  {
+    record = capabilities_module.lock_record(mut builder, mut requests, lock, record)
   }
+  mut supplied.records.push(copy record)
   own record
 }
 
@@ -132,30 +182,20 @@ fn supply(
 ) -> Supplied
   uses Panic, RunForever
 {
-  var records: List[capabilities_module.Record] = []
-  var providers: List[values.Place] = []
-  let supplied = callables.list_capabilities(uses)
+  var supplied = Supplied(records: copy granted, providers: [])
+  let slots = callable.list_slots(uses)
   var scheduler: Option[capabilities_module.Record] = None
-  if supplied.contains(capabilities_module.tasks) {
-    scheduler = capabilities_module.find_record(granted, capabilities_module.tasks)
-    if scheduler is None {
-      scheduler = Some(supply_provider(
-        shapes, callees, mut builder, mut requests, capabilities_module.tasks, None, mut providers, origin,
-      ))
-    }
+  if slots.contains(callable.tasks_slot) {
+    scheduler = Some(supply_slot(
+      shapes, callees, mut builder, mut requests, callable.tasks_slot, None, mut supplied, origin,
+    ))
   }
-  for capability in supplied {
-    let present = if scheduler is Some(tasks) && tasks.capability == capability {
-      Some(copy tasks)
-    } else {
-      capabilities_module.find_record(granted, capability)
-    }
-    mut records.push(match own present {
-      Some(record) => own record
-      None => supply_provider(shapes, callees, mut builder, mut requests, capability, scheduler, mut providers, origin)
-    })
+  var records: List[capabilities_module.Record] = List.with_capacity(slots.length())
+  for slot in slots {
+    mut records.push(supply_slot(shapes, callees, mut builder, mut requests, slot, scheduler, mut supplied, origin))
   }
-  Supplied(own records, own providers)
+  supplied.records = own records
+  supplied
 }
 
 fn drop_providers(
@@ -163,7 +203,7 @@ fn drop_providers(
 )
   uses Panic, RunForever
 {
-  for provider in supplied.providers { structures.drop_located(shapes, mut builder, mut routines, provider) }
+  for provider in supplied.providers { structures.drop_located(shapes, mut builder, mut routines, provider.storage) }
 }
 
 fn find_text_copying() -> specialization.Instance {
@@ -328,6 +368,19 @@ public fn lower_seed_initializer(
   (own opened).finish(entered, [])
 }
 
+fn list_provided_to_test(
+  definitions: core.Program, test: identity.DefinitionId.Test, uses: types.CapabilitySet,
+) -> types.CapabilitySet
+  uses Panic
+{
+  let (membership, providers, ..) = definitions.tests[test]
+  if membership is Grouped(_) { return copy uses }
+  let provided = providers.flat_map(fn(id) { copy definitions.test_providers[id].provided })
+  types.capability_set(uses.members.filter(fn(member) {
+    member.capability is Named(capability) && provided.contains(capability)
+  }))
+}
+
 public fn lower_test_entry(
   known: mut shapes.ShapeTable,
   callees: mut callable_table.CallableTable,
@@ -344,17 +397,9 @@ public fn lower_test_entry(
   var opened = adapters.open(name, entered)
   let origin = copy opened.origin
   let signature = callees.find_function(instance).written
-  var provided: List[types.Requirement] = []
-  for id in callable.test_providers(shapes.definitions, test) {
-    for capability in shapes.definitions.test_providers[id].provided {
-      let requirement = signature.uses.members.find(fn(member) {
-        member.capability == types.Capability.Named(capability)
-      })
-      if requirement is Some(used) { mut provided.push(copy used) }
-    }
-  }
+  let provided = list_provided_to_test(definitions, test, signature.uses)
   let granted = capabilities_module.find_records(
-    mut opened.builder, opened.parameters[0][0], types.capability_set(provided), origin,
+    mut opened.builder, opened.parameters[0][0], provided, origin,
   )
   let supplied = supply(shapes, callees, mut opened.builder, mut opened.requests, signature.uses, granted, origin)
   call_instance(shapes, callees, mut opened.builder, instance, [], supplied.records, None, origin)
@@ -446,7 +491,17 @@ public fn lower_unfinished_constant(
   (own opened).finish_diverging()
 }
 
-public fn lower_group_entry(
+fn describe_group_entry() -> callables.Callable
+  uses Panic
+{
+  let int = scalar_functions.Passed.Number(scalar.Scalar.Integer(scalar.Width.Bits32))
+  let is_served = scalar_functions.Passed.Pointer(
+    memory: scalar_functions.PointedMemory.Object(signature.Access.Write), is_retained: false,
+  )
+  describe_entry([copy int, own int, own is_served])
+}
+
+public fn lower_provider_group_entry(
   known: mut shapes.ShapeTable,
   callees: mut callable_table.CallableTable,
   definitions: core.Program,
@@ -457,11 +512,7 @@ public fn lower_group_entry(
 {
   learn_supplied_call(mut known, mut callees, definitions, find_group_step(definitions, providers, position: 0))
   let shapes = shapes.Shapes(definitions, known)
-  let int = scalar_functions.Passed.Number(scalar.Scalar.Integer(scalar.Width.Bits32))
-  let is_served = scalar_functions.Passed.Pointer(
-    memory: scalar_functions.PointedMemory.Object(signature.Access.Write), is_retained: false,
-  )
-  let entered = describe_entry([copy int, own int, own is_served])
+  let entered = describe_group_entry()
   var opened = adapters.open(name, entered)
   let arguments = GroupArguments(
     commands: opened.parameters[0][0], reports: opened.parameters[1][0],
@@ -471,6 +522,34 @@ public fn lower_group_entry(
   run_group_step(
     shapes, callees, mut opened.builder, mut opened.requests, providers, position: 0, arguments, granted: [], origin,
   )
+  (own opened).finish(entered, [])
+}
+
+public fn lower_group_entry(
+  known: mut shapes.ShapeTable,
+  callees: mut callable_table.CallableTable,
+  definitions: core.Program,
+  name: symbol.Symbol,
+  group: identity.DefinitionId.TestGroup,
+) -> lowered.Lowered
+  uses Panic, RunForever
+{
+  let instance = specialization.root(group)
+  learn_supplied_call(mut known, mut callees, definitions, instance)
+  mut known.add(definitions, types.Type.Primitive(language.Primitive.Bool))
+  let shapes = shapes.Shapes(definitions, known)
+  let entered = describe_group_entry()
+  var opened = adapters.open(name, entered)
+  let origin = copy opened.origin
+  let is_served = values.behind(
+    shapes, mut opened.builder, opened.parameters[2][0], shapes.find(types.Type.Primitive(language.Primitive.Bool)),
+  )
+  let one = mut opened.builder.constant(scalar.Scalar.Integer(scalar.Width.Bits8), bits: 1)
+  is_served.store_word(mut opened.builder, offset: 0, one)
+  let uses = copy callees.find_function(instance).written.uses
+  let supplied = supply(shapes, callees, mut opened.builder, mut opened.requests, uses, granted: [], origin)
+  call_instance(shapes, callees, mut opened.builder, instance, [], supplied.records, None, origin)
+  drop_providers(shapes, mut opened.builder, mut opened.requests.routines, supplied)
   (own opened).finish(entered, [])
 }
 
@@ -512,7 +591,7 @@ public fn lower_group_step(
     is_served: expansion.read_word(mut opened.builder, environment, index: 2, pointer),
   )
   let granted = capabilities_module.find_records(
-    mut opened.builder, opened.parameters[1][0], runner.effects.uses, origin,
+    mut opened.builder, opened.parameters[1][0], runner.effects.capabilities, origin,
   )
   run_group_step(
     shapes, callees, mut opened.builder, mut opened.requests, providers, position, arguments, granted, origin,
