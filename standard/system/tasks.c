@@ -173,17 +173,6 @@ uint64_t current_caller(void) {
   return (uint64_t)(uintptr_t)caller;
 }
 
-uint64_t load(uint64_t address) { return __atomic_load_n((uint64_t *)(uintptr_t)address, __ATOMIC_SEQ_CST); }
-
-uint64_t exchange(uint64_t address, uint64_t desired) {
-  return __atomic_exchange_n((uint64_t *)(uintptr_t)address, desired, __ATOMIC_SEQ_CST);
-}
-
-bool replace(uint64_t address, uint64_t expected, uint64_t desired) {
-  return __atomic_compare_exchange_n((uint64_t *)(uintptr_t)address, &expected, desired, false, __ATOMIC_SEQ_CST,
-                                     __ATOMIC_SEQ_CST);
-}
-
 bool lock_mutex(uint64_t mutex) { return pthread_mutex_lock((pthread_mutex_t *)(uintptr_t)mutex) == 0; }
 
 bool unlock_mutex(uint64_t mutex) { return pthread_mutex_unlock((pthread_mutex_t *)(uintptr_t)mutex) == 0; }
