@@ -1,6 +1,7 @@
+use backend.callables
 use backend.emission
+use backend.emission.naming
 use backend.expansion
-use backend.interfaces
 use backend.layout
 use backend.lowering.generated
 use backend.lowering.operands
@@ -15,7 +16,7 @@ use mir.mir
 use mir.signature as callable
 use standard_library.well_known
 
-internal type Record(capability: identity.DefinitionId.Capability, address: values.ScalarValue)
+internal type Record(capability: identity.DefinitionId.Capability, address: values.ScalarValue, leads_to_receiver: Bool)
 
 type Scope(records: List[Record], enclosing: Option[UInt64])
 
@@ -24,7 +25,17 @@ internal type Capabilities(dispatch: view callable.Dispatch, scopes: List[Scope]
 internal let tasks: identity.DefinitionId.Capability =
   identity.DefinitionId.Capability(identity.make_well_known_key(well_known.Item.Tasks))
 
-internal fn Capabilities.receive(dispatch: view callable.Dispatch, records: own List[Record]) -> Capabilities {
+internal fn relate_records(writer: mut emission.Writer, records: List[Record])
+  uses Panic
+{
+  var states: List[naming.PlaceId] = List.with_capacity(records.length())
+  for record in records { mut states.push(record.address.contents(mut writer)) }
+  values.relate_each(mut writer, states)
+}
+
+internal fn Capabilities.receive(dispatch: view callable.Dispatch, records: own List[Record]) -> Capabilities
+  views in dispatch
+{
   Capabilities(dispatch, scopes: [Scope(own records, enclosing: None)], current: 0)
 }
 
@@ -40,19 +51,19 @@ internal fn Capabilities.enter_scope(mut self, scope: UInt64) {
   self.current = scope
 }
 
-fn find_record(records: List[Record], capability: identity.DefinitionId.Capability) -> Option[values.ScalarValue] {
+internal fn find_record(records: List[Record], capability: identity.DefinitionId.Capability) -> Option[Record] {
   for record in records {
-    if record.capability == capability { return Some(copy record.address) }
+    if record.capability == capability { return Some(copy record) }
   }
   None
 }
 
-fn Capabilities.find_optional(self, capability: identity.DefinitionId.Capability) -> Option[values.ScalarValue]
+fn Capabilities.find_optional(self, capability: identity.DefinitionId.Capability) -> Option[Record]
   uses Panic, RunForever
 {
   var scope = self.current
   while true {
-    if find_record(self.scopes[scope].records, capability) is Some(address) { return Some(own address) }
+    if find_record(self.scopes[scope].records, capability) is Some(record) { return Some(own record) }
     scope = self.scopes[scope].enclosing?
   }
 }
@@ -60,7 +71,7 @@ fn Capabilities.find_optional(self, capability: identity.DefinitionId.Capability
 internal fn Capabilities.find(self, capability: identity.DefinitionId.Capability) -> values.ScalarValue
   uses Panic, RunForever
 {
-  self.find_optional(capability).expect("a call needs a capability that its function does not receive")
+  self.find_optional(capability).expect("a call needs a capability that its function does not receive").address
 }
 
 internal fn Capabilities.pass(
@@ -68,29 +79,28 @@ internal fn Capabilities.pass(
 ) -> values.ScalarValue
   uses Panic, RunForever
 {
-  if self.find_optional(capability) is Some(address) { return own address }
-  if interfaces.is_conditional(uses, capability) { return expansion.make_null(mut writer) }
+  if self.find_optional(capability) is Some(record) { return copy record.address }
+  if callables.is_conditional(uses, capability) { return expansion.make_null(mut writer) }
   Panic.crash("a call needs a capability that its function does not receive")
 }
 
 internal fn Capabilities.pass_table(
   self, writer: mut emission.Writer, uses: types.CapabilitySet,
-) -> Result[values.ScalarValue, places.LoweringError]
+) -> values.ScalarValue
   uses Panic, RunForever
 {
   var entries: List[expansion.CapabilityEntry] = []
-  for capability in interfaces.list_capabilities(uses) {
+  for capability in callables.list_capabilities(uses) {
     mut entries.push(expansion.CapabilityEntry(capability, record: self.pass(mut writer, uses, capability)))
   }
-  places.accept(expansion.write_capability_table(mut writer, entries))
+  expansion.write_capability_table(mut writer, entries)
 }
 
 internal fn receive_records(hidden: List[values.Value], uses: types.CapabilitySet) -> List[Record]
   uses Panic
 {
-  interfaces.list_capabilities(uses).enumerate().map(fn((position, capability)) {
-    let Scalar(held, ..) = hidden[position] else { Panic.crash("a capability is received as no pointer") }
-    Record(capability: copy capability, address: copy held)
+  callables.list_capabilities(uses).enumerate().map(fn((position, capability)) {
+    Record(capability: copy capability, address: copy hidden[position].held(), leads_to_receiver: false)
   })
 }
 
@@ -100,16 +110,16 @@ internal fn find_records(
   table: values.Value,
   uses: types.CapabilitySet,
   origin: ssa.Origin,
-) -> Result[List[Record], places.LoweringError]
+) -> List[Record]
   uses Panic
 {
-  let Scalar(held, ..) = table else { Panic.crash("a closure receives no table of capabilities") }
   var records: List[Record] = []
-  for capability in interfaces.list_capabilities(uses) {
-    let address = places.accept(expansion.find_capability(layouts, mut writer, copy held, capability, origin))?
-    mut records.push(Record(capability, own address))
+  for capability in callables.list_capabilities(uses) {
+    let address = expansion.find_capability(layouts, mut writer, copy table.held(), capability, origin)
+    mut records.push(Record(capability, own address, leads_to_receiver: false))
   }
-  Ok(own records)
+  relate_records(mut writer, records)
+  own records
 }
 
 internal fn find_implementation_uses(
@@ -140,11 +150,23 @@ fn Capabilities.bind_provider(
   output: mut places.Output,
   locals: places.Locals,
   provided: mir.Provided,
-) -> Result[List[Record], places.LoweringError]
+) -> List[Record]
   uses Panic, RunForever
 {
-  let located = operands.locate_operand(mut layouts, mut output, locals, provided.value)?
+  let located = operands.locate_operand(mut layouts, mut output, locals, provided.value)
   self.bind_implementations(mut layouts, mut output, own located, provided.provides)
+}
+
+fn lend_provider(
+  layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, located: places.TypedLocation, provides: List[mir.Provision],
+)
+  uses Panic, RunForever
+{
+  let bytes = (mut layouts.find(located.type)).size
+  let may_change = provides.any(fn(provision) {
+    layouts.definitions().implementations[provision.implementation].receiver is Mutable(_)
+  })
+  if may_change && bytes > 0 { mut writer.lend_mutably(located.location.position().name(mut writer, bytes)) }
 }
 
 fn Capabilities.bind_implementations(
@@ -153,25 +175,22 @@ fn Capabilities.bind_implementations(
   output: mut places.Output,
   located: own places.TypedLocation,
   provides: List[mir.Provision],
-) -> Result[List[Record], places.LoweringError]
+) -> List[Record]
   uses Panic, RunForever
 {
-  let entered = places.enter_borrows(layouts, mut output, own located)?
-  let held = places.laid_out(mut layouts.find(entered.type))?
-  let provider = places.accept(expansion.address_provider(
-    mut output.writer, Some(values.Value.Stored(location: own entered.location, layout: held)),
-  ))?
+  lend_provider(mut layouts, mut output.writer, located, provides)
+  let provider = expansion.address_provider(mut output.writer, places.hold(mut layouts, own located))
   var records: List[Record] = []
   for provision in provides {
     let (capability, implementation, substitution) = provision
     let uses = find_implementation_uses(layouts.definitions(), implementation, substitution)
     var captured: List[values.ScalarValue] = []
-    for used in interfaces.list_capabilities(uses) { mut captured.push(self.pass(mut output.writer, uses, used)) }
+    for used in callables.list_capabilities(uses) { mut captured.push(self.pass(mut output.writer, uses, used)) }
     let table = mut output.generate(generated.Generated.MethodTable(implementation, arguments: copy substitution))
-    let address = places.accept(expansion.bind_capability(mut output.writer, provider, table, captured))?
-    mut records.push(Record(capability, own address))
+    let address = expansion.bind_capability(mut output.writer, provider, table, captured)
+    mut records.push(Record(capability, own address, leads_to_receiver: false))
   }
-  Ok(own records)
+  own records
 }
 
 internal fn Capabilities.bind_receiver(
@@ -180,14 +199,23 @@ internal fn Capabilities.bind_receiver(
   output: mut places.Output,
   receiver: own places.TypedLocation,
   provision: mir.Provision,
-) -> Result[Unit, places.LoweringError]
+)
   uses Panic, RunForever
 {
-  if self.find_optional(provision.capability) is Some(_) { return Ok(Unit) }
-  mut self.scopes[self.current].records.append(
-    self.bind_implementations(mut layouts, mut output, own receiver, [copy provision])?,
-  )
-  Ok(Unit)
+  if self.find_optional(provision.capability) is Some(_) { return }
+  for record in self.bind_implementations(mut layouts, mut output, own receiver, [copy provision]) {
+    mut self.scopes[self.current].records.push((copy record) with (leads_to_receiver: true))
+  }
+}
+
+internal fn create_lock(output: mut places.Output, scheduler: Record) -> expansion.Lock uses Panic {
+  expansion.create_lock(mut output.writer, copy scheduler.address)
+}
+
+internal fn lock_record(output: mut places.Output, lock: expansion.Lock, record: Record) -> Record uses Panic {
+  if record.capability == tasks { return copy record }
+  let table = mut output.generate(generated.Generated.LockedTable(record.capability))
+  (copy record) with (address: expansion.bind_locked(mut output.writer, lock, table, record.address))
 }
 
 internal fn Capabilities.start_provide(
@@ -196,33 +224,25 @@ internal fn Capabilities.start_provide(
   output: mut places.Output,
   locals: places.Locals,
   provided: List[mir.Provided],
-  can_use_tasks: Bool,
-) -> Result[Unit, places.LoweringError]
+)
   uses Panic, RunForever
 {
   var groups: List[List[Record]] = List.with_capacity(provided.length())
-  for provider in provided { mut groups.push(self.bind_provider(mut layouts, mut output, locals, provider)?) }
-  var scheduler: Option[values.ScalarValue] = None
-  if can_use_tasks {
-    for group in groups { scheduler = (own scheduler).or(find_record(group, tasks)) }
-    scheduler = (own scheduler).or(self.find_optional(tasks))
-  }
+  for provider in provided { mut groups.push(self.bind_provider(mut layouts, mut output, locals, provider)) }
+  var scheduler: Option[Record] = None
+  for group in groups { scheduler = (own scheduler).or(find_record(group, tasks)) }
+  scheduler = (own scheduler).or(self.find_optional(tasks))
   var records: List[Record] = []
   for group, provider in groups.zip(provided) {
-    if scheduler is Some(address) && provider.requires_lock() {
-      let lock = places.accept(expansion.create_lock(mut output.writer, copy address))?
-      for record in group {
-        let table = mut output.generate(generated.Generated.LockedTable(record.capability))
-        let locked = places.accept(expansion.bind_locked(mut output.writer, lock, table, record.address))?
-        mut records.push(Record(capability: record.capability, address: own locked))
-      }
+    if scheduler is Some(tasks_record) && !tasks_record.leads_to_receiver && provider.receiver is Mutable(_) {
+      let lock = create_lock(mut output, tasks_record)
+      for record in group { mut records.push(lock_record(mut output, lock, record)) }
     } else {
       mut records.append(copy group)
     }
   }
   mut self.scopes.push(Scope(own records, enclosing: Some(self.current)))
   self.current = self.scopes.length() - 1
-  Ok(Unit)
 }
 
 internal fn Capabilities.end_provide(mut self)

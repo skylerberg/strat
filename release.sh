@@ -97,15 +97,7 @@ command -v xcrun >/dev/null 2>&1 || fail "xcrun is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
 bootstrap_strat="${prefix}/bin/strat"
-bootstrap_standard="${prefix}/share/strat/standard"
-bootstrap_archive=""
-for name in standard.sqlite standard.db; do
-  if [ -f "${prefix}/share/strat/${name}" ]; then
-    bootstrap_archive="${prefix}/share/strat/${name}"
-  fi
-done
 [ -x "$bootstrap_strat" ] || fail "bootstrap compiler not found at $bootstrap_strat; run ./install.sh first"
-[ -d "$bootstrap_standard" ] || fail "bootstrap standard library not found at $bootstrap_standard"
 
 cd "$root"
 
@@ -178,13 +170,9 @@ export STRAT_CC STRAT_CFLAGS
 
 echo "Building macos-arm64 compiler locally with ${bootstrap_strat}"
 if [ "$prove_local" -eq 1 ]; then
-  STRAT_STANDARD="$bootstrap_standard" \
-    STRAT_STANDARD_ARCHIVE="$bootstrap_archive" \
-    "$bootstrap_strat" build -C strat/driver -o "${work_dir}/strat"
+  "$bootstrap_strat" build -C strat/driver -o "${work_dir}/strat"
 else
-  STRAT_STANDARD="$bootstrap_standard" \
-    STRAT_STANDARD_ARCHIVE="$bootstrap_archive" \
-    "$bootstrap_strat" build --skip-proofs -C strat/driver -o "${work_dir}/strat"
+  "$bootstrap_strat" build --skip-proofs -C strat/driver -o "${work_dir}/strat"
 fi
 
 echo "Packaging and smoketesting strat-${tag}-macos-arm64.tar.gz"

@@ -4,8 +4,11 @@ use packages.project
 use pipeline.codegen_database
 use pipeline.frontend
 use pipeline.frontend_database
+use program_build.preparation
 use program_build.tests as test_program
+use specialization.entries
 use standard.files
+use support.format
 use support.profile
 use support.testing
 use test_runs
@@ -18,7 +21,7 @@ fn run_tests_with_inputs(
   store: mut database.Store,
   workspace: files.Path,
   packages: List[project.Package],
-  time_limit_ms: UInt64,
+  time_limit_ms: UInt32,
   hash_seed: String,
 ) -> (TestDatabaseRun, frontend_database.ProgressLog)
   uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
@@ -26,7 +29,9 @@ fn run_tests_with_inputs(
   var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
   let tests = codegen_database.find_app_tests(checked)
   let compiler = codegen_database.find_test_compiler(workspace)
-  let foreign_units = codegen_database.compile_foreign_units(mut store, mut checked, workspace, packages, compiler)
+  let foreign_units = codegen_database.compile_foreign_units(
+    mut store, mut checked, codegen_database.project_root, packages, compiler,
+  )
   let request = test_program.Request(
     own tests, checked_package_ids: copy checked.session.checked_package_ids, time_limit: time_limit_ms,
     hash_seed: copy hash_seed, build_profile: profile.Profile.Development, program_path: workspace.join("tests"),
@@ -34,7 +39,7 @@ fn run_tests_with_inputs(
   var log = frontend_database.ProgressLog.empty()
   let records = provide frontend_database.RecordedProgress from mut log {
     match test_program.run(
-      mut store, codegen_database.take_sources(own checked), compiler, foreign_units,
+      mut store, codegen_database.retain_build_inputs(own checked), compiler, foreign_units,
       remaining_foreign: foreign_pass.Declarations.empty(), request,
       report_progress: fn(progress) { frontend_database.RecordedProgress.record(progress) },
     ) {
@@ -63,6 +68,10 @@ fn list_as_computed(records: List[test_runs.TestRecord]) -> List[test_runs.TestR
 }
 
 fn make_foreign_package(one: String) -> project.Package {
+  make_companion_package("#include \"root.strat.h\"\nint32_t one(void) { return ${one}; }\n")
+}
+
+fn make_companion_package(companion: String) -> project.Package {
   let source_text = """
     foreign fn one() -> Int32
 
@@ -73,7 +82,6 @@ fn make_foreign_package(one: String) -> project.Package {
     test "calls no c" { assert 1 + 1 == 2 }
 
     """
-  let companion = "#include \"root.strat.h\"\nint32_t one(void) { return ${one}; }\n"
   let package = frontend.make_source_package("app", text: source_text)
   let c_file = project.CFile(path: "${package.directory}/root.c", directory: copy package.directory, bytes: companion.to_bytes())
   own package with (foreign: Some([]), c_files: [own c_file])
@@ -108,6 +116,30 @@ test "deterministic test stores result including echoed output and skips executi
   assert second.stats.tests_computed == 0
   assert list_as_computed(second.records) == first.records
 
+  let _ = files.remove_all(workspace)
+}
+
+test "rejected foreign code comes with the source of its declaration on a warm run"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "rejected-foreign-warm")
+  var store = frontend_database.open_memory_store()
+  let packages = [codegen_database.make_minimal_runnable_standard_package(), make_foreign_package("undeclared")]
+  let compiler = codegen_database.find_test_compiler(workspace)
+  for _ in 0..2 {
+    var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+    let tests = codegen_database.find_app_tests(checked)
+    let Ok(declarations) = foreign_pass.load(mut store, checked.session, mut checked.sources, workspace, packages) else {
+      Panic.crash("the foreign declarations do not load")
+    }
+    let prepared = preparation.prepare(
+      mut store, codegen_database.retain_build_inputs(own checked), compiler, profile.Profile.Development,
+      entries.Entries.Tests(own tests, time_limit: 10000), compiled_foreign: [], remaining_foreign: declarations, report_progress: fn(_) {},
+    )
+    let Err(Rejected(errors)) = prepared else { Panic.crash("the C compiler accepts an undeclared name") }
+    assert errors.diagnostics.length() == 1 && errors.diagnostics[0].diagnostic.message.contains("undeclared")
+    assert errors.sources.map(fn(source) { copy source.file }) == [copy errors.diagnostics[0].file]
+  }
   let _ = files.remove_all(workspace)
 }
 
@@ -151,6 +183,90 @@ test "an edit of a companion reruns only the tests that reach its functions"
   assert run_with("1") == [(false, true), (false, true)]
   assert run_with("1") == [(true, true), (true, true)]
   assert run_with("2") == [(false, false), (true, true)]
+  let _ = files.remove_all(workspace)
+}
+
+fn write_file(file: files.Path, text: String)
+  uses FileWrite, Panic
+{
+  if FileWrite.write_text(file, contents: text) is Err(error) { Panic.crash("cannot write a file: ${format.system_error(error)}") }
+}
+
+fn run_before_and_after(tag: String, render_companion: fn(files.Path) -> String, change: (fn(files.Path) uses FileWrite, Panic)) -> List[Bool]
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag)
+  write_file(workspace.join("number.txt"), text: "1")
+  var store = frontend_database.open_memory_store()
+  let packages = [
+    codegen_database.make_minimal_runnable_standard_package(), make_companion_package(render_companion(workspace)),
+  ]
+  let first = run_tests_with_database(mut store, workspace, packages).records[0].outcome is Passed
+  change(workspace)
+  let second = run_tests_with_database(mut store, workspace, packages).records[0].outcome is Passed
+  let _ = files.remove_all(workspace)
+  [first, second]
+}
+
+test "a header that appears where the compiler looked for it recompiles the companion"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let render_companion = fn(workspace: files.Path) {
+    let header = "\"${format.path(workspace)}/limit.h\""
+    """
+      #include "root.strat.h"
+      #if __has_include(${header})
+      #include ${header}
+      #else
+      #define LIMIT 1
+      #endif
+      int32_t one(void) { return LIMIT; }
+
+      """
+  }
+  let outcomes = run_before_and_after(
+    tag: "created-header", render_companion,
+    change: fn(workspace) { write_file(workspace.join("limit.h"), text: "#define LIMIT 2\n") },
+  )
+  assert outcomes == [true, false]
+}
+
+test "a change of a file that the assembler embeds recompiles the companion"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let render_companion = fn(workspace: files.Path) {
+    """
+      #include "root.strat.h"
+      #define TEXT(x) #x
+      #define LABEL(prefix) TEXT(prefix) "embedded"
+      __asm__(".data\n.globl " LABEL(__USER_LABEL_PREFIX__) "\n" LABEL(__USER_LABEL_PREFIX__) ":\n"
+              ".incbin \"${format.path(workspace)}/number.txt\"\n.text\n");
+      extern const uint8_t embedded[];
+      int32_t one(void) { return embedded[0] - '0'; }
+
+      """
+  }
+  let outcomes = run_before_and_after(
+    tag: "embedded-file", render_companion, change: fn(workspace) { write_file(workspace.join("number.txt"), text: "2") },
+  )
+  assert outcomes == [true, false]
+}
+
+test "equal companions in two project directories share their objects"
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, RunForever, Tasks
+{
+  let workspace = codegen_database.create_test_workspace(tag: "companion-objects")
+  let compiler = codegen_database.find_test_compiler(workspace)
+  let packages = [codegen_database.make_minimal_runnable_standard_package(), make_foreign_package("1")]
+  let list_objects = fn(project_root: String) {
+    var store = frontend_database.open_memory_store()
+    var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+    let units = codegen_database.compile_foreign_units(
+      mut store, mut checked, files.Path.new(project_root), packages, compiler,
+    )
+    units.flat_map(fn(unit) { unit.objects.map(fn(compiled) { copy compiled.object }) })
+  }
+  assert list_objects("/first") == list_objects("/second")
   let _ = files.remove_all(workspace)
 }
 

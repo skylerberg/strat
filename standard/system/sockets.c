@@ -61,6 +61,8 @@ static int32_t encode_path(strat_uint8_list path, struct sockaddr_un *encoded) {
   return 0;
 }
 
+#ifdef __APPLE__
+
 static int prepare_socket(int descriptor, int32_t *error) {
   *error = error_of(descriptor);
   if (descriptor < 0) return -1;
@@ -72,9 +74,31 @@ static int prepare_socket(int descriptor, int32_t *error) {
   return -1;
 }
 
+static int create_socket(int family, int type, int32_t *error) { return prepare_socket(socket(family, type, 0), error); }
+
+static int accept_socket(int listener, struct sockaddr *address, socklen_t *length, int32_t *error) {
+  return prepare_socket(accept(listener, address, length), error);
+}
+
+#else
+
+static int create_socket(int family, int type, int32_t *error) {
+  int descriptor = socket(family, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  *error = error_of(descriptor);
+  return descriptor;
+}
+
+static int accept_socket(int listener, struct sockaddr *address, socklen_t *length, int32_t *error) {
+  int descriptor = accept4(listener, address, length, SOCK_CLOEXEC | SOCK_NONBLOCK);
+  *error = error_of(descriptor);
+  return descriptor;
+}
+
+#endif
+
 int32_t open_socket(int32_t family, bool is_datagram, int32_t *error) {
   static const int families[] = { AF_UNIX, AF_INET, AF_INET6 };
-  return prepare_socket(socket(families[family], is_datagram ? SOCK_DGRAM : SOCK_STREAM, 0), error);
+  return create_socket(families[family], is_datagram ? SOCK_DGRAM : SOCK_STREAM, error);
 }
 
 int32_t bind_socket(int32_t descriptor, strat_uint8_list octets, uint16_t port) {
@@ -116,7 +140,7 @@ int32_t accept_connection(int32_t listener, strat_uint8_buffer *octets, uint16_t
   struct sockaddr_storage address;
   memset(&address, 0, sizeof address);
   socklen_t length = sizeof address;
-  int descriptor = prepare_socket(accept(listener, (struct sockaddr *)&address, &length), error);
+  int descriptor = accept_socket(listener, (struct sockaddr *)&address, &length, error);
   if (descriptor >= 0) decode_address((struct sockaddr *)&address, octets, port);
   return descriptor;
 }

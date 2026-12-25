@@ -1,0 +1,201 @@
+use backend.arm64.bit_selection
+use backend.arm64.bitfields
+use backend.arm64.call_selection
+use backend.arm64.demands
+use backend.arm64.machine
+use backend.arm64.rematerializable
+use backend.arm64.value_definitions
+use backend.meaning
+use backend.registers
+use backend.ssa
+use backend.symbol
+
+internal let float_add: UInt32 = 0x1E20_2800
+let float_subtract: UInt32 = 0x1E20_3800
+let float_multiply: UInt32 = 0x1E20_0800
+let float_divide: UInt32 = 0x1E20_1800
+internal let float_negate: UInt32 = 0x1E21_4000
+let float_square_root: UInt32 = 0x1E21_C000
+let float_round_down: UInt32 = 0x1E25_4000
+let float_round_up: UInt32 = 0x1E24_C000
+let float_round_to_zero: UInt32 = 0x1E25_C000
+let float_round_to_even: UInt32 = 0x1E24_4000
+internal let float_multiply_add: UInt32 = 0x1F00_0000
+let single_to_double: UInt32 = 0x1E22_C000
+let double_to_single: UInt32 = 0x1E62_4000
+let signed_to_float: UInt32 = 0x1E22_0000
+let unsigned_to_float: UInt32 = 0x1E23_0000
+let float_to_signed: UInt32 = 0x1E38_0000
+let float_to_unsigned: UInt32 = 0x1E39_0000
+let single_sign_mask: UInt32 = 0x0F04_6400
+let insert_masked_bits: UInt32 = 0x2EA0_1C00
+
+internal fn encode_precision(precision: meaning.Precision) -> UInt32 {
+  match precision {
+    Single => 0
+    Double => machine.double_precision
+  }
+}
+
+internal fn select_float_unary(
+  code: mut List[machine.Instruction],
+  operator: meaning.FloatUnary,
+  precision: meaning.Precision,
+  destination: registers.VirtualRegister,
+  source: registers.VirtualRegister,
+) {
+  let bits = match operator {
+    Negate => float_negate
+    SquareRoot => float_square_root
+    Floor => float_round_down
+    Ceiling => float_round_up
+    Truncate => float_round_to_zero
+    RoundToEven => float_round_to_even
+  }
+  mut code.push(machine.unary(encode_precision(precision) | bits, destination, source))
+}
+
+fn select_sign_mask(
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  precision: meaning.Precision,
+) -> registers.VirtualRegister {
+  let mask = mut supply.add(registers.RegisterClass.FloatingPoint)
+  match precision {
+    Single => mut code.push(machine.encode_sequence(mask, [single_sign_mask]))
+    Double => {
+      let zero = mut supply.add(registers.RegisterClass.FloatingPoint)
+      mut code.push(machine.encode_sequence(zero, [rematerializable.move_zero_to_float]))
+      mut code.push(machine.unary(machine.double_precision | float_negate, destination: mask, source: zero))
+    }
+  }
+  mask
+}
+
+fn insert_sign(
+  destination: registers.VirtualRegister,
+  magnitude: registers.VirtualRegister,
+  sign: registers.VirtualRegister,
+  mask: registers.VirtualRegister,
+) -> machine.Instruction {
+  machine.Instruction(
+    operands: [
+      registers.Operand.Tied(input: magnitude, output: destination),
+      machine.reads(sign, machine.first_field).operand,
+      machine.reads(mask, machine.second_field).operand,
+    ],
+    fixed: [],
+    clobbers: 0,
+    stack: machine.StackUse.Unused,
+    words: [
+      machine.Word(
+        bits: insert_masked_bits,
+        fields: [
+          machine.RegisterField(operand: 0, shift: machine.destination_field),
+          machine.RegisterField(operand: 1, shift: machine.first_field),
+          machine.RegisterField(operand: 2, shift: machine.second_field),
+        ],
+        reference: None,
+      ),
+    ],
+  )
+}
+
+internal fn select_floats(
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  operator: meaning.FloatBinary,
+  precision: meaning.Precision,
+  destination: registers.VirtualRegister,
+  first: registers.VirtualRegister,
+  second: registers.VirtualRegister,
+) {
+  let bits = match operator {
+    Add => float_add
+    Subtract => float_subtract
+    Multiply => float_multiply
+    Divide => float_divide
+    CopySign => {
+      let mask = select_sign_mask(mut supply, mut code, precision)
+      mut code.push(insert_sign(destination, magnitude: first, sign: second, mask))
+      return
+    }
+    Remainder => {
+      let name = if precision is Double { "fmod" } else { "fmodf" }
+      let function = symbol.Import(library: Some(symbol.Library.Math), name: symbol.LinkName(copy name), version: Some(symbol.LinkName("GLIBC_2.17")))
+      call_selection.call_library(
+        mut supply, mut code, own function, precision.scalar(), arguments: [first, second], results: [destination],
+      )
+      return
+    }
+  }
+  mut code.push(machine.binary(encode_precision(precision) | bits, destination, first, second))
+}
+
+internal fn select_conversion(
+  values: value_definitions.Values,
+  supply: mut machine.RegisterSupply,
+  code: mut List[machine.Instruction],
+  conversion: meaning.Conversion,
+  destination: registers.VirtualRegister,
+  value: ssa.ValueId,
+)
+  requires values.knows(value)
+{
+  match conversion {
+    TruncateInteger(source: wide, target) if bitfields.find_truncated_extraction(
+      values,
+      source: wide,
+      target,
+      value,
+    ) is Some(field) => bit_selection.select_extraction(values, mut supply, mut code, wide, destination, field)
+    ZeroExtend(target, ..) | TruncateInteger(target, ..) => {
+      let source = demands.use_value(values, mut supply, mut code, value)
+      mut code.push(demands.zero_extend(target, destination, source))
+    }
+    SignExtend(source, target) => {
+      let register = demands.use_value(values, mut supply, mut code, value)
+      if source.bytes() > target.bytes() {
+        mut code.push(demands.zero_extend(target, destination, source: register))
+      } else {
+        let extended = demands.choose_result(mut supply, target, destination)
+        mut code.push(demands.sign_extend(source, machine.operand_size(target), destination: extended, source: register))
+        demands.finish_result(mut code, target, destination, unextended: extended)
+      }
+    }
+    IntegerToFloat(signedness, source, target) => {
+      let register = demands.use_extended(values, mut supply, mut code, signedness, width: source, value)
+      let bits = if signedness is Signed { signed_to_float } else { unsigned_to_float }
+      mut code.push(machine.unary(machine.operand_size(source).bits() | encode_precision(target) | bits, destination, source: register))
+    }
+    FloatToInteger(signedness, source, target) => {
+      let register = demands.use_value(values, mut supply, mut code, value)
+      let bits = if signedness is Signed { float_to_signed } else { float_to_unsigned }
+      let unextended = demands.choose_result(mut supply, target, destination)
+      mut code.push(
+        machine.unary(machine.operand_size(target).bits() | encode_precision(source) | bits, destination: unextended, source: register),
+      )
+      demands.finish_result(mut code, target, destination, unextended)
+    }
+    FloatToFloat(target, ..) => {
+      let source = demands.use_value(values, mut supply, mut code, value)
+      mut code.push(machine.unary(if target is Double { single_to_double } else { double_to_single }, destination, source))
+    }
+    FloatToBits(precision) => {
+      let source = demands.use_value(values, mut supply, mut code, value)
+      mut code.push(
+        machine.unary(if precision is Double { machine.move_double_to_word } else { machine.move_single_to_word }, destination, source),
+      )
+    }
+    BitsToFloat(precision) => {
+      let source = demands.use_value(values, mut supply, mut code, value)
+      mut code.push(
+        machine.unary(if precision is Double { machine.move_word_to_double } else { rematerializable.move_word_to_single }, destination, source),
+      )
+    }
+    PointerToInteger | IntegerToPointer => {
+      let source = demands.use_value(values, mut supply, mut code, value)
+      mut code.push(demands.copy_register(destination, source))
+    }
+  }
+}

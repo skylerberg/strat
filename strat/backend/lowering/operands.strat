@@ -1,272 +1,160 @@
+use backend.callables.table as callable_table
 use backend.emission
-use backend.layout
 use backend.lowering.places
 use backend.lowering.scalars
-use backend.numbers
-use backend.scalar
+use backend.lowering.structures
 use backend.type_layouts
 use backend.values
 use core
 use core.types
 use mir.mir
-use support.language
-
-internal fn hold_pointer(held: own values.ScalarValue) -> values.Value
-  ensures result is Scalar(..)
-{
-  values.Value.Scalar(own held, type: scalar.Scalar.Pointer)
-}
+use type_properties.program_types
 
 internal fn read_located(
   layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, located: places.TypedLocation,
-) -> Result[values.Value, places.LoweringError]
+) -> values.Value
   uses Panic, RunForever
 {
-  let contents = places.laid_out(mut layouts.find(located.type))?
-  if contents.size == 0 { return Ok(values.Value.Nothing) }
-  places.accept(values.read_value(mut writer, values.Value.Stored(location: copy located.location, layout: contents)))
+  values.read_value(mut writer, places.hold(mut layouts, copy located))
 }
 
-internal fn view_located(
-  layouts: mut type_layouts.TypeLayouts, writer: mut emission.Writer, located: places.TypedLocation,
-) -> Result[values.Value, places.LoweringError]
+fn count_variants(definitions: core.Program, type: types.Type) -> Option[UInt64]
   uses Panic, RunForever
 {
-  if layouts.is_header(located.type) { return read_located(mut layouts, mut writer, located) }
-  let contents = places.laid_out(mut layouts.find(located.type))?
-  Ok(hold_pointer(values.address_of(mut writer, located.location, bytes: contents.size)))
+  let Named(applied) | Variants(applied, ..) = program_types.strip_refinements(definitions, type) else { return None }
+  let Sum(variants) = definitions.types[applied.definition].shape else { return None }
+  Some(variants.length())
 }
 
-fn find_applied(type: types.Type) -> Option[view types.AppliedType]
-  views type
-{
-  match type {
-    Named(applied) | Variants(applied, ..) => Some(applied)
-    _ => None
-  }
-}
+type Reading = Borrow | Copy
 
-internal fn shares_representation(
-  definitions: core.Program, is_header: fn(types.Type) -> Bool, held: types.Type, expected: types.Type,
-) -> Bool
-  uses Panic, RunForever
-{
-  if held == expected { return true }
-  let first = type_layouts.strip_refinements(definitions, held)
-  let second = type_layouts.strip_refinements(definitions, expected)
-  let compare = fn(left: types.Type, right: types.Type) { shares_representation(definitions, is_header, left, right) }
-  if find_applied(first) is Some(left) && find_applied(second) is Some(right) {
-    return left.definition == right.definition
-      && left.arguments.zip(right.arguments).all(fn((one, other)) { compare(one, other) })
-  }
-  match first, second {
-    View(left), View(right) => compare(left, right)
-    Mut(left), Mut(right) => compare(left, right)
-    _, View(viewed) => is_header(viewed) && compare(first, viewed)
-    Tuple(left), Tuple(right) =>
-      left.length() == right.length() && left.zip(right).all(fn((one, other)) { compare(one, other) })
-    Array(element: left, ..), Array(element: right, ..) => compare(left, right)
-    Storage(left), Storage(right) => compare(left, right)
-    Shared(left), Shared(right) => compare(left, right)
-    Function(_), Function(_) => true
-    _, _ => first == second
-  }
-}
-
-internal fn reads_as(layouts: type_layouts.TypeLayouts, held: types.Type, expected: types.Type) -> Bool
-  uses Panic, RunForever
-{
-  shares_representation(layouts.definitions(), fn(type) { layouts.is_header(type) }, held, expected)
-}
-
-fn write_viewed_part(
+fn write_part(
   layouts: mut type_layouts.TypeLayouts,
+  callees: mut callable_table.CallableTable,
+  output: mut places.Output,
+  reading: Reading,
+  source: places.TypedLocation,
+  target: places.TypedLocation,
+)
+  uses Panic, RunForever
+{
+  match reading {
+    Borrow => write_borrowed(mut layouts, mut callees, mut output, source, target)
+    Copy => copy_parts(mut layouts, mut callees, mut output, source, target)
+  }
+}
+
+fn write_parts(
+  layouts: mut type_layouts.TypeLayouts,
+  callees: mut callable_table.CallableTable,
   output: mut places.Output,
   source: places.TypedLocation,
   target: places.TypedLocation,
-) -> Result[Unit, places.LoweringError]
-  uses Panic, RunForever
-{
-  let value = read_as(mut layouts, mut output, source, target.type)?
-  if value is Nothing { return Ok(Unit) }
-  places.accept(values.write_value(layouts.layouts(), mut output.writer, target.location, value, is_move: false))
-}
-
-internal fn write_parts(
-  layouts: mut type_layouts.TypeLayouts,
-  output: mut places.Output,
-  source: places.TypedLocation,
-  target: places.TypedLocation,
-  write_part: (
-    fn(mut type_layouts.TypeLayouts, mut places.Output, places.TypedLocation, places.TypedLocation)
-      -> Result[Unit, places.LoweringError] uses Panic, RunForever
-  ),
-) -> Result[Unit, places.LoweringError]
+  reading: Reading,
+)
   uses Panic, RunForever
 {
   let definitions = layouts.definitions()
-  let represented = type_layouts.strip_refinements(definitions, source.type)
-  if find_applied(represented) is Some(applied)
-    && definitions.types[applied.definition].shape is Sum(variants)
-  {
-    return write_variant_parts(mut layouts, mut output, source, target, variants.length(), write_part)
+  if count_variants(definitions, source.type) is Some(variant_count) {
+    return write_variant_parts(mut layouts, mut callees, mut output, source, target, variant_count, reading)
   }
-  for index in 0..type_layouts.list_field_types(definitions, target.type, variant: None).length() {
-    let part = places.locate_field(mut layouts, source, index)?
-    write_part(mut layouts, mut output, part, places.locate_field(mut layouts, target, index)?)?
+  for index in 0..program_types.list_field_types(definitions, target.type, variant: None).length() {
+    let part = places.locate_field(mut layouts, source, index)
+    write_part(mut layouts, mut callees, mut output, reading, part, places.locate_field(mut layouts, target, index))
   }
-  Ok(Unit)
 }
 
 fn write_variant_parts(
   layouts: mut type_layouts.TypeLayouts,
+  callees: mut callable_table.CallableTable,
   output: mut places.Output,
   source: places.TypedLocation,
   target: places.TypedLocation,
   variant_count: UInt64,
-  write_part: (
-    fn(mut type_layouts.TypeLayouts, mut places.Output, places.TypedLocation, places.TypedLocation)
-      -> Result[Unit, places.LoweringError] uses Panic, RunForever
-  ),
-) -> Result[Unit, places.LoweringError]
+  reading: Reading,
+)
   uses Panic, RunForever
 {
-  let held = places.laid_out(mut layouts.find(source.type))?
-  let produced = places.laid_out(mut layouts.find(target.type))?
+  let held = mut layouts.find(source.type)
+  let produced = mut layouts.find(target.type)
   let targets: List[Option[UInt64]] = List.generate(variant_count, fn(index) { Some(index) })
-  let arms = places.accept(values.switch_variant(
+  let arms = values.switch_variant(
     layouts.layouts(), mut output.writer, source.location, held, targets,
-  ))?
+  )
   var arrivals: List[emission.Arrival] = []
   for arm in arms {
     mut output.writer.resume(arm.point)
     let index = arm.target.expect("a value has an unknown variant")
     let variant = types.VariantIndex(index)
     var components: List[values.Component] = []
-    for position, type in type_layouts.list_field_types(layouts.definitions(), target.type, Some(variant)).enumerate() {
+    for position, type in program_types.list_field_types(layouts.definitions(), target.type, Some(variant)).enumerate() {
       let field = places.locate_variant_field(
         mut layouts, mut output.writer, source, variant, types.FieldIndex(position),
-      )?
-      let contents = places.laid_out(mut layouts.find(type))?
-      let part = places.TypedLocation(
-        location: values.reserve_storage(mut output.writer, contents), type: copy type,
       )
-      write_part(mut layouts, mut output, field, part)?
-      let written = values.Value.Stored(location: own part.location, layout: contents)
-      mut components.push(values.Component(value: own written, is_moved: true))
+      let part = places.reserve_for_statement(mut layouts, mut output.writer, copy type)
+      write_part(mut layouts, mut callees, mut output, reading, field, part)
+      mut components.push(values.Component(value: places.hold(mut layouts, own part), is_moved: true))
     }
-    places.accept(values.write_variant(
+    values.write_variant(
       layouts.layouts(), mut output.writer, target.location, produced, index, components,
-    ))?
+    )
     mut arrivals.push(output.writer.leave([]))
   }
   let _ = mut output.writer.join(arrivals, types: [])
-  Ok(Unit)
 }
 
-internal fn read_as(
+internal fn write_borrowed(
   layouts: mut type_layouts.TypeLayouts,
+  callees: mut callable_table.CallableTable,
   output: mut places.Output,
-  located: places.TypedLocation,
-  expected: types.Type,
-) -> Result[values.Value, places.LoweringError]
+  source: places.TypedLocation,
+  target: places.TypedLocation,
+)
   uses Panic, RunForever
 {
-  if located.type == expected { return read_located(mut layouts, mut output.writer, located) }
-  match located.type, expected {
-    View(_), View(_) => read_located(mut layouts, mut output.writer, located)
-    Mut(_), Mut(_) => read_located(mut layouts, mut output.writer, located)
-    Mut(inner), _ => {
-      let location = places.follow(mut output.writer, located.location)?
-      read_as(mut layouts, mut output, places.TypedLocation(own location, type: copy inner), expected)
-    }
-    View(_), _ => read_as(mut layouts, mut output, places.enter_view(layouts, mut output.writer, located)?, expected)
-    _, View(_) => view_located(mut layouts, mut output.writer, located)
-    _, _ if reads_as(layouts, located.type, expected) => {
-      let viewed = places.TypedLocation(location: copy located.location, type: copy expected)
-      read_located(mut layouts, mut output.writer, viewed)
-    }
-    _, _ => {
-      let converted = convert(mut layouts, mut output, located, expected)?
-      read_located(mut layouts, mut output.writer, converted)
-    }
+  let contents = mut layouts.find(target.type)
+  if contents.size == 0 { return }
+  if program_types.have_same_words(layouts.definitions(), source.type, target.type) {
+    let viewed = values.read_value(mut output.writer, values.Value.Stored(location: copy source.location, layout: contents))
+    return values.write_value(layouts.layouts(), mut output.writer, target.location, viewed, is_move: false)
   }
-}
-
-fn convert(
-  layouts: mut type_layouts.TypeLayouts, output: mut places.Output, located: places.TypedLocation, expected: types.Type,
-) -> Result[places.TypedLocation, places.LoweringError]
-  uses Panic, RunForever
-{
-  let contents = places.laid_out(mut layouts.find(expected))?
-  let target = places.TypedLocation(
-    location: values.reserve_storage(mut output.writer, contents), type: copy expected,
-  )
-  write_parts(mut layouts, mut output, located, target, write_viewed_part)?
-  Ok(own target)
-}
-
-fn retype(
-  layouts: type_layouts.TypeLayouts, located: own places.TypedLocation, expected: types.Type,
-) -> places.TypedLocation
-  uses Panic, RunForever
-{
-  if reads_as(layouts, located.type, expected) { own located with (type: copy expected) } else { own located }
-}
-
-internal fn locate_compared(
-  layouts: mut type_layouts.TypeLayouts,
-  output: mut places.Output,
-  locals: places.Locals,
-  first: mir.Operand,
-  second: mir.Operand,
-  subject: types.Type,
-) -> Result[(places.TypedLocation, places.TypedLocation), places.LoweringError]
-  uses Panic, RunForever
-{
-  let held = locate_operand(mut layouts, mut output, locals, first)?
-  let left = retype(layouts, places.enter_borrows(layouts, mut output, own held)?, subject)
-  let other = locate_operand(mut layouts, mut output, locals, second)?
-  let right = retype(layouts, places.enter_borrows(layouts, mut output, own other)?, subject)
-  if left.type == right.type { return Ok((own left, own right)) }
-  let converted = if left.type == subject { own left } else { convert(mut layouts, mut output, left, subject)? }
-  let compared = if right.type == subject { own right } else { convert(mut layouts, mut output, right, subject)? }
-  Ok((own converted, own compared))
-}
-
-internal fn read_operand(
-  layouts: mut type_layouts.TypeLayouts,
-  output: mut places.Output,
-  locals: places.Locals,
-  operand: mir.Operand,
-) -> Result[values.Component, places.LoweringError]
-  uses Panic, RunForever
-{
-  let operand_type = mir.extract_operand_type(operand)
-  match operand {
-    Immediate(value: Unit, ..) => Ok(values.Component(value: values.Value.Nothing, is_moved: false))
-    Immediate(..) => {
-      let number = scalars.read_number(mut layouts, mut output, locals, operand)?
-      let value = values.Value.Scalar(held: values.make_number(number.value), type: number.numeric.scalar())
-      Ok(values.Component(own value, is_moved: false))
-    }
-    Borrow(place, mode: Mut, operand_type: Mut(_), ..) => {
-      let located = places.locate(mut layouts, mut output, locals, place)?
-      let contents = places.laid_out(mut layouts.find(located.type))?
-      let address = values.address_of(mut output.writer, located.location, bytes: contents.size)
-      Ok(values.Component(value: hold_pointer(own address), is_moved: false))
-    }
-    Use(place, consumption, ..) => {
-      let located = places.locate(mut layouts, mut output, locals, place)?
-      let is_moved = consumption is MayMove && !layouts.is_plain(operand_type)
-      Ok(values.Component(value: read_as(mut layouts, mut output, located, operand_type)?, is_moved))
-    }
-    Borrow(place, ..) => {
-      let located = places.locate(mut layouts, mut output, locals, place)?
-      let value = read_as(mut layouts, mut output, located, operand_type)?
-      Ok(values.Component(own value, is_moved: false))
-    }
+  if source.type is Mut(borrowed) {
+    let entered = places.TypedLocation(location: places.follow(mut layouts, mut output.writer, source.location, pointee: borrowed), type: copy borrowed)
+    return write_borrowed(mut layouts, mut callees, mut output, entered, target)
   }
+  if source.type is View(_) {
+    return write_borrowed(mut layouts, mut callees, mut output, places.enter_view(mut layouts, mut output.writer, source), target)
+  }
+  if target.type is View(viewed) && layouts.is_header(viewed) {
+    return write_borrowed(mut layouts, mut callees, mut output, source, (copy target) with (type: copy viewed))
+  }
+  if target.type is View(_) {
+    let pointer = places.point_to(mut layouts, mut output.writer, source)
+    return values.write_value(layouts.layouts(), mut output.writer, target.location, pointer, is_move: false)
+  }
+  write_parts(mut layouts, mut callees, mut output, source, target, Reading.Borrow)
+}
+
+internal fn copy_parts(
+  layouts: mut type_layouts.TypeLayouts,
+  callees: mut callable_table.CallableTable,
+  output: mut places.Output,
+  source: places.TypedLocation,
+  target: places.TypedLocation,
+)
+  uses Panic, RunForever
+{
+  if source.type is Mut(borrowed) {
+    let entered = places.TypedLocation(location: places.follow(mut layouts, mut output.writer, source.location, pointee: borrowed), type: copy borrowed)
+    return copy_parts(mut layouts, mut callees, mut output, entered, target)
+  }
+  if source.type is View(_) && !(target.type is View(_)) {
+    return copy_parts(mut layouts, mut callees, mut output, places.enter_view(mut layouts, mut output.writer, source), target)
+  }
+  if program_types.have_same_words(layouts.definitions(), source.type, target.type) {
+    return structures.copy_located(mut layouts, mut callees, mut output, source, target)
+  }
+  write_parts(mut layouts, mut callees, mut output, source, target, Reading.Copy)
 }
 
 internal fn locate_operand(
@@ -274,51 +162,50 @@ internal fn locate_operand(
   output: mut places.Output,
   locals: places.Locals,
   operand: mir.Operand,
-) -> Result[places.TypedLocation, places.LoweringError]
+) -> places.TypedLocation
   uses Panic, RunForever
 {
   match operand {
     Use(place, ..) | Borrow(place, ..) => places.locate(mut layouts, mut output, locals, place)
     Immediate(operand_type, ..) => {
-      let type = types.strip_wrappers(operand_type)
-      let contents = places.laid_out(mut layouts.find(type))?
-      let location = values.reserve_storage(mut output.writer, contents)
-      let component = read_operand(mut layouts, mut output, locals, operand)?
-      if !(component.value is Nothing) {
-        places.accept(values.write_value(layouts.layouts(), mut output.writer, location, component.value, is_move: false))?
-      }
-      Ok(places.TypedLocation(own location, type: copy type))
+      let stored = places.reserve_for_statement(mut layouts, mut output.writer, copy operand_type)
+      write_operand(mut layouts, mut output, locals, operand, stored)
+      own stored
     }
   }
 }
 
-internal fn read_operand_as(
+internal fn read_operand(
   layouts: mut type_layouts.TypeLayouts,
   output: mut places.Output,
   locals: places.Locals,
   operand: mir.Operand,
-  expected: types.Type,
-) -> Result[values.Component, places.LoweringError]
+) -> values.Component
   uses Panic, RunForever
 {
-  let is_number = operand is Immediate(..) && !(expected is View(_))
-  if is_number || operand is Borrow(operand_type: Mut(_), ..)
-    || (!(operand is Immediate(..)) && mir.extract_operand_type(operand) == expected)
-  {
-    return read_operand(mut layouts, mut output, locals, operand)
+  match operand {
+    Immediate(value: Unit, ..) => values.Component(value: values.Value.Nothing, is_moved: false)
+    Immediate(..) => {
+      let number = scalars.read_number(mut layouts, mut output, locals, operand)
+      values.Component(value: values.hold_number(number.value, type: number.numeric.scalar()), is_moved: false)
+    }
+    Use(place, ..) | Borrow(place, ..) if locals.find_viewed(place) is Some(viewed) =>
+      values.Component(value: places.point_to(mut layouts, mut output.writer, viewed), is_moved: false)
+    Use(place, ..) | Borrow(place, ..) => {
+      let located = places.locate(mut layouts, mut output, locals, place)
+      let is_moved = operand is Use(consumption: MayMove, ..) && !layouts.is_plain(located.type)
+      values.Component(value: read_located(mut layouts, mut output.writer, located), is_moved)
+    }
   }
-  let located = locate_operand(mut layouts, mut output, locals, operand)?
-  let is_moved = operand is Use(consumption: MayMove, ..) && !layouts.is_plain(expected)
-  Ok(values.Component(value: read_as(mut layouts, mut output, located, expected)?, is_moved))
 }
 
 internal fn write_component(
   layouts: type_layouts.TypeLayouts, output: mut places.Output, target: places.TypedLocation, component: values.Component,
-) -> Result[Unit, places.LoweringError] {
-  if component.value is Nothing { return Ok(Unit) }
-  places.accept(values.write_value(
+) uses Panic {
+  if component.value is Nothing { return }
+  values.write_value(
     layouts.layouts(), mut output.writer, target.location, component.value, is_move: component.is_moved,
-  ))
+  )
 }
 
 internal fn write_operand(
@@ -327,9 +214,9 @@ internal fn write_operand(
   locals: places.Locals,
   operand: mir.Operand,
   target: places.TypedLocation,
-) -> Result[Unit, places.LoweringError]
+)
   uses Panic, RunForever
 {
-  let component = read_operand_as(mut layouts, mut output, locals, operand, target.type)?
+  let component = read_operand(mut layouts, mut output, locals, operand)
   write_component(layouts, mut output, target, component)
 }
