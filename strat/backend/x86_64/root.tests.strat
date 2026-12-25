@@ -244,6 +244,27 @@ test "a load with one reader is an operand of its reader unless memory is writte
   assert count(load_beside_store(stores_between: false, reads_again: true), is_load) == 1
 }
 
+fn count_loads_across(change: (fn(mut ssa.UncheckedFunction, tables.Id[ssa.Node]) -> tables.Id[ssa.Node] uses Panic)) -> UInt64
+  uses Panic
+{
+  var draft = begin([pointer, pointer, word], [word])
+  let (address, other, value) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let loaded = load(mut draft, word, address)
+  let changed = change(mut draft, other)
+  let sum = add(mut draft, value, loaded)
+  count(select_straight(own draft, [loaded, changed], [sum], v1), is_load)
+}
+
+test "a load stays ahead of an atomic access, an exchange, a copy and a call" uses Panic {
+  let changes: List[(fn(mut ssa.UncheckedFunction, tables.Id[ssa.Node]) -> tables.Id[ssa.Node] uses Panic)] = [
+    fn(draft, other) { mut draft.compute(ssa.Operator.Atomic(ssa.AtomicOperator.Exchange), [other, constant(mut draft, 1)]) },
+    fn(draft, other) { mut draft.compute(ssa.Operator.Exchange(8), [other, field(mut draft, other, offset: 64)]) },
+    fn(draft, other) { mut draft.compute(ssa.Operator.Copy, [other, field(mut draft, other, offset: 64), constant(mut draft, 64)]) },
+    fn(draft, _) { call(mut draft, callee_symbol, signature.Convention.Native, [], []) },
+  ]
+  for change in changes { assert count_loads_across(change) == 1 }
+}
+
 fn list_load_addresses(selected: stack_frame.Selection) -> List[machine.Address] {
   list_instructions(selected).filter_map(fn(step) {
     if is_load(step) && step.operands.first() is Some(Loaded(address)) { Some(copy address) } else { None }
@@ -402,6 +423,21 @@ test "adjacent stores of zero are as few stores as cover their bytes" uses Panic
   assert clear([small, small], loads_between: true) == [Cleared(offset: 0, is_vector: false), Cleared(offset: 4, is_vector: false)]
 }
 
+fn clear_words(second: fn(mut ssa.UncheckedFunction, tables.Id[ssa.Node]) -> tables.Id[ssa.Node]) -> UInt64
+  uses Panic
+{
+  var draft = begin([pointer], [])
+  let base = argument(mut draft, 0)
+  let zero = constant(mut draft, 0)
+  let effects = [store(mut draft, word, field(mut draft, base, offset: 8), zero), store(mut draft, word, second(mut draft, base), zero)]
+  count(select_straight(own draft, effects, [], v1), fn(step) { stored_address(step) is Some(_) })
+}
+
+test "a store of zero joins an element at a constant index behind it, and leaves a gap between them as it is" uses Panic {
+  assert clear_words(fn(draft, base) { element(mut draft, base, constant(mut draft, 2), stride: 8) }) == 1
+  assert clear_words(fn(draft, base) { field(mut draft, base, offset: 24) }) == 2
+}
+
 fn copy_bytes(into_slot: Bool, count: UInt64) -> stack_frame.Selection
   uses Panic
 {
@@ -480,6 +516,29 @@ test "a size beyond the greatest signed number is found by its sign, without a c
   let greatest = UInt64.maximum / 2
   assert test_size(greatest, is_limit_first: true) is Branch(check: (comparison: WithImmediate(right: 0, ..), ..), test: When(Less), ..)
   assert test_size(greatest + 1, is_limit_first: false) is Branch(check: (comparison: WithImmediate(right: 0, ..), ..), test: When(GreaterOrEqual), ..)
+}
+
+fn find_sign_condition(comparison: meaning.IntegerComparison, limit: UInt64, is_limit_first: Bool) -> Option[encoding.Condition]
+  uses Panic
+{
+  var draft = begin([word], [])
+  let (value, constant) = (argument(mut draft, 0), constant(mut draft, limit))
+  let ordered = if is_limit_first { compare(mut draft, comparison, constant, value) } else { compare(mut draft, comparison, value, constant) }
+  add_block(mut draft, [], [], branching(ordered, yes: 1, no: 2))
+  for _ in 0..2 { add_block(mut draft, [], [], returning([])) }
+  let selected = select_draft(own draft, v1)
+  if selected.blocks[0].exit is Branch(check: (comparison: WithImmediate(right: 0, ..), ..), test: When(condition), ..) { Some(condition) } else { None }
+}
+
+test "each order that only the sign decides is a comparison with zero" uses Panic {
+  let (below, at_most) = (meaning.IntegerComparison.Less(scalar.Signedness.Signed), meaning.IntegerComparison.LessOrEqual(scalar.Signedness.Signed))
+  let at_most_unsigned = meaning.IntegerComparison.LessOrEqual(unsigned)
+  let greatest = UInt64.maximum / 2
+  let (negative, positive) = (Some(encoding.Condition.Less), Some(encoding.Condition.GreaterOrEqual))
+  assert find_sign_condition(below, 0, is_limit_first: false) == negative && find_sign_condition(below, UInt64.maximum, is_limit_first: true) == positive
+  assert find_sign_condition(at_most, UInt64.maximum, is_limit_first: false) == negative && find_sign_condition(at_most, 0, is_limit_first: true) == positive
+  assert find_sign_condition(at_most_unsigned, greatest + 1, is_limit_first: true) == negative
+  assert find_sign_condition(at_most_unsigned, greatest, is_limit_first: false) == positive
 }
 
 test "a loop that tests its exit first repeats through one conditional jump" uses Panic {
@@ -747,6 +806,181 @@ fn add_words(limb_count: UInt64, adds_carry_first: Bool) -> stack_frame.Selectio
   select_straight(own draft, [], sums, v1)
 }
 
+type AddedWords(sum: UInt64, carries: Bool)
+
+fn add_in_width(width: scalar.Width, left: UInt64, right: UInt64, carry: Bool) -> AddedWords {
+  let greatest = meaning.maximum_of(width)
+  let (first, second) = (left & greatest, right & greatest)
+  let partial = integers.wrapping_add(first, second) & greatest
+  let sum = integers.wrapping_add(partial, if carry { 1 } else { 0 }) & greatest
+  AddedWords(sum, carries: partial < first || sum < partial)
+}
+
+type Processor(values: Map[registers.VirtualRegister, UInt64], carry: Bool)
+
+fn Processor.read(self, operand: machine.Operand) -> UInt64
+  uses Panic
+{
+  match operand {
+    Register(Input(register)) | Register(Tied(input: register, ..)) | Located(register) => copy self.values.get(register).expect("the register is written before it is read")
+    _ => Panic.crash("the operand is no register that is read")
+  }
+}
+
+fn Processor.write(mut self, operand: machine.Operand, value: UInt64)
+  uses Panic
+{
+  match operand {
+    Register(Output(register)) | Register(Tied(output: register, ..)) => mut self.values.insert(register, value)
+    _ => Panic.crash("the operand is no register that is written")
+  }
+}
+
+fn Processor.add(mut self, step: machine.Instruction, width: scalar.Width, carry: Bool)
+  uses Panic
+{
+  let right = if step.operands.length() > 1 { self.read(step.operands[1]) } else { 0 }
+  let (sum, carries) = add_in_width(width, self.read(step.operands[0]), right, carry)
+  mut self.write(step.operands[0], sum)
+  self.carry = carries
+}
+
+fn Processor.locate(self, address: machine.Address) -> UInt64
+  uses Panic
+{
+  let InRegister(register, index) = address.base else { Panic.crash("the address is no sum of registers") }
+  let displacement: Int64 = integers.from_integer(address.displacement.bytes)
+  let start = integers.wrapping_add(self.read(machine.Operand.Located(register)), displacement.to_unsigned_bits())
+  match index {
+    Some((register: scaled, scale: One)) => integers.wrapping_add(start, self.read(machine.Operand.Located(scaled)))
+    Some(_) => Panic.crash("the index is scaled")
+    None => start
+  }
+}
+
+fn Processor.step(mut self, step: machine.Instruction)
+  uses Panic
+{
+  if step.templates.is_empty() {
+    if step.operands.first() is Some(tied) { mut self.write(tied, self.read(tied)) }
+    return
+  }
+  let from = machine.Source.From(some_place)
+  for width in [scalar.Width.Bits32, wide] {
+    if encodes(step, instructions.compute_flags(meaning.CheckedOperator.Add, width, some_tie, from)) { return mut self.add(step, width, carry: false) }
+    for added in [from, machine.Source.Immediate(0)] {
+      if encodes(step, instructions.add_with_carry(width, some_tie, added)) { return mut self.add(step, width, carry: self.carry) }
+    }
+  }
+  if encodes(step, instructions.extend(unsigned, scalar.Width.Bits8, some_place, some_register)) {
+    return mut self.write(step.operands[1], self.read(step.operands[0]) & 0xFF)
+  }
+  match step.templates[0] {
+    Sum(width, target, memory) if step.operands[memory] is Loaded(address) =>
+      mut self.write(step.operands[target], self.locate(address) & meaning.maximum_of(width))
+    SetIf(comparison: ByArithmetic, test: When(Below), target, ..) => mut self.write(step.operands[target], if self.carry { 1 } else { 0 })
+    SetIf(comparison: Integers(width), test: When(Below), target, ..) => {
+      let greatest = meaning.maximum_of(width)
+      let is_below = (self.read(step.operands[0]) & greatest) < (self.read(step.operands[1]) & greatest)
+      mut self.write(step.operands[target], if is_below { 1 } else { 0 })
+    }
+    _ => Panic.crash("the test does not know this instruction")
+  }
+}
+
+fn compute_straight(selected: stack_frame.Selection, arguments: List[UInt64]) -> List[UInt64]
+  uses Panic
+{
+  let convention = conventions.native.arguments.general
+  let steps = selected.problem.blocks[0].steps
+  var processor = Processor(values: [:], carry: false)
+  for received in steps[0].fixed {
+    let position = convention.index_of(received.register).expect("an argument is received in a register")
+    if received.operand is Output(register) { mut processor.values.insert(register, copy arguments[position]) }
+  }
+  for step in selected.blocks[0].steps { if !(step.stack is Returns) { mut processor.step(step) } }
+  steps[steps.length() - 1].fixed.map(fn(returned) {
+    if returned.operand is Input(register) { processor.read(machine.Operand.Located(register)) } else { Panic.crash("a result is read") }
+  })
+}
+
+fn add_with_words(left: List[UInt64], right: List[UInt64]) -> List[UInt64]
+  uses Panic
+{
+  var carry = false
+  var sums: List[UInt64] = []
+  for position in 0..left.length() {
+    let (sum, carries) = add_in_width(wide, left[position], right[position], carry)
+    mut sums.push(sum)
+    carry = carries
+  }
+  own sums
+}
+
+test "a sum of three words has the carry of each word in the next" uses Panic {
+  let greatest = UInt64.maximum
+  let cases: List[(List[UInt64], List[UInt64])] = [
+    ([greatest, greatest, 5], [1, 0, 7]), ([greatest, 0, greatest], [greatest, greatest, 0]), ([greatest - 1, greatest, 5], [1, 0, 7]), ([3, greatest, 5], [4, 1, 7]),
+  ]
+  for adds_carry_first in [false, true] {
+    let selected = add_words(3, adds_carry_first)
+    for (left, right) in cases {
+      assert compute_straight(selected, [left[0], right[0], left[1], right[1], left[2], right[2]]) == add_with_words(left, right)
+    }
+  }
+}
+
+test "a sum that is read between two carries has one value for its reader and the next word" uses Panic {
+  var draft = begin(List.filled(word, count: 5), [word, word])
+  var arguments: List[tables.Id[ssa.Node]] = []
+  for position in 0..draft.signature.parameters().length() { mut arguments.push(argument(mut draft, position)) }
+  let low = add(mut draft, arguments[0], arguments[1])
+  let middle = add(mut draft, arguments[2], carry_of(mut draft, low, arguments[0]))
+  let mixed = add(mut draft, combine(mut draft, meaning.IntegerBinary.Add, middle, arguments[3]), arguments[4])
+  let high = add(mut draft, mixed, carry_of(mut draft, middle, arguments[2]))
+  let selected = select_straight(own draft, [], [middle, high], v1)
+  let greatest = UInt64.maximum
+  assert count(selected, adds_carry) > 0
+  assert compute_straight(selected, [greatest, 1, greatest, 10, 20]) == [0, 31]
+  assert compute_straight(selected, [greatest, 1, 7, 10, 20]) == [8, 38]
+  assert compute_straight(selected, [greatest - 1, 1, greatest, 10, 20]) == [greatest, 29]
+}
+
+test "the carry out of a word is not that out of its low half" uses Panic {
+  var draft = begin([word, word, word, word, half], [half, half])
+  let (first, second, left) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let (right, high) = (argument(mut draft, 3), argument(mut draft, 4))
+  let on_halves = ssa.Operator.Binary(meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits32))
+  let to_half = meaning.Conversion.ZeroExtend(source: scalar.Width.Bits8, target: scalar.Width.Bits32)
+  let below_half = ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Less(unsigned), width: scalar.Width.Bits32))
+  let whole = add(mut draft, left, right)
+  let lost = convert(mut draft, to_half, is_below(mut draft, whole, left))
+  let low = convert(mut draft, meaning.Conversion.TruncateInteger(source: wide, target: scalar.Width.Bits32), whole)
+  let received = convert(mut draft, to_half, is_below(mut draft, add(mut draft, first, second), first))
+  let sum = mut draft.compute(copy on_halves, [low, received])
+  let carried = convert(mut draft, to_half, mut draft.compute(own below_half, [sum, low]))
+  let result = mut draft.compute(copy on_halves, [high, mut draft.compute(copy on_halves, [lost, carried])])
+  let selected = select_straight(own draft, [], [sum, result], v1)
+  let greatest = UInt64.maximum
+  let compute = fn(arguments: List[UInt64]) { compute_straight(selected, arguments).map(fn(value) { value & 0xFFFF_FFFF }) }
+  assert compute([greatest, 1, 0xFFFF_FFFF, 1, 5]) == [1, 5]
+  assert compute([greatest, 1, greatest, 1, 5]) == [1, 6]
+  assert compute([0, 1, greatest, 0x1_0000_0000, 5]) == [0xFFFF_FFFF, 6]
+}
+
+test "a low sum that a block above computes for another block stays where it is" uses Panic {
+  var draft = begin([word, word, word, pointer], [word])
+  let (left, right, high) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let low = add(mut draft, left, right)
+  let stored = store(mut draft, word, argument(mut draft, 3), low)
+  let high_sum = add(mut draft, high, carry_of(mut draft, low, left))
+  add_block(mut draft, [], [stored], branching(is_zero(mut draft, high), yes: 1, no: 2))
+  add_block(mut draft, [], [], returning([high_sum]))
+  add_block(mut draft, [], [], returning([low]))
+  let selected = select_draft(own draft, v1)
+  assert count(selected, adds_carry) == 1 && !assemble(selected).bytes.is_empty()
+}
+
 test "a sum of four words is one add and three adc" uses Panic {
   for adds_carry_first in [false, true] {
     let selected = add_words(4, adds_carry_first)
@@ -904,6 +1138,19 @@ test "V3 has one instruction for each operation on the lowest bit that is set" u
     assert count_like(selected, instructions.manipulate_bits(operator, is_wide: true, some_place, some_register)) == 1
     assert selected.blocks[0].steps.length() == 3
   }
+}
+
+test "the low bits of a byte are no bzhi, because a shift of a byte takes its amount modulo eight" uses Panic {
+  let byte = scalar.Scalar.Integer(scalar.Width.Bits8)
+  var draft = begin([byte, byte], [byte])
+  let (value, length) = (argument(mut draft, 0), argument(mut draft, 1))
+  let one = mut draft.compute(ssa.Operator.Constant(type: byte, bits: 1), [])
+  let on_bytes = fn(operator: meaning.IntegerBinary) { ssa.Operator.Binary(meaning.Binary.OnIntegers(operator, width: scalar.Width.Bits8)) }
+  let power = mut draft.compute(on_bytes(meaning.IntegerBinary.ShiftLeft), [one, length])
+  let mask = mut draft.compute(on_bytes(meaning.IntegerBinary.Subtract), [power, one])
+  let masked = mut draft.compute(on_bytes(meaning.IntegerBinary.And), [value, mask])
+  let zeroing = instructions.zero_high_bits(is_wide: false, some_place, some_register, target: some_register)
+  assert count_like(select_straight(own draft, [], [masked], v3), zeroing) == 0
 }
 
 test "a conjunction with a complement is one andn on V3" uses Panic {
@@ -1270,6 +1517,15 @@ test "a tail call is a jump if its arguments fit where the caller received its o
     assert !bytes.contains(0xC3) && bytes[bytes.length() - 5] == 0xE9
   }
   assert jump_to(parameter_count: 6, passed_count: 7, through_pointer: false).bytes.contains(0xC3)
+}
+
+test "a call in place of a tail call that never returns has no return behind it" uses Panic {
+  var draft = begin([word], [word])
+  let received = argument(mut draft, 0)
+  let described = signature.Signature.create(signature.Convention.Native, List.filled(word, count: 7), signature.Outcome.Diverges)
+  let callee = ssa.Callee.Named(signature.Function.Defined(symbol: callee_symbol, signature: own described))
+  add_block(mut draft, [], [], ssa.Exit(kind: ssa.ExitKind.TailCall(own callee, site: None), operands: List.filled(received, count: 7), edges: []))
+  assert !assemble(select_draft(own draft, v1)).bytes.contains(0xC3)
 }
 
 test "a tail call through a pointer jumps to r10" uses Panic {
