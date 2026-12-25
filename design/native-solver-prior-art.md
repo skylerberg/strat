@@ -711,3 +711,20 @@ Rejected: delaying the other quantified facts by 1 or 3 steps of depth in the
 second search. It proves neither missed query and loses one that the second
 search proves. Ground facts alone exhaust the budget too, and a delay of
 quantified facts does not address them.
+
+## Reordered facts
+
+One run of a query near the limit of its budget says little. A query is now also
+judged by six random orders of its facts. The solver proves the queries that
+need its second search in 6, 5 and 5 of 6 orders, and the two missed queries in
+none.
+
+Combinations of rejected changes prove the associativity of the bitwise
+operators: the warm start with delayed quantified facts in 4 of 6 orders, and
+with no guessed equality between factors as well in 3 of 6, the original order
+included. They prove a query of the second search in 1 of 6 orders instead of 5.
+As a third search, on the branch `native-third-search`, the warm start with
+delayed facts proves at most 2 of 6 orders and not the original one. The product
+of two ranges is proven in no order by any combination that was tried on it.
+Choosing the variant that proves the original order would fit the solver to one
+query.
