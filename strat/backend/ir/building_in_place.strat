@@ -1,0 +1,102 @@
+use backend.ir
+use backend.ir.edits
+use backend.ir.exposure
+use backend.ir.flow
+use backend.ir.memory
+use backend.ir.stretches
+use backend.ir.uses
+use backend.ssa
+use backend.ssa.graph
+use standard.ordering
+use support.tables
+
+type SlotCopy(node: tables.Id[ir.Node], at: stretches.Point, slot: tables.Id[ir.Slot], target: tables.Id[ir.Node], written: memory.Area)
+
+type Touch(node: tables.Id[ir.Node], at: stretches.Point, access: memory.Access)
+
+fn list_touches(function: ir.Function) -> List[Touch] {
+  let blocks = function.blocks()
+  var touches: List[Touch] = []
+  for block in 0..blocks.length() {
+    for position, node in blocks.at(blocks.key(block)).effects.enumerate() {
+      if !function.nodes().has(node) { continue }
+      for access in memory.list_accesses(function, node) {
+        mut touches.push(Touch(node, at: stretches.Point(block, position), access: copy access))
+      }
+    }
+  }
+  own touches
+}
+
+fn describe_copy(function: ir.Function, touch: Touch) -> Option[SlotCopy] {
+  let nodes = function.nodes()
+  if !nodes.has(touch.node) { return None }
+  let (operator, operands) = nodes.at(touch.node)
+  if !(operator is Copy) || operands.length() != 3 || !(touch.access.kind is Write) { return None }
+  let (object, indices, offset) = memory.locate(function, operands[1])
+  let Slot(slot) = object else { return None }
+  let Bytes(count, ..) = touch.access.area else { return None }
+  let covers = function.slots().has(slot) && function.slots().at(slot).bytes == count
+  if !covers || !indices.is_empty() || offset != 0 { return None }
+  Some(SlotCopy(node: touch.node, at: touch.at, slot, target: operands[0], written: copy touch.access.area))
+}
+
+fn is_before(first: stretches.Point, second: stretches.Point) -> Bool
+  cost allocations == 0
+{
+  first.block != second.block || first.position < second.position
+}
+
+fn find_first_write(function: ir.Function, flow: graph.Graph, writes: List[stretches.Point], copied: stretches.Point) -> Option[stretches.Point]
+  requires flow.block_count() == function.blocks().length()
+{
+  if copied.block >= flow.block_count() { return None }
+  var block = ssa.BlockId(copied.block)
+  for write in writes
+    invariant block.index < flow.block_count()
+  {
+    if write.block >= flow.block_count() { return None }
+    block = flow.dominators().join(block, ssa.BlockId(write.block))
+  }
+  let blocks = function.blocks()
+  let end = blocks.at(blocks.key(block.index)).effects.length()
+  let position = writes.fold(end, fn(earliest, write) { if write.block == block.index { ordering.min(earliest, write.position) } else { earliest } })
+  Some(stretches.Point(block: block.index, position))
+}
+
+fn can_build_in_place(function: ir.Function, flow: graph.Graph, touches: List[Touch], copied: SlotCopy, readers: uses.Uses) -> Bool
+  requires readers.node_count() == function.nodes().length() && flow.block_count() == function.blocks().length()
+{
+  if exposure.find_exposure(function, readers, copied.slot) is Known { return false }
+  let own_object = memory.Object.Slot(copied.slot)
+  let others = touches.filter(fn(touch) {
+    touch.node != copied.node && !(touch.access.kind is Begin | End) && touch.access.area.object() == own_object
+  })
+  if others.is_empty() || !others.all(fn(touch) { touch.access.kind is Write && is_before(touch.at, copied.at) }) { return false }
+  let Some(first) = find_first_write(function, flow, others.map(fn(touch) { touch.at }), copied.at) else { return false }
+  let Some(stretch) = stretches.find_closed_stretch(function, flow, first, last: copied.at) else { return false }
+  let crossed = Set.from_elements(stretches.list_effects(function, stretch))
+  others.all(fn(touch) { crossed.contains(touch.node) })
+    && !touches.any(fn(touch) {
+      crossed.contains(touch.node) && touch.access.area.object() != own_object && memory.may_meet(touch.access.area, copied.written)
+    })
+}
+
+public fn build_in_place(function: own ir.Function) -> Option[ir.Function]
+  uses Panic, RunForever
+{
+  let flow = flow.describe_flow(function)?
+  let touches = list_touches(function)
+  let readers = uses.Uses.of(function)
+  let candidates = touches.filter_map(fn(touch) { describe_copy(function, touch) })
+  let found = candidates.find(fn(copied) { can_build_in_place(function, flow, touches, copied, readers) })
+  let Some(chosen) = found else { return Some(own function) }
+  var edit = edits.Edit.nothing()
+  mut edit.removed.insert(chosen.node)
+  let nodes = function.nodes()
+  for position in 0..nodes.length() {
+    let node = nodes.key(position)
+    if nodes.at(node).operator == ir.Operator.SlotAddress(chosen.slot) { mut edit.replaced.insert(node, chosen.target) }
+  }
+  edits.apply(function, edit)
+}
