@@ -1,0 +1,219 @@
+use backend.interpreter
+use backend.optimization.control
+use backend.optimization.memory
+use backend.optimization.statics
+use backend.optimization.walk
+use backend.scalar
+use backend.ssa
+use backend.ssa.checker
+use backend.ssa.drafting
+use backend.ssa.graph
+
+type Arm = Stores(bits: UInt64) | StoresThenOverwritesByte(bits: UInt64, second_byte: UInt64) | Copies
+
+type Tag = InSlot | BehindPointer
+
+fn write_tag(
+  builder: mut drafting.Builder, block: ssa.BlockId, arm: Arm, region: ssa.RegionId, address: ssa.ValueId,
+  source: ssa.ValueId, contents: ssa.ValueId, source_contents: ssa.ValueId,
+) -> ssa.ValueId
+  requires block.index < builder.block_count()
+  ensures builder.block_count() == old(builder.block_count())
+{
+  match arm {
+    Stores(bits) => {
+      let value = memory.number(mut builder, bits)
+      memory.store(mut builder, block, region, address, value, contents)
+    }
+    StoresThenOverwritesByte(bits, second_byte) => {
+      let value = memory.number(mut builder, bits)
+      let whole = memory.store(mut builder, block, region, address, value, contents)
+      let byte = mut builder.compute(
+        ssa.Operation.Constant(type: scalar.Scalar.Integer(scalar.Width.Bits8), bits: second_byte),
+      )
+      memory.store(mut builder, block, region, address: memory.field(mut builder, address, 1), value: byte, contents: whole)
+    }
+    Copies => memory.copy_word(mut builder, block, region, target: address, source, contents, source_contents)
+  }
+}
+
+fn build_tested_join(tag: Tag, first: Arm, second: Arm) -> checker.Function
+  uses Panic
+{
+  var builder = memory.start([memory.word, memory.pointer, memory.pointer], results: [memory.word])
+  let entry = mut builder.add_block()
+  let yes = mut builder.add_block()
+  let no = mut builder.add_block()
+  let join = mut builder.add_block()
+  let five = mut builder.add_block()
+  let other = mut builder.add_block()
+  let choice = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let source = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let target = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let source_memory = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(1))
+  let target_memory = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(2))
+  let source_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let target_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(target_memory))
+  let slot = memory.add_word_slot(mut builder)
+  let slot_memory = memory.add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  if other.index >= builder.block_count() { Panic.crash("a block is missing") }
+  let (region, address, initial) = match tag {
+    InSlot => (
+      slot_memory, mut builder.compute(ssa.Operation.SlotAddress(slot)), memory.absent(mut builder, entry, slot_memory),
+    )
+    BehindPointer => (target_memory, target, target_contents)
+  }
+  let first_contents = write_tag(mut builder, yes, first, region, address, source, initial, source_contents)
+  let second_contents = write_tag(mut builder, no, second, region, address, source, initial, source_contents)
+  let joined = mut builder.add_parameter(join, ssa.ValueType.Contents(region))
+  let loaded = memory.load(mut builder, join, address, contents: joined)
+  let outgoing = match tag {
+    InSlot => [source_contents, target_contents]
+    BehindPointer => [source_contents, joined]
+  }
+  let is_five = ssa.SwitchCase(value: 5, edge: ssa.Edge(target: five, arguments: []))
+  mut builder.finish_block(entry, memory.branch(condition: memory.is_less(mut builder, choice, memory.number(mut builder, 1)), yes, no))
+  mut builder.finish_block(yes, memory.jump(join, [first_contents]))
+  mut builder.finish_block(no, memory.jump(join, [second_contents]))
+  mut builder.finish_block(join, ssa.Terminator.Switch(
+    value: loaded, cases: [own is_five], otherwise: ssa.Edge(target: other, arguments: []),
+  ))
+  mut builder.finish_block(five, ssa.Terminator.Return(values: [memory.number(mut builder, 50)], contents: copy outgoing))
+  mut builder.finish_block(other, ssa.Terminator.Return(values: [loaded], contents: own outgoing))
+  memory.finish(own builder)
+}
+
+fn simplify(function: checker.Function) -> checker.Function
+  uses Panic
+{
+  let walked = memory.accept_rewriting(walk.simplify(copy function, statics.Statics.empty()))
+  memory.accept_rewriting(control.simplify_control_flow(own walked))
+}
+
+fn run_with_source(function: checker.Function, choice: UInt64, copied: UInt64) -> UInt64
+  uses Panic, RunForever
+{
+  var held = interpreter.Memory.empty()
+  let source = mut held.allocate(8)
+  let target = mut held.allocate(8)
+  mut held.write(source, word: copied)
+  mut held.write(target, word: 0)
+  memory.run_in(function, mut held, [choice, source, target]).expect("the function returns")[0]
+}
+
+fn list_tested_joins(function: checker.Function) -> List[UInt64] {
+  let blocks = function.draft().blocks
+  let incoming = graph.collect_incoming(graph.list_successors(blocks))
+  var joins: List[UInt64] = []
+  for index in 0..incoming.length() {
+    if incoming[index].length() > 1 && blocks.get(index) is Some(block) && block.terminator is Branch(..) | Switch(..) {
+      mut joins.push(index)
+    }
+  }
+  joins
+}
+
+test "a join whose predecessors stored constants decides nothing" uses Panic, RunForever {
+  for tag in [Tag.InSlot, Tag.BehindPointer] {
+    let simplified = simplify(build_tested_join(tag, first: Arm.Stores(5), second: Arm.Stores(7)))
+    assert memory.count_loads(simplified) == 0 && list_tested_joins(simplified).is_empty()
+    assert run_with_source(simplified, choice: 0, copied: 9) == 50 && run_with_source(simplified, choice: 1, copied: 9) == 7
+  }
+}
+
+test "a predecessor that stored a constant bypasses the test that another needs" uses Panic, RunForever {
+  let simplified = simplify(build_tested_join(Tag.InSlot, first: Arm.Stores(5), second: Arm.Copies))
+  assert memory.count_loads(simplified) == 1 && list_tested_joins(simplified).is_empty()
+  assert run_with_source(simplified, choice: 0, copied: 9) == 50
+  assert run_with_source(simplified, choice: 1, copied: 9) == 9 && run_with_source(simplified, choice: 1, copied: 5) == 50
+}
+
+test "a load through a pointer is not repeated ahead of its join" uses Panic, RunForever {
+  let simplified = simplify(build_tested_join(Tag.BehindPointer, first: Arm.Stores(5), second: Arm.Copies))
+  assert memory.count_loads(simplified) == 1 && list_tested_joins(simplified).length() == 1
+  assert run_with_source(simplified, choice: 0, copied: 9) == 50 && run_with_source(simplified, choice: 1, copied: 9) == 9
+}
+
+test "a load at a loop header reads what the last iteration stored" uses Panic, RunForever {
+  var builder = memory.start([memory.word], results: [memory.word])
+  let entry = mut builder.add_block()
+  let header = mut builder.add_block()
+  let body = mut builder.add_block()
+  let done = mut builder.add_block()
+  let limit = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let slot = memory.add_word_slot(mut builder)
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  if done.index >= builder.block_count() { Panic.crash("a block is missing") }
+  let initial = memory.absent(mut builder, entry, region)
+  let zero = memory.number(mut builder, 0)
+  let entered = memory.store(mut builder, entry, region, address, value: zero, contents: initial)
+  let contents = mut builder.add_parameter(header, ssa.ValueType.Contents(region))
+  let count = memory.load(mut builder, header, address, contents)
+  let raised = memory.add(mut builder, count, memory.number(mut builder, 3))
+  let returned = memory.store(mut builder, body, region, address, value: raised, contents)
+  mut builder.finish_block(entry, memory.jump(header, [entered]))
+  mut builder.finish_block(header, memory.branch(condition: memory.is_less(mut builder, count, limit), yes: body, no: done))
+  mut builder.finish_block(body, memory.jump(header, [returned]))
+  mut builder.finish_block(done, ssa.Terminator.Return(values: [count], contents: []))
+  let simplified = simplify(memory.finish(own builder))
+  assert memory.count_loads(simplified) == 1 && memory.run(simplified, [7]) == Ok([9])
+}
+
+test "a predecessor that overwrote a part of the value reads it again" uses Panic, RunForever {
+  let overwritten = Arm.StoresThenOverwritesByte(bits: 5, second_byte: 1)
+  let simplified = simplify(build_tested_join(Tag.InSlot, first: overwritten, second: Arm.Stores(5)))
+  assert memory.count_loads(simplified) == 1
+  assert run_with_source(simplified, choice: 0, copied: 9) == 261 && run_with_source(simplified, choice: 1, copied: 9) == 50
+}
+
+test "two edges of one switch pass the value that their block stored" uses Panic, RunForever {
+  var builder = memory.start([memory.word, memory.pointer], results: [memory.word])
+  let entry = mut builder.add_block()
+  let copying = mut builder.add_block()
+  let join = mut builder.add_block()
+  let five = mut builder.add_block()
+  let other = mut builder.add_block()
+  let choice = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.word))
+  let source = mut builder.add_parameter(entry, ssa.ValueType.Scalar(memory.pointer))
+  let source_memory = memory.add_memory(mut builder, ssa.RegionRoot.ParameterMemory(1))
+  let source_contents = mut builder.add_parameter(entry, ssa.ValueType.Contents(source_memory))
+  let slot = memory.add_word_slot(mut builder)
+  let region = memory.add_memory(mut builder, ssa.RegionRoot.SlotMemory(slot))
+  let address = mut builder.compute(ssa.Operation.SlotAddress(slot))
+  if other.index >= builder.block_count() { Panic.crash("a block is missing") }
+  let initial = memory.absent(mut builder, entry, region)
+  let stored = memory.store(mut builder, entry, region, address, value: memory.number(mut builder, 5), contents: initial)
+  let copied = memory.copy_word(
+    mut builder, copying, region, target: address, source, contents: stored, source_contents,
+  )
+  let label = mut builder.add_parameter(join, ssa.ValueType.Scalar(memory.word))
+  let joined = mut builder.add_parameter(join, ssa.ValueType.Contents(region))
+  let loaded = memory.load(mut builder, join, address, contents: joined)
+  let enter_join = fn(argument: ssa.ValueId) { ssa.Edge(target: join, arguments: [argument, stored]) }
+  let (first, second) = (memory.number(mut builder, 100), memory.number(mut builder, 200))
+  mut builder.finish_block(entry, ssa.Terminator.Switch(
+    value: choice,
+    cases: [
+      ssa.SwitchCase(value: 1, edge: enter_join(first)),
+      ssa.SwitchCase(value: 2, edge: ssa.Edge(target: copying, arguments: [])),
+    ],
+    otherwise: enter_join(second),
+  ))
+  mut builder.finish_block(copying, memory.jump(join, [choice, copied]))
+  mut builder.finish_block(join, ssa.Terminator.Switch(
+    value: loaded, cases: [ssa.SwitchCase(value: 5, edge: ssa.Edge(target: five, arguments: []))],
+    otherwise: ssa.Edge(target: other, arguments: []),
+  ))
+  mut builder.finish_block(five, ssa.Terminator.Return(values: [label], contents: [source_contents]))
+  mut builder.finish_block(other, ssa.Terminator.Return(values: [loaded], contents: [source_contents]))
+  let simplified = simplify(memory.finish(own builder))
+  assert memory.count_loads(simplified) == 1
+  let expected: List[(UInt64, UInt64)] = [(1, 100), (3, 200), (2, 9)]
+  for (chosen, returned) in expected {
+    var held = interpreter.Memory.empty()
+    let block = mut held.allocate(8)
+    mut held.write(block, word: 9)
+    assert memory.run_in(simplified, mut held, [chosen, block]) == Ok([returned])
+  }
+}
