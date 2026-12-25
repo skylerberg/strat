@@ -4,6 +4,7 @@ use backend.optimization.passed
 use backend.ssa
 use backend.ssa.checking
 use backend.ssa.definitions
+use backend.ssa.drafts
 use backend.ssa.exposure
 use backend.ssa.latest_changes
 use backend.ssa.memory
@@ -89,6 +90,8 @@ fn find_changes(function: ssa.Function) -> Changes
     of_life: latest_changes.find_latest_changes(function, copy exposures, fn(kind) { kind is Begin | End }),
   )
 }
+
+type Leaving(effect: tables.Id[ssa.Node], is_certain_to_run: Bool)
 
 type Base(object: memory.Object, element: Option[tables.Id[ssa.Node]])
 
@@ -177,12 +180,15 @@ fn Movable.is_readable_before(
   self.reads is Some((area, alive_since, can_be_early: true, ..)) && is_readable_before(function, header, witnesses, area, alive_since)
 }
 
-fn find_outermost_left(
+type Departure(header: tables.Id[ssa.Block], is_certain_to_run: Bool)
+
+fn find_departure(
   function: ssa.Function, rounds: Map[tables.Id[ssa.Block], Round], witnesses: Map[Base, List[Witness]], movable: Movable,
   block: tables.Id[ssa.Block], stands_before_stop: Bool,
-) -> Option[tables.Id[ssa.Block]] {
+) -> Option[Departure] {
   let nest = function.flow().loops()
-  var left: Option[tables.Id[ssa.Block]] = None
+  var departure: Option[Departure] = None
+  var is_certain_to_run = true
   var next = nest.innermost_loop(block)
   var is_certain = stands_before_stop && next is Some(innermost) && runs_each_round(function, rounds, innermost, block)
   while next is Some(header)
@@ -190,11 +196,12 @@ fn find_outermost_left(
   {
     if !movable.is_the_same_before(function, header) { break }
     if !is_certain && !movable.is_readable_before(function, header, witnesses) { break }
-    left = next
+    is_certain_to_run = is_certain_to_run && is_certain
+    departure = Some(Departure(header, is_certain_to_run))
     next = nest.enclosing_header(header)
     is_certain = next is Some(outer) && runs_each_round(function, rounds, outer, header)
   }
-  left
+  departure
 }
 
 fn find_entrance(function: ssa.Function, header: tables.Id[ssa.Block]) -> definitions.Definition {
@@ -205,7 +212,7 @@ fn find_entrance(function: ssa.Function, header: tables.Id[ssa.Block]) -> defini
   definitions.Definition.From(definitions.Point(block: above.index, position: integers.wrapping_add(effects.length(), 1)))
 }
 
-fn find_leaving_effects(function: ssa.Function, listed: List[loops.Loop]) -> Map[tables.Id[ssa.Block], List[tables.Id[ssa.Node]]]
+fn find_leaving_effects(function: ssa.Function, listed: List[loops.Loop]) -> Map[tables.Id[ssa.Block], List[Leaving]]
   uses Panic
 {
   let first_stops = list_first_stops(function)
@@ -213,7 +220,7 @@ fn find_leaving_effects(function: ssa.Function, listed: List[loops.Loop]) -> Map
   let witnesses = list_witnesses(function)
   let changes = find_changes(function)
   let nodes = function.nodes()
-  var leaving: Map[tables.Id[ssa.Block], List[tables.Id[ssa.Node]]] = [:]
+  var leaving: Map[tables.Id[ssa.Block], List[Leaving]] = [:]
   var definitions_after: tables.Table[ssa.Node, definitions.Definition] = tables.Table.from([])
   for position in 0..nodes.length()
     invariant definitions_after.length() == position
@@ -225,19 +232,30 @@ fn find_leaving_effects(function: ssa.Function, listed: List[loops.Loop]) -> Map
       let _ = mut definitions_after.add(if nodes.at(node).operator is Parameter(_) { written } else { operands })
       continue
     }
-    let left = if written is From(point) && describe_movable(function, changes, node, operands) is Some(movable) {
+    let departure = if written is From(point) && describe_movable(function, changes, node, operands) is Some(movable) {
       let stands_before_stop = !(first_stops.get(point.block) is Some(Some(stop)) && stop + 1 < point.position)
-      find_outermost_left(function, rounds, witnesses, movable, tables.Id(point.block), stands_before_stop)
+      find_departure(function, rounds, witnesses, movable, tables.Id(point.block), stands_before_stop)
     } else {
       None
     }
-    let _ = mut definitions_after.add(match left {
-      Some(header) => find_entrance(function, header)
+    let _ = mut definitions_after.add(match departure {
+      Some((header, ..)) => find_entrance(function, header)
       None => written
     })
-    if left is Some(header) { mut leaving.get_or_insert(header, default: []).push(node) }
+    if departure is Some((header, is_certain_to_run)) { mut leaving.get_or_insert(header, default: []).push(Leaving(effect: node, is_certain_to_run)) }
   }
   own leaving
+}
+
+fn weaken_load(draft: mut drafts.Draft, effect: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  if !draft.nodes.has(effect) { return effect }
+  let (operator, operands) = copy draft.nodes.at(effect)
+  let Load(loaded) = operator else { return effect }
+  let weakest = ssa.Loaded.weakest(loaded.scalar())
+  if loaded == weakest { return effect }
+  let load = mut draft.compute(ssa.Operator.Load(weakest), own operands)
+  mut draft.replaced.insert(effect, load)
+  load
 }
 
 public fn hoist_effects(function: own ssa.Function) -> Result[passed.Passed, checking.Defect]
@@ -248,13 +266,17 @@ public fn hoist_effects(function: own ssa.Function) -> Result[passed.Passed, che
   let leaving = find_leaving_effects(function, listed)
   if leaving.is_empty() { return Ok(passed.Passed.Unchanged(own function)) }
   var draft = (own function).edit()
-  mut draft.remove_effects(Set.from_elements(listed.flat_map(fn(loop) { copy leaving.get(loop.header).unwrap_or([]) })))
+  mut draft.remove_effects(Set.from_elements(listed.flat_map(fn(loop) {
+    leaving.get(loop.header).unwrap_or([]).map(fn((effect, ..)) { effect })
+  })))
   for loop in listed {
     let Some(effects) = leaving.get(loop.header) else { continue }
+    var entering: List[tables.Id[ssa.Node]] = List.with_capacity(effects.length())
+    for (effect, is_certain_to_run) in effects { mut entering.push(if is_certain_to_run { effect } else { weaken_load(mut draft, effect) }) }
     let entrance = loop.enter_once(mut draft).block
     if !draft.blocks.has(entrance) { continue }
     let entered = mut draft.blocks.at_mut(entrance)
-    mut entered.effects.append_items(effects)
+    mut entered.effects.append(own entering)
   }
   passed.changed((own draft).finish())
 }
