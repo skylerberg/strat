@@ -1,4 +1,7 @@
 use backend.optimization.choices
+use backend.optimization.expressions
+use backend.optimization.formulas
+use backend.optimization.membership
 use backend.optimization.recurrences
 use backend.ssa
 use backend.ssa.checking
@@ -26,29 +29,36 @@ fn is_constant(function: ssa.Function, node: tables.Id[ssa.Node]) -> Bool {
 
 fn tests_one_way(function: ssa.Function, choice: choices.Choice, difference: choices.Difference, parameter: tables.Id[ssa.Node]) -> Bool {
   let nodes = function.nodes()
-  if !function.blocks().has(choice.yes.target) || is_constant(function, difference.yes) == is_constant(function, difference.no) { return false }
-  let exit = function.blocks().at(choice.yes.target).exit
+  let values = difference.list_values()
+  if !function.blocks().has(choice.target) || values.all(fn(value) { is_constant(function, value) }) { return false }
+  if !values.any(fn(value) { is_constant(function, value) }) { return false }
+  let exit = function.blocks().at(choice.target).exit
   (exit.kind is Branch | Switch(..)) && exit.operands.any(fn(tested) {
     tested == parameter
       || (nodes.has(tested) && nodes.at(tested).operator is Compare(_) && nodes.at(tested).operands.contains(parameter))
   })
 }
 
-type Reading(remaining: UInt64, by_yes: Bool, by_no: Bool)
+type Reading(remaining: UInt64, read_by: List[Bool])
 
-type Read(node: tables.Id[ssa.Node], by_yes: Bool, by_no: Bool)
+type Read(node: tables.Id[ssa.Node], read_by: List[Bool])
+
+fn list_first_reads(differences: List[choices.Difference]) -> List[Read] {
+  differences.flat_map(fn(difference) {
+    let values = difference.list_values()
+    List.generate(values.length(), fn(way) { Read(node: values[way], read_by: List.generate(values.length(), fn(other) { other == way })) })
+  })
+}
 
 fn measure_cycles_ahead(function: ssa.Function, readers: uses.Uses, differences: List[choices.Difference]) -> Option[Float64]
   requires readers.node_count() == function.nodes().length()
 {
   let nodes = function.nodes()
-  var pending = differences.flat_map(fn(difference) {
-    [Read(node: difference.yes, by_yes: true, by_no: false), Read(node: difference.no, by_yes: false, by_no: true)]
-  })
+  var pending = list_first_reads(differences)
   var readings: Map[tables.Id[ssa.Node], Reading] = [:]
   var cycles = 0.0
   var examined: UInt64 = 0
-  while mut pending.try_pop() is Some((node, by_yes, by_no))
+  while mut pending.try_pop() is Some((node, read_by))
     invariant examined <= most_examined_nodes
     decreases most_examined_nodes - examined, pending.length()
   {
@@ -56,17 +66,16 @@ fn measure_cycles_ahead(function: ssa.Function, readers: uses.Uses, differences:
     let count = readers.of_node(node).count_where(fn(user) {
       !(user is Operand(reader) && nodes.has(reader) && nodes.at(reader).operator is Assume(_))
     })
-    let reading = mut readings.get_or_insert(node, Reading(remaining: count, by_yes: false, by_no: false))
-    reading.by_yes = reading.by_yes || by_yes
-    reading.by_no = reading.by_no || by_no
+    let reading = mut readings.get_or_insert(node, Reading(remaining: count, read_by: List.filled(false, count: read_by.length())))
+    for way, is_read in read_by.enumerate() { if is_read && mut reading.read_by.get_mut(way) is Some(flag) { flag = true } }
     if reading.remaining > 1 {
       reading.remaining -= 1
       continue
     }
     if examined == most_examined_nodes { return None }
     examined += 1
-    if !(reading.by_yes && reading.by_no) { cycles += costs.cost_of(function.nodes(), node).wait_cycles }
-    for operand in nodes.at(node).operands { mut pending.push(Read(node: operand, by_yes: reading.by_yes, by_no: reading.by_no)) }
+    if reading.read_by.contains(false) { cycles += costs.cost_of(function.nodes(), node).wait_cycles }
+    for operand in nodes.at(node).operands { mut pending.push(Read(node: operand, read_by: copy reading.read_by)) }
   }
   Some(cycles)
 }
@@ -89,8 +98,23 @@ fn compares_repeated_values(
 fn is_worth_waiting_for(
   function: ssa.Function, known: recurrences.Recurrences, choice: choices.Choice, difference: choices.Difference, parameter: tables.Id[ssa.Node],
 ) -> Bool {
-  let is_likely_missed = compares_repeated_values(function, known, choice.condition, parameter, depth: deepest_condition)
+  let is_likely_missed = compares_repeated_values(function, known, choice.tested, parameter, depth: deepest_condition)
   known.measure_delay(choice, difference, parameter) <= (if is_likely_missed { cycles_of_likely_miss } else { cycles_of_unlikely_miss })
+}
+
+fn needs_few_selections(differences: List[choices.Difference]) -> Bool {
+  var remaining = most_selections
+  for difference in differences {
+    let count = difference.chosen.count_where(fn(argument) { argument != difference.otherwise })
+    if count > remaining { return false }
+    remaining -= count
+  }
+  true
+}
+
+fn is_expressible(function: ssa.Function, choice: choices.Choice, differences: List[choices.Difference]) -> Bool {
+  needs_few_selections(differences) && (choice.ways.all(fn(way) { way.test is Holds })
+    || differences.all(fn(difference) { difference.list_values().all(fn(value) { is_constant(function, value) }) }))
 }
 
 fn prefers_selection(
@@ -99,12 +123,34 @@ fn prefers_selection(
   requires readers.node_count() == function.nodes().length()
 {
   let differences = choice.list_differences()
-  if differences.length() > most_selections || !function.blocks().has(choice.yes.target) { return false }
-  let parameters = function.blocks().at(choice.yes.target).parameters
+  if !function.blocks().has(choice.target) || !is_expressible(function, choice, differences) { return false }
+  let parameters = function.blocks().at(choice.target).parameters
   differences.all(fn(difference) {
     parameters.get(difference.position) is Some(parameter)
       && !tests_one_way(function, choice, difference, parameter) && is_worth_waiting_for(function, known, choice, difference, parameter)
   }) && measure_cycles_ahead(function, readers, differences) is Some(cycles) && cycles <= cycles_of_unlikely_miss
+}
+
+fn express_test(tested: tables.Id[ssa.Node], test: choices.Test) -> Option[formulas.Formula] {
+  match test {
+    Holds => Some(formulas.known(tested))
+    IsAmong(values, width) => membership.test_members(tested, width, values)
+  }
+}
+
+fn select_arguments(known: mut expressions.Expressions, choice: choices.Choice) -> Option[List[tables.Id[ssa.Node]]] {
+  var selected = copy choice.otherwise
+  for way in choice.ways {
+    let condition = mut known.write(express_test(choice.tested, way.test)?)
+    for position, argument in way.arguments.enumerate() {
+      let otherwise = copy choice.otherwise.get(position)?
+      if argument == otherwise { continue }
+      let type = known.type_of(argument)?
+      let earlier = copy selected.get(position)?
+      selected[position] = mut known.write(formulas.selection(type, formulas.known(condition), formulas.known(argument), formulas.known(earlier)))
+    }
+  }
+  Some(own selected)
 }
 
 public fn convert_branches(function: own ssa.Function, itself: symbol.Symbol) -> Result[ssa.Function, checking.Defect]
@@ -113,23 +159,15 @@ public fn convert_branches(function: own ssa.Function, itself: symbol.Symbol) ->
   let listed = choices.find_choices(function)
   if listed.is_empty() { return Ok(own function) }
   let readers = uses.Uses.of(function)
-  let known = recurrences.find_recurrences(function, listed, itself)
-  let converted = listed.filter(fn(choice) { prefers_selection(function, readers, known, choice) })
+  let recurring = recurrences.find_recurrences(function, listed, itself)
+  let converted = listed.filter(fn(choice) { prefers_selection(function, readers, recurring, choice) })
   if converted.is_empty() { return Ok(own function) }
-  var draft = (own function).edit()
+  var known = expressions.Expressions.over((own function).edit())
   for choice in converted {
-    var arguments = copy choice.yes.arguments
-    for (position, yes, no) in choice.list_differences() {
-      if !draft.nodes.has(yes) || position >= arguments.length() { continue }
-      let Some(type) = operators.result_type_of(draft.nodes.at(yes).operator) else { continue }
-      arguments[position] = mut draft.compute(ssa.Operator.Select(type), [choice.condition, yes, no])
-    }
-    if draft.blocks.has(choice.source) {
-      let source = mut draft.blocks.at_mut(choice.source)
-      source.exit = ssa.Exit(
-        kind: ssa.ExitKind.Jump, operands: [], edges: [ssa.Edge(target: choice.yes.target, own arguments)],
-      )
-    }
+    let Some(arguments) = select_arguments(mut known, choice) else { continue }
+    if !known.draft.blocks.has(choice.source) { continue }
+    let source = mut known.draft.blocks.at_mut(choice.source)
+    source.exit = ssa.Exit(kind: ssa.ExitKind.Jump, operands: [], edges: [ssa.Edge(target: choice.target, arguments: copy arguments)])
   }
-  (own draft).finish()
+  (own known.draft).finish()
 }
