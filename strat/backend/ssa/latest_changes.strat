@@ -1,0 +1,185 @@
+use backend.ssa
+use backend.ssa.definitions
+use backend.ssa.memory
+use support.tables
+
+public type Change =
+  | AtStart
+  | By(effect: tables.Id[ssa.Node])
+  | WherePathsMeet(block: tables.Id[ssa.Block])
+
+type Link(change: Change, areas: List[memory.Area], earlier: Option[UInt64])
+
+public opaque type LatestChanges(
+  links: List[Link], before_effects: tables.Table[ssa.Node, Option[UInt64]], at_ends: tables.Table[ssa.Block, Option[UInt64]],
+)
+  invariant forall i in 0..links.length() => links[i].earlier is Some(earlier) ==> earlier < i
+
+let most_links_followed: UInt64 = 128
+
+let most_areas_of_meeting: UInt64 = 32
+
+let everything: memory.Area = memory.Area.Beneath(memory.Object.Outside)
+
+fn list_changed_areas(function: ssa.Function, effect: tables.Id[ssa.Node], counts: fn(memory.AccessKind) -> Bool) -> List[memory.Area] {
+  if !function.nodes().has(effect) { return [copy everything] }
+  memory.list_accesses(function, effect).filter_map(fn((kind, area)) { if counts(kind) { Some(copy area) } else { None } })
+}
+
+fn is_defined_above(function: ssa.Function, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) -> Bool {
+  function.nodes().has(node) && match function.definition(node) {
+    Everywhere => true
+    From(point) => point.block != block.index && point.precedes(function.flow(), definitions.Point(block: block.index, position: 0))
+    Nowhere => false
+  }
+}
+
+fn is_one_object(function: ssa.Function, object: memory.Object, block: tables.Id[ssa.Block]) -> Bool {
+  match object {
+    Pointed(pointer) => is_defined_above(function, pointer, block)
+    Owned(holder) => is_one_object(function, holder, block)
+    Allocated(node) => is_defined_above(function, node, block)
+    Slot(_) | Static(_) | Received(_) | ResultMemory | Outside => true
+  }
+}
+
+fn see_from(function: ssa.Function, area: memory.Area, block: tables.Id[ssa.Block]) -> memory.Area {
+  if !is_one_object(function, area.object(), block) { return copy everything }
+  match area {
+    Bytes(address, ..) if !address.indices.all(fn(scaled) { is_defined_above(function, scaled.index, block) }) =>
+      memory.Area.Whole(copy address.object)
+    _ => copy area
+  }
+}
+
+type Areas(listed: List[memory.Area])
+
+fn Areas.include(mut self, area: own memory.Area) {
+  if self.is_everything() || self.listed.contains(area) { return }
+  if area == everything || self.listed.length() >= most_areas_of_meeting {
+    self.listed = [copy everything]
+  } else {
+    mut self.listed.push(own area)
+  }
+}
+
+fn Areas.is_everything(self) -> Bool { self.listed.first() is Some(area) && area == everything }
+
+fn collect_changes(function: ssa.Function, counts: fn(memory.AccessKind) -> Bool) -> tables.Table[ssa.Block, Areas]
+  ensures result.length() == function.blocks().length()
+{
+  let changed = function.blocks().entries().map(fn(block) {
+    var areas = Areas(listed: [])
+    for effect in block.effects {
+      for area in list_changed_areas(function, effect, counts) { mut areas.include(own area) }
+    }
+    own areas
+  })
+  tables.Table.from(own changed)
+}
+
+fn list_innermost_first(function: ssa.Function) -> List[tables.Id[ssa.Block]] {
+  let dominators = function.flow().dominators()
+  let count = function.blocks().length()
+  var by_depth: List[List[tables.Id[ssa.Block]]] = List.filled([], count)
+  for index in 0..count
+    invariant by_depth.length() == count
+  {
+    if index >= dominators.block_count() { continue }
+    let depth = dominators.depth(tables.Id(index))
+    if depth < by_depth.length() { mut by_depth[depth].push(tables.Id(index)) }
+  }
+  var listed: List[tables.Id[ssa.Block]] = List.with_capacity(count)
+  for blocks in by_depth.reversed() { mut listed.append_items(blocks) }
+  own listed
+}
+
+fn collect_between(
+  function: ssa.Function, changed: tables.Table[ssa.Block, Areas], meeting: tables.Table[ssa.Block, Areas], block: tables.Id[ssa.Block],
+) -> Areas {
+  let dominators = function.flow().dominators()
+  var areas = Areas(listed: [])
+  if block.index >= dominators.block_count() || function.flow().incoming(block).length() < 2 { return own areas }
+  let top = dominators.immediate_dominator(block)
+  var visited: Set[tables.Id[ssa.Block]] = []
+  for (source, ..) in function.flow().incoming(block) {
+    var current = source
+    while current.index > top.index && current.index < dominators.block_count() && !areas.is_everything()
+      decreases current.index
+    {
+      if !mut visited.insert_new(current) { break }
+      if changed.has(current) {
+        for area in changed.at(current).listed { mut areas.include(see_from(function, area, block)) }
+      }
+      if current != block && meeting.has(current) {
+        for area in meeting.at(current).listed { mut areas.include(see_from(function, area, block)) }
+      }
+      current = dominators.immediate_dominator(current)
+    }
+  }
+  own areas
+}
+
+fn collect_meetings(function: ssa.Function, changed: tables.Table[ssa.Block, Areas]) -> tables.Table[ssa.Block, Areas]
+  ensures result.length() == function.blocks().length()
+{
+  var meeting: tables.Table[ssa.Block, Areas] = tables.Table.filled(Areas(listed: []), count: function.blocks().length())
+  for block in list_innermost_first(function)
+    invariant meeting.length() == function.blocks().length()
+  {
+    if meeting.has(block) { mut meeting.set(block, collect_between(function, changed, meeting, block)) }
+  }
+  own meeting
+}
+
+fn LatestChanges.add(mut self, change: Change, areas: own List[memory.Area], earlier: Option[UInt64]) -> Option[UInt64]
+  ensures self.before_effects.length() == old(self.before_effects.length()) && self.at_ends.length() == old(self.at_ends.length())
+{
+  if areas.is_empty() { return earlier }
+  let position = self.links.length()
+  if earlier is Some(link) && link >= position { return None }
+  mut self.links.push(Link(change, own areas, earlier))
+  Some(position)
+}
+
+public fn find_latest_changes(function: ssa.Function, counts: fn(memory.AccessKind) -> Bool) -> LatestChanges {
+  let blocks = function.blocks()
+  let meetings = collect_meetings(function, collect_changes(function, counts))
+  let dominators = function.flow().dominators()
+  var latest = LatestChanges(
+    links: [], before_effects: tables.Table.filled(None, count: function.nodes().length()), at_ends: tables.Table.filled(None, count: blocks.length()),
+  )
+  for index in 0..blocks.length() {
+    let block = blocks.key(index)
+    let above = if index > 0 && index < dominators.block_count() { dominators.immediate_dominator(block) } else { block }
+    var current = if index > 0 && latest.at_ends.has(above) { copy latest.at_ends.at(above) } else { None }
+    if meetings.has(block) { current = mut latest.add(Change.WherePathsMeet(block), copy meetings.at(block).listed, current) }
+    for effect in blocks.at(block).effects {
+      if latest.before_effects.has(effect) { mut latest.before_effects.set(effect, current) }
+      current = mut latest.add(Change.By(effect), list_changed_areas(function, effect, counts), current)
+    }
+    if latest.at_ends.has(block) { mut latest.at_ends.set(block, current) }
+  }
+  own latest
+}
+
+fn LatestChanges.follow(self, start: Option[UInt64], area: memory.Area) -> Change {
+  var current = start
+  var change = Change.AtStart
+  for _ in 0..most_links_followed {
+    let Some(position) = current else { return Change.AtStart }
+    let Some(link) = self.links.get(position) else { return Change.AtStart }
+    change = link.change
+    if link.areas.any(fn(changed) { memory.may_meet(changed, area) }) { return change }
+    current = link.earlier
+  }
+  change
+}
+
+public fn LatestChanges.before(self, effect: tables.Id[ssa.Node], area: memory.Area) -> Option[Change] {
+  if self.before_effects.has(effect) { Some(self.follow(copy self.before_effects.at(effect), area)) } else { None }
+}
+
+public fn LatestChanges.at_end(self, block: tables.Id[ssa.Block], area: memory.Area) -> Option[Change] {
+  if self.at_ends.has(block) { Some(self.follow(copy self.at_ends.at(block), area)) } else { None }
+}
