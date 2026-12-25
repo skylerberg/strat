@@ -1,33 +1,26 @@
+use backend.emission.arrivals
 use backend.emission.block_hotness
-use backend.emission.body_uses
 use backend.emission.function_bodies
 use backend.emission.origins
 use backend.emission.shapes
 use backend.emission.specialization
 use backend.generation.price
-use backend.generation.savings
 use backend.optimization.copy_price
 use backend.routines
 use backend.signature
 use backend.symbol
 use standard.numbers.integers
 
-type Described(calls: List[origins.DirectCall], savings: List[savings.ParameterSavings], size: Option[UInt64])
-
-fn describe(
+fn list_calls(
   body: mut function_bodies.Body,
   defined: Map[symbol.Symbol, signature.Function.Defined],
   read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
-) -> Described
-  uses Panic, RunForever
+) -> List[origins.DirectCall]
+  uses RunForever
 {
   let traced = origins.trace(body, read_static)
   specialization.devirtualize(mut body, traced, defined)
-  Described(
-    calls: traced.list_direct_calls(body),
-    savings: savings.measure_savings(body_uses.describe(body, traced)).unwrap_or([]),
-    size: body.inline_cost(),
-  )
+  traced.list_direct_calls(body)
 }
 
 type Common =
@@ -112,7 +105,7 @@ fn can_bind(named: function_bodies.Function, demand: price.Demand) -> Bool {
 
 fn find_common_arguments(
   functions: Map[symbol.Symbol, function_bodies.Function],
-  described: Map[symbol.Symbol, Described],
+  calls_of: Map[symbol.Symbol, List[origins.DirectCall]],
   demands: Map[symbol.Symbol, price.Demand],
 ) -> CommonArguments
   uses RunForever
@@ -124,91 +117,137 @@ fn find_common_arguments(
       mut common.by_function.insert(function, List.filled(Common.Unseen, count))
     }
   }
-  for caller, (calls, ..) in described { for call in calls { mut common.include_call(caller, call) } }
+  for caller, calls in calls_of { for call in calls { mut common.include_call(caller, call) } }
   mut common.propagate()
   own common
 }
 
-type Forward(source: Position, target: Position, hotness: block_hotness.Hotness, is_loaded: Bool)
-
-fn exceeds(offered: price.Saving, present: price.Saving) -> Bool {
-  offered.gain() is Some(offered_gain) && present.gain() is Some(present_gain) && offered_gain > present_gain
-}
-
-fn accept_greater(present: mut price.Saving, offered: price.Saving, hotness: block_hotness.Hotness) -> Bool {
-  let Some(repeated) = offered.repeat_at(hotness) else { return false }
-  if !exceeds(repeated, present) { return false }
-  present = price.Saving(once: repeated.once, looping: repeated.looping, size: present.size)
-  true
-}
-
-fn select_saving(measured: savings.ParameterSavings, shape: shapes.Shape) -> price.Saving {
-  if shape is Constant(..) { measured.constant } else { measured.function }
-}
+type Forward(source: Position, target: Position, hotness: block_hotness.Hotness)
 
 fn list_forwards(caller: symbol.Symbol, calls: List[origins.DirectCall]) -> List[Forward] {
   var forwards: List[Forward] = []
   for call in calls {
+    let hotness = if call.callee == caller { block_hotness.Hotness.Normal } else { call.hotness }
     for parameter, argument in call.arguments.enumerate() {
-      let target = Position(function: call.callee, parameter)
-      match argument {
-        Received(received) => mut forwards.push(
-          Forward(source: Position(function: caller, parameter: received), target, hotness: call.hotness, is_loaded: false),
-        )
-        LoadedThrough(received) => mut forwards.push(
-          Forward(source: Position(function: caller, parameter: received), target, hotness: call.hotness, is_loaded: true),
-        )
-        Known(_) | Computed => {}
+      if argument is Received(received) | LoadedThrough(received) {
+        mut forwards.push(Forward(
+          source: Position(function: caller, parameter: received), target: Position(function: call.callee, parameter),
+          hotness,
+        ))
       }
     }
   }
   own forwards
 }
 
-type Benefits(by_function: Map[symbol.Symbol, List[savings.ParameterSavings]])
+type Benefit(saved_steps: Float64, is_in_loop: Bool)
 
-fn Benefits.find(self, position: Position) -> Option[savings.ParameterSavings] {
-  copy self.by_function.get(position.function)?.get(position.parameter)
+fn Benefit.gain(self) -> Float64 {
+  if self.is_in_loop { block_hotness.Hotness.Loop.runs() * self.saved_steps } else { self.saved_steps }
+}
+
+fn Benefit.reach_through(self, hotness: block_hotness.Hotness) -> Option[Benefit] {
+  match hotness {
+    Cold => None
+    Normal => Some(self)
+    Loop => Some(self with (is_in_loop: true))
+  }
+}
+
+type Benefits(
+  readings: Map[symbol.Symbol, arrivals.Reading], within: Map[Position, Benefit], beneath: Map[Position, Benefit],
+)
+
+fn Benefits.gain_beneath(self, position: Position) -> Float64 {
+  match self.beneath.get(position) {
+    Some(benefit) => benefit.gain()
+    None => 0.0
+  }
+}
+
+fn Benefits.greatest(self, position: Position) -> Option[Benefit] {
+  match self.within.get(position), self.beneath.get(position) {
+    Some(first), Some(second) => Some(if second.gain() > first.gain() { second } else { first })
+    Some(only), None => Some(only)
+    None, Some(only) => Some(only)
+    None, None => None
+  }
 }
 
 fn Benefits.offer(mut self, forward: Forward) -> Bool {
-  let Some(received) = self.find(forward.target) else { return false }
-  let Some(measured) = mut self.by_function.get_mut(forward.source.function) else { return false }
-  let Some(present) = mut measured.get_mut(forward.source.parameter) else { return false }
-  let improves_constant = !forward.is_loaded
-    && accept_greater(mut present.constant, received.constant, forward.hotness)
-  let improves_function = accept_greater(mut present.function, received.function, forward.hotness)
-  improves_constant || improves_function
-}
-
-type Ranked(position: Position, gain: UInt64)
-
-fn Benefits.rank(self) -> List[Position] {
-  var ranked: List[Ranked] = []
-  for function, measured in self.by_function {
-    for parameter, own_savings in measured.enumerate() {
-      let gain = own_savings.constant.maximum(own_savings.function).gain().unwrap_or(0)
-      if gain > 0 { mut ranked.push(Ranked(position: Position(function, parameter), gain)) }
-    }
+  if self.greatest(forward.target) is Some(received) && received.reach_through(forward.hotness) is Some(offered)
+    && offered.gain() > self.gain_beneath(forward.source)
+  {
+    mut self.beneath.insert(forward.source, offered)
+    return true
   }
-  mut ranked.sort_by_key_stable(fn(entry) { entry.gain })
-  ranked.map(fn(entry) { entry.position })
+  false
 }
 
-fn propagate_benefits(described: Map[symbol.Symbol, Described]) -> Benefits
+fn list_constant_positions(
+  calls_of: Map[symbol.Symbol, List[origins.DirectCall]], forwards: Map[Position, List[Forward]],
+) -> List[Position]
   uses RunForever
 {
-  var benefits = Benefits(by_function: [:])
-  var received_from: Map[Position, List[Forward]] = [:]
-  for function, (calls, savings: measured, ..) in described {
-    mut benefits.by_function.insert(function, copy measured)
-    for forward in list_forwards(function, calls) {
-      mut received_from.get_or_insert(forward.target, default: []).push(forward)
+  var reached: Set[Position] = []
+  var listed: List[Position] = []
+  var pending: List[Position] = []
+  for _, calls in calls_of {
+    for call in calls {
+      for parameter, argument in call.arguments.enumerate() {
+        if argument is Known(_) { mut pending.push(Position(function: call.callee, parameter)) }
+      }
     }
   }
-  var pending = benefits.rank()
+  while mut pending.try_pop() is Some(position) {
+    if !mut reached.insert_new(position) { continue }
+    mut listed.push(position)
+    if forwards.get(position) is Some(passed) { for forward in passed { mut pending.push(forward.target) } }
+  }
+  own listed
+}
+
+fn ask_about_constant(
+  body: function_bodies.Body, reading: arrivals.Reading, parameter: UInt64,
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[Benefit]
+  uses RunForever
+{
+  let count = body.function().signature.parameters().length()
+  let facts = List.generate(count, fn(index) { if index == parameter { arrivals.Fact.AnyConstant } else { arrivals.Fact.Unknown } })
+  let (saved_steps, ..) = arrivals.arrive(body, reading, facts, greatest_size: Float64.infinity, read_static)?
+  if saved_steps > 0.0 { Some(Benefit(saved_steps, is_in_loop: false)) } else { None }
+}
+
+fn find_benefits(
+  functions: Map[symbol.Symbol, function_bodies.Function], calls_of: Map[symbol.Symbol, List[origins.DirectCall]],
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Benefits
+  uses RunForever
+{
+  var by_source: Map[Position, List[Forward]] = [:]
+  var by_target: Map[Position, List[Forward]] = [:]
+  for function, calls in calls_of {
+    for forward in list_forwards(function, calls) {
+      mut by_source.get_or_insert(forward.source, default: []).push(forward)
+      mut by_target.get_or_insert(forward.target, default: []).push(forward)
+    }
+  }
+  var benefits = Benefits(readings: [:], within: [:], beneath: [:])
+  var pending: List[Position] = []
+  for position in list_constant_positions(calls_of, by_source) {
+    let Some((body, ..)) = functions.get(position.function) else { continue }
+    if !benefits.readings.contains_key(position.function) && arrivals.read(body, origins.trace(body, read_static)) is Some(fresh) {
+      mut benefits.readings.insert(position.function, own fresh)
+    }
+    let Some(reading) = benefits.readings.get(position.function) else { continue }
+    if ask_about_constant(body, reading, position.parameter, read_static) is Some(benefit) {
+      mut benefits.within.insert(position, benefit)
+      mut pending.push(position)
+    }
+  }
   while mut pending.try_pop() is Some(target) {
-    if received_from.get(target) is Some(forwards) {
+    if by_target.get(target) is Some(forwards) {
       for forward in forwards { if mut benefits.offer(forward) { mut pending.push(forward.source) } }
     }
   }
@@ -227,38 +266,72 @@ type Key(original: symbol.Symbol, bindings: List[shapes.ParameterBinding])
 
 type Family(targets: List[SpecializationTarget], growth: UInt64)
 
-type Copies(benefits: Benefits, families: Map[symbol.Symbol, Family], gains: Map[Key, UInt64], created: Set[Key])
+type Wanted(arrival: arrivals.Arrival, gain: Float64)
 
-type Request(bindings: List[shapes.ParameterBinding], saving: price.Saving)
+type Copies(benefits: Benefits, families: Map[symbol.Symbol, Family], wanted: Map[Key, Wanted], created: Set[Key])
 
-fn Benefits.select(self, call: origins.DirectCall) -> Option[Request] {
+fn Benefits.select_bindings(self, call: origins.DirectCall) -> List[shapes.ParameterBinding] {
   var bindings: List[shapes.ParameterBinding] = []
-  var saving = price.nothing
   for parameter, argument in call.arguments.enumerate() {
-    let Known(shape) = argument else { continue }
-    let Some(measured) = self.find(Position(function: call.callee, parameter)) else { continue }
-    let selected = select_saving(measured, shape)
-    if !exceeds(selected, price.nothing) { continue }
-    mut bindings.push(shapes.ParameterBinding(parameter, shape: copy shape))
-    saving = saving.join(selected)?
+    if argument is Known(shape) && self.greatest(Position(function: call.callee, parameter)) is Some(_) {
+      mut bindings.push(shapes.ParameterBinding(parameter, shape: copy shape))
+    }
   }
-  if bindings.is_empty() { None } else { Some(Request(own bindings, saving)) }
+  own bindings
 }
 
-fn Copies.request(mut self, call: origins.DirectCall, original: function_bodies.Function, size: UInt64) -> Option[function_bodies.Function] {
-  let request = self.benefits.select(call)?
-  let (bindings, saving) = own request
+fn Benefits.ask_about_copy(
+  self, original: function_bodies.Body, key: Key, read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[arrivals.Arrival]
+  uses RunForever
+{
+  let count = original.function().signature.parameters().length()
+  let facts = List.generate(count, fn(parameter) {
+    match key.bindings.find(fn(binding) { binding.parameter == parameter }) {
+      Some(binding) => arrivals.Fact.Known(copy binding.shape)
+      None => arrivals.Fact.Unknown
+    }
+  })
+  arrivals.arrive(original, self.readings.get(key.original)?, facts, greatest_size: Float64.infinity, read_static)
+}
+
+fn Copies.want(
+  mut self, call: origins.DirectCall, original: function_bodies.Body, key: Key,
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[Wanted]
+  uses RunForever
+{
+  if !self.wanted.contains_key(key) {
+    let arrival = self.benefits.ask_about_copy(original, key, read_static)?
+    mut self.wanted.insert(copy key, Wanted(arrival, gain: 0.0))
+  }
+  var beneath: Float64 = 0.0
+  for binding in key.bindings {
+    beneath += self.benefits.gain_beneath(Position(function: call.callee, parameter: binding.parameter))
+  }
+  let wanted = mut self.wanted.get_mut(key)?
+  wanted.gain += call.hotness.runs() * (wanted.arrival.saved_steps + beneath)
+  Some(wanted)
+}
+
+fn Copies.request(
+  mut self, call: origins.DirectCall, original: function_bodies.Function,
+  read_static: fn(symbol.Symbol, UInt64) -> Option[symbol.Symbol],
+) -> Option[function_bodies.Function]
+  uses RunForever
+{
+  let bindings = self.benefits.select_bindings(call)
+  if bindings.is_empty() { return None }
   let key = Key(original: call.callee, bindings: copy bindings)
   if self.created.contains(key) { return None }
-  let known_gain = (copy self.gains.get(key)).unwrap_or(0)
-  let gain = integers.checked_add(known_gain, saving.repeat_at(call.hotness)?.gain()?)?
-  mut self.gains.insert(copy key, gain)
+  let (arrival, gain) = mut self.want(call, original.body, key, read_static)?
+  let limit = copy_price.limit_growth(self.benefits.readings.get(call.callee)?.size())
   let family = mut self.families.get_or_insert(call.callee, default: Family(targets: [], growth: 0))
-  let growth = if size > saving.size { size - saving.size } else { 1 }
-  let grown = integers.checked_add(family.growth, growth)?
-  if grown > copy_price.limit_growth(size) { return None }
+  let size_with_return = integers.checked_add(arrival.size, 1)?
+  let grown = integers.checked_add(family.growth, size_with_return)?
+  if grown > limit { return None }
+  let _ = copy_price.measure_surplus(saved_steps: gain, growth: size_with_return)?
   let number = family.targets.length()
-  let _ = price.measure_surplus(gain, copy_number: integers.checked_add(number, 1)?, doublings: 1, growth)?
   let function = symbol.derive_symbol("specialize", call.callee, number)
   let body = specialization.specialize(original.body, function, bindings)
   mut family.targets.push(SpecializationTarget(own bindings, function: copy body.function()))
@@ -305,38 +378,35 @@ internal fn share_copies(
     mut defined.insert(function, copy named.body.function())
     mut pending.push(function)
   }
-  var described: Map[symbol.Symbol, Described] = Map.with_capacity(pending.length())
+  var calls_of: Map[symbol.Symbol, List[origins.DirectCall]] = Map.with_capacity(pending.length())
   for function in pending {
     if mut functions.get_mut(function) is Some(named) {
-      mut described.insert(function, describe(mut named.body, defined, read_static))
+      mut calls_of.insert(function, list_calls(mut named.body, defined, read_static))
     }
   }
-  let common = find_common_arguments(functions, described, demands)
+  let common = find_common_arguments(functions, calls_of, demands)
   for function in pending {
     let bindings = common.list_bindings(function)
     if !bindings.is_empty() && mut functions.get_mut(function) is Some(named) {
       specialization.bind(mut named.body, bindings)
-      mut described.insert(function, describe(mut named.body, defined, read_static))
+      mut calls_of.insert(function, list_calls(mut named.body, defined, read_static))
     }
   }
-  var copies = Copies(benefits: propagate_benefits(described), families: [:], gains: [:], created: [])
+  var copies = Copies(benefits: find_benefits(functions, calls_of, read_static), families: [:], wanted: [:], created: [])
   var position: UInt64 = 0
   while position < pending.length() {
-    let calls = match described.get(pending[position]) {
-      Some(caller) => copy caller.calls
-      None => []
-    }
+    let calls = (copy calls_of.get(pending[position])).unwrap_or([])
     for call in calls {
       if routines.is_buffer_routine(call.callee) { continue }
-      let shared = match functions.get(call.callee), described.get(call.callee) {
-        Some(original), Some((size: Some(size), ..)) => mut copies.request(call, original, size)
-        _, _ => None
+      let shared = match functions.get(call.callee) {
+        Some(original) => mut copies.request(call, original, read_static)
+        None => None
       }
       if own shared is Some(created) {
         var specialized = own created
         let function = specialized.symbol()
         mut originals.insert(function, (copy originals.get(call.callee)).unwrap_or(call.callee))
-        mut described.insert(function, describe(mut specialized.body, defined, read_static))
+        mut calls_of.insert(function, list_calls(mut specialized.body, defined, read_static))
         mut functions.insert(function, own specialized)
         mut pending.push(function)
       }
@@ -345,8 +415,8 @@ internal fn share_copies(
   }
   let targets = list_most_specific(copies.families)
   for function in pending {
-    if described.get(function) is Some(caller) && mut functions.get_mut(function) is Some(named) {
-      specialization.retarget_calls(mut named.body, choose_targets(caller.calls, targets))
+    if calls_of.get(function) is Some(calls) && mut functions.get_mut(function) is Some(named) {
+      specialization.retarget_calls(mut named.body, choose_targets(calls, targets))
     }
   }
   own originals
