@@ -559,3 +559,17 @@ queries and gains 15. The rule ran before every examination of a model.
   square. A check that `4 * a - 2 * b = 1` has no solution does not replace
   them, because the search does not see that a remainder is fixed when that
   follows from several facts.
+
+The full comparison did not confirm this: 15 misses, against 11 before. The 86
+distinct queries that any full comparison missed since the merge now form a set
+of their own. It orders the versions as the full comparison does.
+
+| Scaled bounds | 86 past misses | 697 others | Full comparison |
+|---|---|---|---|
+| Before each examination | 74 | 692 | 11 misses |
+| By cost alone | 70 | 691 | 15 misses |
+| First while a tenth of the budget is not spent, then by cost | 76 | 691 | 10 misses |
+| The same, with a third | 73 | 690 | |
+| The same, with a thirtieth | 74 | 691 | |
+
+The question for the quotient of a product changes neither set by itself.
