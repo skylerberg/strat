@@ -1,0 +1,162 @@
+use backend.callables
+use backend.callables.arrangement
+use backend.emission
+use backend.layout
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.sites
+use backend.symbol
+use backend.values
+use support.tables
+
+let mismatched: String = "a value does not match the layout that its use needs"
+
+public type CallTarget =
+  | Defined(symbol: symbol.Symbol)
+  | Imported(symbol: symbol.Import)
+  | Address(code: tables.Id[ssa.Node])
+
+fn give_up_value(layouts: layout.Layouts, builder: mut emission.Builder, component: own values.Component) -> values.Value
+  uses Panic
+{
+  if component.is_moved { own component.value } else { values.copy_value(layouts, mut builder, own component.value) }
+}
+
+fn pass_by_address(
+  layouts: layout.Layouts, builder: mut emission.Builder, component: own values.Component, parameter: arrangement.Parameter,
+) -> tables.Id[ssa.Node]
+  uses Panic
+{
+  let passed = if parameter.access is Consume { give_up_value(layouts, mut builder, own component) } else { own component.value }
+  if passed is Stored(location, ..) { return location.access(mut builder) }
+  if parameter.access is Lend {
+    Panic.crash("a call lends a value that has no storage to a function whose result may view it")
+  }
+  let spilled = values.build_value(mut builder, parameter.layout, fn(builder, target) {
+    values.write_value(layouts, mut builder, target, passed)
+  })
+  let Stored(location, ..) = spilled else { Panic.crash(mismatched) }
+  location.access(mut builder)
+}
+
+fn pass_arguments(
+  layouts: layout.Layouts, builder: mut emission.Builder, called: callables.Callable, arguments: List[values.Component],
+) -> List[tables.Id[ssa.Node]]
+  uses Panic
+{
+  if arguments.length() != called.parameters.length() { Panic.crash(mismatched) }
+  var passed: List[tables.Id[ssa.Node]] = []
+  for index, parameter in called.parameters.enumerate() {
+    let argument = arguments[index]
+    match parameter.passing {
+      Erased => {}
+      InRegisters(parts) => mut passed.append(values.split_value(mut builder, argument.value, parts))
+      ByAddress => mut passed.push(pass_by_address(layouts, mut builder, copy argument, parameter))
+    }
+  }
+  own passed
+}
+
+fn emit(
+  builder: mut emission.Builder, target: own CallTarget, called: signature.Signature, arguments: own List[tables.Id[ssa.Node]],
+  origin: sites.Origin,
+) -> List[tables.Id[ssa.Node]] {
+  var operands = own arguments
+  let callee = match own target {
+    Defined(symbol) => ssa.Callee.Named(signature.Function.Defined(symbol, signature: copy called))
+    Imported(symbol) => ssa.Callee.Named(signature.Function.Imported(own symbol, signature: copy called))
+    Address(code) => {
+      mut operands.push(code)
+      ssa.Callee.Pointed(copy called)
+    }
+  }
+  mut builder.call(own callee, own operands, Some(origin))
+}
+
+fn emit_into(
+  builder: mut emission.Builder, target: own CallTarget, called: signature.Signature, arguments: List[tables.Id[ssa.Node]],
+  origin: sites.Origin, destination: values.Location,
+) {
+  var operands = [destination.address(mut builder)]
+  mut operands.append_items(arguments)
+  let _ = emit(mut builder, own target, called, own operands, origin)
+}
+
+public fn call(
+  layouts: layout.Layouts, builder: mut emission.Builder, target: own CallTarget, called: callables.Callable,
+  arguments: own List[values.Component], origin: sites.Origin,
+) -> values.Value
+  uses Panic
+{
+  let passed = pass_arguments(layouts, mut builder, called, arguments)
+  let Some((layout: produced, passing)) = called.returned else {
+    let _ = emit(mut builder, own target, called.signature, own passed, origin)
+    return values.Value.Nothing
+  }
+  match passing {
+    Erased => {
+      let _ = emit(mut builder, own target, called.signature, own passed, origin)
+      values.Value.Nothing
+    }
+    ByAddress => values.build_value(mut builder, produced, fn(builder, destination) {
+      emit_into(mut builder, copy target, called.signature, passed, origin, destination)
+    })
+    InRegisters(parts) => {
+      let results = emit(mut builder, own target, called.signature, own passed, origin)
+      values.hold_registers(results, parts, produced)
+    }
+  }
+}
+
+public fn call_into(
+  layouts: layout.Layouts, builder: mut emission.Builder, target: own CallTarget, called: callables.Callable,
+  arguments: own List[values.Component], origin: sites.Origin, destination: values.Location,
+)
+  uses Panic
+{
+  if called.returned is Some((passing: ByAddress, ..)) {
+    let passed = pass_arguments(layouts, mut builder, called, arguments)
+    return emit_into(mut builder, own target, called.signature, passed, origin, destination)
+  }
+  values.write_value(layouts, mut builder, destination, call(layouts, mut builder, own target, called, own arguments, origin))
+}
+
+public type OpenFunction(builder: emission.Builder, parameters: List[values.Value], result_memory: Option[values.Location])
+
+fn receive_parameter(arguments: List[tables.Id[ssa.Node]], parameter: arrangement.Parameter) -> values.Value
+  uses Panic
+{
+  let (layout: contents, first, passing, ..) = parameter
+  match passing {
+    Erased => values.Value.Nothing
+    InRegisters(parts) => values.hold_registers(arguments[first..first + parts.length()], parts, contents)
+    ByAddress => values.Value.Stored(location: values.locate_object(arguments[first], contents), layout: contents)
+  }
+}
+
+public fn open_function(callable: callables.Callable) -> OpenFunction
+  uses Panic
+{
+  var builder = emission.Builder.enter(copy callable.signature)
+  let arguments = mut builder.receive_arguments()
+  var parameters: List[values.Value] = List.with_capacity(callable.parameters.length())
+  for parameter in callable.parameters { mut parameters.push(receive_parameter(arguments, parameter)) }
+  let result_memory = if callable.signature.has_indirect_result() { Some(values.locate(arguments[0])) } else { None }
+  OpenFunction(own builder, own parameters, result_memory)
+}
+
+public fn return_value(
+  layouts: layout.Layouts, builder: mut emission.Builder, result_memory: Option[values.Location], returned: layout.Layout,
+  value: values.Value,
+)
+  uses Panic
+{
+  if result_memory is Some(memory) {
+    values.write_value(layouts, mut builder, memory, value)
+    return mut builder.return_values([])
+  }
+  let parts = values.find_register_parts(layouts, returned).unwrap_or([])
+  if parts.is_empty() && returned.size > 0 { Panic.crash(mismatched) }
+  mut builder.return_values(if parts.is_empty() { [] } else { values.split_value(mut builder, value, parts) })
+}
