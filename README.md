@@ -16,10 +16,10 @@ against the release's `SHA256SUMS`, and installs the compiler as
 `~/.strat/share/strat/standard`. Releases are built for Linux on x86-64,
 with glibc 2.34 or later, and macOS on ARM64. Put `~/.strat/bin` on `PATH`.
 
-| Option | Variable | Default |
-|---|---|---|
-| `--version TAG` | `STRAT_VERSION` | The latest release |
-| `--prefix DIRECTORY` | `STRAT_HOME` | `~/.strat` |
+| Option | Default |
+|---|---|
+| `--version TAG` | The latest release |
+| `--prefix DIRECTORY` | `STRAT_HOME`, else `~/.strat` |
 
 Pass an option to the piped script after `sh -s --`:
 
