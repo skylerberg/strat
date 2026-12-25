@@ -264,3 +264,19 @@ queries with products, of which 279 are proven.
 
 The third variant takes 20% more effort. The scaled bounds stay: they do the
 common case on the values that the search already has.
+
+## An invalid free, seen once
+
+A check of `strat/driver` with a build of `4d6960b5b` by release v0.0.94
+aborted once: libmalloc reported the free of a pointer that it had not
+allocated. A rebuild has the same functions at the same offsets, so the
+frames name the value. `native.solve` drops its `Search`, which drops the
+`Assignment`, its `Congruence`, and the table of vertices. The bad pointer is
+the buffer of the `premises` of a `Justification.Implied` in the proof link of
+a vertex. `Congruence.reroot` and `Congruence.merge` move that list by
+`own link.justification` and `own equality.justification`.
+
+The source gives the list one owner at each step, which points to the release
+compiler. It has not occurred since: not in the full comparisons of seven
+packages, not in a later check of `strat/driver`, and not in 331 replays with
+guard edges and scribbled memory. The cause is unknown.
