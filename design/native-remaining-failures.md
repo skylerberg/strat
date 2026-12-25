@@ -56,7 +56,9 @@ shown to be irrelevant. This is why adding facts exhausts its budget.
 
 A prototype draws every match of depth 10 or less before each decision. It
 proves the bitwise operators in 6 of 6 orders, instead of 0. It takes 10 times
-longer on a sample of 60 other queries, and it loses proofs. Two parts of Z3
+longer on a sample of 60 other queries. It proves 79 of 87 past misses and 684 of
+697 other queries, where the solver with both small fixes proves 85 and 696.
+Most of the lost queries exceed the time limit of the run. Two parts of Z3
 make eager instances affordable, and the prototype has neither:
 
 - Matching is incremental. A new term or a merge visits only the triggers that
