@@ -14,7 +14,8 @@ use backend.optimization.statements
 use backend.optimization.statics
 use backend.optimization.substitution
 use backend.optimization.values as table
-use backend.rules.bounds
+use backend.rules.quotients
+use backend.scalar
 use backend.ssa
 use backend.ssa.checker
 use backend.ssa.dominance
@@ -104,13 +105,33 @@ fn simplify_copy(
   }
 }
 
-fn learn_from_trap(
-  values: mut table.Values, known: mut facts.Facts, output: ssa.ValueId, operation: ssa.TrappingOperation,
-) {
-  let Divide(width, divisor, ..) | Remainder(width, divisor, ..) = operation else { return }
-  mut known.learn_bounds(values, divisor, bounds.between(width, low: 1, high: meaning.maximum_of(width)))
-  let evaluated = table.evaluate_bounds(operation.expression(), fn(operand) { known.bounds_of(values, operand, facts.query_depth) })
-  if evaluated is Some(produced) { mut values.narrow(output, produced) }
+fn name_small_quotient(
+  simplifier: mut expressions.Simplifier, known: facts.Facts, operation: ssa.TrappingOperation,
+) -> Option[ssa.ValueId] {
+  let Binary(operator: OnIntegers(operator, width), left, right) = operation.expression() else { return None }
+  if !(operator is Divide(Unsigned) | Remainder(Unsigned)) { return None }
+  let limit = known.find_dividend_limit(simplifier.values, width, dividend: left, divisor: right)?
+  Some(mut simplifier.divide_below(operator, width, expressions.Operands(left, right), limit))
+}
+
+let half: scalar.Width = scalar.Width.Bits32
+
+fn narrow_division(
+  simplifier: mut expressions.Simplifier, known: facts.Facts, operation: ssa.TrappingOperation,
+) -> Option[ssa.TrappingOperation] {
+  let Divide(signedness, width, dividend, divisor) | Remainder(signedness, width, dividend, divisor) = operation else { return None }
+  if !(signedness is Unsigned) || width.bytes() <= half.bytes() { return None }
+  let first = known.bounds_of(simplifier.values, dividend, facts.query_depth)?
+  let second = known.bounds_of(simplifier.values, divisor, facts.query_depth)?
+  if !quotients.fits_width(half, dividend: first, divisor: second) { return None }
+  let truncation = meaning.Conversion.TruncateInteger(source: width, target: half)
+  let low_dividend = mut simplifier.simplify(ssa.Operation.Convert(conversion: truncation, value: dividend))
+  let low_divisor = mut simplifier.simplify(ssa.Operation.Convert(conversion: truncation, value: divisor))
+  Some(match operation {
+    Remainder(..) =>
+      ssa.TrappingOperation.Remainder(signedness, width: half, dividend: low_dividend, divisor: low_divisor)
+    _ => ssa.TrappingOperation.Divide(signedness, width: half, dividend: low_dividend, divisor: low_divisor)
+  })
 }
 
 fn simplify_trap(
@@ -122,21 +143,39 @@ fn simplify_trap(
     let operand = operation.operand(operand_index)
     mut scoped.insert(operand, name_in_scope(mut names, mut simplifier, mut known, operand))
   }
-  let renamed = ssa.rename_trapping(operation, fn(value) { scoped.get(value).unwrap_or(value) })
+  let renamed = known.drop_sign(
+    simplifier.values, ssa.rename_trapping(operation, fn(value) { scoped.get(value).unwrap_or(value) }),
+  )
   match mut simplifier.evaluate(renamed) {
     Pure(value) => {
       mut names.define(output, value)
       None
     }
-    Trapping(expression) => {
+    Trapping(expression, operation: remaining) => {
       if stated.traps.get(expression) is Some(earlier) {
         mut names.define(output, copy earlier)
         return None
       }
+      if name_small_quotient(mut simplifier, known, remaining) is Some(quotient) {
+        mut names.define(output, quotient)
+        return None
+      }
+      if narrow_division(mut simplifier, known, remaining) is Some(narrowed) {
+        let name = mut simplifier.values.add(ssa.Value.Output(ssa.ValueType.Scalar(scalar.Scalar.Integer(half))))
+        let extended = mut simplifier.simplify(
+          ssa.Operation.Convert(
+            conversion: meaning.Conversion.ZeroExtend(source: half, target: scalar.Width.Bits64), value: name,
+          ),
+        )
+        mut names.define(output, extended)
+        mut stated.traps.insert(expression, extended)
+        mut known.learn_trap(mut simplifier.values, output: extended, remaining)
+        return Some(ssa.Step.Trap(output: name, operation: narrowed))
+      }
       let name = mut names.define_output(mut simplifier, output)
       mut stated.traps.insert(expression, name)
-      learn_from_trap(mut simplifier.values, mut known, output: name, renamed)
-      Some(ssa.Step.Trap(output: name, operation: renamed))
+      mut known.learn_trap(mut simplifier.values, output: name, remaining)
+      Some(ssa.Step.Trap(output: name, operation: remaining))
     }
   }
 }
@@ -325,6 +364,26 @@ fn decide_terminator(
   }
 }
 
+fn list_positions_of_edges(terminator: ssa.Terminator) -> Map[ssa.Edge, List[UInt64]] {
+  var positions: Map[ssa.Edge, List[UInt64]] = [:]
+  for position in 0..terminator.edge_count() {
+    var sharing = (mut positions.take(terminator.edge(position))).unwrap_or([])
+    mut sharing.push(position)
+    mut positions.insert(copy terminator.edge(position), own sharing)
+  }
+  own positions
+}
+
+fn assume_taken(
+  values: table.Values, known: mut facts.Facts, terminator: ssa.Terminator, position: UInt64, sharing: List[UInt64],
+) {
+  if terminator is Switch(value, cases, ..) && sharing.length() > 1 {
+    mut known.assume_dispatch(values, value, cases, positions: sharing)
+  } else {
+    mut known.assume_edge(values, terminator, position)
+  }
+}
+
 fn pass_arguments(
   names: mut names.Names, simplifier: mut expressions.Simplifier, known: mut facts.Facts, passed: mut arrivals.Arrivals,
   function: checker.Function, source: ssa.BlockId, terminator: ssa.Terminator,
@@ -349,6 +408,8 @@ fn pass_arguments(
     }
     return ssa.Terminator.Jump(ssa.Edge(target, arguments: copy arguments))
   }
+  let positions = if terminator is Switch(..) { list_positions_of_edges(terminator) } else { [:] }
+  var renamed_arguments: Map[ssa.Edge, List[ssa.ValueId]] = [:]
   var edges: List[ssa.Edge] = List.with_capacity(terminator.edge_count())
   for position in 0..terminator.edge_count()
     invariant passed.covers(original)
@@ -359,8 +420,13 @@ fn pass_arguments(
       continue
     }
     mut passed.reach(target, source.index, position)
+    if renamed_arguments.get(terminator.edge(position)) is Some(shared) {
+      mut edges.push(ssa.Edge(target, arguments: copy shared))
+      continue
+    }
+    let sharing = positions.get(terminator.edge(position)).unwrap_or([])
     let scope = known.open_scope()
-    mut known.assume_edge(simplifier.values, terminator, position)
+    assume_taken(simplifier.values, mut known, terminator, position, sharing)
     var renamed: List[ssa.ValueId] = List.with_capacity(arguments.length())
     for index, argument in arguments.enumerate()
       invariant passed.covers(original)
@@ -376,6 +442,7 @@ fn pass_arguments(
       mut renamed.push(simplified)
     }
     mut known.close_scope(scope)
+    if sharing.length() > 1 { mut renamed_arguments.insert(copy terminator.edge(position), copy renamed) }
     mut edges.push(ssa.Edge(target, arguments: own renamed))
   }
   splitting.replace_edges(terminator, edges)
