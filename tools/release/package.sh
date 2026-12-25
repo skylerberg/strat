@@ -83,14 +83,13 @@ find standard -type f \( -name '*.strat' -o -name '*.c' -o -name '*.h' -o -name 
 done
 
 STRAT_DATABASE="${work_dir}/code-database" \
-  STRAT_STANDARD="${stage_dir}/share/strat/standard" \
-  "${stage_dir}/bin/strat" check --standard --skip-proofs \
+  "${stage_dir}/bin/strat" check -C "${stage_dir}/share/strat/standard" --skip-proofs \
   --export-package "${stage_dir}/share/strat/standard.db"
 
 smoketest_dir="${work_dir}/smoketest"
 cp -R smoketest "$smoketest_dir"
-env -u STRAT_STANDARD -u STRAT_STANDARD_ARCHIVE "${stage_dir}/bin/strat" test -C "$smoketest_dir"
-env -u STRAT_STANDARD -u STRAT_STANDARD_ARCHIVE "${stage_dir}/bin/strat" run -C "$smoketest_dir"
+"${stage_dir}/bin/strat" test -C "$smoketest_dir"
+"${stage_dir}/bin/strat" run -C "$smoketest_dir"
 
 mkdir -p "$(dirname "$output")"
 tar -czf "$output" -C "${work_dir}/package" "$package_name"

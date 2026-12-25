@@ -388,6 +388,7 @@ fn Simplifier.convert(mut self, conversion: meaning.Conversion, value: ssa.Value
   {
     return folded
   }
+  if current_conversion is IntegerToPointer && mut self.point_into_sum(current_value) is Some(address) { return address }
   let converted = ssa.Operation.Convert(conversion: current_conversion, value: current_value)
   match self.describe_order(converted) {
     Some(function) => mut self.compute_ordered(function, converted)
@@ -1012,7 +1013,15 @@ fn Simplifier.describe_order(self, operation: ssa.Operation) -> Option[orders.Or
     Convert(conversion, value) if conversion is ZeroExtend(..) | SignExtend(..) | TruncateInteger(..) => {
       let (pair, outcomes) = self.order_function_of(value)?
       Some(orders.OrderFunction(
-        pair, outcomes: outcomes.map(fn(bits) { meaning.evaluate_conversion(conversion, bits) }),
+        pair,
+        outcomes: outcomes.map(fn(bits) {
+          match conversion {
+            ZeroExtend(source, target) => meaning.truncate(target, meaning.truncate(source, bits))
+            SignExtend(source, target) => meaning.truncate(target, meaning.to_signed(source, bits).to_unsigned_bits())
+            TruncateInteger(target, ..) => meaning.truncate(target, bits)
+            _ => bits
+          }
+        }),
       ))
     }
     Select(condition, yes, no, ..) => {
@@ -1134,6 +1143,12 @@ fn Simplifier.truth(mut self, is_true: Bool) -> ssa.ValueId {
   mut self.values.constant(meaning.truth, bits: if is_true { 1 } else { 0 })
 }
 
+internal fn Simplifier.combine(
+  mut self, operator: meaning.IntegerBinary, width: scalar.Width, left: ssa.ValueId, right: ssa.ValueId,
+) -> ssa.ValueId {
+  mut self.simplify(ssa.Operation.Binary(operator: meaning.Binary.OnIntegers(operator, width), left, right))
+}
+
 fn Simplifier.integer(
   mut self,
   operator: meaning.IntegerBinary,
@@ -1156,9 +1171,7 @@ fn Simplifier.operand(self, value: ssa.ValueId) -> rules.Operand
 
 fn Simplifier.simplify_unary(mut self, operator: meaning.Unary, value: ssa.ValueId) -> ssa.ValueId {
   match operator, self.values.table.operation_of(value) {
-    OnInteger(operator: Complement, width), Some(Unary(operator: OnInteger(operator: Complement, width: inner_width), value: original)) if inner_width == width =>
-      return original
-    OnFloat(operator: Negate, precision), Some(Unary(operator: OnFloat(operator: Negate, precision: inner_precision), value: original)) if inner_precision == precision =>
+    OnInteger(operator: Complement | SwapBytes, ..), Some(Unary(operator: inner, value: original)) if inner == operator =>
       return original
     _, _ => {}
   }
@@ -1183,22 +1196,78 @@ fn Simplifier.combine_floats(
   match self.values.table.constant_of(left), self.values.table.constant_of(right) {
     Some(first), Some(second) =>
       mut self.fold_float(precision, bits: meaning.evaluate_binary(binary, first, second), own operation)
-    _, Some(sign) if operator is CopySign => mut self.fix_sign(precision, magnitude: left, is_negative: sign >= precision.sign_bit())
+    _, Some(sign) if operator is CopySign =>
+      if sign >= precision.sign_bit() {
+        mut self.combine_float_bits(meaning.FloatBinary.Or, precision, left, mask: precision.sign_bit())
+      } else {
+        mut self.combine_float_bits(meaning.FloatBinary.And, precision, left, mask: precision.sign_bit() - 1)
+      }
+    _, Some(mask) if operator is And | Or | ExclusiveOr => mut self.combine_float_bits(operator, precision, left, mask)
     _, _ => mut self.values.compute(operation)
   }
 }
 
-fn Simplifier.fix_sign(
-  mut self, precision: meaning.Precision, magnitude: ssa.ValueId, is_negative: Bool,
-) -> ssa.ValueId {
-  let (operator, bits) = if is_negative {
-    (meaning.FloatBinary.Or, precision.sign_bit())
-  } else {
-    (meaning.FloatBinary.And, precision.sign_bit() - 1)
+type FloatMask(operator: meaning.FloatBinary, value: ssa.ValueId, bits: UInt64)
+
+fn list_changed_bits(operator: meaning.FloatBinary, precision: meaning.Precision, mask: UInt64) -> UInt64
+  cost allocations == 0
+{
+  if operator is And { meaning.truncate(precision.width(), ~mask) } else { mask }
+}
+
+fn Simplifier.find_float_mask(self, precision: meaning.Precision, masked: ssa.ValueId) -> Option[FloatMask] {
+  let Binary(operator: OnFloats(operator, precision: masked_precision), left, right) = self.values.table.operation_of(masked)?
+    else { return None }
+  if masked_precision != precision { return None }
+  match operator {
+    And | Or | ExclusiveOr => Some(FloatMask(operator, value: left, bits: self.values.table.constant_of(right)?))
+    Add | Subtract | Multiply | Divide | Remainder | CopySign => None
   }
-  let mask = mut self.values.constant(precision.scalar(), bits)
+}
+
+type BitChange(operator: meaning.FloatBinary, mask: UInt64)
+
+fn FloatMask.settle_flip(self, precision: meaning.Precision, change: BitChange) -> BitChange
+  cost allocations == 0
+{
+  let (operator, mask) = change
+  if !(operator is ExclusiveOr) { return change }
+  if self.operator is And && (self.bits & mask) == 0 { return BitChange(operator: meaning.FloatBinary.Or, mask) }
+  if self.operator is Or && (~self.bits & mask) == 0 {
+    return BitChange(operator: meaning.FloatBinary.And, mask: meaning.truncate(precision.width(), ~mask))
+  }
+  change
+}
+
+fn Simplifier.combine_float_bits(
+  mut self, operator: meaning.FloatBinary, precision: meaning.Precision, value: ssa.ValueId, mask: UInt64,
+) -> ssa.ValueId {
+  let change = BitChange(operator, mask)
+  mut self.change_float_bits(precision, value, match self.find_float_mask(precision, masked: value) {
+    Some(earlier) => earlier.settle_flip(precision, change)
+    None => change
+  })
+}
+
+fn Simplifier.change_float_bits(
+  mut self, precision: meaning.Precision, value: ssa.ValueId, change: BitChange,
+) -> ssa.ValueId {
+  let (operator, mask) = change
+  var bits = mask
+  var source = value
+  if self.find_float_mask(precision, masked: value) is Some(earlier) {
+    let unchanged = ~list_changed_bits(operator, precision, mask)
+    if !(operator is ExclusiveOr) && (list_changed_bits(earlier.operator, precision, earlier.bits) & unchanged) == 0 {
+      source = earlier.value
+    } else if earlier.operator == operator {
+      source = earlier.value
+      bits = meaning.evaluate_binary(meaning.Binary.OnFloats(operator, precision), left: earlier.bits, right: mask)
+    }
+  }
+  if list_changed_bits(operator, precision, bits) == 0 { return source }
+  let constant = mut self.values.constant(precision.scalar(), bits)
   mut self.values.compute(
-    ssa.Operation.Binary(operator: meaning.Binary.OnFloats(operator, precision), left: magnitude, right: mask),
+    ssa.Operation.Binary(operator: meaning.Binary.OnFloats(operator, precision), left: source, right: constant),
   )
 }
 
@@ -1299,6 +1368,34 @@ fn Simplifier.locate(mut self, base: ssa.ValueId, index: ssa.ValueId, stride: UI
   }
   let zero = mut self.values.constant(meaning.word, bits: 0)
   mut self.values.compute(ssa.Operation.ElementAddress(base, index: zero, stride: 1, offset: displacement))
+}
+
+fn Simplifier.find_converted_pointer(self, value: ssa.ValueId) -> Option[ssa.ValueId] {
+  match self.values.table.operation_of(value) {
+    Some(Convert(conversion: PointerToInteger, value: pointer)) => Some(pointer)
+    _ => None
+  }
+}
+
+fn Simplifier.point_into_sum(mut self, sum: ssa.ValueId) -> Option[ssa.ValueId] {
+  let (term, constant) = linear.split(self.defined(), scalar.Width.Bits64, sum)
+  let Some((value: start, factor: 1)) = term else { return None }
+  let addends: Option[(ssa.ValueId, ssa.ValueId)] = match self.values.table.operation_of(start) {
+    Some(Binary(operator: OnIntegers(operator: Add, ..), left, right)) => Some((left, right))
+    _ => None
+  }
+  let base = if self.find_converted_pointer(start) is Some(pointer) {
+    pointer
+  } else if addends is Some((left, right)) && self.find_converted_pointer(left) is Some(pointer) {
+    mut self.locate(pointer, index: right, stride: 1, offset: 0)
+  } else if addends is Some((left, right)) && self.find_converted_pointer(right) is Some(pointer) {
+    mut self.locate(pointer, index: left, stride: 1, offset: 0)
+  } else if start == sum {
+    return None
+  } else {
+    mut self.values.compute(ssa.Operation.Convert(conversion: meaning.Conversion.IntegerToPointer, value: start))
+  }
+  Some(mut self.displace(base, offset: constant))
 }
 
 internal fn Simplifier.displace(mut self, base: ssa.ValueId, offset: UInt64) -> ssa.ValueId {

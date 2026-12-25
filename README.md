@@ -16,10 +16,10 @@ against the release's `SHA256SUMS`, and installs the compiler as
 `~/.strat/share/strat/standard`. Releases are built for Linux on x86-64,
 with glibc 2.34 or later, and macOS on ARM64. Put `~/.strat/bin` on `PATH`.
 
-| Option | Variable | Default |
-|---|---|---|
-| `--version TAG` | `STRAT_VERSION` | The latest release |
-| `--prefix DIRECTORY` | `STRAT_HOME` | `~/.strat` |
+| Option | Default |
+|---|---|
+| `--version TAG` | The latest release |
+| `--prefix DIRECTORY` | `STRAT_HOME`, else `~/.strat` |
 
 Pass an option to the piped script after `sh -s --`:
 
@@ -44,11 +44,16 @@ checkout's root:
 strat build --skip-proofs -C strat/driver
 ```
 
-`strat` uses the standard library installed beside it, unless
-`STRAT_STANDARD` names another, so the released compiler builds with the
-standard library that it was released with. The compiler is written to
-`strat/driver/driver`, which has no standard library beside it: run it from
-the checkout's root with `STRAT_STANDARD=standard` to give it the checkout's.
+A compiler at `PREFIX/bin` uses the standard library at
+`PREFIX/share/strat/standard`, so the released compiler builds with the
+standard library that it was released with. To build a compiler that uses the
+checkout's standard library, link the library into a prefix of its own:
+
+```sh
+tools/make-toolchain-prefix.sh _build/toolchain
+strat install --skip-proofs --root _build/toolchain --name strat strat/driver
+```
+
 `--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
 CI builds the compiler the same way, from the latest release.
 
@@ -66,16 +71,20 @@ supply macOS runners, run `release.sh` on an Apple Silicon Mac:
 `tools/release/package.sh`, retrieves `linux-x86_64` from the Release workflow
 (dispatching it with `skip_macos=true` for a new tag or reusing and cancelling
 an existing run for an already-pushed tag), publishes the release via
-`tools/release/publish.sh`, and installs it with `install.sh`.
+`tools/release/publish.sh`, and installs it with `install.sh`. It builds with
+the latest release on both platforms, unless `--bootstrap` names another. Name
+an earlier release if the code that the latest release generates is wrong.
 
 `tools/release/check_glibc.sh` rejects a Linux compiler that requires a glibc
 newer than 2.34. CI runs it on each pull request, and `package.sh` runs it on
 each Linux release.
 
-Before publication, both paths run CI on `main` with the Linux archive
-and verify its checksum. CI saves the code databases for the stage1 build,
-compiler proofs, compiler tests, and integration runner. A push to `main`
-does not cancel this run. Publication waits for all four caches.
+Before publication, both paths run all of CI on `main` with the Linux archive
+and verify its checksum. In this run the new release builds the compiler, and
+that compiler proves the standard library and the compiler and runs the tests.
+A release that generates wrong code for the compiler is therefore not
+published. The run also saves the code databases that CI starts from. A push to
+`main` does not cancel it.
 
 ## The site
 
@@ -126,6 +135,7 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `tools/strat-lint/` | Reports lint findings and fixes them |
 | `tools/strat-recheck/` | Checks each definition by itself against the code database and compares the result with the full check |
 | `tools/strat-show/` | Prints the signatures of a package, module, type, or definition |
+| `tools/make-toolchain-prefix.sh` | Links the checkout's standard library into a prefix for a compiler or a tool built from the checkout |
 | `tools/macos-sysroot/` | The headers and the stub of `libSystem` that build programs for macOS on another system |
 | `tools/release/` | Shared archive packaging and GitHub release publishing scripts |
 | `tools/unicode/` | Writes the Unicode tables of the standard library and the lexer |
