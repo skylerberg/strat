@@ -216,6 +216,17 @@ groups.
 - Near instances are still drawn at level 0 only. Drawing them at every level
   loses nearly every parser proof, and never drawing them loses a few.
 
+## Records and argument positions
+
+- A selection from a construction simplifies to its argument, so a trigger
+  that selects a field did not match a record that the query writes out. The
+  world now holds the selections of each construction. The misses of the
+  compiler fell from 21 to 18.
+- Instantiating each fact at every combination of the known arguments of its
+  trigger, before the search gives up, proves one more query. It made a check
+  of the compiler run for more than 15 minutes instead of about two, and it is
+  removed.
+
 ## Giving up, and replays
 
 - A search that has only satisfied instances left stops. Drawing them proved
@@ -265,7 +276,7 @@ queries with products, of which 279 are proven.
 The third variant takes 20% more effort. The scaled bounds stay: they do the
 common case on the values that the search already has.
 
-## An invalid free, seen once
+## An invalid free, seen twice
 
 A check of `strat/driver` with a build of `4d6960b5b` by release v0.0.94
 aborted once: libmalloc reported the free of a pointer that it had not
@@ -276,7 +287,16 @@ the buffer of the `premises` of a `Justification.Implied` in the proof link of
 a vertex. `Congruence.reroot` and `Congruence.merge` move that list by
 `own link.justification` and `own equality.justification`.
 
-The source gives the list one owner at each step, which points to the release
-compiler. It has not occurred since: not in the full comparisons of seven
-packages, not in a later check of `strat/driver`, and not in 331 replays with
-guard edges and scribbled memory. The cause is unknown.
+It occurred again in a check of `strat/driver` with a build of `fbf2467c7`,
+under the same drop of the table of vertices. The table had a different
+representation by then. The bad pointer was the buffer of a vertex's
+`members`, not of the `premises` of its proof link.
+
+Two fields and two representations of the table make a wrong move of one list
+unlikely. Corrupted memory of a vertex, or a vertex that is dropped twice,
+fits both reports. The instructions of `Congruence.reroot` in the second build
+match its source. The cause is unknown.
+
+Most checks do not reproduce it: 331 replays with guard edges and scribbled
+memory did not, nor did a full comparison of the library and the compiler with
+a build of `efa4b7738`.
