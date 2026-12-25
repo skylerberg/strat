@@ -1,7 +1,9 @@
 use backend.lowering.shared_storage
 use mir.mir
+use mir.moves as liveness
+use standard.collections
 
-internal type StorageRegions(begun: Map[UInt64, List[UInt64]])
+internal type StorageRegions(begun: Map[UInt64, List[UInt64]], ends: Map[shared_storage.Step, List[UInt64]])
 
 type Nesting(enclosing: Map[UInt64, UInt64])
 
@@ -47,43 +49,115 @@ fn Homes.mention(mut self, local: UInt64, region: UInt64)
   mut self.regions.insert(local, home)
 }
 
-fn Homes.mention_place(mut self, place: mir.Place, region: UInt64)
-  uses Panic, RunForever
+fn visit_locals(statement: mir.Statement[mir.Executable], visit: (fn(UInt64) uses generic Granted modifies captures))
+  uses generic Granted
 {
-  if place.root is Local(local) { mut self.mention(local, region) }
-}
-
-fn Homes.mention_statement(mut self, statement: mir.Statement[mir.Executable], region: UInt64)
-  uses Panic, RunForever
-{
-  mir.visit_input_places(statement, fn(place) modifies self { mut self.mention_place(place, region) })
-  if mir.find_written_place(statement) is Some(place) { mut self.mention_place(place, region) }
+  mir.visit_input_places(statement, fn(place) modifies visit { if place.root is Local(local) { visit(local) } })
+  if mir.find_written_place(statement) is Some((root: Local(local), ..)) { visit(local) }
   match statement.kind {
-    Run(Bind(local, ..)) => mut self.mention(local, region)
-    Added(EndStorage(ended)) => for local in ended { mut self.mention(local, region) }
+    Run(Bind(local, ..)) => visit(local)
+    Added(EndStorage(ended)) => for local in ended { visit(local) }
     _ => {}
   }
 }
 
-fn Homes.mention_terminator(mut self, terminator: mir.Terminator, region: UInt64)
-  uses Panic, RunForever
+fn visit_exit_locals(terminator: mir.Terminator, visit: (fn(UInt64) uses generic Granted modifies captures))
+  uses generic Granted
 {
   let part = if terminator is For(head) { Some(head.part) } else { None }
-  terminator.visit_places(fn(place) modifies self {
-    if place.root is Local(local) && part != Some(local) { mut self.mention(local, region) }
-  })
+  terminator.visit_places(fn(place) modifies visit { if place.root is Local(local) && part != Some(local) { visit(local) } })
   match terminator {
-    For(head) => {
-      mut self.mention(head.part, head.body.entry)
-      if head.resumption() is Some(resumed) { mut self.mention(resumed.winner, region) }
-    }
-    Fork(resumption: Some(resumed), ..) => mut self.mention(resumed.winner, region)
+    For(head) => if head.resumption() is Some(resumed) { visit(resumed.winner) }
+    Fork(resumption: Some(resumed), ..) => visit(resumed.winner)
     Cancel(winner, returned, ..) => {
-      mut self.mention(winner, region)
-      if returned is Some(sent) { mut self.mention(sent.local, region) }
+      visit(winner)
+      if returned is Some(sent) { visit(sent.local) }
     }
     _ => {}
   }
+}
+
+type Slots(owners: List[UInt64], by_occupant: Map[UInt64, UInt64])
+
+fn Slots.of(residents: Map[UInt64, shared_storage.Position]) -> Slots {
+  var slots = Slots(owners: [], by_occupant: [:])
+  for resident, (storage, ..) in residents {
+    let Local(owner) = storage else { continue }
+    let slot = if slots.by_occupant.get(owner) is Some(known) { known } else {
+      mut slots.owners.push(owner)
+      slots.owners.length() - 1
+    }
+    mut slots.by_occupant.insert(owner, slot)
+    mut slots.by_occupant.insert(resident, slot)
+  }
+  own slots
+}
+
+fn Slots.list_occupied(self, locals: List[UInt64]) -> List[UInt64] { locals.filter_map(fn(local) { copy self.by_occupant.get(local) }) }
+
+fn Slots.list_in_statement(self, statement: mir.Statement[mir.Executable]) -> List[UInt64] {
+  var mentioned: List[UInt64] = []
+  visit_locals(statement, fn(local) modifies mentioned { mut mentioned.push(local) })
+  self.list_occupied(mentioned)
+}
+
+fn Slots.list_at_exit(self, terminator: mir.Terminator) -> List[UInt64] {
+  var mentioned: List[UInt64] = []
+  visit_exit_locals(terminator, fn(local) modifies mentioned { mut mentioned.push(local) })
+  self.list_occupied(mentioned)
+}
+
+fn Slots.record_mentions(self, body: mir.Body[mir.Executable], begun: Map[UInt64, List[UInt64]]) -> liveness.ExposedReads
+  uses Panic
+{
+  var parts: Map[UInt64, UInt64] = [:]
+  for block in body.blocks { if block.terminator is For(head) { mut parts.insert(head.body.entry, head.part) } }
+  var exposed = liveness.ExposedReads.over(self.owners.length())
+  for index, block in body.blocks.enumerate() {
+    mut exposed.record(index, reads: [], writes: self.list_occupied(begun.get(index).unwrap_or([])))
+    if parts.get(index) is Some(part) { mut exposed.record(index, reads: self.list_occupied([part]), writes: []) }
+    for statement in block.statements { mut exposed.record(index, reads: self.list_in_statement(statement), writes: []) }
+    mut exposed.record(index, reads: self.list_at_exit(block.terminator), writes: [])
+  }
+  own exposed
+}
+
+fn Slots.list_last(self, ended: List[UInt64], is_mentioned_later: collections.BitSet) -> List[UInt64]
+  uses Panic
+{
+  var owners: List[UInt64] = []
+  for local in ended {
+    let Some(slot) = self.by_occupant.get(local) else {
+      mut owners.push(local)
+      continue
+    }
+    let owner = self.owners[slot]
+    if !is_mentioned_later[slot] && !owners.contains(owner) { mut owners.push(owner) }
+  }
+  own owners
+}
+
+fn Slots.list_ends(self, body: mir.Body[mir.Executable], begun: Map[UInt64, List[UInt64]]) -> Map[shared_storage.Step, List[UInt64]]
+  uses Panic, RunForever
+{
+  if self.owners.is_empty() { return [:] }
+  let exit_flips = liveness.list_exit_flips(self.record_mentions(body, begun), body.dataflow_successors().reversed())
+  var ends: Map[shared_storage.Step, List[UInt64]] = [:]
+  var leaving = collections.BitSet.new(self.owners.length())
+  for index, block in body.blocks.enumerate() {
+    for slot in exit_flips[index] { mut leaving.flip(slot) }
+    var is_mentioned_later = copy leaving
+    for slot in self.list_at_exit(block.terminator) { is_mentioned_later[slot] = true }
+    for distance in 1..=block.statements.length() {
+      let step = block.statements.length() - distance
+      let statement = block.statements[step]
+      if statement.kind is Added(EndStorage(ended)) {
+        mut ends.insert(shared_storage.Step(block: index, index: step), self.list_last(ended, is_mentioned_later))
+      }
+      for slot in self.list_in_statement(statement) { is_mentioned_later[slot] = true }
+    }
+  }
+  own ends
 }
 
 internal fn find(body: mir.Body[mir.Executable], residents: Map[UInt64, shared_storage.Position]) -> StorageRegions
@@ -92,17 +166,23 @@ internal fn find(body: mir.Body[mir.Executable], residents: Map[UInt64, shared_s
   var homes = Homes(nesting: find_nesting(body), regions: [:])
   for block in body.blocks {
     let region = block.region.entry
-    for statement in block.statements { mut homes.mention_statement(statement, region) }
-    mut homes.mention_terminator(block.terminator, region)
+    for statement in block.statements { visit_locals(statement, fn(local) modifies homes { mut homes.mention(local, region) }) }
+    visit_exit_locals(block.terminator, fn(local) modifies homes { mut homes.mention(local, region) })
+    if block.terminator is For(head) { mut homes.mention(head.part, head.body.entry) }
   }
   for resident, (storage, ..) in residents {
     if storage is Local(owner) && copy homes.regions.get(resident) is Some(region) { mut homes.mention(owner, region) }
   }
-  var regions = StorageRegions(begun: [:])
+  var begun: Map[UInt64, List[UInt64]] = [:]
   for local in 0..body.locals.length() {
-    if homes.regions.get(local) is Some(region) { mut regions.begun.get_or_insert(region, default: []).push(local) }
+    if homes.regions.get(local) is Some(region) { mut begun.get_or_insert(region, default: []).push(local) }
   }
-  own regions
+  let ends = Slots.of(residents).list_ends(body, begun)
+  StorageRegions(own begun, own ends)
 }
 
 internal fn StorageRegions.list_begun(self, region: UInt64) -> List[UInt64] { copy self.begun.get(region).unwrap_or([]) }
+
+internal fn StorageRegions.list_ended(self, step: shared_storage.Step, ended: List[UInt64]) -> List[UInt64] {
+  copy self.ends.get(step).unwrap_or(ended)
+}
