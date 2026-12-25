@@ -613,3 +613,13 @@ queries instead of 5.
 Rejected: deciding the variant of each named value first. It proves 76 of the
 past misses instead of 81. For the values that the goal names alone it proves
 81, and a full comparison misses 5 queries as before, one of them another one.
+
+## A second search
+
+Parts of the search take a share of the budget, so another budget is another
+search. A full comparison with 3,000,000 misses 7 queries instead of 5. With
+the shares of 2,000,000 and a budget of 4,000,000, none of the 5 is proven.
+With the shares of 4,000,000 two of them are.
+
+When an obligation exhausts its budget, one more search now follows, with
+4,000,000. The first search is unchanged, so it can lose nothing.
