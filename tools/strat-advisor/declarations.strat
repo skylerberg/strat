@@ -1,0 +1,293 @@
+use parser
+use standard.files
+use standard.ordering
+use support.diagnostic
+use support.source
+use syntax
+use syntax.printer
+
+public type Declaration(file: String, name: String, text: String)
+
+type TypeReference(qualifier: Option[String], name: String)
+
+type ParsedDeclarations(imports: Map[String, String], declarations: List[Declaration], references: Map[String, List[TypeReference]])
+
+fn path_to_posix(path: files.Path) -> String {
+  match path.text() {
+    Some(text) => copy text
+    None => ""
+  }
+}
+
+fn has_build_component(path: files.Path) -> Bool {
+  for component in path.components() {
+    if component == "_build" {
+      return true
+    }
+  }
+  false
+}
+
+public fn list_source_files(repository: files.Path, location: String) -> Result[List[String], String]
+  can files.Read, run_forever
+{
+  let target = repository.join(location)
+  if files.metadata(target) is Ok(meta) && meta.is_file() {
+    return Ok([copy location])
+  }
+  let entries = match files.walk(target) {
+    Ok(items) => own items
+    Err(error) => return Err("cannot read ${path_to_posix(target)}: ${error}")
+  }
+  var source_files: List[String] = []
+  for entry in entries {
+    if !(entry.kind is File) {
+      continue
+    }
+    let Some(file_name) = entry.path.file_name() else { continue }
+    if !file_name.ends_with(".strat") || file_name.ends_with(".tests.strat") {
+      continue
+    }
+    let Some(relative) = entry.path.relative_to(repository) else { continue }
+    if has_build_component(relative) {
+      continue
+    }
+    mut source_files.push(path_to_posix(relative))
+  }
+  if source_files.is_empty() {
+    return Err("no source files at ${path_to_posix(target)}")
+  }
+  mut source_files.sort_by_stable(fn(left, right) { ordering.compare(left, right) })
+  Ok(own source_files)
+}
+
+fn find_module_file(repository: files.Path, module_path: List[String]) -> Option[String]
+  can files.Read
+{
+  var relative = files.Path.new("")
+  for segment in module_path {
+    relative = relative.join(segment)
+  }
+  let roots: List[String] = ["strat", "."]
+  for root in roots {
+    let base = if root == "." { copy relative } else { files.Path.new(root).join_path(relative) }
+    let direct = base.with_extension("strat")
+    if files.metadata(repository.join_path(direct)) is Ok(meta) && meta.is_file() {
+      return Some(path_to_posix(direct))
+    }
+    let directory_root = base.join("root.strat")
+    if files.metadata(repository.join_path(directory_root)) is Ok(meta) && meta.is_file() {
+      return Some(path_to_posix(directory_root))
+    }
+  }
+  None
+}
+
+fn collect_imports(repository: files.Path, imports: List[syntax.Import]) -> Map[String, String]
+  can files.Read
+{
+  var resolved: Map[String, String] = [:]
+  for import_item in imports {
+    let Some(module_file) = find_module_file(repository, import_item.module_path) else { continue }
+    let qualifier = match import_item.alias {
+      Some(alias) => copy alias
+      None => match import_item.module_path.last() {
+        Some(last) => copy last
+        None => continue
+      }
+    }
+    mut resolved.insert(own qualifier, own module_file)
+  }
+  resolved
+}
+
+fn collect_type_expression_references(
+  expression: syntax.TypeExpression,
+  type_parameters: List[String],
+  references: mut List[TypeReference],
+)
+  can run_forever
+{
+  match expression {
+    PathType(path_type) => {
+      let path = path_type.syntax.path
+      let qualifier: Option[String] = if path.modules.is_empty() {
+        None
+      } else {
+        var joined = ""
+        for index, segment in path.modules.enumerate() {
+          if index > 0 { mut joined.push(".") }
+          mut joined.push(segment.syntax.text)
+        }
+        Some(own joined)
+      }
+      let target_name = match path.owner {
+        Some(owner) => copy owner.syntax.text
+        None => copy path.last.syntax.text
+      }
+      if qualifier is Some(_) || !type_parameters.contains(target_name) {
+        mut references.push(TypeReference(own qualifier, name: own target_name))
+      }
+      for argument in path_type.syntax.arguments {
+        if argument is TypeArgument(inner) {
+          collect_type_expression_references(inner.syntax, type_parameters, mut references)
+        }
+      }
+    }
+    FunctionType(function_type) => {
+      for parameter in function_type.parameters {
+        collect_type_expression_references(parameter.type.syntax, type_parameters, mut references)
+      }
+      if function_type.return_type is Some(return_type) {
+        collect_type_expression_references(return_type.syntax, type_parameters, mut references)
+      }
+    }
+    TupleType(elements) | VariantUnion(elements) => {
+      for element in elements {
+        collect_type_expression_references(element.syntax, type_parameters, mut references)
+      }
+    }
+    ViewType(viewed) => collect_type_expression_references(viewed.syntax, type_parameters, mut references)
+    MutType(borrowed) => collect_type_expression_references(borrowed.syntax, type_parameters, mut references)
+    SelfType => {}
+  }
+}
+
+fn collect_type_references(
+  generics: List[syntax.Node[syntax.GenericParameter]],
+  body: syntax.TypeBody,
+) -> List[TypeReference]
+  can run_forever
+{
+  var type_parameters: List[String] = []
+  for parameter in generics {
+    mut type_parameters.push(copy parameter.syntax.name.syntax.text)
+  }
+  var references: List[TypeReference] = []
+  match body {
+    Fields(fields, ..) => {
+      for field in fields {
+        collect_type_expression_references(field.syntax.type.syntax, type_parameters, mut references)
+      }
+    }
+    Variants(variants) => {
+      for variant in variants {
+        if variant.syntax.fields is Some(fields) {
+          for field in fields {
+            collect_type_expression_references(field.syntax.type.syntax, type_parameters, mut references)
+          }
+        }
+      }
+    }
+    Refinement(base) => collect_type_expression_references(base.syntax, type_parameters, mut references)
+  }
+  references
+}
+
+fn slice_definition_text(
+  input: source.Source,
+  definition: syntax.Node[syntax.Definition],
+  positions: Option[view source.Positions],
+) -> String
+{
+  if positions is Some(node_positions) && node_positions.find(definition.id) is Some(span) {
+    if input.slice(span) is Some(text) {
+      return own text
+    }
+  }
+  printer.show_definition(definition)
+}
+
+fn parse_file(repository: files.Path, file: String) -> Result[ParsedDeclarations, String]
+  can files.Read, panic, run_forever
+{
+  let full_path = repository.join(file)
+  let text = match files.read_text(full_path) {
+    Ok(content) => own content
+    Err(error) => return Err("no source file ${path_to_posix(full_path)}: ${error}")
+  }
+  let input = source.Source.create(file, own text)
+  let parsed, descriptions = parser.parse_source(input)
+  let Ok((syntax_file, file_positions)) = own parsed else {
+    let rendered = diagnostic.render_all(input.text, own descriptions)
+    return match rendered.first() {
+      Some(first) => Err("${file}:${input.show_location(first.span.start)}: ${first.message}")
+      None => Err("${file} does not parse")
+    }
+  }
+  let imports = collect_imports(repository, syntax_file.imports)
+  var declarations: List[Declaration] = []
+  var references: Map[String, List[TypeReference]] = [:]
+  for index, definition in syntax_file.definitions.enumerate() {
+    if definition.syntax is TypeDefinition(name, generics, body, ..) {
+      let type_name = copy name.syntax.text
+      let definition_text = slice_definition_text(input, definition, file_positions.definitions.get(index))
+      mut declarations.push(Declaration(file: copy file, name: copy type_name, text: own definition_text))
+      mut references.insert(own type_name, collect_type_references(generics, body))
+    }
+  }
+  Ok(ParsedDeclarations(own imports, own declarations, own references))
+}
+
+public fn list_declarations(repository: files.Path, file: String) -> Result[List[Declaration], String]
+  can files.Read, panic, run_forever
+{
+  Ok(parse_file(repository, file)?.declarations)
+}
+
+public fn find_declaration(repository: files.Path, file: String, name: String) -> Result[Declaration, String]
+  can files.Read, panic, run_forever
+{
+  let parsed = parse_file(repository, file)?
+  for declaration in parsed.declarations {
+    if declaration.name == name {
+      return Ok(copy declaration)
+    }
+  }
+  Err("${file} declares no type ${name}")
+}
+
+fn contains_declaration(items: List[Declaration], target: Declaration) -> Bool {
+  for item in items {
+    if item.file == target.file && item.name == target.name {
+      return true
+    }
+  }
+  false
+}
+
+public fn list_references(repository: files.Path, declaration: Declaration) -> Result[List[Declaration], String]
+  can files.Read, panic, run_forever
+{
+  let parsed = parse_file(repository, declaration.file)?
+  let Some(type_references) = parsed.references.get(declaration.name) else { return Ok([]) }
+  var cache: Map[String, List[Declaration]] = [:]
+  mut cache.insert(copy declaration.file, copy parsed.declarations)
+  var resolved: List[Declaration] = []
+  for reference in type_references {
+    let module_file = match reference.qualifier {
+      Some(qualifier) => match parsed.imports.get(qualifier) {
+        Some(path) => copy path
+        None => continue
+      }
+      None => copy declaration.file
+    }
+    let candidates = match cache.get(module_file) {
+      Some(items) => copy items
+      None => {
+        let loaded = parse_file(repository, module_file)?.declarations
+        mut cache.insert(copy module_file, copy loaded)
+        own loaded
+      }
+    }
+    for candidate in candidates {
+      if candidate.name == reference.name
+        && !(candidate.file == declaration.file && candidate.name == declaration.name)
+        && !contains_declaration(resolved, candidate)
+      {
+        mut resolved.push(copy candidate)
+      }
+    }
+  }
+  Ok(own resolved)
+}

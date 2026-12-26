@@ -1,0 +1,433 @@
+use standard.arguments
+use standard.console
+use standard.environment
+use standard.files
+use standard.json
+use standard.network
+use standard.processes
+use standard.random
+use standard.streams
+use standard.tasks
+use standard.time
+use strat_advisor.cases
+use strat_advisor.declarations
+use strat_advisor.jev
+use strat_advisor.prompt
+use strat_advisor.report
+use strat_advisor.results
+use support.format
+
+let default_concurrency: UInt64 = 32
+let default_prompt_relative: String = "tools/strat-advisor/prompts/data-type.toml"
+let default_cases_relative: String = "tools/strat-advisor/cases/data-type.toml"
+let default_runs_relative: String = "_build/advisor/runs"
+let default_results_path: String = "results/data-type.tsv"
+
+type SubjectTarget(file: String, name: String)
+
+type Configuration(
+  repository: files.Path,
+  prompt_path: files.Path,
+  runs_directory: files.Path,
+  environment_file: files.Path,
+  results_path: files.Path,
+  endpoint: String,
+)
+
+fn build_parser() -> arguments.Parser {
+  arguments.Parser.new(
+    name: "strat-advisor",
+    about: "Ask a decision model about structural problems in Strat data types, and analyze the scores.",
+  ).with_option(
+    arguments.OptionSpec.new("repository", help: "The Strat repository; defaults to the repository holding the current directory."),
+  ).with_option(
+    arguments.OptionSpec.new("prompt", help: "Path to the prompt TOML file."),
+  ).with_option(
+    arguments.OptionSpec.new("runs-directory", help: "Directory where recorded runs are written."),
+  ).with_option(
+    arguments.OptionSpec.new("env", help: "Path to the .env file holding TYPESAFE_API_KEY."),
+  ).with_option(
+    arguments.OptionSpec.new("results", help: "The TSV file of recorded scores.").default(default_results_path),
+  ).with_option(
+    arguments.OptionSpec.new("endpoint", help: "The Jev API endpoint URL.").default(jev.default_endpoint),
+  ).command(
+    arguments.Parser.new("show", about: "Print the Jev request for a type without sending it.")
+      .positional(name: "file", help: "Source file relative to the repository.", required: true)
+      .positional(name: "name", help: "Name of the type.", required: true),
+  ).command(
+    arguments.Parser.new("ask", about: "Ask Jev about one type, or every type in a file or directory.")
+      .positional(name: "location", help: "A file or directory relative to the repository.", required: true)
+      .positional(name: "name", help: "Optional type name when targeting a single file.", required: false),
+  ).command(
+    arguments.Parser.new("rank", about: "List a recorded JSON run by one question, worst first.")
+      .positional(name: "recording", help: "Path to a recorded JSON run.", required: true)
+      .positional(name: "question", help: "Name of the question.", required: true)
+      .with_option(arguments.OptionSpec.new("count", help: "Maximum number of types to show.").default("20"))
+      .flag(name: "declarations", help: "Print each type declaration."),
+  ).command(
+    arguments.Parser.new("evaluate", about: "Measure the prompt against labeled cases.")
+      .with_option(arguments.OptionSpec.new("cases", help: "Path to the labeled cases TOML file.")),
+  ).command(
+    arguments.Parser.new("package", about: "Show the scores of a package's types.")
+      .positional(name: "package", help: "A directory or module of strat/, such as parser or backend/ssa.", required: true)
+      .with_option(arguments.OptionSpec.new("question", help: "List every type of the package by this question.")),
+  ).command(
+    arguments.Parser.new("type", about: "Show a type's score and rank for each question.")
+      .positional(name: "name", help: "The type's name, such as SeenClauses.", required: true),
+  ).command(
+    arguments.Parser.new("compare", about: "Show how a package's scores changed.")
+      .positional(name: "package", help: "A directory or module of strat/.", required: true)
+      .positional(name: "after", help: "The TSV file of scores to compare with --results.", required: true),
+  )
+}
+
+fn find_repository(start: files.Path) -> files.Path
+  can files.Read, run_forever
+{
+  var current = copy start
+  while true {
+    if files.is_present(current.join("strat")) && files.is_present(current.join("tools")) {
+      return current
+    }
+    match current.parent() {
+      Some(parent) => {
+        if parent == current {
+          return copy start
+        }
+        current = own parent
+      }
+      None => return copy start
+    }
+  }
+  copy start
+}
+
+fn resolve_configuration(parsed: arguments.Parsed) -> Result[Configuration, String]
+  can environment.Read, files.Read, run_forever
+{
+  let cwd = match environment.current_directory() {
+    Ok(directory) => own directory
+    Err(error) => return Err("cannot determine current directory: ${error}")
+  }
+  let repository = match parsed.value("repository") {
+    Some(path) => files.Path.new(copy path)
+    None => find_repository(cwd)
+  }
+  let prompt_path = match parsed.value("prompt") {
+    Some(path) => files.Path.new(copy path)
+    None => repository.join(default_prompt_relative)
+  }
+  let runs_directory = match parsed.value("runs-directory") {
+    Some(path) => files.Path.new(copy path)
+    None => repository.join(default_runs_relative)
+  }
+  let environment_file = match parsed.value("env") {
+    Some(path) => files.Path.new(copy path)
+    None => repository.join(".env")
+  }
+  let results_path = files.Path.new(copy parsed.value("results").unwrap_or(default_results_path))
+  let endpoint = copy parsed.value("endpoint").unwrap_or(jev.default_endpoint)
+  Ok(Configuration(own repository, own prompt_path, own runs_directory, own environment_file, own results_path, own endpoint))
+}
+
+fn read_git_commit(repository: files.Path) -> Result[String, String]
+  can processes.Run
+{
+  let command = processes.Command.new("git")
+    .arguments(["-C", "${repository}", "rev-parse", "HEAD"])
+    .output(processes.Redirect.Capture)
+    .error_output(processes.Redirect.Capture)
+  let output = match processes.run(command) {
+    Ok(result) => own result
+    Err(error) => return Err("cannot run git rev-parse HEAD: ${error}")
+  }
+  if !output.status.is_success() {
+    return Err("git rev-parse HEAD failed in ${repository}")
+  }
+  match output.text() {
+    Ok(text) => Ok(copy text.trim())
+    Err(_) => Err("git rev-parse HEAD produced non-UTF-8 output")
+  }
+}
+
+fn format_utc_timestamp(instant: Instant) -> String {
+  time.TimeZone.utc().to_local(instant).format(time.Layout"%Y%m%dT%H%M%S%6f")
+}
+
+fn ask_targets(
+  configuration: Configuration,
+  loaded_prompt: prompt.Prompt,
+  targets: List[SubjectTarget],
+) -> Result[List[results.Exchange], String]
+  can environment.Variables, files.Read, network.Client, streams.Handles, tasks.Run, random.next, time.Clock, panic, run_forever
+{
+  var requests: List[json.Value] = []
+  for target in targets {
+    mut requests.push(prompt.build_request(configuration.repository, loaded_prompt, target.file, target.name)?)
+  }
+  let api_key = jev.read_api_key(configuration.environment_file)?
+  let responses = jev.send_all(configuration.endpoint, api_key, requests, default_concurrency)?
+  let question_names = loaded_prompt.question_names()
+  var exchanges: List[results.Exchange] = []
+  for index in 0..targets.length() {
+    let target = targets[index]
+    let request = requests[index]
+    let response = responses[index]
+    let probabilities = jev.read_probabilities(response, question_names)?
+    mut exchanges.push(results.Exchange(
+      file: copy target.file,
+      name: copy target.name,
+      own probabilities,
+      request: copy request,
+      response: copy response,
+    ))
+  }
+  Ok(own exchanges)
+}
+
+fn record_run(
+  configuration: Configuration,
+  loaded_prompt: prompt.Prompt,
+  exchanges: List[results.Exchange],
+) -> Result[String, String]
+  can files.All, processes.Run, time.Read, run_forever
+{
+  let commit = read_git_commit(configuration.repository)?
+  let timestamp = format_utc_timestamp(time.now())
+  if files.create_directories(configuration.runs_directory) is Err(error) {
+    return Err("cannot create ${configuration.runs_directory}: ${error}")
+  }
+  let json_path = configuration.runs_directory.join("${timestamp}-${loaded_prompt.name}.json")
+  let tsv_path = configuration.runs_directory.join("${timestamp}-${loaded_prompt.name}.tsv")
+  let provenance = results.Provenance(
+    prompt: copy loaded_prompt.name,
+    prompt_digest: copy loaded_prompt.digest,
+    strat_commit: own commit,
+  )
+  let recording = results.Recording(
+    own provenance,
+    subject: copy loaded_prompt.subject,
+    questions: loaded_prompt.question_names(),
+    exchanges: copy exchanges,
+  )
+  if files.write_text(json_path, contents: recording.to_json().to_pretty_text()) is Err(error) {
+    return Err("cannot write ${json_path}: ${error}")
+  }
+  if files.write_text(tsv_path, contents: recording.render_tsv()) is Err(error) {
+    return Err("cannot write ${tsv_path}: ${error}")
+  }
+  var total_tokens: UInt64 = 0
+  for exchange in exchanges {
+    let tokens = jev.read_input_tokens(exchange.response)
+    if tokens > UInt64.maximum - total_tokens {
+      return Err("total input tokens overflow")
+    }
+    total_tokens += tokens
+  }
+  Ok("${exchanges.length()} ${loaded_prompt.subject}s, ${total_tokens} input tokens, recorded in ${json_path} and ${tsv_path}")
+}
+
+fn run_show(configuration: Configuration, command: arguments.Parsed) -> Result[String, String]
+  can files.Read, panic, run_forever
+{
+  let loaded_prompt = prompt.load_prompt(configuration.prompt_path)?
+  let Some(file) = command.value("file") else { return Err("missing file") }
+  let Some(name) = command.value("name") else { return Err("missing type name") }
+  let request = prompt.build_request(configuration.repository, loaded_prompt, copy file, copy name)?
+  Ok("${request.to_pretty_text()}\n")
+}
+
+fn run_ask(configuration: Configuration, command: arguments.Parsed) -> Result[String, String]
+  can environment.Variables, files.All, network.Client, processes.Run, random.next, streams.Handles, tasks.Run, time.Clock, panic, run_forever
+{
+  let loaded_prompt = prompt.load_prompt(configuration.prompt_path)?
+  let Some(location) = command.value("location") else { return Err("missing location") }
+  var targets: List[SubjectTarget] = []
+  match command.value("name") {
+    Some(name) => mut targets.push(SubjectTarget(file: copy location, name: copy name))
+    None => {
+      let source_files = declarations.list_source_files(configuration.repository, copy location)?
+      for file in source_files {
+        let decls = declarations.list_declarations(configuration.repository, file)?
+        for declaration in decls {
+          mut targets.push(SubjectTarget(file: copy file, name: copy declaration.name))
+        }
+      }
+    }
+  }
+  let exchanges = ask_targets(configuration, loaded_prompt, targets)?
+  var output = ""
+  if files.metadata(configuration.repository.join(copy location)) is Ok(meta) && meta.is_file() {
+    mut output.push(report.show_ask_file(exchanges))
+  }
+  let summary = record_run(configuration, loaded_prompt, exchanges)?
+  mut output.push("\n${summary}")
+  Ok(own output)
+}
+
+fn run_rank(configuration: Configuration, command: arguments.Parsed) -> Result[String, String]
+  can files.Read, panic, run_forever
+{
+  let loaded_prompt = prompt.load_prompt(configuration.prompt_path)?
+  let Some(recording_path) = command.value("recording") else { return Err("missing recording path") }
+  let Some(question) = command.value("question") else { return Err("missing question name") }
+  if !loaded_prompt.has_question(copy question) {
+    return Err("${loaded_prompt.name} has no question ${question}; it has ${format.join(loaded_prompt.question_names(), separator: ", ")}")
+  }
+  let count_text = command.value("count").unwrap_or("20")
+  let Ok(count) = UInt64.parse(copy count_text) else {
+    return Err("--count must be a non-negative integer, got ${count_text}")
+  }
+  let text = match files.read_text(files.Path.new(copy recording_path)) {
+    Ok(content) => own content
+    Err(error) => return Err("cannot read ${recording_path}: ${error}")
+  }
+  let recording = results.Recording.parse_json(text)?
+  Ok(report.show_rank(recording.exchanges, copy question, count, show_declarations: command.flag("declarations")))
+}
+
+fn run_evaluate(configuration: Configuration, command: arguments.Parsed) -> Result[String, String]
+  can environment.Variables, files.All, network.Client, processes.Run, random.next, streams.Handles, tasks.Run, time.Clock, panic, run_forever
+{
+  let loaded_prompt = prompt.load_prompt(configuration.prompt_path)?
+  let cases_path = match command.value("cases") {
+    Some(path) => files.Path.new(copy path)
+    None => configuration.repository.join(default_cases_relative)
+  }
+  let labeled = cases.load_cases(cases_path, loaded_prompt.question_names())?
+  let targets = labeled.map(fn(item) { SubjectTarget(file: copy item.file, name: copy item.name) })
+  let exchanges = ask_targets(configuration, loaded_prompt, targets)?
+  var evaluated: List[cases.EvaluatedCase] = []
+  for index in 0..labeled.length() {
+    mut evaluated.push(cases.EvaluatedCase(case: copy labeled[index], probabilities: copy exchanges[index].probabilities))
+  }
+  var separations: List[cases.Separation] = []
+  for question in loaded_prompt.question_names() {
+    mut separations.push(cases.separate(question, evaluated))
+  }
+  let summary = record_run(configuration, loaded_prompt, exchanges)?
+  Ok("${report.show_evaluation(separations)}\n${summary}")
+}
+
+fn read_results(path: files.Path) -> Result[results.Results, String]
+  can files.Read, panic
+{
+  let text = match files.read_text(path) {
+    Ok(content) => own content
+    Err(error) => return Err("could not read ${path}: ${error}")
+  }
+  match results.parse(text) {
+    Ok(parsed) => Ok(own parsed)
+    Err(error) => Err("${path}: ${error.show()}")
+  }
+}
+
+fn select_package(all: results.Results, package: String) -> Result[results.Results, String] {
+  let selected = all.select_package(package)
+  if selected.types.is_empty() { return Err("no scored type is in strat/${package}") }
+  Ok(own selected)
+}
+
+fn run_package(configuration: Configuration, command: arguments.Parsed) -> Result[String, String]
+  can files.Read, panic
+{
+  let all = read_results(configuration.results_path)?
+  let Some(package) = command.value("package") else { return Err("name a package") }
+  let selected = select_package(all, copy package)?
+  let Some(chosen) = command.value("question") else { return Ok(report.show_package(selected, copy package)) }
+  let questions = all.list_questions()
+  if !questions.contains(copy chosen) {
+    var known = ""
+    for name in questions { mut known.push("\n  ${name}") }
+    return Err("no question is named ${chosen}; the questions are${known}")
+  }
+  Ok(report.show_question(selected, all, copy package, question: copy chosen))
+}
+
+fn run_type(configuration: Configuration, command: arguments.Parsed) -> Result[String, String]
+  can files.Read, panic
+{
+  let all = read_results(configuration.results_path)?
+  let Some(name) = command.value("name") else { return Err("name a type") }
+  var text = ""
+  for rated in all.types {
+    if rated.name == name {
+      if !text.is_empty() { mut text.push("\n") }
+      mut text.push(report.show_type(rated, all))
+    }
+  }
+  if text.is_empty() { Err("no scored type is named ${name}") } else { Ok(own text) }
+}
+
+fn run_compare(configuration: Configuration, command: arguments.Parsed) -> Result[String, String]
+  can files.Read, panic
+{
+  let before = read_results(configuration.results_path)?
+  let Some(package) = command.value("package") else { return Err("name a package") }
+  let Some(after_path) = command.value("after") else { return Err("name the after scores file") }
+  let after = read_results(files.Path.new(copy after_path))?
+  if before.provenance.prompt_digest != after.provenance.prompt_digest {
+    return Err("the two files come from different wordings of the prompt, so their scores are not comparable")
+  }
+  Ok(report.show_comparison(select_package(before, copy package)?, select_package(after, copy package)?, copy package))
+}
+
+fn dispatch(parsed: arguments.Parsed) -> Result[String, String]
+  can environment.Read, files.All, network.Client, processes.Run, random.next, streams.Handles, tasks.Run, time.Clock, panic, run_forever
+{
+  let configuration = resolve_configuration(parsed)?
+  let Some(command_name) = parsed.command_name() else {
+    return Err("name a command: show, ask, rank, evaluate, package, type or compare")
+  }
+  let Some(command) = parsed.command() else {
+    return Err("missing command arguments")
+  }
+  if command_name == "show" {
+    run_show(configuration, command)
+  } else if command_name == "ask" {
+    run_ask(configuration, command)
+  } else if command_name == "rank" {
+    run_rank(configuration, command)
+  } else if command_name == "evaluate" {
+    run_evaluate(configuration, command)
+  } else if command_name == "package" {
+    run_package(configuration, command)
+  } else if command_name == "type" {
+    run_type(configuration, command)
+  } else if command_name == "compare" {
+    run_compare(configuration, command)
+  } else {
+    Err("unknown command ${command_name}")
+  }
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  can console.All, environment.Read, files.All, network.Client, processes.Run, random.next, streams.Handles, tasks.Run, time.Clock, panic, run_forever
+{
+  let parser = build_parser()
+  let user_arguments = match arguments.split_first() {
+    Some(split) => copy split.rest
+    None => []
+  }
+  let parsed = match parser.parse(user_arguments) {
+    Ok(value) => own value
+    Err(HelpRequested) => {
+      console.print(parser.help())
+      return ExitCode.success
+    }
+    Err(error) => {
+      console.print_error("error: ${error}\n${parser.usage()}")
+      return ExitCode(2)
+    }
+  }
+  match dispatch(parsed) {
+    Ok(text) => {
+      console.print(text)
+      ExitCode.success
+    }
+    Err(message) => {
+      console.print_error("error: ${message}")
+      ExitCode(2)
+    }
+  }
+}
