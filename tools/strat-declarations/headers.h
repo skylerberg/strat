@@ -32,6 +32,7 @@
 #else
 #include <crt_externs.h>
 #include <libproc.h>
+#include <os/lock.h>
 #include <sys/event.h>
 #define st_atim st_atimespec
 #define st_ctim st_ctimespec
