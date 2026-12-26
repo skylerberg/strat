@@ -52,6 +52,7 @@ public type Generic[T](value: T)
 public type Borrowed(text: view String)
 public type Nested(borrow: Borrowed)
 public opaque type Reader(file: files.FileReader)
+public fn accepts_reader(reader: Reader) {}
 `
 
 const names = ['App.new', 'App.increment', 'App.render', 'App.close', 'App.merge', 'App.announce',
@@ -101,6 +102,9 @@ exports = ${JSON.stringify(exports)}
   }
   const count = raw.strat_live_blocks
   const baseline = count()
+  assert.equal(Object.hasOwn(api, 'Promise'), false)
+  assert(Object.isFrozen(api.App))
+  api.promise().dispose()
   const app = api.App.new(3, 'counter')
   assert(count() > baseline)
   assert(Object.isFrozen(app) && Object.isFrozen(Object.getPrototypeOf(app)))
@@ -171,7 +175,9 @@ exports = ${JSON.stringify(exports)}
     import type { App, Promise, Token, instantiate } from './handles.mjs'
     type Distinct<T extends false> = T
     type Brands = Distinct<Token extends Promise ? true : false>
-    export function run(api: Awaited<ReturnType<typeof instantiate>>) {
+    type Api = Awaited<ReturnType<typeof instantiate>>
+    type NoEmptyNamespace = Distinct<'Promise' extends keyof Api ? true : false>
+    export function run(api: Api) {
       using app: App = api.App.new(2, 'using')
       app.increment(1)
       return app.render()
@@ -204,7 +210,9 @@ exports = ${JSON.stringify(exports)}
   refuse(['App'], ['App.absent'], /unknown browser export/)
   refuse(['App'], ['App.dispose'], /reserved browser export/)
   refuse(['App'], ['App.guarded'], /preconditions/)
-  refuse(['Reader'], ['identity'], /close.*C library/, 1)
+  refuse(['Token', 'Promise'], ['promise'], /unused browser type .Token./)
+  refuse(['Reader'], ['identity'], /unused browser type .Reader./)
+  refuse(['Reader'], ['accepts_reader'], /close.*C library/, 1)
   await checkEdits(file, select, compile, refuse)
 }
 

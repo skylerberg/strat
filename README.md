@@ -195,9 +195,10 @@ public fn App.close(own self) -> String {
 }
 ```
 
-An exported static function lives on the type's namespace. A method
-lives on the returned handle. Free functions can also take and return
-listed types.
+Each listed type must appear as a receiver, parameter or result of an
+export. A method lives on the handle. The loader exposes a namespace
+such as `api.App` only when the type has an exported static function.
+Free functions can also take and return handles.
 
 ```js
 import { instantiate } from './counter.mjs'
