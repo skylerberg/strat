@@ -65,12 +65,24 @@ static int timer = -1;
 
 LOCK(pool)
 LOCK(monitor)
+LOCK(main_thread)
 LOCK(interrupter)
 LOCK(timers)
 LOCK(poller)
 LOCK(signals)
 CONDITION(pool)
 CONDITION(monitor)
+CONDITION(main_thread)
+
+static uint64_t held_task;
+
+void change_held_task(uint64_t task) { __atomic_store_n(&held_task, task, __ATOMIC_SEQ_CST); }
+
+bool is_held_task(uint64_t task) { return __atomic_load_n(&held_task, __ATOMIC_SEQ_CST) == task; }
+
+void rouse_held_task(uint64_t task) {
+  if (is_held_task(task) && !(lock_main_thread() && signal_main_thread() && unlock_main_thread())) abort();
+}
 
 bool broadcast_pool(void) { return pthread_cond_broadcast(&pool_condition) == 0; }
 
@@ -176,6 +188,12 @@ int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, u
                                uint64_t limit) {
   return waiter.call(waiter.context, descriptor, key, writing, ticket, has_limit, limit);
 }
+
+static strat_callback_uint64_nothing holder;
+
+void install_holder(strat_callback_uint64_nothing hold) { holder = hold; }
+
+void call_holder(uint64_t task) { holder.call(holder.context, task); }
 
 static void *run_thread(void *argument) {
   const strat_callback_nothing *body = argument;

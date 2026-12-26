@@ -1201,6 +1201,7 @@ operation's clause.
 | `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
+| `main_thread.Hold` | Keeping a task on the main thread ([Chapter 9](#the-main-thread)) | `tasks.SeededTasks` |
 | `log.record`, `log.enabled` | Structured logging | `log.DiscardLog` |
 | `panic` | Crashing the process | None (uncatchable) |
 | `run_forever` | Unproven termination | None |
@@ -2042,6 +2043,59 @@ test "concurrent reads and channels" can panic, run_forever {
   assert (provide tasks.Run from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
 }
 ```
+
+### The main thread
+
+A task can continue on another thread after each suspension. Some libraries
+require the thread that started `main`: windows and events on macOS, and SDL or
+GLFW, which use them. `main_thread.hold` runs its work on that thread and keeps
+it there, also after the work sleeps, receives, or joins a `concurrent` block:
+
+```strat
+use standard.main_thread
+use standard.tasks
+
+fn draw_until_closed(events: tasks.Channel[String]) -> List[String]
+  can main_thread.Hold, tasks.Run, run_forever
+{
+  main_thread.hold(fn() {
+    var drawn: List[String] = []
+    while events.receive() is Some(event) {
+      if event == "close" { break }
+      mut drawn.push(own event)
+    }
+    drawn
+  })
+}
+
+test "a window draws each event until it closes" can panic, run_forever {
+  let events: tasks.Channel[String] = tasks.Channel.new(capacity: 3)
+  let drawn = provide (tasks.Run, main_thread.Hold) from tasks.SeededTasks.new(1) {
+    for event in ["key", "mouse", "close"] {
+      let _ = events.send(copy event)
+    }
+    draw_until_closed(events)
+  }
+  assert drawn == ["key", "mouse"]
+}
+```
+
+- No other task runs on the main thread during a hold. Branches of a
+  `concurrent` block inside it run on other threads, so they must not call
+  functions that need the main thread. The compiler does not check this.
+- A hold takes no thread from the other tasks: as many of them run at once as
+  without it, and the holder runs beside them.
+- A task can ask at any time. It waits until the task that runs on the main
+  thread suspends, and until another holder is done.
+- A branch that calls `main_thread.hold` while its parent holds the main thread
+  deadlocks, because the parent waits for the branch; return the result from the
+  branch, and let the parent call the function that needs the thread.
+  `tasks.SeededTasks` reports this deadlock.
+- Poll for events, as with `nextEventMatchingMask` or `SDL_PollEvent`. A loop
+  inside C, such as `NSApplication run`, returns to Strat only in callbacks,
+  which cannot use tasks.
+- An OpenGL context is current for one thread, on every system. Make it current
+  and draw within one hold.
 
 ## 10. Proof Engineering and Cost Bounds
 

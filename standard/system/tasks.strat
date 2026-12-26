@@ -33,7 +33,7 @@ fn TaskWord.position(self) -> UInt64
 
 type GroupWord =
   | Cancelled
-  | Ended
+  | RootRequest
   | Parent
   | FirstTask
   | FirstChild
@@ -97,8 +97,9 @@ type SchedulerWord =
   | SignalsStarted
   | SignalsHandled
   | SignalsPending
+  | MainThreadMutex
 
-let scheduler_word_count: UInt64 = 18
+let scheduler_word_count: UInt64 = 19
 
 fn SchedulerWord.position(self) -> UInt64
   ensures result < scheduler_word_count
@@ -192,6 +193,24 @@ foreign nonblocking fn signal_monitor() -> Bool
 foreign nonblocking fn await_monitor() -> Bool
   can system.foreign_io
 
+foreign nonblocking fn lock_main_thread() -> Bool
+  can system.foreign_io
+
+foreign nonblocking fn unlock_main_thread() -> Bool
+  can system.foreign_io
+
+foreign nonblocking fn change_held_task(task: UInt64)
+  can system.foreign_io
+
+foreign nonblocking fn is_held_task(task: UInt64) -> Bool
+  can system.foreign_io
+
+foreign nonblocking fn rouse_held_task(task: UInt64)
+  can system.foreign_io
+
+foreign nonblocking fn await_main_thread() -> Bool
+  can system.foreign_io
+
 foreign nonblocking fn lock_interrupter() -> Bool
   can system.foreign_io
 
@@ -281,6 +300,12 @@ foreign nonblocking fn call_descriptor_waiter(
   descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, has_limit: Bool, limit: UInt64,
 ) -> Int32
   can system.foreign_io
+
+foreign nonblocking fn install_holder(holder: (fn(UInt64) can system.foreign_io, run_forever))
+  can system.foreign_io
+
+foreign nonblocking fn call_holder(task: UInt64)
+  can system.foreign_io, run_forever
 
 foreign nonblocking fn start_worker() -> Bool
   can system.foreign_io
@@ -455,6 +480,38 @@ capability fn SystemTasks.yield_now(self)
   }
 }
 
+capability fn SystemTasks.enter_main_thread(self) -> Bool
+  implements tasks.enter_main_thread
+  can system.foreign_io, run_forever
+{
+  let task = enter_scheduler()
+  if is_held_task(task.address) {
+    return false
+  }
+  self.lock(scheduler_word(SchedulerWord.MainThreadMutex))
+  install_holder(hold_task)
+  check_lock(lock_pool())
+  increment(scheduler_word(SchedulerWord.BlockedThreads))
+  supply_worker()
+  check_unlock(unlock_pool())
+  store(task.at(TaskWord.State), parking)
+  request_root(task.group().root(), request: task.address)
+  suspend_task()
+  true
+}
+
+capability fn SystemTasks.leave_main_thread(self)
+  implements tasks.leave_main_thread
+  can system.foreign_io, run_forever
+{
+  change_held_task(0)
+  check_lock(lock_pool())
+  decrement(scheduler_word(SchedulerWord.BlockedThreads))
+  check_unlock(unlock_pool())
+  self.unlock(scheduler_word(SchedulerWord.MainThreadMutex))
+  suspend_task()
+}
+
 fn dispatch_event(key: UInt64, readiness: UInt64)
   can system.foreign_io, run_forever
 {
@@ -531,6 +588,16 @@ fn GroupAddress.parent(self) -> GroupAddress
   can system.foreign_io
 {
   GroupAddress(intrinsic.atomic_load(self.at(GroupWord.Parent)))
+}
+
+fn GroupAddress.root(self) -> GroupAddress
+  can system.foreign_io, run_forever
+{
+  var group = self
+  while !group.parent().is_absent() {
+    group = group.parent()
+  }
+  group
 }
 
 internal fn is_cancelled() -> Bool
@@ -622,11 +689,13 @@ fn unlink(chain: Chain, node: UInt64)
   }
 }
 
-fn end_root(group: GroupAddress)
+let end_request: UInt64 = 1
+
+fn request_root(root: GroupAddress, request: UInt64)
   can system.foreign_io
 {
   check_lock(lock_pool())
-  store(group.at(GroupWord.Ended), 1)
+  store(root.at(GroupWord.RootRequest), request)
   check_signal(broadcast_pool())
   check_unlock(unlock_pool())
 }
@@ -640,7 +709,7 @@ fn finish_task()
   }
   let group = task.group()
   if group.parent().is_absent() {
-    end_root(group)
+    request_root(group, request: end_request)
     return
   }
   check_lock(lock_group(group.address))
@@ -1026,7 +1095,7 @@ fn read_count(word: SchedulerWord, maximum: UInt64) -> UInt64
 
 let maximum_workers: UInt64 = 256
 let maximum_spare_threads: UInt64 = 256
-let maximum_blocked_threads: UInt64 = 512
+let maximum_blocked_threads: UInt64 = maximum_workers + maximum_spare_threads + 1
 
 fn count_workers() -> UInt64
   can system.foreign_io
@@ -1136,6 +1205,8 @@ fn ready_task(task: TaskAddress)
   if !replace(state, expected: parking, desired: running) {
     store(state, running)
     enqueue(task)
+  } else {
+    rouse_held_task(task.address)
   }
 }
 
@@ -1156,6 +1227,32 @@ fn settle(task: TaskAddress)
   if !replace(task.at(TaskWord.State), expected: parking, desired: parked_state) {
     enqueue(task)
   }
+}
+
+fn await_held_task(task: TaskAddress)
+  can system.foreign_io, run_forever
+{
+  check_lock(lock_main_thread())
+  while intrinsic.atomic_load(task.at(TaskWord.State)) == parking {
+    check_wait(await_main_thread())
+  }
+  check_unlock(unlock_main_thread())
+}
+
+fn hold_task(address: UInt64)
+  can system.foreign_io, run_forever
+{
+  let task = TaskAddress(address)
+  while intrinsic.atomic_load(task.at(TaskWord.State)) != parked_state {
+    yield_thread()
+  }
+  store(task.at(TaskWord.State), running)
+  store(task.at(TaskWord.Thread), current_thread())
+  change_held_task(task.address)
+  while resume_fiber(intrinsic.atomic_load(task.at(TaskWord.Fiber))) && is_held_task(task.address) {
+    await_held_task(task)
+  }
+  settle(task)
 }
 
 fn run_tasks(done: UInt64)
@@ -1206,7 +1303,14 @@ fn finish_root(address: UInt64, is_suspended: Bool)
   } else {
     release_words(root.address)
   }
-  run_tasks(done: group.at(GroupWord.Ended))
+  let request = group.at(GroupWord.RootRequest)
+  while true {
+    run_tasks(done: request)
+    if intrinsic.atomic_load(request) == end_request {
+      break
+    }
+    call_holder(intrinsic.atomic_exchange(request, desired: 0))
+  }
   release_group(group.address)
 }
 
