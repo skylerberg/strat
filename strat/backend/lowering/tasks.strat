@@ -3,7 +3,6 @@ use backend.emission
 use backend.expansion
 use backend.lowering.calls
 use backend.lowering.capabilities as capabilities_module
-use backend.lowering.iterations
 use backend.lowering.mentions
 use backend.lowering.lowered
 use backend.lowering.operands
@@ -27,7 +26,7 @@ use standard_library.well_known
 use support.tables
 
 internal type Work(
-  task: mir.Task, entry: UInt64, owned: List[UInt64], captured: List[Captured], loop_block: Option[UInt64],
+  task: mir.Task, entry: UInt64, owned: List[UInt64], captured: List[Captured], parameter: Option[UInt64],
 )
 
 internal type Entered(task: mir.Task, group: tables.Id[ssa.Node])
@@ -47,24 +46,26 @@ type Captured(local: UInt64, is_alias: Bool)
 internal fn plan(
   locals: places.Locals,
   entry_locals: List[UInt64],
-  entries: List[(mir.Task, mir.RegionId)],
-  loop_block: Option[UInt64],
+  fork: UInt64, tasks: mir.Tasks,
 ) -> List[Work]
   can panic
 {
   let regions = locals.body.region_tree()
-  let iterated: Option[UInt64] = match loop_block {
-    Some(block) => Some(mir.read_loop_head(locals.body, block).part)
-    None => None
+  let entries = match tasks {
+    Producer(worker, ..) => [(mir.Task.Iteration(fork), worker.body, Some(worker.parameter))]
+    Branches(regions) => regions.enumerate().map(fn((index, region)) {
+      (mir.Task.Branch(mir.BranchId(fork, index)), copy region, None)
+    })
   }
-  entries.map(fn((task, region)) {
+  entries.map(fn((task, region, parameter)) {
     let (inside, outside, ..) = task_accesses.TaskAccesses.of_region(locals.body, regions, region)
     var owned: List[UInt64] = []
     var captured: List[UInt64] = []
+    if parameter is Some(input) { mut owned.push(input) }
     for local in inside {
-      let is_iterated = iterated == Some(local)
+      if parameter == Some(local) { continue }
       let is_private = !outside.contains(local) && !entry_locals.contains(local)
-      if is_iterated || is_private || !locals.bindings.contains(local) {
+      if is_private || !locals.bindings.contains(local) {
         mut owned.push(local)
       } else {
         mut captured.push(local)
@@ -73,11 +74,11 @@ internal fn plan(
     mut owned.sort()
     mut captured.sort()
     let received = captured.map(fn(local) { Captured(local, is_alias: locals.bindings.get(local) is Some(Through(_))) })
-    Work(task: copy task, entry: region.entry, own owned, captured: own received, loop_block)
+    Work(task: copy task, entry: region.entry, own owned, captured: own received, parameter)
   })
 }
 
-fn write_work(
+internal fn write_work(
   shapes: shapes.Shapes,
   callees: callable_table.CallableTable,
   function: symbol.Symbol,
@@ -136,22 +137,18 @@ internal fn receive_item(
   shapes: shapes.Shapes,
   builder: mut emission.Builder,
   locals: places.Locals,
-  head: mir.LoopHead,
+  parameter: UInt64,
   received: tables.Id[ssa.Node],
 )
   can panic, run_forever
 {
-  let part = locals.locate(shapes, mut builder, head.part)
-  let shape = locals.local_shapes[head.part]
-  let value = match head.iteration {
-    Range(..) => {
-      let Integer(type) = scalars.find_numeric(shapes, shape) else {
-        panic("a loop counts through floats")
-      }
-      let position = numbers.resize_integer(mut builder, received, source: word_type, target: type.width)
-      values.hold_one(position, shape)
-    }
-    Pull(..) => expansion.receive_element(shapes, mut builder, received, shape)
+  let part = locals.locate(shapes, mut builder, parameter)
+  let shape = locals.local_shapes[parameter]
+  let value = if shapes.read(shape).form is Number(Integer(type)) {
+    let word = numbers.resize_integer(mut builder, received, source: word_type, target: type.width)
+    values.hold_one(word, shape)
+  } else {
+    expansion.receive_element(shapes, mut builder, received, shape)
   }
   values.write(shapes, mut builder, part, value)
 }
@@ -183,7 +180,7 @@ fn call_group(
 }
 
 
-type Spawner(group: tables.Id[ssa.Node], work: values.Place, origin: sites.Origin)
+internal type Spawner(group: tables.Id[ssa.Node], work: values.Place, origin: sites.Origin)
 
 fn Spawner.spawn(
   self,
@@ -205,117 +202,60 @@ fn Spawner.spawn(
   )[0]
 }
 
-fn Spawner.spawn_counted(
-  self,
-  shapes: shapes.Shapes,
-  callees: callable_table.CallableTable,
-  builder: mut emission.Builder,
-  requests: mut lowered.Requests,
-  reports: mut lowered.Reports,
-  locals: places.Locals,
-  capabilities: capabilities_module.Capabilities,
-  range: mir.Iteration.Range,
-)
+internal fn Spawner.submit(
+  self, shapes: shapes.Shapes, callees: callable_table.CallableTable, builder: mut emission.Builder,
+  requests: mut lowered.Requests, reports: mut lowered.Reports, locals: places.Locals,
+  capabilities: capabilities_module.Capabilities, argument: mir.Operand,
+) -> emission.Arms
   can panic, run_forever
 {
-  let (counting, first) = iterations.read_range(shapes, mut builder, mut requests, mut reports, locals, range)
-  let entry = mut builder.start_loop(first.arguments(), counting.types())
-  let counter = counting.receive(entry.parameters).expect("a loop does not receive its counter")
-  let arms = mut builder.branch(counting.has_next(mut builder, counter))
-  mut builder.resume(arms.yes)
-  let position = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: counting.type.width)
-  let item = numbers.resize_integer(
-    mut builder, counter.position, source: position, target: scalar.Width.Bits64,
-  )
-  let continued = mut builder.branch(self.spawn(shapes, callees, mut builder, mut requests, capabilities, item))
-  mut builder.resume(continued.yes)
-  let next = counting.advance(mut builder, counter)
-  mut builder.repeat(entry.loop, next.arguments())
-  let _ = mut builder.join(
-    [emission.Arrival(point: arms.no, arguments: []), emission.Arrival(point: continued.no, arguments: [])], types: [],
-  )
-}
-
-fn Spawner.spawn_pulled(
-  self,
-  shapes: shapes.Shapes,
-  callees: callable_table.CallableTable,
-  builder: mut emission.Builder,
-  requests: mut lowered.Requests,
-  reports: mut lowered.Reports,
-  locals: places.Locals,
-  capabilities: capabilities_module.Capabilities,
-  part: UInt64,
-  pull: mir.Iteration.Pull,
-)
-  can panic, run_forever
-{
-  let shape = locals.local_shapes[part]
+  let value = operands.read_operand(shapes, mut builder, mut requests, mut reports, locals, argument)
+  let shape = value.shape()
+  if shapes.read(shape).form is Number(Integer(type)) {
+    let unsigned = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: type.width)
+    let item = numbers.resize_integer(mut builder, value.scalar(), source: unsigned, target: scalar.Width.Bits64)
+    return mut builder.branch(self.spawn(shapes, callees, mut builder, mut requests, capabilities, item))
+  }
   let contents = shapes.layout_of(shape)
-  let entry = mut builder.start_loop([], types: [])
-  let next_origin = mut reports.enter(pull.next_origin)
-  let pulled = calls.pull(
-    shapes, callees, mut builder, mut requests, mut reports, locals, capabilities, pull.next, pull.cursor, next_origin,
-  )
-  let arms = iterations.select_pulled(shapes, mut builder, pulled)
-  mut builder.resume(arms.element)
-  let element = iterations.locate_element(shapes, mut builder, pulled)
-  let item = expansion.box_element(shapes, mut builder, values.read(shapes, mut builder, element), self.origin)
-  let continued = mut builder.branch(self.spawn(shapes, callees, mut builder, mut requests, capabilities, item))
-  mut builder.resume(continued.yes)
-  mut builder.repeat(entry.loop, [])
-  mut builder.resume(continued.no)
+  let item = expansion.box_element(shapes, mut builder, value, self.origin)
+  let arms = mut builder.branch(self.spawn(shapes, callees, mut builder, mut requests, capabilities, item))
+  mut builder.resume(arms.no)
   if expansion.open_box(mut builder, item, contents) is Some(box) {
     let rejected = values.behind(shapes, mut builder, box, shape)
     structures.drop_located(shapes, mut builder, mut requests.routines, rejected)
     expansion.free_box(mut builder, box, contents)
   }
-  let stopped = mut builder.leave([])
-  let _ = mut builder.join([emission.Arrival(point: arms.exhausted, arguments: []), own stopped], types: [])
+  emission.Arms(yes: copy arms.yes, no: mut builder.leave([]).point)
 }
 
-internal fn run_group(
-  shapes: shapes.Shapes,
-  callees: callable_table.CallableTable,
-  function: symbol.Symbol,
-  builder: mut emission.Builder,
-  requests: mut lowered.Requests,
-  reports: mut lowered.Reports,
-  locals: places.Locals,
-  capabilities: capabilities_module.Capabilities,
-  works: List[Work],
-  origin: sites.Origin,
+internal fn open_group(
+  shapes: shapes.Shapes, callees: callable_table.CallableTable, builder: mut emission.Builder,
+  requests: mut lowered.Requests, capabilities: capabilities_module.Capabilities, origin: sites.Origin,
+) -> tables.Id[ssa.Node]
+  can panic, run_forever
+{
+  call_group(shapes, callees, mut builder, mut requests, capabilities, well_known.TaskOperation.Open, [], origin)[0]
+}
+
+internal fn join_group(
+  shapes: shapes.Shapes, callees: callable_table.CallableTable, builder: mut emission.Builder,
+  requests: mut lowered.Requests, capabilities: capabilities_module.Capabilities, group: tables.Id[ssa.Node], origin: sites.Origin,
 )
   can panic, run_forever
 {
-  let opened = call_group(
-    shapes, callees, mut builder, mut requests, capabilities, well_known.TaskOperation.Open, [], origin,
-  )
-  let group = opened[0]
-  for planned in works {
-    let work = write_work(shapes, callees, function, mut builder, locals, capabilities, group, planned)
-    let spawner = Spawner(group, own work, origin)
-    match planned.loop_block {
-      None => {
-        let item = mut builder.constant(meaning.word, bits: 0)
-        let _ = spawner.spawn(shapes, callees, mut builder, mut requests, capabilities, item)
-      }
-      Some(block) => match mir.read_loop_head(locals.body, block).iteration {
-        Range as range => spawner.spawn_counted(
-          shapes, callees, mut builder, mut requests, mut reports, locals, capabilities, range,
-        )
-        Pull as pull => {
-          let part = mir.read_loop_head(locals.body, block).part
-          spawner.spawn_pulled(
-            shapes, callees, mut builder, mut requests, mut reports, locals, capabilities, part, pull,
-          )
-        }
-      }
-    }
-  }
   let _ = call_group(
     shapes, callees, mut builder, mut requests, capabilities, well_known.TaskOperation.Join, [calls.pass_record(group)], origin,
   )
+}
+
+internal fn Spawner.start_branch(
+  self, shapes: shapes.Shapes, callees: callable_table.CallableTable, builder: mut emission.Builder,
+  requests: mut lowered.Requests, capabilities: capabilities_module.Capabilities,
+)
+  can panic, run_forever
+{
+  let item = mut builder.constant(meaning.word, bits: 0)
+  let _ = self.spawn(shapes, callees, mut builder, mut requests, capabilities, item)
 }
 
 internal fn Entered.cancel(

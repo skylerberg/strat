@@ -24,7 +24,7 @@ Verify each function against its signature. Callers rely only on verified contra
 
 Interpret typed MIR exhaustively. Use resolved modes, types, liveness and move paths from earlier stages. Avoid an independently maintained instruction graph. Account for temporaries, pattern bindings, evaluated assertions, closure captures, callable contracts, implicit capability providers and all exit paths. Preserve the external pipeline and lint contract. Return violations, disjointness obligations and borrow resolutions. Keep diagnostic construction and source formatting separate.
 
-Use the same compatibility law for simultaneous arguments, scoped loans and structured tasks. Compare siblings, distinct iterations and the cursor producer. Include accesses through values and captures. Join and cancellation must restore authority and account for outstanding resources.
+Use the same compatibility law for simultaneous arguments, scoped loans and structured tasks. Compare sibling branches, distinct iterations and the producer with its workers. Include accesses through values and captures. Join and cancellation must restore authority and account for outstanding resources.
 
 The checker records the dependencies of each local of a body, joined over the body. Code generation accepts a body only together with these dependencies. A dependency names a source place and grants read or mutable access. A borrow through a view records the whole viewed place as its source, because the checker admits the borrow against that coarser place. Recording the borrowed field path as well requires a second path in the kernel's dependency. The generic body of a reflecting function lacks the locals of its expanded bodies. The checker therefore checks each expanded body for its instance. The generic body has already been checked, so a diagnostic in an expanded body is a compiler bug.
 
@@ -84,7 +84,28 @@ The result combines static storage, borrowed storage, carried dependencies and d
 
 A signature supplies no independent read footprint, mapping from inputs to individual result components, or per-destination dependency relation. The interpreter includes reads of the actuals. Each result component that can carry a mutable borrow receives all eligible sources. The interpreter summarizes the dependencies inside components whose structure the contract leaves open. Restoration is a separate obligation of every mutable input. Joining move states preserves an outstanding move from either predecessor.
 
-Task and argument comparisons expand operations into effects on bindings and their dependencies. Two callback invocations supplied as sibling arguments can run sequentially. Nested invocations and parallel tasks require compatible accesses. A mutable callback parameter carries its own provenance. Opaque environments keep the identity of the parameter for checking returned dependencies. Their accesses may alias and their stores accumulate in one holder. An invocation that can return a loan on its captures reborrows the resources identified by its mutation effects. The projection from effects to loan sources preserves every mutation and admits only those sources. The ordinary liveness analysis releases the loans. An explicit function type `views` clause excludes captures from the result and constrains the lambda body. A local closure retains the identities of its concrete captures. A write captures the binding for modification. Forwarding a callback reads its binding and activates the effects of the callback. Activation checks each captured mutation against the transitive reads of the same environment. Core distinguishes forwarding, declared modification and an actual write. The lifetime of the enclosing frame is a separate dependency. Accesses through a common exclusive delegate compare projections relative to that delegate. A cursor pull borrows the cursor exclusively. Its effects include the resources held by the cursor. Forks compare sibling effects. A parallel loop compares distinct iterations and producer effects. MIR distinguishes iteration elements from indexed accesses. An iteration can visit any element. Its identity partitions distinct iterations of that loop and provides no arithmetic evidence against a sibling access. The builder records the interval of locals allocated for an iteration, including its nested task results. The task checker still compares effects on their referents. A cancellation transfers the returned value and its dependencies to the resumption slot. MIR checks the winner and slot against the numbered exit. The resumed return checks the function contract. Joining the group selects a winner without granting shared write authority to the returned referents.
+Task and argument comparisons expand operations into effects on bindings and their dependencies. Two callback invocations supplied as sibling arguments can run sequentially. Nested invocations and parallel tasks require compatible accesses. A mutable callback parameter carries its own provenance. Opaque environments keep the identity of the parameter for checking returned dependencies. Their accesses may alias and their stores accumulate in one holder. An invocation that can return a loan on its captures reborrows the resources identified by its mutation effects. The projection from effects to loan sources preserves every mutation and admits only those sources. The ordinary liveness analysis releases the loans. An explicit function type `views` clause excludes captures from the result and constrains the lambda body. A local closure retains the identities of its concrete captures. A write captures the binding for modification. Forwarding a callback reads its binding and activates the effects of the callback. Activation checks each captured mutation against the transitive reads of the same environment. Core distinguishes forwarding, declared modification and an actual write. The lifetime of the enclosing frame is a separate dependency. Accesses through a common exclusive delegate compare projections relative to that delegate.
+
+A cursor loop advances through an ordinary mutable call in the loop
+header. The result carries the dependencies declared by the callee.
+A sequential body holds a shared loan on the cursor until the iteration
+ends. Exhaustion skips both the payload binding and the body loan.
+
+A fork starts a fixed set of branches or a producer with a worker body.
+The producer and its workers can run simultaneously. Ownership and
+liveness use the same region partition to compare them. The enclosing
+loop's write set includes both regions. The producer consumes the
+argument at submission. Acceptance initializes a private worker parameter.
+Rejection destroys the argument and stops production. The group joins
+before releasing captures or resuming a nonlocal exit.
+
+An indexed producer sends the counter. The worker selects its element.
+The iteration identity partitions distinct iterations of that loop and
+provides no arithmetic evidence against a sibling access. The builder
+records the interval of worker locals, including nested task results.
+The task checker still compares effects on their referents.
+
+A cancellation transfers the returned value and its dependencies to the resumption slot. MIR checks the winner and slot against the numbered exit. The resumed return checks the function contract. Joining the group selects a winner without granting shared write authority to the returned referents.
 
 ## Boundary audit
 
