@@ -1,0 +1,300 @@
+use backend.meaning
+use backend.scalar
+use backend.wasm
+use backend.wasm.code
+use backend.wasm.expressions
+use backend.wasm.instructions
+use backend.wasm_module
+
+fn number(size: instructions.Size, bits: UInt64) -> expressions.Expression
+  requires size is I32 ==> bits <= 0xFFFF_FFFF
+  ensures result.type() == size.type()
+{
+  expressions.constant(size, bits)
+}
+
+fn clear_above(width: scalar.Width, value: own expressions.Expression) -> expressions.Expression
+  requires value.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width)
+{
+  match width {
+    Bits32 | Bits64 => own value
+    Bits8 | Bits16 => expressions.compute(instructions.Arithmetic.And, instructions.Size.I32, own value, number(instructions.Size.I32, bits: meaning.maximum_of(width)))
+  }
+}
+
+fn extend_sign(width: scalar.Width, value: own expressions.Expression) -> expressions.Expression
+  requires value.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width)
+{
+  match width {
+    Bits8 => expressions.convert(instructions.Extension.I32Extend8S, own value)
+    Bits16 => expressions.convert(instructions.Extension.I32Extend16S, own value)
+    Bits32 | Bits64 => own value
+  }
+}
+
+fn extend(width: scalar.Width, signedness: scalar.Signedness, value: own expressions.Expression) -> expressions.Expression
+  requires value.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width)
+{
+  match signedness {
+    Signed => extend_sign(width, own value)
+    Unsigned => own value
+  }
+}
+
+fn reduce_amount(width: scalar.Width, amount: own expressions.Expression) -> expressions.Expression
+  requires amount.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width)
+{
+  match width {
+    Bits32 | Bits64 => own amount
+    Bits8 | Bits16 => expressions.compute(
+      instructions.Arithmetic.And, instructions.Size.I32, own amount, number(instructions.Size.I32, bits: 8 * width.bytes() - 1),
+    )
+  }
+}
+
+fn widen(signedness: scalar.Signedness, value: own expressions.Expression) -> expressions.Expression
+  requires value.type() is I32
+  ensures result.type() is I64
+{
+  let extension = match signedness {
+    Signed => instructions.Extension.I64ExtendI32S
+    Unsigned => instructions.Extension.I64ExtendI32U
+  }
+  expressions.convert(extension, own value)
+}
+
+fn swap_groups(
+  locals: mut expressions.Locals, size: instructions.Size, value: own expressions.Expression, distance: UInt64, low_groups: UInt64,
+) -> expressions.Expression
+  requires value.type() == size.type() && distance < size.bits() && (size is I32 ==> low_groups <= 0xFFFF_FFFF)
+  ensures result.type() == size.type() && locals.parameter_count() == old(locals).parameter_count()
+{
+  let (first, again) = mut locals.share(own value)
+  let low = expressions.compute(instructions.Arithmetic.And, size, own first, number(size, low_groups))
+  let raised = expressions.compute(instructions.Arithmetic.Shl, size, own low, number(size, distance))
+  let lowered = expressions.compute(instructions.Arithmetic.ShrU, size, own again, number(size, distance))
+  let high = expressions.compute(instructions.Arithmetic.And, size, own lowered, number(size, low_groups))
+  expressions.compute(instructions.Arithmetic.Or, size, own raised, own high)
+}
+
+fn swap_bytes(locals: mut expressions.Locals, width: scalar.Width, value: own expressions.Expression) -> expressions.Expression
+  requires value.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width) && locals.parameter_count() == old(locals).parameter_count()
+{
+  match width {
+    Bits8 => own value
+    Bits16 => swap_groups(mut locals, instructions.Size.I32, own value, distance: 8, low_groups: 0x00FF)
+    Bits32 => {
+      let swapped = swap_groups(mut locals, instructions.Size.I32, own value, distance: 8, low_groups: 0x00FF_00FF)
+      expressions.compute(instructions.Arithmetic.Rotl, instructions.Size.I32, own swapped, number(instructions.Size.I32, bits: 16))
+    }
+    Bits64 => {
+      let bytes = swap_groups(mut locals, instructions.Size.I64, own value, distance: 8, low_groups: 0x00FF_00FF_00FF_00FF)
+      let pairs = swap_groups(mut locals, instructions.Size.I64, own bytes, distance: 16, low_groups: 0x0000_FFFF_0000_FFFF)
+      expressions.compute(instructions.Arithmetic.Rotl, instructions.Size.I64, own pairs, number(instructions.Size.I64, bits: 32))
+    }
+  }
+}
+
+public fn select_unary(
+  locals: mut expressions.Locals, operator: meaning.IntegerUnary, width: scalar.Width, value: own expressions.Expression,
+) -> expressions.Expression
+  requires value.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width) && locals.parameter_count() == old(locals).parameter_count()
+{
+  let size = instructions.size_of(width)
+  let bits = 8 * width.bytes()
+  match operator {
+    Complement => expressions.compute(instructions.Arithmetic.Xor, size, own value, number(size, bits: meaning.maximum_of(width)))
+    CountOnes => expressions.count(instructions.Counting.Popcnt, size, own value)
+    LeadingZeros => {
+      let counted = expressions.count(instructions.Counting.Clz, size, own value)
+      if bits == size.bits() { return own counted }
+      expressions.compute(instructions.Arithmetic.Sub, size, own counted, number(size, bits: size.bits() - bits))
+    }
+    TrailingZeros => {
+      if bits == size.bits() { return expressions.count(instructions.Counting.Ctz, size, own value) }
+      let bounded = expressions.compute(instructions.Arithmetic.Or, size, own value, number(size, bits: meaning.maximum_of(width) + 1))
+      expressions.count(instructions.Counting.Ctz, size, own bounded)
+    }
+    SwapBytes => swap_bytes(mut locals, width, own value)
+  }
+}
+
+fn multiply_high(
+  width: scalar.Width, signedness: scalar.Signedness, left: own expressions.Expression, right: own expressions.Expression,
+) -> expressions.Expression
+  requires left.type() == wasm.type_of(width) && right.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width)
+{
+  match width {
+    Bits8 | Bits16 => {
+      let product = expressions.compute(
+        instructions.Arithmetic.Mul, instructions.Size.I32, extend(width, signedness, own left), extend(width, signedness, own right),
+      )
+      let high = expressions.compute(instructions.Arithmetic.ShrU, instructions.Size.I32, own product, number(instructions.Size.I32, bits: 8 * width.bytes()))
+      clear_above(width, own high)
+    }
+    Bits32 => {
+      let product = expressions.compute(instructions.Arithmetic.Mul, instructions.Size.I64, widen(signedness, own left), widen(signedness, own right))
+      let high = expressions.compute(instructions.Arithmetic.ShrU, instructions.Size.I64, own product, number(instructions.Size.I64, bits: 32))
+      expressions.convert(instructions.Extension.I32WrapI64, own high)
+    }
+    Bits64 => {
+      let routine = match signedness {
+        Signed => code.Routine.MultiplyHighSigned
+        Unsigned => code.Routine.MultiplyHighUnsigned
+      }
+      expressions.call_routine(routine, own left, own right)
+    }
+  }
+}
+
+fn rotate_left(
+  locals: mut expressions.Locals, width: scalar.Width, value: own expressions.Expression, amount: own expressions.Expression,
+) -> expressions.Expression
+  requires value.type() == wasm.type_of(width) && amount.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width) && locals.parameter_count() == old(locals).parameter_count()
+{
+  let size = instructions.size_of(width)
+  if width is Bits32 | Bits64 { return expressions.compute(instructions.Arithmetic.Rotl, size, own value, own amount) }
+  let bits = 8 * width.bytes()
+  let (first: moved, again: value_again) = mut locals.share(own value)
+  let (first: distance, again: distance_again) = mut locals.share(reduce_amount(width, own amount))
+  let raised = expressions.compute(instructions.Arithmetic.Shl, size, own moved, own distance)
+  let opposite = expressions.compute(instructions.Arithmetic.Sub, size, number(size, bits), own distance_again)
+  let lowered = expressions.compute(instructions.Arithmetic.ShrU, size, own value_again, own opposite)
+  clear_above(width, expressions.compute(instructions.Arithmetic.Or, size, own raised, own lowered))
+}
+
+public fn select_binary(
+  locals: mut expressions.Locals, operator: meaning.IntegerBinary, width: scalar.Width, left: own expressions.Expression, right: own expressions.Expression,
+) -> expressions.Expression
+  requires left.type() == wasm.type_of(width) && right.type() == wasm.type_of(width)
+  ensures result.type() == wasm.type_of(width) && locals.parameter_count() == old(locals).parameter_count()
+{
+  let size = instructions.size_of(width)
+  match operator {
+    Add => clear_above(width, expressions.compute(instructions.Arithmetic.Add, size, own left, own right))
+    Subtract => clear_above(width, expressions.compute(instructions.Arithmetic.Sub, size, own left, own right))
+    Multiply => clear_above(width, expressions.compute(instructions.Arithmetic.Mul, size, own left, own right))
+    MultiplyHigh(signedness) => multiply_high(width, signedness, own left, own right)
+    Divide(Unsigned) => expressions.compute(instructions.Arithmetic.DivU, size, own left, own right)
+    Remainder(Unsigned) => expressions.compute(instructions.Arithmetic.RemU, size, own left, own right)
+    Divide(Signed) => clear_above(width, expressions.compute(instructions.Arithmetic.DivS, size, extend_sign(width, own left), extend_sign(width, own right)))
+    Remainder(Signed) => clear_above(width, expressions.compute(instructions.Arithmetic.RemS, size, extend_sign(width, own left), extend_sign(width, own right)))
+    And => expressions.compute(instructions.Arithmetic.And, size, own left, own right)
+    Or => expressions.compute(instructions.Arithmetic.Or, size, own left, own right)
+    ExclusiveOr => expressions.compute(instructions.Arithmetic.Xor, size, own left, own right)
+    ShiftLeft => clear_above(width, expressions.compute(instructions.Arithmetic.Shl, size, own left, reduce_amount(width, own right)))
+    ShiftRight(Unsigned) => expressions.compute(instructions.Arithmetic.ShrU, size, own left, reduce_amount(width, own right))
+    ShiftRight(Signed) => clear_above(
+      width, expressions.compute(instructions.Arithmetic.ShrS, size, extend_sign(width, own left), reduce_amount(width, own right)),
+    )
+    RotateLeft => rotate_left(mut locals, width, own left, own right)
+  }
+}
+
+public fn select_comparison(
+  comparison: meaning.IntegerComparison, width: scalar.Width, left: own expressions.Expression, right: own expressions.Expression,
+) -> expressions.Expression
+  requires left.type() == wasm.type_of(width) && right.type() == wasm.type_of(width)
+  ensures result.type() is I32
+{
+  let size = instructions.size_of(width)
+  match comparison {
+    Equal => expressions.compare(instructions.Relation.Eq, size, own left, own right)
+    NotEqual => expressions.compare(instructions.Relation.Ne, size, own left, own right)
+    Less(Unsigned) => expressions.compare(instructions.Relation.LtU, size, own left, own right)
+    LessOrEqual(Unsigned) => expressions.compare(instructions.Relation.LeU, size, own left, own right)
+    Less(Signed) => expressions.compare(instructions.Relation.LtS, size, extend_sign(width, own left), extend_sign(width, own right))
+    LessOrEqual(Signed) => expressions.compare(instructions.Relation.LeS, size, extend_sign(width, own left), extend_sign(width, own right))
+  }
+}
+
+fn arithmetic_of(operator: meaning.CheckedOperator) -> instructions.Arithmetic
+  cost allocations == 0
+{
+  match operator {
+    Add => instructions.Arithmetic.Add
+    Subtract => instructions.Arithmetic.Sub
+    Multiply => instructions.Arithmetic.Mul
+  }
+}
+
+fn overflows_word(
+  locals: mut expressions.Locals, operator: meaning.CheckedOperator, left: own expressions.Expression, right: own expressions.Expression,
+) -> expressions.Expression
+  requires left.type() is I64 && right.type() is I64
+  ensures result.type() is I32 && locals.parameter_count() == old(locals).parameter_count()
+{
+  let size = instructions.Size.I64
+  let (first: left_first, again: left_again) = mut locals.share(own left)
+  let (first: right_first, again: right_again) = mut locals.share(own right)
+  let (first: exact, again: exact_again) = mut locals.share(expressions.compute(arithmetic_of(operator), size, own left_first, own right_first))
+  match operator {
+    Multiply => {
+      let sign = expressions.compute(instructions.Arithmetic.ShrS, size, own exact, number(size, bits: 63))
+      let high = expressions.call_routine(code.Routine.MultiplyHighSigned, own left_again, own right_again)
+      expressions.compare(instructions.Relation.Ne, size, own sign, own high)
+    }
+    Add | Subtract => {
+      let differs_from_left = expressions.compute(instructions.Arithmetic.Xor, size, own exact, copy left_again)
+      let other = if operator is Add { own exact_again } else { own left_again }
+      let differs_from_right = expressions.compute(instructions.Arithmetic.Xor, size, own other, own right_again)
+      let signs = expressions.compute(instructions.Arithmetic.And, size, own differs_from_left, own differs_from_right)
+      expressions.compare(instructions.Relation.LtS, size, own signs, number(size, bits: 0))
+    }
+  }
+}
+
+public fn select_overflow(
+  locals: mut expressions.Locals, operator: meaning.CheckedOperator, width: scalar.Width, left: own expressions.Expression, right: own expressions.Expression,
+) -> expressions.Expression
+  requires left.type() == wasm.type_of(width) && right.type() == wasm.type_of(width)
+  ensures result.type() is I32 && locals.parameter_count() == old(locals).parameter_count()
+{
+  let (extended_left, extended_right, size, extension) = match width {
+    Bits64 => return overflows_word(mut locals, operator, own left, own right)
+    Bits32 => (
+      widen(scalar.Signedness.Signed, own left), widen(scalar.Signedness.Signed, own right), instructions.Size.I64, instructions.Extension.I64Extend32S,
+    )
+    Bits16 => (extend_sign(width, own left), extend_sign(width, own right), instructions.Size.I32, instructions.Extension.I32Extend16S)
+    Bits8 => (extend_sign(width, own left), extend_sign(width, own right), instructions.Size.I32, instructions.Extension.I32Extend8S)
+  }
+  let (first, again) = mut locals.share(expressions.compute(arithmetic_of(operator), size, own extended_left, own extended_right))
+  expressions.compare(instructions.Relation.Ne, size, own first, expressions.convert(extension, own again))
+}
+
+public fn select_conversion(conversion: meaning.IntegerConversion, value: own expressions.Expression) -> expressions.Expression
+  requires match conversion {
+    ZeroExtend(source, ..) | SignExtend(source, ..) | TruncateInteger(source, ..) => value.type() == wasm.type_of(source)
+  }
+  ensures match conversion {
+    ZeroExtend(target, ..) | SignExtend(target, ..) | TruncateInteger(target, ..) => result.type() == wasm.type_of(target)
+  }
+{
+  match conversion {
+    ZeroExtend(source, target) => {
+      if (source is Bits64) == (target is Bits64) { return clear_above(target, own value) }
+      if target is Bits64 { return widen(scalar.Signedness.Unsigned, own value) }
+      clear_above(target, expressions.convert(instructions.Extension.I32WrapI64, own value))
+    }
+    SignExtend(source, target) => {
+      if source is Bits64 && target is Bits64 { return own value }
+      if source is Bits64 { return clear_above(target, expressions.convert(instructions.Extension.I32WrapI64, own value)) }
+      let extended = extend_sign(source, own value)
+      if target is Bits64 { widen(scalar.Signedness.Signed, own extended) } else { clear_above(target, own extended) }
+    }
+    TruncateInteger(source, target) => {
+      if source is Bits64 && target is Bits64 { return own value }
+      if source is Bits64 { return clear_above(target, expressions.convert(instructions.Extension.I32WrapI64, own value)) }
+      if target is Bits64 { return widen(scalar.Signedness.Unsigned, own value) }
+      clear_above(target, own value)
+    }
+  }
+}
