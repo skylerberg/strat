@@ -70,6 +70,8 @@ Replace [budget.strat](native/budget.strat) with a remaining count, one
 ```text
 Budget(remaining: UInt64)
 Budget.spend(mut self, work: UInt64) -> Result[Unit, Exhausted]
+Budget.spend_sum(mut self, first: UInt64, second: UInt64) -> Result[Unit, Exhausted]
+Budget.spend_product(mut self, count: UInt64, unit: UInt64) -> Result[Unit, Exhausted]
 ```
 
 If the charge exceeds the remaining count, fail before doing the work.
@@ -78,10 +80,11 @@ no extra unit to return. A zero charge is valid only for an empty batch.
 Every potentially unbounded computation must encounter positive charges on
 each cycle or consume a finite, prepaid batch.
 
-Check sums and products used to size batches before evaluating them. If the
-mathematical cost exceeds UInt64, no allowance can pay it. Return exhaustion
-before mutation. Split estimates into smaller charges where the cost depends
-on intermediate results. Never wrap, saturate or manufacture a sentinel.
+Centralize overflow checks in `spend_sum` and `spend_product` using checked
+arithmetic so callers do not repeat overflow proofs. If the mathematical cost
+exceeds `UInt64`, no allowance can pay it; return `Exhausted` before mutation.
+Split estimates into smaller charges where the cost depends on intermediate
+results. Never wrap, saturate or manufacture a sentinel.
 
 Construct the meter once at the request boundary. Remove `retry`, `lend`,
 `charge`, exhaustion polling and all access to the count from search policy.
@@ -133,9 +136,16 @@ traversal fits directly in `refine`.
 
 A continuously productive pursuit gets a turn within one cycle of successful
 refinements. This says nothing about how often earlier phases reach `refine`,
-or how much work one visit costs. Measure both. Remove the eager scaled bounds
-pass and `scaling_share`. Keep scaled bounds in the rotation. Preserve the
-precedence of propagation, contradiction detection and model correction.
+or how much work one visit costs. One-step rotation also demotes cheap,
+terminating refinements (`Arrange`, `Rounding`, `Cuts`, `ScaledBounds`) behind
+branching and depth-increasing pursuits (`NearestInstances`, `IntroduceProducts`,
+`Split`) after a single productive step, and removing eager scaling moves
+`ScaledBounds` to the seventh slot. Measure both effects in Slice 2. If
+rotation regresses coverage, reorder `pursuits` or keep terminating refinements
+ahead of branching pursuits using a purely structural rule. Remove the eager
+scaled bounds pass and `scaling_share`. Keep scaled bounds in the rotation.
+Preserve the precedence of propagation, contradiction detection and model
+correction.
 
 ### Bound speculation inside arithmetic
 
@@ -149,11 +159,15 @@ is needed, discard the unfinished examination and return `Outcome.Abandoned`.
 Keep this as the sole representation of a local stop. No other theory or meter
 needs a cap field, a second spending method or a second error type.
 
-A round can be expensive. Charge its inner operations globally. Measure work
-per round and the proportion of requests that exhaust inside the first round.
-If a single product expansion dominates, replace the round limit with a bound
-on candidate generation and compare both strategies on the same queries.
-Do not stack limits without evidence of independent failure modes.
+A round can be expensive. Inside a single round, `known.solve` (simplex
+pivots), `cuts.separate` inside `multiply_violated`, `projection.relate_factors`,
+and `multiply_each` can each consume large work. Charge all inner operations
+globally. Measure work per round and the proportion of requests that exhaust
+inside the first round. If round-1 exhaustion is frequent, replace or pair the
+round limit with a structural cap on simplex pivots, separation trials, or
+candidate generation inside speculative mode, and compare strategies on the
+same queries. Keep any such cap independent of work accounting, and do not
+stack limits without evidence of independent failure modes.
 
 The final examinations in `finish_arithmetic` have no speculative limit. They
 remain subject to global exhaustion. An abandoned examination supplies no
@@ -194,20 +208,21 @@ implementation in every mode. Keep clocks, shared aggregation and file access
 outside search. Accumulate observations per request and publish them once.
 The ordinary path must avoid building traces or rendering queries for reports.
 
-Record the following for each measured request.
+Keep Slice 1 telemetry lean and reusable across all six slices. Avoid building
+elaborate temporary instrumentation solely for the retry and loan machinery
+that Slices 2 and 3 delete. Record the following for each measured request.
 
 - Identify the ordered query by a stable digest of its deterministic rendering,
   query kind and budget class. Retain multiplicity for repeated queries.
   Compare multisets when workers finish in different orders. Report unmatched
-  inputs separately. Keep the rendering available for investigating mismatches.
+  inputs separately. Keep the rendering available only on demand for
+  investigating mismatches.
 - Record native outcome, elapsed native time, initial allowance, consumed work,
-  denied operation and charge, and logical step count. On the baseline, record
-  both attempts separately and their combined time and work. Account for loan
-  work once.
-- Attribute work to its owning subsystem. Count calls, completed rounds and
-  abandonments by arithmetic scope and phase, including minimization. Count
-  visits and productive steps per pursuit. Distinguish a skipped examination
-  from an examination that completed without a step.
+  denied operation and charge, and coarse subsystem totals. On the baseline,
+  record only enough per-attempt outcome and total work to identify retry wins.
+- For Slice 2 evaluation, count arithmetic abandonments and round-1 exhaustions
+  plus pursuit productive steps; keep these counters minimal so they can be
+  retained or removed cleanly.
 - For differential runs, retain the corresponding Z3 outcome per query.
   For fallback measurements, distinguish native time from total request time.
   Do not infer a native success from a successful combined answer.
@@ -229,10 +244,10 @@ Use counts of visited elements for ordinary scans. Include operand sizes for
 arbitrary-precision operations. Use the larger operand length for linear scans
 and the product of operand lengths for schoolbook multiplication. Inspect the
 actual division, normalization and large multiplication implementations before
-choosing their estimates. Count small operands as real work. Document each
-estimate against the operation it approximates. Delete the corresponding
-flat weight or truncating divisor in the same change, including
-`large_effort` in [linear.strat](native/linear.strat).
+choosing their estimates. Count small operands as real work. Express each
+estimate directly in the code and verify its scaling with unit tests rather
+than comments. Delete the corresponding flat weight or truncating divisor in
+the same change, including `large_effort` in [linear.strat](native/linear.strat).
 
 Audit the following paths in measured order of impact. Each row names the
 work to bound and a failure that a focused test should expose.
@@ -248,12 +263,16 @@ work to bound and a failure that a focused test should expose.
 | Bits and rounding | Bit construction, expansion, comparisons and recursive limit computation | Exhaustion interrupts expansion before the result is published |
 | Countermodel and evaluator | Candidate construction, definition evaluation, restoration, fact and goal evaluation | Exhaustion during validation never yields a counterexample |
 
-For shared traversals, first remove avoidable revisits of identical subproblems.
-Include binding environments in the identity where required. Prepay from input
-sizes only when they bound the traversal. Otherwise expose incremental work
-through the existing traversal, using a fallible visitor where necessary.
-A merge delta or explanation length alone cannot bound the work of finding it.
-Do not duplicate a shared algorithm inside the native solver to meter it.
+For shared traversals in `prover.congruence` and `model.strat`, first remove
+avoidable revisits of identical subproblems. Include binding environments in
+the identity where required. Prepay from input sizes only when they bound the
+traversal. Otherwise expose incremental work through the existing traversal,
+using a fallible visitor where necessary. A merge delta or explanation length
+alone cannot bound the work of finding it. Do not duplicate a shared algorithm
+inside the native solver to meter it. Because fallible visitors add capability
+polymorphism across shared package boundaries, gate them on Slice 1 and
+Slice 5 measurements and instrument only traversals that appear as uncharged
+hotspots.
 
 ## Delivery sequence
 
