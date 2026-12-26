@@ -707,10 +707,6 @@ fn finish_block(properties: Properties, body: mir.Body[mir.Written], terminator:
     let value = operand_value(properties, body, outgoing, exit.value)
     mut outgoing.bind(kernel.Holder.Binding(exit.local), own value)
   }
-  if terminator is For(head) && head.iteration is Pull(cursor, ..) {
-    let item = outgoing.contents(resolve(body.locals, cursor).place).summary([])
-    mut outgoing.bind(kernel.Holder.Binding(local: head.part), own item)
-  }
 }
 
 fn verify_edges(states: List[Option[kernel.Flow]], targets: List[UInt64], outgoing: kernel.Flow)
@@ -1292,14 +1288,18 @@ type Partition(element: view mir.Place, loan: UInt64)
 fn partitions(body: mir.Body[mir.Written]) -> Map[UInt64, Partition] {
   var by_region: Map[UInt64, Partition] = [:]
   for block in body.blocks {
-    let For(head) = block.terminator else { continue }
-    let Some(iteration) = head.elements else { continue }
+    let (entry, selected) = match block.terminator {
+      For(head) => (head.body.entry, head.elements)
+      Fork(tasks: Producer(worker, ..), ..) => (worker.body.entry, worker.elements)
+      _ => continue
+    }
+    let Some(iteration) = selected else { continue }
     let SequenceElement(place, ..) = iteration.element else { continue }
-    let Some(entry_block) = body.blocks.get(head.body.entry) else { continue }
+    let Some(entry_block) = body.blocks.get(entry) else { continue }
     for statement in entry_block.statements {
       if statement.kind is Added(LoanStart(loan, duration: LoopBody, borrowed: Borrow(place: collection, ..), ..))
         && collection == iteration.collection {
-        mut by_region.insert(head.body.entry, Partition(element: place, loan))
+        mut by_region.insert(entry, Partition(element: place, loan))
         break
       }
     }
@@ -1389,7 +1389,7 @@ fn OwnershipResult.body(
   let elements = partitions(body)
   let parallel = has_tasks(body)
   var borrowed_after: Map[moves.ProgramStep, Set[moves.PlacePath]] = [:]
-  var events: List[Events] = if parallel { List.filled(Events(accesses: [], terminator: 0), body.blocks.length()) } else { [] }
+  var events: List[List[Access]] = if parallel { List.filled([], body.blocks.length()) } else { [] }
   let initializations = analysis.entry_states()
   var initialized = initializations.create_state()
   var cursor = live.start()
@@ -1417,7 +1417,6 @@ fn OwnershipResult.body(
     }
     let last_step = basic.statements.length()
     mut self.resolve(body, flow, analysis, initialized, mut cursor.live_at(block, last_step), block, step: last_step, is_value_consumed: false, mut point, mut resolved)
-    let start = if accesses is Some(records) { records.length() } else { 0 }
     mut self.operands(properties, body, analysis, mut initialized, flow, flow.active(mut cursor.live_at(block, last_step + 1), output: None, parent: None),
       analysis.effects_in(block).terminator, contract.kind, mut accesses)
     mut self.resolve(
@@ -1432,11 +1431,11 @@ fn OwnershipResult.body(
           mut self.returned(properties, body, captures, contract, operand_value(properties, body, flow, operand), basic.terminator_origin)
         }
       }
-      Cancel(..) | For(_) | Fork(..) | Branch(..) | Switch(_) | SwitchValue(_) | BranchEnd(_) | IterationEnd(_)
+      Cancel(..) | For(_) | Submit(..) | Fork(..) | Branch(..) | Switch(_) | SwitchValue(_) | TaskEnd(_) | IterationEnd(_)
       | While(..) | Goto(_) | Unreachable | Todo(_) => {}
     }
     if own accesses is Some(records) {
-      events[block] = Events(accesses: own records, terminator: start)
+      events[block] = own records
     }
     finish_block(properties, body, basic.terminator, mut flow)
     match basic.terminator {
@@ -1690,12 +1689,8 @@ public fn Finding.describe(self) -> diagnostic.Description[front_diagnostics.Nod
   )
 }
 
-type Events(accesses: List[Access], terminator: UInt64)
-  invariant terminator <= accesses.length()
-
 fn has_tasks(body: mir.Body[mir.Written]) -> Bool {
-  body.blocks.any(fn(block) { block.terminator is Fork(..)
-    || (block.terminator is For(head) && head.loop.schedule is Concurrent(..)) })
+  body.blocks.any(fn(block) { block.terminator is Fork(..) })
 }
 
 fn record_effects(records: mut List[Access], flow: kernel.Flow, operation: kernel.Operation, origin: core.Origin)
@@ -1715,68 +1710,60 @@ fn observe_access(events: mut Option[List[Access]], flow: kernel.Flow, operation
   if mut events is Some(records) { record_effects(mut records, flow, operation, origin) }
 }
 
-fn OwnershipResult.tasks(mut self, properties: Properties, body: mir.Body[mir.Written], events: List[Events]) can panic {
+fn OwnershipResult.tasks(mut self, properties: Properties, body: mir.Body[mir.Written], events: List[List[Access]]) can panic {
   let tree = body.region_tree()
-  for index, basic in body.blocks.enumerate() {
-    match basic.terminator {
-      Fork(branches, ..) => {
-        var prior: Map[Option[kernel.Holder], List[view Access]] = [:]
-        for branch in branches {
-          let blocks = tree.list_blocks(branch)
-          for block in blocks {
-            for access in events[block].accesses {
-              if prior.get(access.effect.place.resource()) is Some(siblings) {
-                for sibling in siblings { mut self.compare(sibling, access, kernel.Schedule.Parallel) }
-              }
-            }
-          }
-          for block in blocks {
-            for access in events[block].accesses {
-              mut prior.get_or_insert(access.effect.place.resource(), default: []).push(access)
-            }
+  for basic in body.blocks {
+    let Fork(tasks, ..) = basic.terminator else { continue }
+    var prior: Map[Option[kernel.Holder], List[view Access]] = [:]
+    for (blocks, worker) in tree.parallel_groups(tasks) {
+      for block in blocks {
+        for access in events[block] {
+          if prior.get(access.effect.place.resource()) is Some(siblings) {
+            for sibling in siblings { mut self.compare(sibling, access, kernel.Schedule.Parallel) }
           }
         }
       }
-      For(head) if head.loop.schedule is Concurrent(..) => {
-        let blocks = tree.list_blocks(head.body)
-        if head.iteration is Pull(..) {
-          if properties.contains_borrows(body.locals[head.part].local_type) {
-            mut self.reject(diagnostic.OwnershipCode.DataRace, head.loop.origin)
-          }
-          let header = events[index]
-          for producer in header.accesses[header.terminator..] {
-            for block in blocks {
-              for access in events[block].accesses { mut self.compare(producer, access, kernel.Schedule.Parallel) }
-            }
-          }
-        }
-        let element = if head.elements is Some(iteration) && iteration.element is SequenceElement(place, ..)
-          && place.projections.last() is Some(Element(selection: Iteration(node), ..)) {
-          Some(kernel.Part.Iteration(node))
-        } else { None }
-        var partitioned: List[view Access] = []
-        var shared: List[view Access] = []
-        for block in blocks {
-          for access in events[block].accesses {
-            if access.effect.place.root is Local(local) && head.owns_local(local) { continue }
-            if element is Some(part) && access.effect.place.path.contains(part) {
-              mut partitioned.push(access)
-            } else if access.effect.action.exclusive() {
-              mut self.compare(access, access, kernel.Schedule.Parallel)
-            } else if element is Some(_) {
-              mut shared.push(access)
-            }
-          }
-        }
-        for indexed in partitioned {
-          for read in shared {
-            if indexed.effect.place.resource() == read.effect.place.resource() {
-              mut self.compare(indexed, read, kernel.Schedule.Parallel)
-            }
-          }
+      for block in blocks {
+        for access in events[block] {
+          mut prior.get_or_insert(access.effect.place.resource(), default: []).push(access)
         }
       }
-      _ => {}
+      if worker is Some(iteration) {
+        if properties.contains_borrows(body.locals[iteration.parameter].local_type) {
+          mut self.reject(diagnostic.OwnershipCode.DataRace, basic.terminator_origin)
+        }
+        mut self.compare_iterations(events, blocks, iteration)
+      }
+    }
+  }
+}
+
+fn OwnershipResult.compare_iterations(mut self, events: List[List[Access]], blocks: List[UInt64], worker: mir.Worker)
+  can panic
+{
+  let element = if worker.elements is Some(iteration) && iteration.element is SequenceElement(place, ..)
+    && place.projections.last() is Some(Element(selection: Iteration(node), ..)) {
+    Some(kernel.Part.Iteration(node))
+  } else { None }
+  var partitioned: List[view Access] = []
+  var shared: List[view Access] = []
+  for block in blocks {
+    for access in events[block] {
+      if access.effect.place.root is Local(local) && worker.owns_local(local) { continue }
+      if element is Some(part) && access.effect.place.path.contains(part) {
+        mut partitioned.push(access)
+      } else if access.effect.action.exclusive() {
+        mut self.compare(access, access, kernel.Schedule.Parallel)
+      } else if element is Some(_) {
+        mut shared.push(access)
+      }
+    }
+  }
+  for indexed in partitioned {
+    for read in shared {
+      if indexed.effect.place.resource() == read.effect.place.resource() {
+        mut self.compare(indexed, read, kernel.Schedule.Parallel)
+      }
     }
   }
 }

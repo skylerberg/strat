@@ -186,16 +186,8 @@ fn visit_written[capability Granted](statement: Written, visit: (fn(Place, Optio
 fn visit_loop_head[capability Granted](head: LoopHead, visit: (fn(Place, Option[view types.Type]) can Granted modifies captures))
   can Granted
 {
-  match head.iteration {
-    Range(start, stop, ..) => {
-      visit_operand(start, visit)
-      visit_operand(stop, visit)
-    }
-    Pull(cursor, next, ..) => {
-      visit_untyped_place(cursor, visit)
-      visit_callee(next, visit)
-    }
-  }
+  visit_operand(head.bounds.start, visit)
+  visit_operand(head.bounds.stop, visit)
   if head.elements is Some(elements) {
     visit_untyped_place(elements.collection, visit)
     if elements.element is SequenceElement(place, ..) {
@@ -229,9 +221,10 @@ fn visit_terminator[capability Granted](terminator: Terminator, visit: (fn(Place
       visit_tested_constants(choice, visit)
     }
     For(head) => visit_loop_head(head, visit)
+    Submit(argument, ..) => visit_operand(argument, visit)
     Goto(_) | While(..)
     | Fork(..)
-    | BranchEnd(_)
+    | TaskEnd(_)
     | IterationEnd(_)
     | Return(None)
     | Cancel(returned: None, ..)
@@ -493,32 +486,26 @@ public type Statement[Added](kind: StatementKind[Added], origin: core.Origin)
 public type Resumption(winner: UInt64, exits: List[EarlyExit])
 
 public type LoopHead(
-  iteration: Iteration,
+  bounds: LoopRange,
   part: UInt64,
   elements: Option[LoopElements],
   body: RegionId,
   after: UInt64,
-  loop: LoopInfo,
+  node: UInt64,
 )
 
-let no_resumption: Option[Resumption] = None
+public type Worker(
+  body: RegionId,
+  parameter: UInt64,
+  locals_end: UInt64,
+  elements: Option[LoopElements],
+)
 
-public fn LoopHead.resumption(self) -> view Option[Resumption]
-  views self
+public fn Worker.owns_local(self, local: UInt64) -> Bool
   cost time O(1)
   cost allocations == 0
 {
-  match self.loop.schedule {
-    Concurrent(resumption, ..) => resumption
-    Sequential => no_resumption
-  }
-}
-
-public fn LoopHead.owns_local(self, local: UInt64) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  self.loop.schedule is Concurrent(locals_end: limit, ..) && self.part <= local && local < limit
+  self.parameter <= local && local < self.locals_end
 }
 
 public type Choice[Subject, Key: Comparable](
@@ -549,19 +536,24 @@ fn Choice[Subject, Key: Comparable].visit_targets[capability Granted](self, visi
   }
 }
 
+public type Tasks =
+  | Branches(regions: List[RegionId])
+  | Producer(region: RegionId, worker: Worker)
+
 public type Terminator =
   | Goto(target: UInt64)
   | Branch(condition: Operand, yes: UInt64, no: UInt64)
   | Switch(choice: Choice[Place, types.VariantIndex])
   | indirect SwitchValue(choice: Choice[Operand, constructors.TestedValue])
   | indirect For(head: LoopHead)
-  | Fork(
+  | Submit(argument: Operand, worker: RegionId, accepted: UInt64, rejected: UInt64)
+  | indirect Fork(
     fork: UInt64,
-    branches: List[RegionId],
+    tasks: Tasks,
     join: Option[UInt64],
     resumption: Option[Resumption],
   )
-  | BranchEnd(branch: BranchId)
+  | TaskEnd(task: Task)
   | IterationEnd(loop_block: UInt64)
   | Return(value: Option[Operand])
   | Cancel(
@@ -611,9 +603,11 @@ internal fn Body[Added].from_fields(
     invariant forall i in 0..index => blocks[i].region.entry < blocks.length()
     invariant forall i in 0..index => blocks[blocks[i].region.entry].region.entry == blocks[i].region.entry
   {
-    if blocks[index].terminator is For(head) && head.loop.schedule is Concurrent(locals_end: limit, ..)
-      && (head.part >= limit || limit > locals.length()) {
-      return Err("the MIR iteration locals are out of range")
+    if blocks[index].terminator is Fork(tasks: Producer(worker, ..), join, ..) {
+      if join is None { return Err("a MIR producer has no join") }
+      if worker.parameter >= worker.locals_end || worker.locals_end > locals.length() {
+        return Err("the MIR worker locals are out of range")
+      }
     }
     let entry = blocks[index].region.entry
     if entry >= blocks.length() {
@@ -719,8 +713,8 @@ public fn Body[Added].list_task_regions(self) -> List[RegionId] {
   var regions: List[RegionId] = []
   for basic in self.blocks {
     match basic.terminator {
-      For(head) if !(head.loop.schedule is Sequential) => mut regions.push(copy head.body)
-      Fork(branches, ..) => mut regions.append_items(branches)
+      Fork(tasks: Producer(worker, ..), ..) => mut regions.push(copy worker.body)
+      Fork(tasks: Branches(branches), ..) => mut regions.append_items(branches)
       _ => {}
     }
   }
@@ -730,32 +724,60 @@ public fn Body[Added].list_task_regions(self) -> List[RegionId] {
 public opaque type RegionTree(
   members: Map[RegionId, List[UInt64]],
   children: Map[RegionId, List[RegionId]],
-  pull_headers: Map[RegionId, UInt64],
 )
 
 public fn Body[Added].region_tree(self) -> RegionTree {
   var members: Map[RegionId, List[UInt64]] = [:]
   var children: Map[RegionId, List[RegionId]] = [:]
-  var pull_headers: Map[RegionId, UInt64] = [:]
   for index, block in self.blocks.enumerate() {
     mut members.get_or_insert(block.region, default: []).push(index)
-    match block.terminator {
-      While(header, ..) => mut children.get_or_insert(block.region, default: []).push(header)
-      For(head) => {
-        mut children.get_or_insert(block.region, default: []).push(head.body)
-        if head.iteration is Pull(..) {
-          mut pull_headers.insert(head.body, index)
-        }
-      }
-      Fork(branches, ..) => mut children.get_or_insert(block.region, default: []).append_items(branches)
-      Goto(_) | Branch(..) | Switch(_) | SwitchValue(_) | BranchEnd(_) | IterationEnd(_) | Return(_) | Cancel(..)
-      | Unreachable | Todo(_) => {}
-    }
+    block.terminator.visit_regions(fn(region) modifies children {
+      mut children.get_or_insert(block.region, default: []).push(region)
+    })
   }
-  RegionTree(members: own members, children: own children, pull_headers: own pull_headers)
+  RegionTree(members: own members, children: own children)
+}
+
+public fn Terminator.visit_regions[capability Granted](self, visit: (fn(RegionId) can Granted modifies captures))
+  can Granted
+{
+  match self {
+    While(header, ..) => visit(header)
+    For(head) => visit(head.body)
+    Fork(tasks: Producer(region, ..), ..) => visit(region)
+    Submit(worker, ..) => visit(worker)
+    Fork(tasks: Branches(branches), ..) => for branch in branches { visit(branch) }
+    Goto(_) | Branch(..) | Switch(_) | SwitchValue(_) | TaskEnd(_) | IterationEnd(_) | Return(_) | Cancel(..)
+    | Unreachable | Todo(_) => {}
+  }
+}
+
+public type ParallelGroup(blocks: List[UInt64], worker: Option[view Worker])
+
+public fn RegionTree.parallel_groups(self, tasks: view Tasks) -> List[ParallelGroup]
+  views tasks
+  can panic
+{
+  match tasks {
+    Branches(branches) => {
+      var groups: List[ParallelGroup] = List.with_capacity(branches.length())
+      for branch in branches { mut groups.push(ParallelGroup(blocks: self.list_blocks(branch), worker: None)) }
+      own groups
+    }
+    Producer(region, worker) => [
+      ParallelGroup(blocks: self.descendants(region, except: Some(worker.body)), worker: None),
+      ParallelGroup(blocks: self.list_blocks(worker.body), worker: Some(worker)),
+    ]
+  }
 }
 
 public fn RegionTree.list_blocks(self, region: RegionId) -> List[UInt64]
+  can panic
+{
+  self.descendants(region, except: None)
+}
+
+fn RegionTree.descendants(self, region: RegionId, except: Option[RegionId]) -> List[UInt64]
   can panic
 {
   var blocks: List[UInt64] = []
@@ -764,6 +786,7 @@ public fn RegionTree.list_blocks(self, region: RegionId) -> List[UInt64]
     let Some(current) = mut pending.try_pop() else {
       break
     }
+    if except == Some(current) { continue }
     let members = self.members[current]
     mut blocks.append_items(members)
     if self.children.get(current) is Some(children) {
@@ -792,7 +815,6 @@ fn LoopHead.visit_successors[capability Granted](self, visit: (fn(UInt64) can Gr
 {
   visit(self.body.entry)
   visit(self.after)
-  visit_exits(self.resumption(), visit)
 }
 
 public fn Terminator.visit_direct_successors[capability Granted](self, visit: (fn(UInt64) can Granted modifies captures))
@@ -808,14 +830,20 @@ public fn Terminator.visit_direct_successors[capability Granted](self, visit: (f
     Switch(choice) => choice.visit_targets(visit)
     SwitchValue(choice) => choice.visit_targets(visit)
     For(head) => head.visit_successors(visit)
-    Fork(branches, join, resumption, ..) => {
-      for branch in branches {
-        visit(branch.entry)
+    Submit(worker, accepted, rejected, ..) => {
+      visit(worker.entry)
+      visit(accepted)
+      visit(rejected)
+    }
+    Fork(tasks, join, resumption, ..) => {
+      match tasks {
+        Branches(branches) => for branch in branches { visit(branch.entry) }
+        Producer(region, ..) => visit(region.entry)
       }
       visit_exits(resumption, visit)
       if join is Some(join_block) { visit(join_block) }
     }
-    BranchEnd(_) | IterationEnd(_) | Cancel(..) | Return(_) | Unreachable | Todo(_) => {}
+    TaskEnd(_) | IterationEnd(_) | Cancel(..) | Return(_) | Unreachable | Todo(_) => {}
   }
 }
 
@@ -835,14 +863,19 @@ fn Body[Added].group(self, groups: Map[UInt64, UInt64], node: UInt64) -> view Te
   self.blocks[block].terminator
 }
 
-fn Body[Added].dataflow_targets(self, groups: Map[UInt64, UInt64], terminator: Terminator) -> List[UInt64]
+fn Body[Added].dataflow_targets(self, groups: Map[UInt64, UInt64], continuations: Map[RegionId, UInt64], terminator: Terminator) -> List[UInt64]
   can panic
 {
   var targets: List[UInt64] = []
   let visit = fn(target: UInt64) modifies targets { mut targets.push(target) }
   match terminator {
+    TaskEnd(Iteration(node)) => {
+      let Fork(tasks: Producer(worker, ..), ..) = self.group(groups, node) else { panic("a worker ends outside its group") }
+      visit(continuations[worker.body])
+    }
+    Fork(tasks: Producer(region, ..), ..) => visit(region.entry)
     IterationEnd(loop_block) => read_loop_head(self, loop_block).visit_successors(visit)
-    Fork(branches, join: Some(join_block), resumption, ..) => {
+    Fork(tasks: Branches(branches), join: Some(join_block), resumption, ..) => {
       let first = match branches.first() {
         Some(branch) => branch.entry
         None => join_block
@@ -850,8 +883,8 @@ fn Body[Added].dataflow_targets(self, groups: Map[UInt64, UInt64], terminator: T
       visit(first)
       visit_exits(resumption, visit)
     }
-    BranchEnd(branch) => match self.group(groups, node: branch.fork) {
-      Fork(branches, join, resumption, ..) => {
+    TaskEnd(Branch(branch)) => match self.group(groups, node: branch.fork) {
+      Fork(tasks: Branches(branches), join, resumption, ..) => {
         if branch.index >= branches.length() {
           panic("compiler bug in MIR: branch ${branch.index} is out of range")
         }
@@ -865,7 +898,6 @@ fn Body[Added].dataflow_targets(self, groups: Map[UInt64, UInt64], terminator: T
     }
     Cancel(task, number, winner, returned) => {
       let exits: view Option[Resumption] = match self.group(groups, node: task.group()) {
-        For(head) => head.resumption()
         Fork(resumption, ..) => resumption
         _ => panic("compiler bug in MIR: cancellation outside a task group")
       }
@@ -909,10 +941,11 @@ public fn Body[Added].dataflow_successors(self) -> BlockSuccessors
   ensures result.block_count() == self.blocks.length()
 {
   var groups: Map[UInt64, UInt64] = [:]
+  var continuations: Map[RegionId, UInt64] = [:]
   for block, basic in self.blocks.enumerate() {
     match basic.terminator {
       Fork(fork, ..) => mut groups.insert(fork, block)
-      For(head) if head.resumption() is Some(_) => mut groups.insert(head.loop.node, block)
+      Submit(worker, accepted, ..) => mut continuations.insert(worker, accepted)
       _ => {}
     }
   }
@@ -922,7 +955,7 @@ public fn Body[Added].dataflow_successors(self) -> BlockSuccessors
     invariant edges.length() == visited.length()
     invariant forall target: UInt64 in edges => target < block_count
   {
-    let targets = self.dataflow_targets(groups, basic.terminator)
+    let targets = self.dataflow_targets(groups, continuations, basic.terminator)
     for index in 0..targets.length()
       invariant forall j in 0..index => targets[j] < block_count
     {
@@ -1047,20 +1080,28 @@ fn renumber_terminator(renumbered: List[Option[UInt64]], terminator: mut Termina
     For(head) => {
       head.body.entry = read_renumbered_target(renumbered, block: head.body.entry)
       head.after = read_renumbered_target(renumbered, block: head.after)
-      if mut head.loop.schedule is Concurrent(resumption, ..) {
-        renumber_resumption(renumbered, mut resumption)
-      }
     }
-    Fork(branches, join, resumption, ..) => {
-      for branch in mut branches {
-        branch.entry = read_renumbered_target(renumbered, block: branch.entry)
+    Submit(worker, accepted, rejected, ..) => {
+      worker.entry = read_renumbered_target(renumbered, block: worker.entry)
+      accepted = read_renumbered_target(renumbered, block: accepted)
+      rejected = read_renumbered_target(renumbered, block: rejected)
+    }
+    Fork(tasks, join, resumption, ..) => {
+      match mut tasks {
+        Branches(branches) => for branch in mut branches {
+          branch.entry = read_renumbered_target(renumbered, block: branch.entry)
+        }
+        Producer(region, worker) => {
+          region.entry = read_renumbered_target(renumbered, block: region.entry)
+          worker.body.entry = read_renumbered_target(renumbered, block: worker.body.entry)
+        }
       }
       if join is Some(join_block) {
         join = Some(read_renumbered_target(renumbered, block: join_block))
       }
       renumber_resumption(renumbered, mut resumption)
     }
-    BranchEnd(_) | Cancel(..) | Return(_) | Unreachable | Todo(_) => {}
+    TaskEnd(_) | Cancel(..) | Return(_) | Unreachable | Todo(_) => {}
   }
 }
 
@@ -1096,18 +1137,10 @@ public fn read_loop_head[Added](body: Body[Added], loop_block: UInt64) -> view L
   }
 }
 
-fn note_terminator_changes[capability Granted](
-  changed: mut List[Changed],
-  basic: BasicBlock[Written],
-  list_modified: (fn(Callee, UInt64) -> Option[List[types.Modified]] can Granted),
-)
-  can Granted
-{
+fn note_terminator_changes(changed: mut List[Changed], basic: BasicBlock[Written]) {
   let origin = basic.terminator_origin
   match basic.terminator {
-    For(head) => if head.iteration is Pull(cursor, next, ..) {
-      note_passed_changed(mut changed, origin, callee: next, position: 0, place: cursor, list_modified: list_modified)
-    }
+    For(_) | Submit(..) => {}
     Cancel(winner, returned, ..) => {
       mut changed.push(Changed(origin: origin, place: Place(root: Root.Local(local: winner), projections: []), is_elements: false))
       if returned is Some(cancel_return) {
@@ -1120,7 +1153,7 @@ fn note_terminator_changes[capability Granted](
     | Switch(_)
     | SwitchValue(_)
     | Fork(..)
-    | BranchEnd(_)
+    | TaskEnd(_)
     | IterationEnd(_)
     | Return(_)
     | Unreachable
@@ -1198,7 +1231,7 @@ fn PlaceWrites.note_block[capability Granted](
       Added(_) => {}
     }
   }
-  note_terminator_changes(mut self.changes, basic, list_modified)
+  note_terminator_changes(mut self.changes, basic)
 }
 
 public fn list_graph_changed_places[capability Granted](
@@ -1223,9 +1256,6 @@ public fn RegionTree.list_changed_places[capability Granted](
   can panic, Granted
 {
   var writes = PlaceWrites.default()
-  if self.pull_headers.get(region) is Some(header) {
-    note_terminator_changes(mut writes.changes, body.blocks[header], list_modified)
-  }
   for index in self.list_blocks(region) {
     mut writes.note_block(body.locals, body.blocks[index], list_modified)
   }
@@ -1479,27 +1509,13 @@ internal fn Task.group(self) -> UInt64
   }
 }
 
-public type Iteration =
-  | Range(start: Operand, stop: Operand, is_inclusive: Bool)
-  | Pull(cursor: Place, next: Callee, next_origin: core.Origin)
-  invariant match self {
-    Pull(next, ..) => next.target is Function(..)
-    _ => true
-  }
+public type LoopRange(start: Operand, stop: Operand, is_inclusive: Bool)
 
 public type LoopElement =
   | FromCall(local: UInt64)
   | SequenceElement(place: Place, mode: language.Mode)
 
 public type LoopElements(element: LoopElement, collection: Place)
-
-public type Schedule = Sequential | Concurrent(locals_end: UInt64, resumption: Option[Resumption])
-
-public type LoopInfo(
-  node: UInt64,
-  schedule: Schedule,
-  origin: core.Origin,
-)
 
 public type CancelReturn(value: Operand, local: UInt64)
 
