@@ -41,50 +41,21 @@ void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, 
   strat_runtime_install_hooks(&hooks);
 }
 
-static strat_callback_nothing worker_body, monitor_body, poller_body;
 static strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 waiter;
 
-void install_callbacks(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller,
-                       strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 descriptor_waiter) {
-  worker_body = worker;
-  monitor_body = monitor;
-  poller_body = event_poller;
-  waiter = descriptor_waiter;
-}
+void install_waiter(strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 descriptor_waiter) { waiter = descriptor_waiter; }
 
 int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, uint64_t ticket, bool has_limit,
                                uint64_t limit) {
   return waiter.call(waiter.context, descriptor, key, writing, ticket, has_limit, limit);
 }
 
-static strat_callback_uint64_nothing holder;
+void enter_thread(void) { strat_runtime_enter_thread(); }
 
-void install_holder(strat_callback_uint64_nothing hold) { holder = hold; }
-
-void call_holder(uint64_t task) { holder.call(holder.context, task); }
-
-static void *run_thread(void *argument) {
-  const strat_callback_nothing *body = argument;
-  sigset_t masked;
-  sigfillset(&masked);
-  static const int received[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGURG };
-  for (size_t index = 0; index < sizeof received / sizeof *received; index++) sigdelset(&masked, received[index]);
-  pthread_sigmask(SIG_SETMASK, &masked, NULL);
-  strat_runtime_enter_thread();
-  body->call(body->context);
-  return NULL;
-}
-
-static bool start_thread(strat_callback_nothing *body) {
+bool start_thread(strat_callback_nothing body) {
   pthread_t thread;
-  return pthread_create(&thread, NULL, run_thread, body) == 0 && pthread_detach(thread) == 0;
+  return pthread_create(&thread, NULL, (void *(*)(void *))body.call, body.context) == 0 && pthread_detach(thread) == 0;
 }
-
-bool start_worker(void) { return start_thread(&worker_body); }
-
-bool start_monitor(void) { return start_thread(&monitor_body); }
-
-bool start_poller(void) { return start_thread(&poller_body); }
 
 static void ignore_interrupt(int number) { (void)number; }
 
@@ -254,3 +225,9 @@ void drain_signal_pipe(void) {
 }
 
 void unblock_signals(void) { pthread_sigmask(SIG_UNBLOCK, &signal_set, NULL); }
+
+static strat_callback_nothing worker_body;
+
+void install_worker(strat_callback_nothing worker) { worker_body = worker; }
+
+bool start_worker(void) { return start_thread(worker_body); }
