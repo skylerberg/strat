@@ -17,7 +17,7 @@ after its last consumer has a verified replacement.
 | `for i in start..stop` or `start..=stop` | Evaluate both bounds once and preserve endpoint semantics. |
 | `for x in items` or `for x in make_items()` | Evaluate an indexed collection once. Borrow each element for reading or copy a `Plain` value. Keep the collection alive through loop exit. |
 | `for x in mut items` | Borrow each mutable element exclusively. Preserve the length and the loan on the collection. |
-| `for x in own items` | Retain explicit consumption where a counted implementation can move each element once and dispose of the remainder safely. Preserve existing owned array behavior. |
+| `for x in own items` | Keep the current cursor path unless the migration in section 2 succeeds. Preserve existing owned array behavior. |
 | `for x in cursor` | Use an explicit advance in a sequential `while` loop if the proof migration succeeds. |
 | `concurrent for` | Apply the same counted domain rules, subject to task ownership checks. Replace concurrent stream consumption only after demonstrating equivalent structured concurrency. |
 
@@ -36,36 +36,33 @@ proposed rules. Preserve its extraction order. Check named arrays separately
 from the [conversion of plain list literals](../strat/type_checker/sequences.strat).
 That conversion cannot decide the ownership policy for arrays.
 
-### 2. Preserve explicit moves where possible
+### 2. Decide whether to retire cursor-backed ownership iteration
 
-Start with `List[T]` for arbitrary `T`. Trace `Elements` with `Mode.Own`
-through pattern binding, [MIR construction](../strat/mir/builder.strat),
-move analysis, drop elaboration, constant evaluation and code generation.
-Identify which operation transfers ownership of storage and which operation
-records that a slot has been consumed. An induction variable alone gives
-no authority to move out of a borrowed place.
+Choose between keeping the existing cursor lowering for `for x in own items`
+and retiring that syntax for cursor-backed collections. Keep it by default.
+Do not add a counted move path to `Elements`. That would give the compiler
+a second implementation of partial consumption and cleanup alongside
+[ListCursor](../standard/list.strat).
 
-For a sequential loop, establish that the consumed prefix has transferred
-to the body and the loop owns the untouched suffix. Check the boundary
-after extracting the element and before entering the body. Exercise empty
-input, destructuring, zero-sized elements, `continue`, `break`, return,
-propagated failure and panic under the existing cleanup rules. Compare
-constant evaluation with execution. Preserve order, capacity where
-observable, and the existing cost and allocation bounds.
+Retirement requires both of the following demonstrations.
 
-For a concurrent loop, identify the owner before submission, after acceptance
-and on rejection. Account for cancellation with tasks in flight. A count of
-completed tasks cannot identify a consumed prefix when tasks finish out of
-order. Require evidence of exactly one owner for every element at each
-transfer.
+- **Sequential consumption.** Pass the proof experiment in section 3.
+  Use read iteration where the body only reads or copies `Plain` values.
+  For actual moves, use an explicit cursor. Preserve the extraction order
+  of each collection, including heaps. Check empty input, destructuring,
+  zero-sized elements, `continue`, `break`, return, propagated failure and
+  panic against the existing cleanup rules. Compare constant evaluation
+  with execution. Preserve observable capacity and cost bounds.
+- **Concurrent consumption.** Demonstrate that
+  [a task can take ownership of a list element](../integration-tests/codegen/concurrent/a_concurrent_loop_takes_the_elements_of_a_list.strat)
+  and suspend while other tasks run. A sequential `while` loop cannot
+  replace this behavior. Check that the producer drops a rejected element
+  exactly once and releases the unsubmitted suffix. Check cancellation
+  with accepted tasks still running. The channel experiment alone cannot
+  establish these claims for owned collections.
 
-Repeat the analysis for deque, map, set and their sorted variants where
-supported. Check the relation between cursor order and indexed order,
-including the representation of map entries. Record the decision for each
-type and schedule. Keep the existing consuming path if counted lowering
-would duplicate cursor storage management or require an unapproved Core
-change. Removing explicit ownership syntax would need a separate language
-decision and a demonstrated migration for its callers.
+If either demonstration fails, keep the current syntax and lowering.
+Record the failed claim before considering any narrower language change.
 
 ### 3. Replace stateful iteration only where the replacement suffices
 
@@ -116,12 +113,26 @@ earlier handlers are running. A sequential receive loop would serialize
 handlers. A fixed worker limit changes admission and can block a handler
 that depends on a later arrival.
 
-Investigate one scoped channel operation built from the existing
-[task primitives](../standard/tasks.strat). Demonstrate both dispatch sites
-with the released compiler. Check borrowed captures, capability propagation,
-ownership of rejected messages, cancellation of a blocked receiver and
-joining all accepted tasks before releasing captures. Preserve HTTP shutdown
-and the HTTP/2 ordering of response completion and outbound channel closure.
+First test borrowed captures with the released compiler, before changing
+either dispatcher. Build a minimal scoped channel operation inside
+[standard.tasks](../standard/tasks.strat) using the internal `spawn` and
+`join` primitives. Pass a handler with the HTTP/2 signature
+`fn(own Arrival) can Granted` that borrows a caller local. Invoke it from
+a task that also uses `admission` and `drained`. The caller closes
+`outbound` after the group joins.
+
+`spawn` takes `work: own fn(UInt64)`. [Moving the function](../GUIDE.md)
+preserves its capture dependencies. Verify that all accepted tasks can
+use the borrowed bindings until the join and that the caller regains
+access afterward. Include a negative test for an escaping borrow. Check
+that the handler can receive an owned message and use its granted
+capabilities through the task callback. If this requires a compiler
+exception, exposed task handles or unchecked lifetimes, stop the
+experiment and retain concurrent pull iteration.
+
+Then demonstrate both dispatch sites. Check ownership of rejected messages,
+cancellation of a blocked receiver, HTTP shutdown and the HTTP/2 ordering
+of response completion and outbound channel closure.
 
 Use deterministic channel handshakes. Have the first handler wait for a
 signal from the second while the input channel remains open. Separately
@@ -197,9 +208,13 @@ stream to complete the migration.
 
 Keep [owned loop cleanup](../strat/pipeline/owned_loops.tests.strat),
 order, cost, escape and race claims wherever the behavior survives.
-Add one focused test per rejected form using `diagnostic.TypesCode.NotIterable`
-or the integration prefix `types.not_iterable`. Test temporary evaluation
-count, lifetime and access mode independently. Keep the
+For each form rejected as non-iterable, assert the diagnostic at the
+iterable expression. [The checker](../strat/type_checker/inference_diagnostics.strat)
+maps `InferenceDiagnostic.NotIterableLoop` to
+`diagnostic.Code.Types(diagnostic.TypesCode.NotIterable)`. Use the
+[integration prefix](../strat/support/diagnostic.strat) `types.not_iterable`.
+Test temporary evaluation count, lifetime and access mode independently.
+Keep the
 [prebuilt cursor edit scenario](../integration-tests/incremental/edited_bodies.tests.strat)
 exercising the surviving cursor API.
 
