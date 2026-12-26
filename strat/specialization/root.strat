@@ -22,6 +22,7 @@ public fn list_declared_uses(item: core.Definition) -> types.CapabilitySet
 {
   match item {
     Function(effects, ..) | Capability(body: Callable(effects, ..), ..) => copy effects.capabilities
+    Capability(body: Sink(..), ..) => copy core.sink_effects.capabilities
     Test(capabilities, ..) | TestGroup(capabilities, ..)
     | Type(clauses: Checked(invariants: Runtime(capabilities, ..), ..), ..) => copy capabilities
     _ => panic("Expected an executable declaration")
@@ -161,18 +162,25 @@ public fn select_arm(
   Some((index, own refined))
 }
 
+let unrolled_length: UInt64 = 64
+
 type Member =
   | Variant(tag: types.VariantIndex, name: String, field_count: UInt64)
   | Field(index: types.FieldIndex, variant: Option[types.VariantIndex], name: String, type: types.Type)
+  | Element(index: core.ExpressionKind)
 
-fn Member.property(self, property: core.MemberProperty) -> core.ExpressionKind {
+fn Member.property(self, property: core.MemberProperty) -> core.ExpressionKind
+  can panic
+{
   match property {
     Name => match self {
       Variant(name, ..) | Field(name, ..) => core.ExpressionKind.Literal(language.Literal.Text(copy name))
+      Element(_) => panic("An array element has no name")
     }
     Index => match self {
       Variant(tag, ..) => core.ExpressionKind.Integer(math.BigInteger.from_integer(tag.index))
       Field(index, ..) => core.ExpressionKind.Integer(math.BigInteger.from_integer(index.index))
+      Element(index) => copy index
     }
   }
 }
@@ -263,6 +271,10 @@ fn Expansion.fields(self, subject: types.Type, variant: Option[types.VariantInde
     for index, element in elements.enumerate() {
       mut selected.push(Member.Field(index: types.FieldIndex(index), variant: None, name: "${index}", type: copy element))
     }
+  } else if subject is Array(element, length) {
+    for index in 0..length {
+      mut selected.push(Member.Field(index: types.FieldIndex(index), variant: None, name: "${index}", type: copy element))
+    }
   } else {
     let Named(applied) | Variants(applied, ..) = subject else { panic("Expected a record or sum") }
     let fields = type_properties.find_fields(fn(id) { type_properties.program_type_shape(self.definitions, id) }, applied, variant)
@@ -277,9 +289,9 @@ fn Expansion.fields(self, subject: types.Type, variant: Option[types.VariantInde
   own selected
 }
 
-fn Expansion.bind(mut self, iteration: core.FieldIteration, field: own Member.Field) {
-  mut self.bindings.push(types.Argument.Type(parameter: iteration.parameter, value: copy types.strip_mut(field.type)))
-  mut self.members.insert(iteration.binding.id, own field)
+fn Expansion.bind(mut self, iteration: core.FieldIteration, type: types.Type, member: own Member) {
+  mut self.bindings.push(types.Argument.Type(parameter: iteration.parameter, value: copy types.strip_mut(type)))
+  mut self.members.insert(iteration.binding.id, own member)
 }
 
 fn Expansion.unbind(mut self, iteration: core.FieldIteration)
@@ -292,25 +304,113 @@ fn Expansion.unbind(mut self, iteration: core.FieldIteration)
 fn Expansion.expands_fields(self, subject: types.Type, iteration: core.FieldIteration) -> Bool {
   if subject is Parameter(_) { return false }
   if self.proof_parameters is None { return true }
+  if subject is Array(length, ..) && length > unrolled_length { return false }
   iteration.clauses.is_empty() && !(iteration.variant is Some(binding) && !self.members.contains(binding))
+}
+
+fn Expansion.initial_value(
+  mut self, iteration: core.FieldIteration, type: types.Type, member: own Member, value: core.Expression,
+) -> core.Expression
+  can panic, run_forever
+{
+  mut self.bind(iteration, type, own member)
+  let outer = copy self.renamed
+  let initialized = mut self.operand(copy value)
+  self.renamed = own outer
+  mut self.unbind(iteration)
+  own initialized
+}
+
+fn read_word(local: core.LocalId, origin: core.Origin) -> core.ExpressionKind {
+  let root = core.Root.Local(local, type: types.Type.Primitive(language.Primitive.UInt64), origin)
+  core.ExpressionKind.Read(core.Place(own root, projections: []))
+}
+
+fn Expansion.word(mut self, origin: core.Origin, kind: own core.ExpressionKind) -> core.Expression
+  can panic
+{
+  core.Expression(node: mut self.allocation.fresh_node(), origin, type: types.Type.Primitive(language.Primitive.UInt64), own kind)
+}
+
+fn bind_local(local: core.LocalId, type: types.Type, mutable: Bool, origin: core.Origin) -> core.Pattern {
+  core.Pattern(
+    origin, type: copy type, annotation: core.TypeAnnotation.Inferred,
+    kind: core.PatternKind.Bind(
+      binding: core.Binding(id: local, name: None, origin), mode: language.Mode.Own, mutable, is_proof: false,
+    ),
+  )
+}
+
+fn Expansion.fill_array(
+  mut self, array: types.Type.Array, iteration: core.FieldIteration, value: core.Expression,
+) -> core.Expression
+  can panic, run_forever
+{
+  let origin = iteration.binding.origin
+  let fill = identity.DefinitionId.Function(
+    identity.make_intrinsic_key(intrinsic.Operation.Buffer(intrinsic.Buffer.ArrayFilled)),
+  )
+  let zero = core.ExpressionKind.Integer(math.BigInteger.zero())
+  let first = mut self.initial_value(iteration, array.element, Member.Element(own zero), value)
+  let filled = core.Expression(
+    node: mut self.allocation.fresh_node(), origin, type: copy array,
+    kind: core.ExpressionKind.Call(core.Call(
+      callee: core.Callee.Direct(target: fill, substitution: [
+        types.Argument.Type(parameter: identity.GenericParameter.TypeSlot(owner: fill, index: 0), value: copy array),
+        types.Argument.Type(parameter: identity.GenericParameter.TypeSlot(owner: fill, index: 1), value: copy array.element),
+      ]),
+      arguments: [own first], capabilities: types.capability_set([]), proof_arguments: [],
+    )),
+  )
+  let elements = mut self.allocation.fresh_local()
+  let declaration = core.Statement(node: mut self.allocation.fresh_node(), origin, kind: core.StatementKind.Let(
+    pattern: bind_local(elements, array, mutable: true, origin), value: own filled, otherwise: None, is_proof: false,
+  ))
+  let position = mut self.allocation.fresh_local()
+  let next = mut self.initial_value(iteration, array.element, Member.Element(read_word(position, origin)), value)
+  let index = mut self.word(origin, read_word(position, origin))
+  let root = core.Root.Local(local: elements, type: copy array, origin)
+  let element = core.Projection(origin, result: copy array.element, kind: core.ProjectionKind.Index(
+    node: mut self.allocation.fresh_node(), own index, access: core.IndexAccess.Builtin,
+  ))
+  let assignment = core.Statement(node: mut self.allocation.fresh_node(), origin, kind: core.StatementKind.Assign(
+    target: core.Target(place: core.Place(root: copy root, projections: [own element]), origin), value: own next,
+  ))
+  let loop = core.Statement(node: mut self.allocation.fresh_node(), origin, kind: core.StatementKind.For(
+    pattern: bind_local(position, types.Type.Primitive(language.Primitive.UInt64), mutable: false, origin),
+    iteration: core.Iteration.Range(
+      start: mut self.word(origin, core.ExpressionKind.Integer(math.BigInteger.from_integer(1))),
+      stop: mut self.word(origin, core.ExpressionKind.Integer(math.BigInteger.from_integer(array.length))), inclusive: false,
+    ),
+    clauses: [], body: core.Block(statements: [own assignment], value: None), mode: language.LoopMode.Sequential,
+  ))
+  let result = core.Expression(
+    node: mut self.allocation.fresh_node(), origin, type: copy array,
+    kind: core.ExpressionKind.Move(core.Place(own root, projections: [])),
+  )
+  core.Expression(
+    node: mut self.allocation.fresh_node(), origin, type: copy array,
+    kind: core.ExpressionKind.Block(core.Block(statements: [own declaration, own loop], value: Some(own result))),
+  )
 }
 
 fn Expansion.initializer(mut self, target: types.Type, initializer: mut core.Initializer)
   can panic, run_forever
 {
   if initializer is ForFields(iteration, value) && self.expands_fields(target, iteration) {
+    if target is Array(length, ..) && length > unrolled_length {
+      initializer = core.Initializer.Base(value: mut self.fill_array(target, iteration, value))
+      return
+    }
     let variant = iteration.variant.map(fn(binding) { self.tag(binding) })
     var fields: List[core.FieldValue] = []
     let members = self.fields(target, variant)
     for field in own members {
       let index = field.index
-      mut self.bind(iteration, own field)
-      var initialized = copy value
-      let outer = copy self.renamed
-      mut self.expression(mut initialized)
-      self.renamed = own outer
-      mut fields.push(core.FieldValue(index, value: own initialized, is_proof: false))
-      mut self.unbind(iteration)
+      let type = copy field.type
+      mut fields.push(core.FieldValue(
+        index, value: mut self.initial_value(iteration, type, own field, value), is_proof: false,
+      ))
     }
     initializer = core.Initializer.Fields(variant, own fields)
     return
@@ -915,7 +1015,8 @@ fn Expansion.expand_fields(
   let members = self.fields(subject, variant)
   var statements: List[core.Statement] = []
   for field in own members {
-    mut self.bind(iteration, own field)
+    let type = copy field.type
+    mut self.bind(iteration, type, own field)
     mut statements.push(mut self.step(origin, body))
     mut self.unbind(iteration)
   }

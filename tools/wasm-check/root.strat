@@ -1,0 +1,296 @@
+use backend.interpreter
+use backend.interpreter.faults
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.meaning
+use backend.object
+use backend.object.definitions
+use backend.scalar
+use backend.selection
+use backend.symbol
+use backend.wasm
+use backend.wasm.bodies
+use backend.wasm.expressions
+use backend.wasm.functions
+use backend.wasm.integers
+use backend.wasm.instructions
+use backend.wasm.routines
+use backend.wasm.statements
+use backend.wasm_linker
+use backend.wasm_module
+use standard.console
+use standard.hex
+use support.format
+use wasm_check.programs
+
+type Operation =
+  | Unary(operator: meaning.IntegerUnary, width: scalar.Width)
+  | Binary(operator: meaning.IntegerBinary, width: scalar.Width)
+  | Compare(comparison: meaning.IntegerComparison, width: scalar.Width)
+  | Overflow(operator: meaning.CheckedOperator, width: scalar.Width)
+  | Convert(conversion: meaning.IntegerConversion)
+
+let widths: List[scalar.Width] = [scalar.Width.Bits8, scalar.Width.Bits16, scalar.Width.Bits32, scalar.Width.Bits64]
+let signed: scalar.Signedness = scalar.Signedness.Signed
+let unsigned: scalar.Signedness = scalar.Signedness.Unsigned
+
+fn list_operations() -> List[Operation] {
+  let unary: List[meaning.IntegerUnary] = [
+    meaning.IntegerUnary.Complement, meaning.IntegerUnary.LeadingZeros, meaning.IntegerUnary.TrailingZeros, meaning.IntegerUnary.CountOnes,
+    meaning.IntegerUnary.SwapBytes,
+  ]
+  let binary: List[meaning.IntegerBinary] = [
+    meaning.IntegerBinary.Add, meaning.IntegerBinary.Subtract, meaning.IntegerBinary.Multiply, meaning.IntegerBinary.MultiplyHigh(signed),
+    meaning.IntegerBinary.MultiplyHigh(unsigned), meaning.IntegerBinary.Divide(signed), meaning.IntegerBinary.Divide(unsigned),
+    meaning.IntegerBinary.Remainder(signed), meaning.IntegerBinary.Remainder(unsigned), meaning.IntegerBinary.And, meaning.IntegerBinary.Or,
+    meaning.IntegerBinary.ExclusiveOr, meaning.IntegerBinary.ShiftLeft, meaning.IntegerBinary.ShiftRight(signed),
+    meaning.IntegerBinary.ShiftRight(unsigned), meaning.IntegerBinary.RotateLeft,
+  ]
+  let comparisons: List[meaning.IntegerComparison] = [
+    meaning.IntegerComparison.Equal, meaning.IntegerComparison.NotEqual, meaning.IntegerComparison.Less(signed), meaning.IntegerComparison.Less(unsigned),
+    meaning.IntegerComparison.LessOrEqual(signed), meaning.IntegerComparison.LessOrEqual(unsigned),
+  ]
+  let checked: List[meaning.CheckedOperator] = [meaning.CheckedOperator.Add, meaning.CheckedOperator.Subtract, meaning.CheckedOperator.Multiply]
+  var operations: List[Operation] = []
+  for width in widths {
+    for operator in unary { mut operations.push(Operation.Unary(operator, width)) }
+    for operator in binary { mut operations.push(Operation.Binary(operator, width)) }
+    for comparison in comparisons { mut operations.push(Operation.Compare(comparison, width)) }
+    for operator in checked { mut operations.push(Operation.Overflow(operator, width)) }
+    for target in widths {
+      if width.bytes() < target.bytes() {
+        mut operations.push(Operation.Convert(meaning.Conversion.ZeroExtend(source: width, target)))
+        mut operations.push(Operation.Convert(meaning.Conversion.SignExtend(source: width, target)))
+      } else {
+        mut operations.push(Operation.Convert(meaning.Conversion.TruncateInteger(source: width, target)))
+      }
+    }
+  }
+  own operations
+}
+
+fn Operation.operand_width(self) -> scalar.Width
+  ensures match self {
+    Unary(width, ..) | Binary(width, ..) | Compare(width, ..) | Overflow(width, ..) => result == width
+    Convert(conversion: ZeroExtend(source, ..) | SignExtend(source, ..) | TruncateInteger(source, ..)) => result == source
+  }
+  cost allocations == 0
+{
+  match self {
+    Unary(width, ..) | Binary(width, ..) | Compare(width, ..) | Overflow(width, ..) => width
+    Convert(conversion: ZeroExtend(source, ..) | SignExtend(source, ..) | TruncateInteger(source, ..)) => source
+  }
+}
+
+fn Operation.takes_two(self) -> Bool { self is Binary(..) | Compare(..) | Overflow(..) }
+
+fn Operation.result_type(self) -> wasm_module.ValueType {
+  match self {
+    Unary(width, ..) | Binary(width, ..) => wasm.type_of(width)
+    Compare(..) | Overflow(..) => wasm_module.ValueType.I32
+    Convert(conversion: ZeroExtend(target, ..) | SignExtend(target, ..) | TruncateInteger(target, ..)) => wasm.type_of(target)
+  }
+}
+
+fn Operation.select(self, locals: mut expressions.Locals, left: expressions.Local, right: expressions.Local) -> expressions.Expression
+  requires left.type() == wasm.type_of(self.operand_width()) && right.type() == wasm.type_of(self.operand_width())
+{
+  match self {
+    Unary(operator, width) => integers.select_unary(mut locals, operator, width, expressions.get(left))
+    Binary(operator, width) => integers.select_binary(mut locals, operator, width, expressions.get(left), expressions.get(right))
+    Compare(comparison, width) => integers.select_comparison(comparison, width, expressions.get(left), expressions.get(right))
+    Overflow(operator, width) => integers.select_overflow(mut locals, operator, width, expressions.get(left), expressions.get(right))
+    Convert(conversion) => integers.select_conversion(conversion, expressions.get(left))
+  }
+}
+
+fn Operation.evaluate(self, left: UInt64, right: UInt64) -> Option[UInt64] {
+  match self {
+    Unary(operator, width) => Some(meaning.evaluate_integer(operator, width, left))
+    Binary(operator, width) => {
+      let is_accepted = match operator {
+        Divide(signedness) | Remainder(signedness) => meaning.is_divisor(signedness, width, left, right)
+        _ => true
+      }
+      if is_accepted { Some(meaning.evaluate_integers(operator, width, left, right)) } else { None }
+    }
+    Compare(comparison, width) => Some(if meaning.compare_integers(comparison, width, left, right) { 1 } else { 0 })
+    Overflow(operator, width) => Some(if meaning.overflows_signed(operator, width, left, right) { 1 } else { 0 })
+    Convert(conversion) => Some(meaning.convert_integer(conversion, left))
+  }
+}
+
+fn list_edge_values(width: scalar.Width) -> List[UInt64] {
+  let greatest = meaning.maximum_of(width)
+  let highest_bit = greatest / 2 + 1
+  let values: List[UInt64] = [
+    0, 1, 2, 3, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 0x55, 0x80, 0xA7, 0x1234, 0x8001, 0xFFFF_0001, 0x89AB_CDEF, 0x1_0000_0001,
+    0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210, highest_bit - 1, highest_bit, greatest - 1, greatest,
+  ]
+  values.filter(fn(value) { value <= greatest }).distinct()
+}
+
+fn name_type(type: wasm_module.ValueType) -> String {
+  match type {
+    I32 => "i32"
+    I64 => "i64"
+    F32 => "f32"
+    F64 => "f64"
+    V128 => "v128"
+  }
+}
+
+fn name_sign(signedness: scalar.Signedness) -> String {
+  match signedness {
+    Signed => "signed"
+    Unsigned => "unsigned"
+  }
+}
+
+fn name_binary(operator: meaning.IntegerBinary) -> String {
+  match operator {
+    Add => "add"
+    Subtract => "subtract"
+    Multiply => "multiply"
+    MultiplyHigh(signedness) => "multiply_high_${name_sign(signedness)}"
+    Divide(signedness) => "divide_${name_sign(signedness)}"
+    Remainder(signedness) => "remainder_${name_sign(signedness)}"
+    And => "and"
+    Or => "or"
+    ExclusiveOr => "exclusive_or"
+    ShiftLeft => "shift_left"
+    ShiftRight(signedness) => "shift_right_${name_sign(signedness)}"
+    RotateLeft => "rotate_left"
+  }
+}
+
+fn Operation.name(self) -> String {
+  let bits = 8 * self.operand_width().bytes()
+  let operator = match self {
+    Unary(operator: Complement, ..) => "complement"
+    Unary(operator: LeadingZeros, ..) => "leading_zeros"
+    Unary(operator: TrailingZeros, ..) => "trailing_zeros"
+    Unary(operator: CountOnes, ..) => "count_ones"
+    Unary(operator: SwapBytes, ..) => "swap_bytes"
+    Binary(operator: binary, ..) => name_binary(binary)
+    Compare(comparison: Equal, ..) => "equal"
+    Compare(comparison: NotEqual, ..) => "not_equal"
+    Compare(comparison: Less(signedness), ..) => "less_${name_sign(signedness)}"
+    Compare(comparison: LessOrEqual(signedness), ..) => "less_or_equal_${name_sign(signedness)}"
+    Overflow(operator: Add, ..) => "overflows_add"
+    Overflow(operator: Subtract, ..) => "overflows_subtract"
+    Overflow(operator: Multiply, ..) => "overflows_multiply"
+    Convert(conversion: ZeroExtend(target, ..)) => "zero_extend_to_${8 * target.bytes()}"
+    Convert(conversion: SignExtend(target, ..)) => "sign_extend_to_${8 * target.bytes()}"
+    Convert(conversion: TruncateInteger(target, ..)) => "truncate_to_${8 * target.bytes()}"
+  }
+  "${operator}_of_${bits}"
+}
+
+fn export_all(fragments: List[object.Fragment]) -> Map[String, symbol.Symbol] {
+  var exports: Map[String, symbol.Symbol] = [:]
+  for position, fragment in fragments.enumerate() { if fragment.section is WasmCode(_) { mut exports.insert("f${position}", fragment.symbol) } }
+  own exports
+}
+
+fn link(fragments: own List[object.Fragment], exports: Map[String, symbol.Symbol]) -> List[UInt8] can panic {
+  var defined = definitions.Definitions.empty()
+  let Ok(_) = mut defined.define_all(own fragments) else { panic("two fragments share a symbol") }
+  let Ok(_) = mut defined.define_all(routines.list_fragments()) else { panic("a function has the symbol of a routine") }
+  match wasm_linker.link(own defined, exports) {
+    Ok(module) => own module
+    Err(_) => panic("the module cannot be linked")
+  }
+}
+
+fn describe(operation: Operation, position: UInt64) -> object.Fragment can panic {
+  let parameter = wasm.type_of(operation.operand_width())
+  let parameters = [parameter, parameter]
+  var locals = expressions.Locals.of(parameters)
+  let (left, right) = (locals.parameter(0), locals.parameter(1))
+  let selected = operation.select(mut locals, left, right)
+  if selected.type() != operation.result_type() { panic("the result has another type") }
+  let body = bodies.Body.of(own locals, statements.give_back([own selected], leaving: statements.none()))
+  (own body).into_fragment(programs.name_function(position), operation.name(), wasm_module.FunctionType(own parameters, results: [operation.result_type()]))
+}
+
+fn generate_sample(sample: programs.Sample) -> object.Fragment can panic {
+  let placed = selection.ScheduledFunction.of(sample.symbol, copy sample.function, functions.facts)
+  let Ok(scheduled) = own placed else { panic("${sample.name} has a slot that does not fit") }
+  match functions.generate(scheduled, sample.name) {
+    Ok((fragment, ..)) => own fragment
+    Err(Unselected(node)) => panic("${sample.name} has the node ${node.index}, which has no code")
+    Err(TooManyBlocks(count)) => panic("${sample.name} has ${count} blocks")
+  }
+}
+
+fn interpret(samples: List[programs.Sample], sample: programs.Sample, input: List[UInt64]) -> List[UInt64] can panic {
+  var program = interpreter.Program.empty()
+  var memory = objects.Memory.empty()
+  for (symbol: named, function, ..) in samples {
+    mut program.add(named, copy function)
+    let _ = mut memory.define_code(symbol.Referent.Defined(symbol: named))
+  }
+  for fragment in programs.list_statics() {
+    let start = mut memory.define(symbol.Referent.Defined(symbol: fragment.symbol), List.filled(0, count: fragment.length()), is_writable: true)
+    var bytes: List[UInt8] = if fragment.section is ZeroedData(_) { List.filled(0, count: fragment.length()) } else { copy fragment.bytes }
+    for (offset, target, addend, ..) in fragment.references {
+      let pointed = memory.find_symbol(target).expect("statics follow their targets").address
+      for position, byte in (pointed + addend.to_unsigned_bits()).to_little_endian_bytes().to_list().enumerate() { bytes[offset + position] = byte }
+    }
+    mut memory.initialize(start, bytes)
+  }
+  let run = interpreter.run(program, answer: fn(callee, _, _) { Err(faults.Fault.UnknownSymbol(copy callee)) }, own memory, sample.symbol, input.map(fn(bits) { values.word(bits) }), step_limit: 1_000_000)
+  let Returned(results) = run.ending else { panic("${sample.name} does not return") }
+  results.map(fn(value) {
+    let Word(pointer) = value else { panic("${sample.name} returns no word") }
+    pointer.address
+  })
+}
+
+fn join(numbers: List[UInt64]) -> String { format.join(numbers.map(fn(number) { "${number}" }), separator: ",") }
+
+fn print_samples() can console.print_line, panic {
+  let samples = programs.list_samples()
+  var fragments = samples.map(generate_sample)
+  mut fragments.append(programs.list_statics())
+  console.print_line("module ${hex.encode(link(copy fragments, export_all(fragments)))}")
+  for position, sample in samples.enumerate() {
+    let types = format.join(sample.function.signature().parameters().map(fn(type) { name_type(wasm.value_type(type)) }), separator: ",")
+    let cases = sample.inputs.map(fn(input) { "${join(input)}=${join(interpret(samples, sample, input))}" })
+    console.print_line("f${position} ${types} ${sample.name} ${format.join(cases, separator: " ")}")
+  }
+}
+
+fn print_operations() can console.print_line, panic {
+  let operations = list_operations()
+  var fragments: List[object.Fragment] = []
+  for position, operation in operations.enumerate() { mut fragments.push(describe(operation, position)) }
+  console.print_line("module ${hex.encode(link(copy fragments, export_all(fragments)))}")
+  for position, operation in operations.enumerate() {
+    let width = operation.operand_width()
+    let values = list_edge_values(width)
+    let seconds: List[UInt64] = if operation.takes_two() { copy values } else { [0] }
+    var cases: List[String] = []
+    for left in values {
+      for right in seconds {
+        if operation.evaluate(left, right) is Some(expected) { mut cases.push("${left},${right}=${expected}") }
+      }
+    }
+    let type = name_type(wasm.type_of(width))
+    console.print_line("f${position} ${type},${type} ${operation.name()} ${format.join(cases, separator: " ")}")
+  }
+}
+
+fn print_greeting() can console.print_line, panic {
+  var fragments = programs.list_greeting()
+  mut fragments.push(generate_sample(programs.write_greeter()))
+  let module = link(own fragments, exports: ["_start": programs.greeter_symbol])
+  console.print_line("run ${hex.encode(module)} ${hex.encode(programs.greeting.to_bytes())}")
+}
+
+fn main() can console.print_line, panic {
+  print_operations()
+  print_samples()
+  print_greeting()
+}

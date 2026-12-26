@@ -1,0 +1,389 @@
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.operators
+use backend.ssa.typing
+use backend.ssa.uses
+use backend.symbol
+use backend.wasm
+use backend.wasm.drafts
+use backend.wasm.expressions
+use backend.wasm.instructions
+use backend.wasm.integers
+use backend.wasm.statements
+use backend.wasm.storage
+use backend.wasm_module
+use support.tables
+
+let word: instructions.Size = instructions.Size.I64
+
+type Pair(first: storage.Displaced, second: storage.Displaced)
+
+public fn take_one(
+  draft: mut drafts.Draft, stored: mut storage.Storage, operand: tables.Id[ssa.Node], type: scalar.Scalar,
+) -> storage.Displaced
+  requires identical(draft.function, stored.function) && operators.has_type(stored.function.nodes(), operand, type)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+  ensures result.value.type() == wasm.value_type(type)
+{
+  var values = mut draft.take(mut stored, [operand], [type])
+  mut values.pop()
+}
+
+fn take_two(
+  draft: mut drafts.Draft, stored: mut storage.Storage, first: tables.Id[ssa.Node], first_type: scalar.Scalar, second: tables.Id[ssa.Node],
+  second_type: scalar.Scalar,
+) -> Pair
+  requires identical(draft.function, stored.function)
+  requires operators.has_type(stored.function.nodes(), first, first_type) && operators.has_type(stored.function.nodes(), second, second_type)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+  ensures result.first.value.type() == wasm.value_type(first_type) && result.second.value.type() == wasm.value_type(second_type)
+{
+  var values = mut draft.take(mut stored, [first, second], [first_type, second_type])
+  let second_value = mut values.pop()
+  Pair(first: mut values.pop(), second: own second_value)
+}
+
+fn keep(
+  draft: mut drafts.Draft, stored: mut storage.Storage, readers: view uses.Uses, node: tables.Id[ssa.Node], displaced: own storage.Displaced,
+)
+  requires identical(draft.function, stored.function) && node.index < readers.node_count()
+  requires storage.gives(stored.function, node, displaced.value.type())
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+{
+  mut draft.pending.push(drafts.Pending(node, own displaced))
+  if readers.of_node(node).length() != 1 { mut draft.flush_all(mut stored) }
+}
+
+fn move_address(base: own storage.Displaced, distance: Int64) -> storage.Displaced
+  requires base.value.type() is I64
+  ensures result.value.type() is I64
+{
+  if distance >= 0 { return storage.Displaced(value: (own base).whole(), offset: distance.to_unsigned_bits()) }
+  let moved = expressions.compute(instructions.Arithmetic.Add, word, (own base).whole(), expressions.constant(word, bits: distance.to_unsigned_bits()))
+  storage.undisplaced(own moved)
+}
+
+fn locate_element(base: own storage.Displaced, index: own storage.Displaced, stride: UInt64) -> storage.Displaced
+  requires base.value.type() is I64 && index.value.type() is I64
+  ensures result.value.type() is I64
+{
+  var distance = (own index).whole()
+  if stride != 1 { distance = expressions.compute(instructions.Arithmetic.Mul, word, own distance, expressions.constant(word, bits: stride)) }
+  storage.undisplaced(expressions.compute(instructions.Arithmetic.Add, word, (own base).whole(), own distance))
+}
+
+public fn list_results(described: signature.Signature) -> List[wasm_module.ValueType]
+  ensures declares(result, described.outcome())
+{
+  storage.list_value_types(described.results())
+}
+
+public fn describe_type(described: signature.Signature) -> wasm_module.FunctionType
+  ensures result.parameters.length() == described.parameters().length()
+  ensures forall i in 0..described.parameters().length() => result.parameters[i] == wasm.value_type(described.parameters()[i])
+  ensures declares(result.results, described.outcome())
+{
+  wasm_module.FunctionType(parameters: storage.list_value_types(described.parameters()), results: list_results(described))
+}
+
+public transparent proof fn declares(types: List[wasm_module.ValueType], outcome: signature.Outcome) -> Bool {
+  match outcome {
+    Returns(results) => types.length() == results.length() && forall i in 0..results.length() => types[i] == wasm.value_type(results[i].scalar())
+    Diverges => types.length() == 0
+  }
+}
+
+public type Called(callee: statements.Callee, type: wasm_module.FunctionType, arguments: List[expressions.Expression])
+  invariant statements.have_types(arguments, type.parameters)
+
+public fn take_call(
+  draft: mut drafts.Draft, stored: mut storage.Storage, callee: view ssa.Callee, operands: List[tables.Id[ssa.Node]],
+) -> Called
+  requires identical(draft.function, stored.function) && ssa.passes_all(callee, operands)
+  requires forall i in 0..operands.length() => stored.function.nodes().knows(operands[i])
+    && operators.result_type_of(stored.function.nodes().at(operands[i]).operator) == operators.type_of_passed(callee, i)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+  ensures declares(result.type.results, callee.signature().outcome())
+{
+  let parameters = callee.signature().parameters()
+  var types = copy parameters
+  if callee is Pointed(_) { mut types.push(scalar.Scalar.Pointer) }
+  var values = mut draft.take(mut stored, operands, types)
+  let target = match callee {
+    Named(Defined(symbol: defined, ..)) => statements.Callee.Direct(symbol.Referent.Defined(symbol: defined))
+    Named(Imported(symbol: import, ..)) => statements.Callee.Direct(symbol.Referent.Imported(copy import))
+    Pointed(_) => statements.Callee.Indirect(storage.narrow((mut values.pop()).whole()))
+  }
+  var arguments: List[expressions.Expression] = List.with_capacity(values.length())
+  for argument in own values
+    invariant arguments.length() == visited.length()
+    invariant forall i in 0..arguments.length() => arguments[i].type() == wasm.value_type(parameters[i])
+  {
+    mut arguments.push((own argument).whole())
+  }
+  Called(callee: own target, type: describe_type(callee.signature()), own arguments)
+}
+
+transparent proof fn is_result(function: ssa.Function, node: tables.Id[ssa.Node], call: tables.Id[ssa.Node], position: UInt64) -> Bool {
+  function.nodes().knows(node) && function.nodes().at(node).operator is Result(position: index, ..) && index == position
+    && function.nodes().at(node).operands.length() > 0 && function.nodes().at(node).operands[0] == call
+}
+
+fn find_result(function: ssa.Function, readers: view uses.Uses, call: tables.Id[ssa.Node], position: UInt64) -> Option[tables.Id[ssa.Node]]
+  requires call.index < readers.node_count()
+  ensures result is Some(node) ==> is_result(function, node, call, position)
+{
+  for user in readers.of_node(call) {
+    let Operand(node) = user else { continue }
+    if !function.nodes().has(node) { continue }
+    let (operator, operands) = function.node(node)
+    if operator is Result(position: index, ..) && index == position && !operands.is_empty() && operands[0] == call { return Some(node) }
+  }
+  None
+}
+
+fn find_receivers(
+  stored: mut storage.Storage, readers: view uses.Uses, call: tables.Id[ssa.Node], outcome: signature.Outcome, types: List[wasm_module.ValueType],
+) -> List[expressions.Local]
+  requires stored.function.nodes().knows(call) && call.index < readers.node_count() && declares(types, outcome)
+  requires stored.function.nodes().at(call).operator is Call(callee, ..) && identical(stored.function.callees().at(callee).signature().outcome(), outcome)
+  ensures identical(stored.function, old(stored).function) && statements.receive(result, types)
+{
+  var receivers: List[expressions.Local] = List.with_capacity(types.length())
+  for position in 0..types.length()
+    invariant receivers.length() == position && identical(stored.function, old(stored).function)
+    invariant forall i in 0..position => receivers[i].type() == types[i]
+  {
+    let local = if find_result(stored.function, readers, call, position) is Some(node) {
+      proof {
+        assert typing.names_a_declared_result(stored.function.callees(), stored.function.nodes(), stored.function.node(node))
+        assert storage.gives(stored.function, node, types[position])
+      }
+      mut stored.place(node, types[position])
+    } else {
+      mut stored.add(types[position])
+    }
+    mut receivers.push(local)
+  }
+  own receivers
+}
+
+fn select_call(
+  draft: mut drafts.Draft, stored: mut storage.Storage, readers: view uses.Uses, node: tables.Id[ssa.Node], callee: view ssa.Callee,
+)
+  requires identical(draft.function, stored.function) && node.index < readers.node_count() && stored.function.nodes().knows(node)
+  requires stored.function.nodes().at(node).operator is Call(callee: called, ..) && stored.function.callees().knows(called)
+    && identical(stored.function.callees().at(called), callee)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+{
+  let operands = stored.function.node(node).operands
+  let (callee: target, type, arguments) = take_call(mut draft, mut stored, callee, operands)
+  mut draft.flush_all(mut stored)
+  let receivers = find_receivers(mut stored, readers, node, callee.signature().outcome(), type.results)
+  mut draft.write(statements.call(own target, own type, own arguments, receivers))
+}
+
+fn hold(
+  draft: mut drafts.Draft, stored: mut storage.Storage, value: own expressions.Expression,
+) -> expressions.Local
+  requires identical(draft.function, stored.function)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+  ensures result.type() == old(value).type()
+{
+  let local = mut stored.add(value.type())
+  mut draft.write(statements.set(local, own value))
+  local
+}
+
+fn piece_of(bytes: UInt64) -> scalar.Width
+  requires bytes > 0
+  ensures result.bytes() <= bytes
+  cost allocations == 0
+{
+  if bytes >= 8 { return scalar.Width.Bits64 }
+  if bytes >= 4 { return scalar.Width.Bits32 }
+  if bytes >= 2 { scalar.Width.Bits16 } else { scalar.Width.Bits8 }
+}
+
+fn select_exchange(draft: mut drafts.Draft, stored: mut storage.Storage, first: tables.Id[ssa.Node], second: tables.Id[ssa.Node], bytes: UInt64)
+  requires identical(draft.function, stored.function)
+  requires operators.has_type(stored.function.nodes(), first, scalar.Scalar.Pointer)
+  requires operators.has_type(stored.function.nodes(), second, scalar.Scalar.Pointer)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+{
+  let (first: one, second: other) = take_two(mut draft, mut stored, first, scalar.Scalar.Pointer, second, scalar.Scalar.Pointer)
+  mut draft.flush_all(mut stored)
+  let one_address = hold(mut draft, mut stored, storage.narrow((own one).whole()))
+  let other_address = hold(mut draft, mut stored, storage.narrow((own other).whole()))
+  var offset: UInt64 = 0
+  while offset < bytes
+    invariant offset <= bytes && identical(draft.function, stored.function)
+    invariant identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+    invariant one_address.type() is I32 && other_address.type() is I32
+    decreases bytes - offset
+  {
+    let width = piece_of(bytes - offset)
+    let type = scalar.Scalar.Integer(width)
+    let moved = hold(mut draft, mut stored, expressions.load(type, expressions.get(one_address), offset))
+    mut draft.write(statements.store(type, expressions.get(one_address), offset, expressions.load(type, expressions.get(other_address), offset)))
+    mut draft.write(statements.store(type, expressions.get(other_address), offset, expressions.get(moved)))
+    offset += width.bytes()
+  }
+}
+
+fn update(operator: ssa.AtomicOperator, previous: expressions.Local, arguments: own List[expressions.Expression]) -> Option[expressions.Expression]
+  requires previous.type() is I64 && forall i in 0..arguments.length() => arguments[i].type() is I64
+  requires arguments.length() == (if operator is Load { 0 } else if operator is CompareExchange { 2 } else { 1 })
+  ensures result is Some(value) ==> value.type() is I64
+{
+  if operator is Load { return None }
+  var remaining = own arguments
+  let last = mut remaining.pop()
+  match operator {
+    Load => None
+    Exchange => Some(own last)
+    Add => Some(expressions.compute(instructions.Arithmetic.Add, word, expressions.get(previous), own last))
+    Or => Some(expressions.compute(instructions.Arithmetic.Or, word, expressions.get(previous), own last))
+    CompareExchange => {
+      let expected = mut remaining.pop()
+      let is_expected = expressions.compare(instructions.Relation.Eq, word, expressions.get(previous), own expected)
+      Some(expressions.select(own last, expressions.get(previous), own is_expected))
+    }
+  }
+}
+
+fn select_atomic(draft: mut drafts.Draft, stored: mut storage.Storage, node: tables.Id[ssa.Node], operator: ssa.AtomicOperator)
+  requires identical(draft.function, stored.function) && stored.function.nodes().knows(node)
+  requires stored.function.nodes().at(node).operator is Atomic(operator: performed) && performed == operator
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+{
+  let function = stored.function
+  let operands = function.node(node).operands
+  let address = take_one(mut draft, mut stored, operands[0], scalar.Scalar.Pointer)
+  mut draft.flush_all(mut stored)
+  let held = hold(mut draft, mut stored, storage.narrow((own address).whole()))
+  var arguments: List[expressions.Expression] = []
+  for position in 1..operands.length()
+    invariant identical(draft.function, function) && identical(stored.function, function)
+    invariant arguments.length() == position - 1 && forall i in 0..arguments.length() => arguments[i].type() is I64
+  {
+    mut arguments.push(take_one(mut draft, mut stored, operands[position], meaning.word).whole())
+  }
+  let previous = mut stored.place(node, wasm_module.ValueType.I64)
+  mut draft.write(statements.set(previous, expressions.load(meaning.word, expressions.get(held), offset: 0)))
+  if update(operator, previous, own arguments) is Some(updated) {
+    mut draft.write(statements.store(meaning.word, expressions.get(held), offset: 0, own updated))
+  }
+}
+
+fn select_effect(
+  draft: mut drafts.Draft, stored: mut storage.Storage, readers: view uses.Uses, node: tables.Id[ssa.Node],
+) -> Bool
+  requires identical(draft.function, stored.function) && node.index < readers.node_count() && stored.function.nodes().knows(node)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+{
+  let pointer = scalar.Scalar.Pointer
+  let (operator, operands) = stored.function.node(node)
+  match operator {
+    Assume(_) | Begin(_) | End(_) => {}
+    Store(type) => {
+      let (first: address, second: value) = take_two(mut draft, mut stored, operands[0], pointer, operands[1], type)
+      mut draft.flush_all(mut stored)
+      let (narrow, offset) = (own address).address()
+      mut draft.write(statements.store(type, own narrow, offset, (own value).whole()))
+    }
+    Copy => {
+      var values = mut draft.take(mut stored, operands, [pointer, pointer, meaning.word])
+      mut draft.flush_all(mut stored)
+      let count = storage.narrow((mut values.pop()).whole())
+      let source = storage.narrow((mut values.pop()).whole())
+      let target = storage.narrow((mut values.pop()).whole())
+      mut draft.write(statements.copy_bytes(own target, own source, own count))
+    }
+    Exchange(bytes) => select_exchange(mut draft, mut stored, operands[0], operands[1], bytes)
+    Atomic(operator: atomic) => select_atomic(mut draft, mut stored, node, atomic)
+    Call(callee, ..) => select_call(mut draft, mut stored, readers, node, stored.function.callees().at(callee))
+    _ => return false
+  }
+  true
+}
+
+fn select_value(
+  draft: mut drafts.Draft, stored: mut storage.Storage, node: tables.Id[ssa.Node],
+) -> Option[storage.Displaced]
+  requires identical(draft.function, stored.function) && stored.function.nodes().knows(node)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+  ensures result is Some(displaced) ==> storage.gives(stored.function, node, displaced.value.type())
+{
+  let pointer = scalar.Scalar.Pointer
+  let (operator, operands) = stored.function.node(node)
+  match operator {
+    Unary(OnInteger(operator: unary, width)) => {
+      let operand = take_one(mut draft, mut stored, operands[0], scalar.Scalar.Integer(width))
+      Some(storage.undisplaced(integers.select_unary(mut stored.locals, unary, width, (own operand).whole())))
+    }
+    Binary(OnIntegers(operator: binary, width)) => {
+      let (first, second) = take_two(mut draft, mut stored, operands[0], scalar.Scalar.Integer(width), operands[1], scalar.Scalar.Integer(width))
+      Some(storage.undisplaced(integers.select_binary(mut stored.locals, binary, width, (own first).whole(), (own second).whole())))
+    }
+    Compare(OfIntegers(comparison, width)) => {
+      let (first, second) = take_two(mut draft, mut stored, operands[0], scalar.Scalar.Integer(width), operands[1], scalar.Scalar.Integer(width))
+      Some(storage.undisplaced(integers.select_comparison(comparison, width, (own first).whole(), (own second).whole())))
+    }
+    Compare(OfPointers(is_equal)) => {
+      let (first, second) = take_two(mut draft, mut stored, operands[0], pointer, operands[1], pointer)
+      let relation = if is_equal { instructions.Relation.Eq } else { instructions.Relation.Ne }
+      Some(storage.undisplaced(expressions.compare(relation, word, (own first).whole(), (own second).whole())))
+    }
+    Compare(SignedOverflow(operator: checked, width)) => {
+      let (first, second) = take_two(mut draft, mut stored, operands[0], scalar.Scalar.Integer(width), operands[1], scalar.Scalar.Integer(width))
+      Some(storage.undisplaced(integers.select_overflow(mut stored.locals, checked, width, (own first).whole(), (own second).whole())))
+    }
+    Convert(conversion) if conversion is ZeroExtend(source, ..) | SignExtend(source, ..) | TruncateInteger(source, ..) => {
+      let operand = take_one(mut draft, mut stored, operands[0], scalar.Scalar.Integer(source))
+      Some(storage.undisplaced(integers.select_conversion(conversion, (own operand).whole())))
+    }
+    Convert(PointerToInteger) => Some(take_one(mut draft, mut stored, operands[0], pointer))
+    Convert(IntegerToPointer) => Some(take_one(mut draft, mut stored, operands[0], meaning.word))
+    FieldAddress(offset) => Some(move_address(take_one(mut draft, mut stored, operands[0], pointer), offset))
+    ElementAddress(stride) => {
+      let (first, second) = take_two(mut draft, mut stored, operands[0], pointer, operands[1], meaning.word)
+      Some(locate_element(own first, own second, stride))
+    }
+    Load(loaded) => {
+      let (narrow, offset) = take_one(mut draft, mut stored, operands[0], pointer).address()
+      Some(storage.undisplaced(expressions.load(loaded.scalar(), own narrow, offset)))
+    }
+    Select(type) => {
+      var values = mut draft.take(mut stored, [operands[1], operands[2], operands[0]], [type, type, meaning.truth])
+      let condition = (mut values.pop()).whole()
+      let second = (mut values.pop()).whole()
+      let first = (mut values.pop()).whole()
+      Some(storage.undisplaced(expressions.select(own first, own second, own condition)))
+    }
+    _ => None
+  }
+}
+
+fn is_written_at_its_readers(operator: ssa.Operator) -> Bool
+  cost allocations == 0
+{
+  operator is Argument(..) | ResultAddress | Parameter(_) | Constant(..) | VectorConstant(..) | SymbolAddress(..) | SlotAddress(_) | Result(..)
+}
+
+public fn select_node(
+  draft: mut drafts.Draft, stored: mut storage.Storage, readers: view uses.Uses, node: tables.Id[ssa.Node],
+) -> Bool
+  requires identical(draft.function, stored.function) && node.index < readers.node_count() && stored.function.nodes().knows(node)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+{
+  let operator = stored.function.node(node).operator
+  if is_written_at_its_readers(operator) { return true }
+  if operators.result_type_of(operator) is None || operator is Atomic(_) { return select_effect(mut draft, mut stored, readers, node) }
+  let Some(displaced) = select_value(mut draft, mut stored, node) else { return false }
+  if readers.of_node(node).is_empty() { return true }
+  keep(mut draft, mut stored, readers, node, own displaced)
+  true
+}

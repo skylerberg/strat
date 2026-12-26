@@ -798,7 +798,8 @@ substitution uses the owner's ID and the slot. Source offsets and syntax
 node numbers play no role in either identity.
 
 An array's `elements.get(value)` denotes a view of the entire array.
-It needs no field binding. Lower it to a full range projection once
+It needs no field binding. The iteration of a checked construction binds
+each element as a field. Lower `elements.get(value)` to a full range projection once
 the array type is known. Use the projection's own origin and allocate
 generated expression IDs independently of member IDs.
 
@@ -870,8 +871,8 @@ has its own `DefinitionId`.
 
 | Definition | Information it owns |
 |---|---|
-| Capability | Its parameters, result, effects, contract and default provider, or that it is a marker |
-| Capability set | The atomic capabilities that it expands to |
+| Capability | Its parameters, result, effects, contract and default provider, or its parameters, preconditions and default provider if it is a sink, or that it is a marker |
+| Capability set | The atomic capabilities that it expands to, and whether they are sinks |
 | Capability method | An ordinary function declaration and body, its receiver, and the capability it implements |
 
 A capability is atomic, so a call identifies its callee with one key. The
