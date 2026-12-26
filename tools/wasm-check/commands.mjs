@@ -24,6 +24,7 @@ assert.equal(run(executable).length, 0)
 assert.equal(run(executable, { args: ['app', '', 'café'] }).toString(), 'app\n\ncafé\n')
 assert.equal(run(build('write')).toString(), 'hello\n')
 assert.equal(run(build('lines'), { input: 'one\ntwo' }).toString(), 'one\ntwo\n')
+assert.equal(run(build('unsupported', '--dev')).toString(), 'resolve\nsocket\nprocess\n')
 const streams = build('streams', '--dev')
 assert.equal(run(streams, { input: 'hello' }).toString(), 'hello')
 
