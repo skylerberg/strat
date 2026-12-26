@@ -13,7 +13,7 @@ to one variant. Indices are zero based. The notation leaves boxing,
 concrete collection types and binary layout to the implementation.
 
 Reuse the [language](support/language.strat) vocabulary for primitive
-types, visibility, literals, bounds, metrics, comparisons, connectives
+types, invocation multiplicity, visibility, literals, bounds, metrics, comparisons, connectives
 and quantifiers. Keep the existing [stable keys](core/identity.strat),
 paths, files, syntax node IDs, field and variant indices, mathematical
 integers, [type facts and reflection shapes](core/types.strat), and
@@ -111,7 +111,6 @@ Type =
   | Vector(form: Vector128 | Mask128, lane: Type)
   | Tuple(Type*) | View(Type) | Mut(Type) | Function(FunctionType)
 AppliedType(definition: DefinitionId.Type, arguments: Type*)
-Multiplicity = Many | Once
 FunctionType(multiplicity: Multiplicity, parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
 ParameterType(mode: Mode, type: Type, isProof: Bool)
 Mode = Read | Own | Mut
