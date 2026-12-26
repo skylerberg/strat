@@ -43,14 +43,15 @@ public fn SinkProblem.describe(self, definitions: core.Program) -> diagnostic.De
 type WiredProvider(
   origin: core.Origin,
   is_mutable: Bool,
+  is_sink: Bool,
   methods: List[identity.DefinitionId.Function],
   capabilities: List[identity.DefinitionId.Capability],
   captured: List[UInt64],
   carried: List[types.FunctionType],
 )
 
-fn is_sink(definitions: core.Program, capability: identity.DefinitionId.Capability) -> Bool {
-  definitions.capabilities.get(capability) is Some((body: Sink(..), ..))
+fn WiredProvider.find_sink(self) -> Option[identity.DefinitionId.Capability] {
+  if self.is_sink { self.capabilities.first().map(fn(capability) { capability }) } else { None }
 }
 
 fn require_implemented(
@@ -88,18 +89,38 @@ fn collect_function_types(definitions: core.Program, type: types.Type, functions
   }
 }
 
-type Wiring(providers: List[WiredProvider])
+public type Wiring(providers: List[WiredProvider])
+
+public fn list_wiring_inputs(main: core.Definition.Function) -> List[identity.StableKey] {
+  var inputs: List[identity.StableKey] = []
+  walk.walk_body(walk.Reach.Run, fn(part) modifies inputs {
+    let Expression((kind: Provide(providers, ..), ..)) = part else { return }
+    for provider in providers {
+      for binding in provider.provides { mut inputs.push(binding.method.stable_key()) }
+      types.walk_type(provider.value.type, fn(component) modifies inputs {
+        if component is Named((definition, ..)) | Variants(applied: (definition, ..), ..) {
+          mut inputs.push(definition.stable_key())
+        }
+      })
+    }
+  }, main)
+  own inputs
+}
 
 fn wire_provider(
   definitions: core.Program, provider: core.Provider, scope: Map[identity.DefinitionId.Capability, UInt64],
 ) -> Result[WiredProvider, identity.DefinitionId]
   can run_forever
 {
-  var wired = WiredProvider(origin: provider.origin, is_mutable: provider.receiver is Mutable(_), methods: [], capabilities: [], captured: [], carried: [])
+  var wired = WiredProvider(
+    origin: provider.origin, is_mutable: provider.receiver is Mutable(_), is_sink: false,
+    methods: [], capabilities: [], captured: [], carried: [],
+  )
   collect_function_types(definitions, provider.value.type, mut wired.carried)
   for binding in provider.provides {
     let function, capability = require_implemented(definitions, binding.method)?
     let Some((parameters, effects, ..)) = capability.body.operation() else { return Err(capability.header.id) }
+    if capability.body is Sink(..) { wired.is_sink = true }
     mut wired.methods.push(binding.method)
     mut wired.capabilities.push(capability.header.id)
     for parameter in parameters { collect_function_types(definitions, parameter.type.type, mut wired.carried) }
@@ -141,6 +162,50 @@ fn Wiring.collect(
     Pattern(_) | Callee(..) | Method(..) | LoopClause(_) => {}
   }
   own outcome
+}
+
+public fn Wiring.of(
+  definitions: core.Program, main: core.Definition.Function,
+) -> Result[Wiring, identity.DefinitionId]
+  can run_forever
+{
+  var wiring = Wiring(providers: [])
+  let Written(body, ..) = main.body else { return Err(main.header.id) }
+  for statement in body.statements { mut wiring.collect(definitions, walk.Part.Statement(statement), [:])? }
+  if body.value is Some(value) { mut wiring.collect(definitions, walk.Part.Expression(value), [:])? }
+  Ok(own wiring)
+}
+
+public fn Wiring.list_methods(self) -> List[identity.StableKey] {
+  self.providers.flat_map(fn(provider) { provider.methods.map(fn(method) { method.stable_key() }) })
+}
+
+public fn Wiring.list_sinks(self) -> Set[identity.StableKey] {
+  var sinks: Set[identity.StableKey] = []
+  for provider in self.providers {
+    if provider.is_sink { for capability in provider.capabilities { mut sinks.insert(capability.stable_key()) } }
+  }
+  own sinks
+}
+
+public fn Wiring.carries_functions(self) -> Bool {
+  self.providers.any(fn(provider) { !provider.carried.is_empty() })
+}
+
+public fn Wiring.has_mutable_sink(self) -> Bool {
+  self.providers.any(fn(provider) { provider.is_sink && provider.is_mutable })
+}
+
+public fn calls_itself(function: core.Definition.Function) -> Bool {
+  var is_recursive = false
+  call_edges.visit_edge_sites(call_edges.Code.Definition(function), walk.Reach.Run, fn(site) modifies is_recursive {
+    match site {
+      DirectCall(target, ..) => if target == function.header.id { is_recursive = true }
+      FunctionValueSite(function: target, ..) => if target == function.header.id { is_recursive = true }
+      _ => {}
+    }
+  })
+  is_recursive
 }
 
 fn may_be_same_type(first: types.Type, second: types.Type) -> Bool {
@@ -248,7 +313,9 @@ fn Search.supply(mut self, values: List[FunctionValue], carried: types.FunctionT
   }
 }
 
-fn Search.finish(mut self, definitions: core.Program, values: List[FunctionValue]) -> Result[Unit, identity.DefinitionId]
+fn Search.finish(
+  mut self, definitions: core.Program, followed: Set[identity.StableKey], values: List[FunctionValue],
+) -> Result[Unit, identity.DefinitionId]
   can panic, run_forever
 {
   while true {
@@ -257,7 +324,7 @@ fn Search.finish(mut self, definitions: core.Program, values: List[FunctionValue
       continue
     }
     let Some(id) = mut self.pending.try_pop() else { return Ok(Unit) }
-    if mut self.entered.insert_new(id) && definitions.find(id) is Some(definition) {
+    if followed.contains(id.stable_key()) && mut self.entered.insert_new(id) && definitions.find(id) is Some(definition) {
       mut self.include(CodeFacts.of(definitions, call_edges.Code.Definition(definition))?)
     }
   }
@@ -310,18 +377,18 @@ fn list_task_scopes(
 }
 
 fn find_unlocked_sink(
-  definitions: core.Program, values: List[FunctionValue], providers: List[WiredProvider],
+  definitions: core.Program, wiring: Wiring, emitters: Set[identity.StableKey], values: List[FunctionValue],
   reached: Set[identity.DefinitionId], main: identity.DefinitionId,
 ) -> Result[Option[SinkProblem], identity.DefinitionId]
   can panic, run_forever
 {
-  let changing = providers.filter(fn(provider) { provider.is_mutable })
+  let changing = wiring.providers.filter(fn(provider) { provider.is_sink && provider.is_mutable })
   if changing.is_empty() { return Ok(None) }
   for id in reached {
     for scope in list_task_scopes(definitions, id)? {
       var search = Search.start(pending: [], carried: copy scope.carried)
       mut search.include(scope.facts)
-      mut search.finish(definitions, values)?
+      mut search.finish(definitions, emitters, values)?
       for provider in changing {
         if id == main && scope.enclosed.contains(provider.origin) { continue }
         for capability in provider.capabilities {
@@ -336,53 +403,63 @@ fn find_unlocked_sink(
 }
 
 fn list_successors(
-  definitions: core.Program, values: List[FunctionValue], providers: List[WiredProvider], provider: WiredProvider,
+  definitions: core.Program, wiring: Wiring, emitters: Set[identity.StableKey], values: List[FunctionValue],
+  provider: WiredProvider,
 ) -> Result[List[UInt64], identity.DefinitionId]
   can panic, run_forever
 {
   var search = Search.start(pending: provider.methods.map(fn(method) { method }), carried: copy provider.carried)
-  mut search.finish(definitions, values)?
+  mut search.finish(definitions, emitters, values)?
   var successors = copy provider.captured
-  for index, target in providers.enumerate() {
+  for index, target in wiring.providers.enumerate() {
     if target.capabilities.any(fn(capability) { search.emitted.contains(capability) }) { mut successors.push(index) }
   }
   Ok(own successors)
 }
 
-public fn find_sink_problem(
-  definitions: core.Program, main: identity.DefinitionId.Function,
+fn find_cycle(
+  definitions: core.Program, wiring: Wiring, emitters: Set[identity.StableKey], values: List[FunctionValue],
 ) -> Result[Option[SinkProblem], identity.DefinitionId]
   can panic, run_forever
 {
-  let Some(definition) = definitions.functions.get(main) else { return Err(main) }
-  let Written(body, ..) = definition.body else { return Err(main) }
-  var wiring = Wiring(providers: [])
-  for statement in body.statements { mut wiring.collect(definitions, walk.Part.Statement(statement), [:])? }
-  if body.value is Some(value) { mut wiring.collect(definitions, walk.Part.Expression(value), [:])? }
-  let providers = wiring.providers
-  let find_sink = fn(provider: WiredProvider) {
-    provider.capabilities.find(fn(capability) { is_sink(definitions, capability) }).map(fn(capability) { capability })
-  }
-  let Some(first) = providers.find(fn(provider) { find_sink(provider) is Some(_) }) else { return Ok(None) }
-  let started = CodeFacts.of(definitions, call_edges.Code.Definition(definition))?
-  var program = Search.start(pending: copy started.dependencies, carried: [])
-  mut program.finish(definitions, values: [])?
-  if program.entered.contains(main) && find_sink(first) is Some(capability) {
-    return Ok(Some(SinkProblem.ReentersMain(origin: first.origin, capability)))
-  }
-  mut program.entered.insert(main)
-  let values = list_function_values(definitions, program.entered)?
-  let unlocked = find_unlocked_sink(definitions, values, providers, program.entered, main)?
-  if unlocked is Some(_) { return Ok(own unlocked) }
   var successors: Map[UInt64, List[UInt64]] = [:]
-  for index, provider in providers.enumerate() {
-    mut successors.insert(index, list_successors(definitions, values, providers, provider)?)
+  for index, provider in wiring.providers.enumerate() {
+    mut successors.insert(index, list_successors(definitions, wiring, emitters, values, provider)?)
   }
   let emissions = graph.Graph.from_successors(successors)
-  for index, provider in providers.enumerate() {
-    if find_sink(provider) is Some(capability) && emissions.reachable(successors[index]).contains(index) {
+  for index, provider in wiring.providers.enumerate() {
+    if provider.find_sink() is Some(capability) && emissions.reachable(successors[index]).contains(index) {
       return Ok(Some(SinkProblem.Cycle(origin: provider.origin, capability)))
     }
   }
   Ok(None)
+}
+
+public type Extent =
+  | Program(reached: Set[identity.StableKey])
+  | Providers
+
+public fn find_sink_problem(
+  definitions: core.Program, main: core.Definition.Function, wiring: Wiring, extent: Extent,
+  emitters: Set[identity.StableKey],
+) -> Result[Option[SinkProblem], identity.DefinitionId]
+  can panic, run_forever
+{
+  let Program(reached) = extent else { return find_cycle(definitions, wiring, emitters, values: []) }
+  let id = main.header.id
+  let started = CodeFacts.of(definitions, call_edges.Code.Definition(main))?
+  var program = Search.start(pending: copy started.dependencies, carried: [])
+  mut program.finish(definitions, followed: reached, values: [])?
+  if program.entered.contains(id) {
+    for provider in wiring.providers {
+      if provider.find_sink() is Some(capability) {
+        return Ok(Some(SinkProblem.ReentersMain(origin: provider.origin, capability)))
+      }
+    }
+  }
+  mut program.entered.insert(id)
+  let values = list_function_values(definitions, program.entered)?
+  let unlocked = find_unlocked_sink(definitions, wiring, emitters, values, program.entered, id)?
+  if unlocked is Some(_) { return Ok(own unlocked) }
+  find_cycle(definitions, wiring, emitters, values)
 }

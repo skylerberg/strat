@@ -1,64 +1,110 @@
-use compilation
 use core
 use core.identity
-use core.walk
+use core.types
 use database
 use diagnostics.locations
 use kv
 use prover.sink_cycles
-use standard.tasks
 use workspace
 
-fn list_provided_methods(main: core.Definition) -> List[identity.StableKey] {
-  var methods: List[identity.StableKey] = []
-  walk.walk_body(walk.Reach.Run, fn(part) modifies methods {
-    if part is Expression((kind: Provide(providers, ..), ..)) {
-      for provider in providers {
-        for binding in provider.provides { mut methods.push(binding.method.key) }
-      }
-    }
-  }, main)
-  own methods
+fn require_input[Value: Storable](outcome: own Result[Value, identity.DefinitionId]) -> Result[Value, kv.Error] {
+  (own outcome).map_error(fn(id) { database.corrupt("Missing input of the sink check ${id.stable_key().to_string()}") })
 }
 
-fn provides_sinks(
-  store: mut database.Store, core_definitions: mut core.Program, methods: List[identity.StableKey],
+fn load_wiring(
+  store: mut database.Store, core_definitions: mut core.Program, main: core.Definition.Function,
+) -> Result[sink_cycles.Wiring, kv.Error]
+  can panic, run_forever
+{
+  let inputs = mut store.list_signature_requirements(sink_cycles.list_wiring_inputs(main))?
+  workspace.load_required(mut store, mut core_definitions, inputs)?
+  require_input(sink_cycles.Wiring.of(core_definitions, main))
+}
+
+fn may_reenter(
+  store: mut database.Store, main: core.Definition.Function, reached: Set[identity.StableKey],
 ) -> Result[Bool, kv.Error]
   can panic, run_forever
 {
-  workspace.load_required(mut store, mut core_definitions, methods)?
-  let implemented: List[identity.StableKey] = methods.filter_map(fn(method) {
-    let Some((kind: CapabilityMethod(implemented, ..), ..)) =
-      core_definitions.functions.get(identity.DefinitionId.Function(method)) else { return None }
-    Some(implemented.key)
-  })
-  workspace.load_required(mut store, mut core_definitions, implemented)?
-  Ok(implemented.any(fn(capability) {
-    core_definitions.capabilities.get(identity.DefinitionId.Capability(capability)) is Some((body: Sink(..), ..))
-  }))
+  if sink_cycles.calls_itself(main) { return Ok(true) }
+  let key = main.header.id.stable_key()
+  Ok((mut store.list_run_dependents([key])?).any(fn(caller) { caller != key && reached.contains(caller) }))
 }
 
-public fn check_sinks(
+fn may_start_tasks(store: mut database.Store, reached: Set[identity.StableKey]) -> Result[Bool, kv.Error]
+  can panic, run_forever
+{
+  var operations: Set[identity.StableKey] = []
+  for requirement in types.task_requirements() {
+    if requirement.capability is Named(operation) { mut operations.insert(operation.stable_key()) }
+  }
+  Ok((mut store.list_providers(operations)?).any(fn(provider) { reached.contains(provider) }))
+}
+
+fn select_extent(
+  store: mut database.Store, main: core.Definition.Function, wiring: sink_cycles.Wiring,
+) -> Result[sink_cycles.Extent, kv.Error]
+  can panic, run_forever
+{
+  let reached = Set.from_elements(mut store.list_run_requirements([main.header.id.stable_key()])?)
+  let needs_program = wiring.carries_functions() || may_reenter(mut store, main, reached)?
+    || (wiring.has_mutable_sink() && may_start_tasks(mut store, reached)?)
+  Ok(if needs_program { sink_cycles.Extent.Program(own reached) } else { sink_cycles.Extent.Providers })
+}
+
+fn list_searched(
+  store: mut database.Store, wiring: sink_cycles.Wiring, extent: sink_cycles.Extent, emitters: Set[identity.StableKey],
+) -> Result[List[identity.StableKey], kv.Error]
+  can panic, run_forever
+{
+  match extent {
+    Program(reached) => Ok(reached.map(fn(key) { key }))
+    Providers => {
+      let used = mut store.list_run_requirements(wiring.list_methods())?
+      mut store.list_run_requirements(used.filter(fn(key) { emitters.contains(key) }))
+    }
+  }
+}
+
+fn find_problem(
+  store: mut database.Store, core_definitions: mut core.Program, main: core.Definition.Function,
+  wiring: sink_cycles.Wiring,
+) -> Result[Option[sink_cycles.SinkProblem], kv.Error]
+  can panic, run_forever
+{
+  let emitters = mut store.list_emitters(wiring.list_sinks())?
+  let extent = select_extent(mut store, main, wiring)?
+  let searched = list_searched(mut store, wiring, extent, emitters)?
+  workspace.load_required(mut store, mut core_definitions, searched)?
+  require_input(sink_cycles.find_sink_problem(core_definitions, main, wiring, extent, emitters))
+}
+
+internal fn check_sinks(
   store: mut database.Store,
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mains: List[identity.DefinitionId],
-  worker_count: UInt64,
 ) -> Result[List[workspace.Reported], kv.Error]
-  can panic, run_forever, tasks.Run
+  can panic, run_forever
 {
   var reported: List[workspace.Reported] = []
-  for main in mains {
-    if !(main is Function(_)) { continue }
-    let methods = list_provided_methods(core_definitions.find(main).expect("missing `main`"))
-    if methods.is_empty() || !provides_sinks(mut store, mut core_definitions, methods)? { continue }
-    let program = compilation.load_run_program(mut store, main, worker_count)?
-    let problem = sink_cycles.find_sink_problem(program, main).map_error(fn(id) {
-      database.corrupt("Missing input of the sink check ${id.stable_key().to_string()}")
-    })?
-    let Some(described) = problem else { continue }
-    workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, [main])?
-    mut reported.push(workspace.render_report(file_table, main, described.describe(program), workspace.Pass.Proving))
+  workspace.load_required(mut store, mut core_definitions, mains.map(fn(id) { id.stable_key() }))?
+  for id in mains {
+    if !(id is Function(_)) { return Err(database.corrupt("Invalid entry point ${id.stable_key().to_string()}")) }
+    let main = copy core_definitions.functions[id]
+    let wiring = load_wiring(mut store, mut core_definitions, main)?
+    let provides_sinks = !wiring.list_sinks().is_empty()
+    if provides_sinks {
+      workspace.report_stage(workspace.Stage.CheckSinks)
+      if find_problem(mut store, mut core_definitions, main, wiring)? is Some(problem) {
+        workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, [id])?
+        mut reported.push(workspace.render_report(
+          file_table, id, problem.describe(core_definitions), workspace.Pass.Proving,
+        ))
+        continue
+      }
+    }
+    mut store.write_sink_check(id, provides_sinks)?
   }
   Ok(own reported)
 }
