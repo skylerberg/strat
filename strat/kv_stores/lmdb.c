@@ -27,18 +27,28 @@ void close_environment(struct environment *environment) {
   free(environment);
 }
 
-static int open_tables(struct environment *environment, strat_uint8_list names, uint64_t count, strat_uint8_list format,
-                       bool is_read_only) {
-  int flags = is_read_only ? 0 : MDB_CREATE;
+static void close_cursor(struct environment *environment) {
+  if (environment->cursor != NULL) mdb_cursor_close(environment->cursor);
+  environment->cursor = NULL;
+}
+
+void abort_transaction(struct environment *environment) {
+  close_cursor(environment);
+  mdb_txn_abort(environment->transaction);
+  environment->transaction = NULL;
+}
+
+static int load_tables(struct environment *environment, strat_uint8_list names, uint64_t count, strat_uint8_list format,
+                       bool creates_missing) {
+  int flags = creates_missing ? MDB_CREATE : 0;
   MDB_dbi format_table;
-  int code = mdb_txn_begin(environment->handle, NULL, is_read_only ? MDB_RDONLY : 0, &environment->transaction);
+  int code = mdb_txn_begin(environment->handle, NULL, creates_missing ? 0 : MDB_RDONLY, &environment->transaction);
   if (code != MDB_SUCCESS) return code;
   code = mdb_dbi_open(environment->transaction, FORMAT_TABLE, flags, &format_table);
-  if (code == MDB_NOTFOUND) return MDB_VERSION_MISMATCH;
   if (code != MDB_SUCCESS) return code;
   MDB_val key = { .mv_size = sizeof FORMAT_TABLE, .mv_data = FORMAT_TABLE }, stored;
   code = mdb_get(environment->transaction, format_table, &key, &stored);
-  if (code == MDB_NOTFOUND && !is_read_only) {
+  if (code == MDB_NOTFOUND && creates_missing) {
     MDB_val written = { .mv_size = format.length, .mv_data = (void *)format.data };
     code = mdb_put(environment->transaction, format_table, &key, &written, 0);
     if (code != MDB_SUCCESS) return code;
@@ -56,6 +66,15 @@ static int open_tables(struct environment *environment, strat_uint8_list names, 
   code = mdb_txn_commit(environment->transaction);
   environment->transaction = NULL;
   return code;
+}
+
+static int open_tables(struct environment *environment, strat_uint8_list names, uint64_t count, strat_uint8_list format,
+                       bool is_read_only) {
+  int code = load_tables(environment, names, count, format, false);
+  if (code != MDB_NOTFOUND) return code;
+  if (is_read_only) return MDB_VERSION_MISMATCH;
+  abort_transaction(environment);
+  return load_tables(environment, names, count, format, true);
 }
 
 struct environment *open_environment(strat_uint8_list path, strat_uint8_list names, uint64_t count,
@@ -85,22 +104,11 @@ int32_t begin_transaction(struct environment *environment, bool is_read_only) {
   return mdb_txn_begin(environment->handle, NULL, is_read_only ? MDB_RDONLY : 0, &environment->transaction);
 }
 
-static void close_cursor(struct environment *environment) {
-  if (environment->cursor != NULL) mdb_cursor_close(environment->cursor);
-  environment->cursor = NULL;
-}
-
 int32_t commit_transaction(struct environment *environment) {
   close_cursor(environment);
   int code = mdb_txn_commit(environment->transaction);
   environment->transaction = NULL;
   return code;
-}
-
-void abort_transaction(struct environment *environment) {
-  close_cursor(environment);
-  mdb_txn_abort(environment->transaction);
-  environment->transaction = NULL;
 }
 
 static MDB_val stored_key(strat_uint8_list key, uint8_t *buffer) {

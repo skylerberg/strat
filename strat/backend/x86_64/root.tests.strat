@@ -1,5 +1,6 @@
 use backend.meaning
 use backend.object
+use backend.register_machine
 use backend.registers
 use backend.scalar
 use backend.selection
@@ -11,6 +12,7 @@ use backend.ssa.sites
 use backend.ssa.switches
 use backend.symbol
 use backend.x86_64.assembly
+use backend.x86_64.block_drafts
 use backend.x86_64.conventions
 use backend.x86_64.encoding
 use backend.x86_64.instructions
@@ -134,7 +136,7 @@ fn schedule(draft: own ssa.UncheckedFunction) -> selection.ScheduledFunction
 {
   let finished = ssa.Function.normalize(own draft)
   let Ok(function) = own finished else { panic("the function is not well formed") }
-  let placed = selection.ScheduledFunction.of(tested, own function, machine: foldable_strides)
+  let placed = selection.ScheduledFunction.of(tested, own function, facts)
   let Ok(scheduled) = own placed else { panic("the slots do not fit") }
   own scheduled
 }
@@ -142,9 +144,16 @@ fn schedule(draft: own ssa.UncheckedFunction) -> selection.ScheduledFunction
 fn select_draft(draft: own ssa.UncheckedFunction, level: x86_64_level.Level) -> stack_frame.Selection
   can panic
 {
-  let selected = select(schedule(own draft), level, callee_clobbers: [:])
-  let Ok(selection) = own selected else { panic("the frame does not fit") }
-  own selection
+  select_knowing(own draft, level, callee_clobbers: [:])
+}
+
+fn select_knowing(
+  draft: own ssa.UncheckedFunction, level: x86_64_level.Level, callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> stack_frame.Selection
+  can panic
+{
+  let selected = select(schedule(own draft), level, callee_clobbers).expect("the frame fits")
+  block_drafts.separate(own selected).expect("the selected code is sound")
 }
 
 fn select_straight(
@@ -160,11 +169,10 @@ fn select_straight(
 fn assemble(selected: stack_frame.Selection) -> object.Fragment
   can panic
 {
-  let allocation = registers.allocate(selected.problem).expect("the allocation succeeds")
-  let frame = stack_frame.arrange_frame(selected.slots_end, allocation).expect("the frame is arranged")
+  let allocated = register_machine.allocate(selected.problem, selected.slots_end, stack_frame.measure_saved).expect("the frame is arranged")
   let options = encoding.Options(use_vex: false, has_fixed_addresses: false)
-  match assembly.assemble(tested, "f", alignment: 16, selected, allocation, frame, options) {
-    Ok(generated) => copy generated.fragment
+  match own assembly.assemble(tested, "f", alignment: 16, selected, allocated.allocation, allocated.frame, options) {
+    Ok(generated) => own generated
     Err(failure) => panic(failure.describe())
   }
 }
@@ -294,7 +302,7 @@ test "an access holds exactly the strides that the addressing of the machine fol
   for stride in strides {
     for has_offset in [false, true] {
       let access = addressing.Access(bytes: 8, has_offset)
-      assert is_index_of_load(stride, access) == foldable_strides.folds(stride, access)
+      assert is_index_of_load(stride, access) == facts.addressing.folds(stride, access)
     }
   }
 }
@@ -1592,7 +1600,7 @@ test "a call loses no register that its callee is known to spare" can panic {
   let sum = add(mut draft, read_result(mut draft, called, word), argument(mut draft, 1))
   add_block(mut draft, [], [called], returning([sum]))
   let clobbers: Map[symbol.Symbol, UInt64] = [callee_symbol: registers.mask_of(conventions.rax)]
-  let selected = select(schedule(own draft), v1, clobbers).expect("the frame fits")
+  let selected = select_knowing(own draft, v1, clobbers)
   assert list_calls(selected)[0].clobbers == 0
 }
 
@@ -1610,7 +1618,7 @@ fn list_clobbers(calls_through_pointer: Bool, calls: Bool) -> UInt64
   }
   let value = if calls { read_result(mut draft, called, word) } else { passed }
   add_block(mut draft, [], if calls { [called] } else { [] }, returning([add(mut draft, value, constant(mut draft, 1))]))
-  generate(schedule(own draft), "f", v1, callee_clobbers: [:]).expect("the frame fits").clobbers
+  generate(schedule(own draft), "f", v1, callee_clobbers: [:]).expect("the frame fits").summary
 }
 
 test "a function reports the registers that it writes, and all of them if it calls an unknown function" can panic {
@@ -1975,13 +1983,54 @@ fn apply(operator: own ssa.Operator, types: List[scalar.Scalar], computed: scala
   select_straight(own draft, [], [applied], level)
 }
 
-test "an operation that a level lacks is a call" can panic {
-  let floor = ssa.Operator.Unary(meaning.Unary.OnFloat(operator: meaning.FloatUnary.Floor, precision: meaning.Precision.Double))
-  assert count(apply(copy floor, [double], double, v1), is_call) == 1
-  assert count(apply(own floor, [double], double, x86_64_level.Level.V2), is_call) == 0
-  let fused = ssa.Operator.FusedMultiplyAdd(meaning.Precision.Double)
-  assert count(apply(copy fused, [double, double, double], double, x86_64_level.Level.V2), is_call) == 1
-  assert count(apply(own fused, [double, double, double], double, v3), is_call) == 0
+type FloatFunction(operator: ssa.Operator, single: String, double: String)
+  invariant !single.bytes().contains(0) && !double.bytes().contains(0)
+
+fn FloatFunction.import(self, precision: meaning.Precision) -> symbol.Import {
+  let name = if precision is Single { symbol.LinkName(copy self.single) } else { symbol.LinkName(copy self.double) }
+  symbol.Import(library: Some(symbol.Library.Math), own name, version: Some(symbol.LinkName("GLIBC_2.2.5")))
+}
+
+fn list_float_functions(precision: meaning.Precision) -> List[FloatFunction] {
+  let round = fn(operator: meaning.FloatUnary) { ssa.Operator.Unary(meaning.Unary.OnFloat(operator, precision)) }
+  let remainder = ssa.Operator.Binary(meaning.Binary.OnFloats(operator: meaning.FloatBinary.Remainder, precision))
+  [
+    FloatFunction(operator: round(meaning.FloatUnary.Floor), single: "floorf", double: "floor"),
+    FloatFunction(operator: round(meaning.FloatUnary.Ceiling), single: "ceilf", double: "ceil"),
+    FloatFunction(operator: round(meaning.FloatUnary.Truncate), single: "truncf", double: "trunc"),
+    FloatFunction(operator: round(meaning.FloatUnary.RoundToEven), single: "rintf", double: "rint"),
+    FloatFunction(operator: ssa.Operator.FusedMultiplyAdd(precision), single: "fmaf", double: "fma"),
+    FloatFunction(operator: own remainder, single: "fmodf", double: "fmod"),
+  ]
+}
+
+fn list_called_by_floats(level: x86_64_level.Level, precision: meaning.Precision) -> List[String]
+  can panic
+{
+  var called: List[String] = []
+  for function in list_float_functions(precision) {
+    let operand_count: UInt64 = match function.operator {
+      Unary(_) => 1
+      Binary(_) => 2
+      _ => 3
+    }
+    let type = precision.scalar()
+    let fragment = assemble(apply(copy function.operator, List.filled(type, count: operand_count), type, level))
+    if fragment.references.is_empty() { continue }
+    if fragment.references.map(fn(reference) { copy reference.target }) != [symbol.Referent.Imported(function.import(precision))] {
+      panic("the code calls another function than ${function.double}")
+    }
+    mut called.push(copy function.double)
+  }
+  own called
+}
+
+test "an operation on floats that a level lacks calls the function of the C library" can panic {
+  for precision in [meaning.Precision.Single, meaning.Precision.Double] {
+    assert list_called_by_floats(v1, precision) == ["floor", "ceil", "trunc", "rint", "fma", "fmod"]
+    assert list_called_by_floats(x86_64_level.Level.V2, precision) == ["fma", "fmod"]
+    assert list_called_by_floats(v3, precision) == ["fmod"]
+  }
 }
 
 test "each conversion and each unary operation on integers has machine code at each level" can panic {
@@ -2049,18 +2098,32 @@ test "every float comparison reads the flags that a NaN and both zeros leave" ca
 
 fn vector_of(lane: scalar.VectorLane) -> scalar.Scalar { scalar.Scalar.Vector(lane, width: scalar.VectorWidth.Bits128) }
 
-test "each operation on vectors has machine code for each of its lanes" can panic {
-  let operators = [
-    meaning.VectorBinary.Add, meaning.VectorBinary.Subtract, meaning.VectorBinary.And, meaning.VectorBinary.Or,
-    meaning.VectorBinary.ExclusiveOr, meaning.VectorBinary.CompareEqual, meaning.VectorBinary.ShiftLeft, meaning.VectorBinary.ShiftRight,
-    meaning.VectorBinary.RotateRight,
+fn list_vector_operators() -> List[meaning.VectorBinary] {
+  let lanes: List[scalar.VectorLane.Integer] = [
+    scalar.VectorLane.Integer(scalar.Width.Bits8), scalar.VectorLane.Integer(scalar.Width.Bits32), scalar.VectorLane.Integer(scalar.Width.Bits64),
   ]
-  for lane in [scalar.VectorLane.Unsigned8, scalar.VectorLane.Unsigned32, scalar.VectorLane.Unsigned64] {
-    for operator in operators {
-      let right = operator.right_type(lane, scalar.VectorWidth.Bits128)
-      let row = ssa.Operator.VectorBinary(operator, lane, width: scalar.VectorWidth.Bits128)
-      assert !assemble(apply(own row, [vector_of(lane), right], vector_of(lane), v1)).bytes.is_empty()
-    }
+  var listed = [
+    meaning.VectorBinary.Equal(scalar.VectorLane.Float64), meaning.VectorBinary.OnFloats(meaning.FloatBinary.Add),
+    meaning.VectorBinary.OnFloats(meaning.FloatBinary.Subtract), meaning.VectorBinary.OnFloats(meaning.FloatBinary.Multiply),
+  ]
+  for lane in lanes {
+    mut listed.append([
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Add, lane), meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Subtract, lane),
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.And, lane), meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Or, lane),
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.ExclusiveOr, lane), meaning.VectorBinary.Equal(lane),
+      meaning.VectorBinary.Shift(operator: meaning.LaneShift.Left, lane), meaning.VectorBinary.Shift(operator: meaning.LaneShift.Right, lane),
+      meaning.VectorBinary.Shift(operator: meaning.LaneShift.RotateRight, lane),
+    ])
+  }
+  listed
+}
+
+test "each operation on vectors has machine code for each of its lanes" can panic {
+  let width = scalar.VectorWidth.Bits128
+  for operator in list_vector_operators() {
+    let vector = vector_of(operator.lane())
+    let row = ssa.Operator.VectorBinary(operator, width)
+    assert !assemble(apply(own row, [vector, operator.right_type(width)], vector, v1)).bytes.is_empty()
   }
 }
 
@@ -2070,7 +2133,7 @@ test "a vector of zeros or ones is one instruction without memory" can panic {
     (meaning.VectorBits.zero(), [0x0F, 0x57, 0xC0, 0xC3]), (meaning.VectorBits(low: ones, high: ones), [0x66, 0x0F, 0x76, 0xC0, 0xC3]),
   ]
   for (bits, bytes) in expected {
-    let lane = scalar.VectorLane.Unsigned64
+    let lane = scalar.VectorLane.Integer(scalar.Width.Bits64)
     let filled = ssa.Operator.VectorConstant(lane, width: scalar.VectorWidth.Bits128, bits)
     assert assemble(apply(own filled, [], vector_of(lane), v1)).bytes == bytes
   }
