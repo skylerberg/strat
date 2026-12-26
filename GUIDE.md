@@ -1202,12 +1202,11 @@ operation's clause.
 | `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
-| `log.record`, `log.enabled` | Structured logging | `log.DiscardLog` |
 | `panic` | Crashing the process | None (uncatchable) |
 | `run_forever` | Unproven termination | None |
 
 The set `time.Clock` joins `time.Read` and `time.sleep`. The sets `console.All`,
-`files.All`, `network.All`, `processes.All` and `log.All` hold every capability
+`files.All`, `network.All` and `processes.All` hold every capability
 of their module.
 
 `simulation.World` deterministically simulates files, networking, processes,
@@ -1419,6 +1418,11 @@ Pass cheap values to a sink and let the implementation format them. Where
 building a value is expensive, take a function such as `build: fn() -> Record`,
 which no one calls without a provider. A constant is evaluated without
 providers.
+
+`standard.log` writes structured records to the sink `log.record`.
+`log.information("started", fields: [])` needs no capability, and the program
+writes records only if `main` provides the sink:
+`provide log.record from log.ConsoleLog(minimum: log.Level.Information, format: log.Format.Json) { ... }`.
 
 ## 6. Packages, Modules, and Collections
 
