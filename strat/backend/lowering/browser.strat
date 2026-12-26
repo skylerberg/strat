@@ -1,0 +1,330 @@
+use backend.callables
+use backend.callables.table as callable_table
+use backend.emission
+use backend.expansion
+use backend.imports
+use backend.layout
+use backend.lowering.adapters
+use backend.lowering.entries
+use backend.lowering.lowered
+use backend.lowering.structures
+use backend.meaning
+use backend.numbers
+use backend.object.libraries
+use backend.routines
+use backend.scalar
+use backend.shapes
+use backend.signature
+use backend.signature.scalar_functions
+use backend.ssa
+use backend.ssa.sites
+use backend.symbol
+use backend.values
+use backend.values.calls as value_calls
+use core
+use core.identity
+use core.types
+use specialization
+use standard_library.well_known
+use support.language
+use support.tables
+
+public type ValueKind =
+  | Bool
+  | Int8
+  | Int16
+  | Int32
+  | Int64
+  | UInt8
+  | UInt16
+  | UInt32
+  | UInt64
+  | String
+  | Bytes
+
+public type ResultKind = Unit | Value(kind: ValueKind)
+
+public type ParameterSpec(name: String, kind: ValueKind)
+
+public type ExportSignature(
+  name: String,
+  definition: identity.DefinitionId.Function,
+  parameters: List[ParameterSpec],
+  result: ResultKind,
+)
+
+let browser_owner: symbol.Symbol = symbol.Symbol.Item(high: 0, low: 0)
+
+public fn export_symbol(name: String) -> symbol.Symbol {
+  symbol.derive_symbol("browser.export.${name}", browser_owner, offset: 0)
+}
+
+public let alloc_symbol: symbol.Symbol = symbol.derive_symbol("browser.strat_alloc", browser_owner, offset: 0)
+
+public let free_symbol: symbol.Symbol = symbol.derive_symbol("browser.strat_free", browser_owner, offset: 0)
+
+public fn is_reserved_name(name: String) -> Bool
+  cost time O(1)
+{
+  name is "then" | "_initialize" | "_start" | "memory" | "strat_alloc" | "strat_free"
+}
+
+fn is_well_known(applied: types.AppliedType, item: well_known.Item) -> Bool {
+  applied.definition == identity.DefinitionId.Type(identity.make_well_known_key(item))
+}
+
+fn classify_type(type: types.Type) -> Option[ValueKind] {
+  match type {
+    Primitive(Bool) => Some(ValueKind.Bool)
+    Primitive(Int8) => Some(ValueKind.Int8)
+    Primitive(Int16) => Some(ValueKind.Int16)
+    Primitive(Int32) => Some(ValueKind.Int32)
+    Primitive(Int64) => Some(ValueKind.Int64)
+    Primitive(UInt8) => Some(ValueKind.UInt8)
+    Primitive(UInt16) => Some(ValueKind.UInt16)
+    Primitive(UInt32) => Some(ValueKind.UInt32)
+    Primitive(UInt64) => Some(ValueKind.UInt64)
+    Named(applied) if is_well_known(applied, well_known.Item.String) && applied.arguments.is_empty() =>
+      Some(ValueKind.String)
+    Named(applied) if is_well_known(applied, well_known.Item.List) && applied.arguments.length() == 1
+      && applied.arguments[0] is Primitive(UInt8) =>
+      Some(ValueKind.Bytes)
+    _ => None
+  }
+}
+
+fn classify_result_type(type: types.Type) -> Option[ResultKind] {
+  if type is Primitive(Unit) { return Some(ResultKind.Unit) }
+  classify_type(type).map(fn(kind) { ResultKind.Value(kind) })
+}
+
+public fn validate_export(
+  definitions: core.Program, name: String, definition: identity.DefinitionId.Function,
+) -> Result[ExportSignature, String]
+  can panic
+{
+  if is_reserved_name(name) {
+    return Err("browser export `${name}` uses a reserved name")
+  }
+  let Some(function) = definitions.functions.get(definition) else {
+    return Err("browser export `${name}` was not found")
+  }
+  if !(function.header.visibility is Public) {
+    return Err("browser export `${name}` must be a public function")
+  }
+  if !(function.kind is Free) {
+    return Err("browser export `${name}` must be a free function")
+  }
+  if !function.generics.parameters.is_empty() {
+    return Err("browser export `${name}` cannot have generic or capability parameters")
+  }
+  if !function.contract.preconditions.is_empty() {
+    return Err("browser export `${name}` cannot have `requires` preconditions")
+  }
+  for effect in function.effects.capabilities.members {
+    if effect.condition is UnlessValues {
+      return Err("browser export `${name}` cannot have conditional capabilities")
+    }
+  }
+  var parameters: List[ParameterSpec] = []
+  for parameter in function.parameters {
+    if parameter.type.is_proof {
+      return Err("browser export `${name}` cannot have proof parameters")
+    }
+    if parameter.type.mode is Mut {
+      return Err("browser export `${name}` cannot have `mut` parameters")
+    }
+    let Some(kind) = classify_type(parameter.type.type) else {
+      return Err("browser export `${name}` has an unsupported parameter type")
+    }
+    let param_name = (copy parameter.binding.name).unwrap_or("arg${parameters.length()}")
+    mut parameters.push(ParameterSpec(name: own param_name, kind))
+  }
+  let Some(result) = classify_result_type(function.result) else {
+    return Err("browser export `${name}` has an unsupported result type")
+  }
+  Ok(ExportSignature(name: copy name, definition, own parameters, result))
+}
+
+fn scalar_of(kind: ValueKind) -> Option[scalar_functions.NumberScalar] {
+  match kind {
+    Bool | Int8 | UInt8 => Some(scalar.Scalar.Integer(scalar.Width.Bits8))
+    Int16 | UInt16 => Some(scalar.Scalar.Integer(scalar.Width.Bits16))
+    Int32 | UInt32 => Some(scalar.Scalar.Integer(scalar.Width.Bits32))
+    Int64 | UInt64 => Some(scalar.Scalar.Integer(scalar.Width.Bits64))
+    String | Bytes => None
+  }
+}
+
+public fn needs_staging(exports: List[ExportSignature]) -> Bool {
+  exports.any(fn(export) { export.parameters.any(fn(parameter) { parameter.kind is String | Bytes }) })
+}
+
+fn describe_adapter(spec: ExportSignature) -> signature.Signature {
+  var parameters: List[scalar_functions.Passed] = []
+  let i32 = scalar.Scalar.Integer(scalar.Width.Bits32)
+  for parameter in spec.parameters {
+    match scalar_of(parameter.kind) {
+      Some(number) => mut parameters.push(scalar_functions.Passed.Number(number))
+      None => {
+        mut parameters.push(scalar_functions.Passed.Number(i32))
+        mut parameters.push(scalar_functions.Passed.Number(i32))
+      }
+    }
+  }
+  let returned = match spec.result {
+    Unit => scalar_functions.Returned.Nothing
+    Value(kind) => match scalar_of(kind) {
+      Some(number) => scalar_functions.Returned.Number(number)
+      None => scalar_functions.Returned.Nothing
+    }
+  }
+  scalar_functions.describe(signature.Convention.Foreign, parameters, returned, signature.ExternalAccess.Written)
+}
+
+let browser_library: symbol.Library = symbol.Library.Named(name: copy libraries.browser_interface, version: None)
+
+fn call_browser_return(
+  builder: mut emission.Builder, name: String, address: tables.Id[ssa.Node], length: tables.Id[ssa.Node], origin: sites.Origin,
+)
+  requires !name.bytes().contains(0)
+  can panic
+{
+  let narrow_length = numbers.resize_integer(
+    mut builder, length, source: scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits64), target: scalar.Width.Bits32,
+  )
+  let function = imports.declare(name, browser_library, [copy imports.pointer, copy imports.unsigned32], scalar_functions.Returned.Nothing)
+  let _ = mut builder.call(ssa.Callee.Named(imports.define_import(function)), [address, narrow_length], Some(origin))
+}
+
+fn copy_input_buffer(
+  shapes: shapes.Shapes,
+  builder: mut emission.Builder,
+  shape: tables.Id[shapes.Shape],
+  offset_u32: tables.Id[ssa.Node],
+  length_u32: tables.Id[ssa.Node],
+  origin: sites.Origin,
+) -> values.Place
+  can panic
+{
+  let unsigned32 = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits32)
+  let offset_u64 = numbers.resize_integer(mut builder, offset_u32, source: unsigned32, target: scalar.Width.Bits64)
+  let length_u64 = numbers.resize_integer(mut builder, length_u32, source: unsigned32, target: scalar.Width.Bits64)
+  let place = values.begin_storage(shapes, mut builder, shape)
+  let zero = mut builder.constant(meaning.word, bits: 0)
+  let is_empty = numbers.compare_words(mut builder, meaning.IntegerComparison.Equal, left: length_u64, right: zero)
+  let arms = mut builder.branch(is_empty)
+  mut builder.resume(arms.yes)
+  let null = mut builder.compute(ssa.Operator.Convert(conversion: meaning.Conversion.IntegerToPointer), [zero])
+  values.write_header(mut builder, place.address(mut builder), layout.Header(address: null, length: zero, capacity: zero))
+  let empty_done = mut builder.leave([])
+  mut builder.resume(arms.no)
+  let allocated = expansion.call_routine(mut builder, routines.Routine.AllocateBuffer, [length_u64], origin)[0]
+  let source = mut builder.compute(ssa.Operator.Convert(conversion: meaning.Conversion.IntegerToPointer), [offset_u64])
+  mut builder.copy_bytes(allocated, source, length_u64)
+  values.write_header(mut builder, place.address(mut builder), layout.Header(address: allocated, length: length_u64, capacity: length_u64))
+  let copied_done = mut builder.leave([])
+  let _ = mut builder.join([own empty_done, own copied_done], types: [])
+  place
+}
+
+public fn lower_export(
+  shapes: shapes.Shapes, callees: callable_table.CallableTable, spec: ExportSignature,
+) -> lowered.Lowered
+  can panic, run_forever
+{
+  let instance = specialization.root(spec.definition)
+  let entered = callables.Callable.of_scalars(describe_adapter(spec))
+  var opened = adapters.open(callees, export_symbol(spec.name), entered)
+  let origin = copy opened.origin
+  let declared = callees.find_function(instance).declared
+  var passed: List[value_calls.Argument] = []
+  var to_drop: List[values.Place] = []
+  var param_index: UInt64 = 0
+  for (parameter, shape, ..), item in declared.parameters.zip(spec.parameters) {
+    match scalar_of(item.kind) {
+      Some(_) => {
+        let held = opened.parameters[param_index][0]
+        param_index += 1
+        mut passed.push(value_calls.Argument.Passed(values.hold_one(held, shape)))
+      }
+      None => {
+        let offset = opened.parameters[param_index][0]
+        let length = opened.parameters[param_index + 1][0]
+        param_index += 2
+        let storage = copy_input_buffer(shapes, mut opened.builder, shape, offset, length, origin)
+        mut passed.push(value_calls.Argument.Passed(values.Value.Stored(storage)))
+        if !(parameter.mode is Own) { mut to_drop.push(storage) }
+      }
+    }
+  }
+  let supplied = entries.supply(shapes, callees, mut opened.builder, mut opened.requests, declared.written.uses, granted: [], origin)
+  let Some(output) = declared.output else {
+    entries.call_instance(shapes, callees, mut opened.builder, instance, own passed, supplied.records, None, origin)
+    return (own opened).finish_diverging()
+  }
+  let returned = values.begin_storage(shapes, mut opened.builder, output)
+  entries.call_instance(shapes, callees, mut opened.builder, instance, own passed, supplied.records, Some(copy returned), origin)
+  for place in to_drop {
+    structures.drop_located(shapes, mut opened.builder, mut opened.requests.routines, place)
+  }
+  entries.drop_providers(shapes, mut opened.builder, mut opened.requests.routines, supplied)
+  match spec.result {
+    Unit => (own opened).finish(entered, [])
+    Value(kind) => match scalar_of(kind) {
+      Some(number) => {
+        let value = returned.load_word(mut opened.builder, offset: 0, ssa.Loaded.plain(number))
+        (own opened).finish(entered, [value])
+      }
+      None => {
+        let sequence = expansion.open_buffer(shapes, returned).sequence
+        let start = sequence.start(mut opened.builder)
+        let length = sequence.length(mut opened.builder)
+        let import_name = if kind is String { "return_text" } else { "return_bytes" }
+        call_browser_return(mut opened.builder, import_name, start, length, origin)
+        structures.drop_located(shapes, mut opened.builder, mut opened.requests.routines, returned)
+        (own opened).finish(entered, [])
+      }
+    }
+  }
+}
+
+public fn lower_alloc(callees: callable_table.CallableTable) -> lowered.Lowered
+  can panic, run_forever
+{
+  let i32 = scalar.Scalar.Integer(scalar.Width.Bits32)
+  let described = scalar_functions.describe(
+    signature.Convention.Foreign, [scalar_functions.Passed.Number(i32)], scalar_functions.Returned.Number(i32), signature.ExternalAccess.Written,
+  )
+  let entered = callables.Callable.of_scalars(own described)
+  var opened = adapters.open(callees, alloc_symbol, entered)
+  let origin = copy opened.origin
+  let unsigned32 = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits32)
+  let unsigned64 = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits64)
+  let bytes = numbers.resize_integer(mut opened.builder, opened.parameters[0][0], source: unsigned32, target: scalar.Width.Bits64)
+  let allocated = expansion.call_routine(mut opened.builder, routines.Routine.AllocateBuffer, [bytes], origin)[0]
+  let as_word = mut opened.builder.compute(ssa.Operator.Convert(conversion: meaning.Conversion.PointerToInteger), [allocated])
+  let narrow = numbers.resize_integer(mut opened.builder, as_word, source: unsigned64, target: scalar.Width.Bits32)
+  (own opened).finish(entered, [narrow])
+}
+
+public fn lower_free(callees: callable_table.CallableTable) -> lowered.Lowered
+  can panic, run_forever
+{
+  let i32 = scalar.Scalar.Integer(scalar.Width.Bits32)
+  let described = scalar_functions.describe(
+    signature.Convention.Foreign,
+    [scalar_functions.Passed.Number(i32), scalar_functions.Passed.Number(i32)],
+    scalar_functions.Returned.Nothing,
+    signature.ExternalAccess.Written,
+  )
+  let entered = callables.Callable.of_scalars(own described)
+  var opened = adapters.open(callees, free_symbol, entered)
+  let origin = copy opened.origin
+  let unsigned32 = scalar.IntegerType(signedness: scalar.Signedness.Unsigned, width: scalar.Width.Bits32)
+  let address_word = numbers.resize_integer(mut opened.builder, opened.parameters[0][0], source: unsigned32, target: scalar.Width.Bits64)
+  let bytes = numbers.resize_integer(mut opened.builder, opened.parameters[1][0], source: unsigned32, target: scalar.Width.Bits64)
+  let address = mut opened.builder.compute(ssa.Operator.Convert(conversion: meaning.Conversion.IntegerToPointer), [address_word])
+  let _ = expansion.call_routine(mut opened.builder, routines.Routine.FreeBuffer, [address, bytes], origin)
+  (own opened).finish(entered, [])
+}

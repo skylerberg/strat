@@ -1,3 +1,4 @@
+use backend.lowering.browser as browser_lowering
 use backend.system as target_system
 use backend.target as target_module
 use compilation
@@ -726,7 +727,7 @@ fn run_checked_stages(
   proof_share: Option[Share],
   needs_reliance: Bool,
   needs_prover_roots: Bool,
-  choose_entries: fn(pipeline.EntryPoints) -> Option[entries.Entries],
+  choose_entries: fn(core.Program, pipeline.EntryPoints) -> Option[entries.Entries],
   uses_prebuilt_standard: Bool,
 ) -> Result[(CheckedProgram, foreign_pass.Declarations, workspace.DatabaseSession), CheckFailure]
   can time.Clock, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
@@ -757,7 +758,7 @@ fn run_checked_stages(
   let analyzed = match compilation.lower_and_check(
     mut core_definitions,
     mut file_table,
-    proves: needs_prover_roots, run: choose_entries(entry_points),
+    proves: needs_prover_roots, run: choose_entries(core_definitions, entry_points),
     mut store,
     session,
   ) {
@@ -833,6 +834,7 @@ type CheckedTarget(
   time_limit_ms: UInt32,
   all_packages: List[project.Package],
   target_packages: List[path.Package],
+  browser_exports: Map[path.Package, List[String]],
   standard_archive: Option[files.Path],
   program_name: Option[String],
 )
@@ -914,6 +916,12 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
   if project.has_errors(loaded_project) {
     return CommandOutcome.Exit(ExitCode.failure)
   }
+  var browser_exports: Map[path.Package, List[String]] = [:]
+  for manifest_entry in loaded_project.member_packages {
+    if !manifest_entry.package.browser_exports.is_empty() {
+      mut browser_exports.insert(copy manifest_entry.package.name, copy manifest_entry.package.browser_exports)
+    }
+  }
   let target_packages = list_target_package_names(loaded_project, project_root, package_directory: target_directory)
   let workspace_root = own loaded_project.workspace_root
   let x86_64 = loaded_project.x86_64_level
@@ -933,6 +941,7 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
       time_limit_ms,
       all_packages: own complete.packages,
       own target_packages,
+      own browser_exports,
       standard_archive: own complete.standard_archive,
       own program_name,
     ),
@@ -1034,7 +1043,7 @@ fn execute_checked_command(
 {
   let (
     project_root, working_directory, x86_64, time_limit_ms, standard_archive, program_name,
-    target_packages: initial_target_packages, all_packages, ..
+    target_packages: initial_target_packages, all_packages, browser_exports, ..
   ) = own target
   let selected_paths = match command {
     TestCommand(written_paths, ..) => match resolve_selected_paths(working_directory, written_paths) {
@@ -1061,10 +1070,22 @@ fn execute_checked_command(
   if export_package_path is Some(_) && target_packages.length() != 1 {
     return report_cannot_run("--export-package requires a single target package")
   }
-  let choose_entries: fn(pipeline.EntryPoints) -> Option[entries.Entries] = fn(declared) {
+  let choose_entries: fn(core.Program, pipeline.EntryPoints) -> Option[entries.Entries] = fn(_, declared) {
     match command {
       CheckCommand(..) => None
       TestCommand(..) => Some(entries.Entries.Tests(tests: copy declared.tests, time_limit: time_limit_ms))
+      BuildCommand(requested_system: Some(Wasm(Browser)), ..) if target_packages.length() == 1 => {
+        let target_package = target_packages[0]
+        let Some(export_names) = browser_exports.get(target_package) else { return None }
+        let root_module = path.ModulePath(package: copy target_package, modules: [])
+        var resolved: List[entries.BrowserExport] = []
+        for export_name in export_names {
+          let wanted = path.ItemPath.Top(module_path: copy root_module, name: copy export_name)
+          let id = identity.DefinitionId.Function(identity.make_definition_key(wanted))
+          mut resolved.push(entries.BrowserExport(name: copy export_name, definition: id))
+        }
+        if resolved.is_empty() { None } else { Some(entries.Entries.Reactor(own resolved)) }
+      }
       _ => if declared.mains.length() == 1 { Some(entries.Entries.Program(declared.mains[0])) } else { None }
     }
   }
@@ -1122,6 +1143,62 @@ fn execute_checked_command(
       }
     }
     BuildCommand(output, build_profile, requested_system) => {
+      if requested_system is Some(Wasm(Browser)) {
+        if target_packages.length() != 1 {
+          return report_cannot_run("a browser build requires a single target package")
+        }
+        let target_package = target_packages[0]
+        let Some(export_names) = browser_exports.get(target_package) else {
+          return report_cannot_run("a browser build requires a nonempty `[browser] exports` list in `strat.toml`")
+        }
+        let root_module = path.ModulePath(package: copy target_package, modules: [])
+        var export_keys: List[identity.StableKey] = []
+        for export_name in export_names {
+          mut export_keys.push(identity.make_definition_key(path.ItemPath.Top(module_path: copy root_module, name: copy export_name)))
+        }
+        if workspace.load_required(mut store, mut program.core_definitions, export_keys) is Err(error) {
+          return CommandOutcome.StoreFailed(own error)
+        }
+        var resolved_exports: List[entries.BrowserExport] = []
+        for export_name, key in export_names.zip(export_keys) {
+          let definition = identity.DefinitionId.Function(key)
+          if !program.core_definitions.functions.contains_key(definition) {
+            return report_cannot_run("browser export `${export_name}` was not found in the root module of `${target_package}`")
+          }
+          match browser_lowering.validate_export(program.core_definitions, export_name, definition) {
+            Ok(_) => {}
+            Err(message) => return report_cannot_run(message)
+          }
+          mut resolved_exports.push(entries.BrowserExport(name: copy export_name, definition))
+        }
+        let output_path = match output {
+          Some(written) => shown_path.place_path(working_directory, written)
+          None => {
+            let name = target_package.parts.last().expect("a package has a name")
+            working_directory.join(target_system.System.Wasm(target_system.WasmHost.Browser).name_executable(copy name))
+          }
+        }
+        let built = codegen_pass.build_entries(
+          project_root,
+          foreign_declarations,
+          is_colored,
+          is_json: options.is_json,
+          requested_system,
+          x86_64,
+          retain_build_inputs(own program),
+          mut store,
+          started: entries.Entries.Reactor(own resolved_exports),
+          build_profile,
+          output_path: Some(own output_path),
+        )
+        return match own built {
+          Ok(_) => {
+            report_empty_json()
+            CommandOutcome.Exit(ExitCode.success)
+          }
+          Err(outcome) => own outcome
+        }
+      }
       let entry = match find_single_entry_point(program.core_definitions, program.entries) {
         Ok(entry_point) => own entry_point
         Err(message) => return report_cannot_run(message)

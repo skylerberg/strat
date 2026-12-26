@@ -59,6 +59,19 @@ directories and `0644` otherwise. These modes convey no host access rights.
 `files.copy` skips synthetic modes and `files.set_permissions` returns
 `SystemError.Unsupported`.
 
+### Browser libraries
+
+`strat build --target wasm32-browser` builds a synchronous browser library
+for a package that lists exported root functions under `[browser] exports` in
+`strat.toml`. The build writes `<name>.wasm`, `<name>.mjs`, and `<name>.d.mts`
+and needs no C compiler. Load the generated ES module with
+`await instantiate(await fetch("./<name>.wasm"))` in a page or a Web Worker.
+Each instance owns its linear memory and state; an escaping panic or trap
+throws a JavaScript `Error` with the Strat backtrace and permanently marks
+that instance failed. Browser builds support `standard.console`,
+`standard.random`, `standard.time.now`, `standard.time.monotonic`, and
+`standard.environment` (`platform`, `local_zone`).
+
 ## Building the compiler
 
 The released compiler builds the compiler of a checkout. Run this from the

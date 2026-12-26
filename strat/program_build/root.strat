@@ -4,6 +4,7 @@ use backend.c_objects.resolution
 use backend.generation
 use backend.generation.stored_code
 use backend.linker
+use backend.lowering.browser as browser_lowering
 use backend.object
 use backend.object.definitions as definitions_module
 use backend.program_optimization
@@ -27,6 +28,7 @@ use foreign.units
 use kv
 use packages.manifest
 use mir.signature as callable
+use program_build.browser_glue
 use program_build.preparation
 use program_closure
 use program_closure.implementations as implementations_module
@@ -268,10 +270,14 @@ fn refuse_unshippable(
 ) -> Result[Unit, preparation.Failure]
   can panic, run_forever
 {
-  let Program(main) = started else { return Ok(Unit) }
+  let entry_roots = match started {
+    Program(main) => [main]
+    Reactor(exports) => exports.map(fn(export) { export.definition })
+    Tests(..) => return Ok(Unit)
+  }
   let has_tasks = runtime_routines.has_tasks(system)
   if has_tasks && !(build_profile is Release) { return Ok(Unit) }
-  let refused = refusals.list_refusals(definitions, files, proof_graph, facts, main, unavailable, is_refused: fn(unshippable) {
+  let refused = refusals.list_refusals_from(definitions, files, proof_graph, facts, entry_roots, unavailable, is_refused: fn(unshippable) {
     if unshippable is Task { !has_tasks } else { build_profile is Release }
   })
   if refused.is_empty() { return Ok(Unit) }
@@ -468,6 +474,49 @@ fn refuse_functions(
   preparation.Failure.Rejected(workspace.render_errors(files, own reported))
 }
 
+fn describe_reactor_exports(
+  definitions: core.Program, started: entries.Entries,
+) -> Result[Option[List[browser_lowering.ExportSignature]], preparation.Failure]
+  can panic
+{
+  let Reactor(exports) = started else { return Ok(None) }
+  var validated: List[browser_lowering.ExportSignature] = []
+  for export in exports {
+    match browser_lowering.validate_export(definitions, export.name, export.definition) {
+      Ok(spec) => mut validated.push(own spec)
+      Err(message) => return Err(preparation.Failure.FailedBuild(own message))
+    }
+  }
+  Ok(Some(own validated))
+}
+
+fn collect_reactor_exports(
+  entry: symbol.Symbol, specs: List[browser_lowering.ExportSignature],
+) -> Map[String, symbol.Symbol] {
+  var exported: Map[String, symbol.Symbol] = ["_initialize": entry]
+  for spec in specs {
+    mut exported.insert(copy spec.name, browser_lowering.export_symbol(spec.name))
+  }
+  if browser_lowering.needs_staging(specs) {
+    mut exported.insert("strat_alloc", browser_lowering.alloc_symbol)
+    mut exported.insert("strat_free", browser_lowering.free_symbol)
+  }
+  own exported
+}
+
+fn write_browser_companion(wasm_path: files.Path, extension: String, contents: String) -> Result[Unit, preparation.Failure]
+  can files.Write, streams.Handles
+{
+  let stem = match wasm_path.file_name() {
+    Some(name) => copy name.strip_suffix(".wasm").unwrap_or(name)
+    None => return Err(preparation.Failure.FailedBuild("invalid output path for browser module"))
+  }
+  let target_path = wasm_path.with_file_name("${stem}.${extension}")
+  files.write_text(target_path, contents).map_error(fn(error) {
+    preparation.Failure.FailedBuild("cannot write ${format.path(target_path)}: ${format.system_error(error)}")
+  })
+}
+
 public fn build_executable[capability Finding](
   store: mut database.Store,
   prepared: own preparation.Prepared,
@@ -480,6 +529,7 @@ public fn build_executable[capability Finding](
   let worker_count = environment.platform().processor_count
   let (path, build_profile) = output
   let (program: loaded, files: known_files, proof_graph) = own prepared
+  let reactor_specs = describe_reactor_exports(loaded.inputs.definitions, loaded.entries)?
   var files = own known_files
   let (code, linking, origins, directories, unresolved) = match build_profile {
     Release => {
@@ -487,7 +537,15 @@ public fn build_executable[capability Finding](
       let (functions, linking, origins, directories, unresolved) = own lower_loaded(
         mut store, own loaded, mut files, find_compiler, proof_graph, target, build_profile, generate: define_function,
       )?
-      let program = program_optimization.LiveProgram.of(own functions, linking.definitions, roots: [linking.entry])
+      let roots: List[symbol.Symbol] = match reactor_specs {
+        Some(specs) => {
+          var listed: List[symbol.Symbol] = []
+          for symbol in collect_reactor_exports(linking.entry, specs).values() { mut listed.push(symbol) }
+          own listed
+        }
+        None => [linking.entry]
+      }
+      let program = program_optimization.LiveProgram.of(own functions, linking.definitions, roots)
       let known = program.index_statics(linking.definitions)
       workspace.report_stage(workspace.Stage.Optimize)
       let optimized = generation.optimize_program(own program, known, target.facts, worker_count)
@@ -526,7 +584,18 @@ public fn build_executable[capability Finding](
   mut unlinked.definitions.define_all(own code)
     .map_error(fn(duplicate) { preparation.Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
   workspace.report_stage(workspace.Stage.Link)
-  build.link_executable(path, target.container, target.facts.code_unit_bytes, own unlinked, directories)
-    .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
+  match reactor_specs {
+    Some(specs) => {
+      let exported = collect_reactor_exports(unlinked.entry, specs)
+      build.link_reactor(path, own unlinked, exported, include_names: build_profile is Development)
+        .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
+      write_browser_companion(path, extension: "mjs", contents: browser_glue.render_loader(specs))?
+      write_browser_companion(path, extension: "d.mts", contents: browser_glue.render_declarations(specs))?
+    }
+    None => {
+      build.link_executable(path, target.container, target.facts.code_unit_bytes, own unlinked, directories)
+        .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
+    }
+  }
   Ok(Unit)
 }
