@@ -1,0 +1,246 @@
+use compilation
+use core
+use core.constant_value
+use core.foreign
+use core.identity
+use core.types
+use core.walk
+use evaluator
+use strat_declarations.comparison
+use standard_library.intrinsic
+use support.language
+use support.path
+use support.platform
+
+public type LibraryFunction(id: identity.DefinitionId.Function, library: foreign.Library, declared: comparison.Function)
+
+public type BySystem(id: identity.DefinitionId.Constant, linux_x86_64: comparison.Table, linux_arm64: comparison.Table, macos: comparison.Table)
+
+public type LibraryDeclarations(functions: List[LibraryFunction], tables: List[BySystem], problems: List[String])
+
+let by_system: path.ItemPath = path.make_standard_path(["system"], name: "BySystem")
+
+let field: path.ItemPath = path.make_standard_path(["system"], name: "Field")
+
+fn describe_number(primitive: language.Primitive) -> comparison.Value
+  can panic
+{
+  match primitive {
+    Float32 => comparison.Value.Float(4)
+    Float64 => comparison.Value.Float(8)
+    Int8 => comparison.Value.Integer(is_signed: true, bytes: 1)
+    Int16 => comparison.Value.Integer(is_signed: true, bytes: 2)
+    Int32 => comparison.Value.Integer(is_signed: true, bytes: 4)
+    Int64 => comparison.Value.Integer(is_signed: true, bytes: 8)
+    UInt8 => comparison.Value.Integer(is_signed: false, bytes: 1)
+    UInt16 => comparison.Value.Integer(is_signed: false, bytes: 2)
+    UInt32 => comparison.Value.Integer(is_signed: false, bytes: 4)
+    UInt64 => comparison.Value.Integer(is_signed: false, bytes: 8)
+    Bool | Character | Unit => panic("a function of a library passes a value that is no number")
+  }
+}
+
+fn count_bytes(primitive: language.Primitive) -> UInt64
+  can panic
+{
+  match describe_number(primitive) {
+    Integer(bytes, ..) | Float(bytes) => bytes
+    Address => 8
+  }
+}
+
+fn describe_parameter(parameter: types.ParameterType) -> Option[comparison.Parameter]
+  can panic
+{
+  Some(match foreign.classify_library_parameter(parameter)? {
+    Number(primitive) => comparison.Parameter.Number(describe_number(primitive))
+    Address => comparison.Parameter.Number(comparison.Value.Address)
+    Reference(primitive) => comparison.Parameter.Memory(bytes: Some(count_bytes(primitive)))
+    Block(primitive, ..) => {
+      let Array(length, ..) = parameter.type else { return None }
+      comparison.Parameter.Memory(bytes: Some(length * count_bytes(primitive)))
+    }
+    Elements(..) | Text => comparison.Parameter.Memory(bytes: None)
+  })
+}
+
+fn describe_value(value: foreign.LibraryValue) -> comparison.Value
+  can panic
+{
+  match value {
+    Number(primitive) => describe_number(primitive)
+    Address => comparison.Value.Address
+  }
+}
+
+fn describe_function(function: core.Definition.Function, name: String) -> Option[comparison.Function]
+  can panic
+{
+  var parameters: List[comparison.Parameter] = []
+  for parameter in function.parameters { mut parameters.push(describe_parameter(parameter.type)?) }
+  let result: Option[comparison.Value] = match foreign.classify_library_result(function.result)? {
+    Nothing => None
+    Returned(value) | Fallible(value) => Some(describe_value(value))
+  }
+  Some(comparison.Function(name: copy name, own parameters, own result, variadic_from: None))
+}
+
+fn find_library(function: core.Definition.Function) -> Option[foreign.Library] {
+  let Foreign(binding) = function.kind else { return None }
+  if own foreign.read_source(binding.header) is Some(Library(library)) { Some(own library) } else { None }
+}
+
+fn is_named(definitions: core.Program, type: types.Type, name: path.ItemPath) -> Bool
+  can panic
+{
+  type is Named(applied) && definitions.read_path(applied.definition) == name
+}
+
+fn read_unsigned(value: constant_value.ConstantValue) -> Option[UInt64] {
+  if value is Integer(value: number, ..) { UInt64.parse("${number}").ok() } else { None }
+}
+
+fn describe_member(name: String, value: constant_value.ConstantValue) -> Option[comparison.Member] {
+  let Construct(fields, ..) = value else { return None }
+  if fields.length() != 2 { return None }
+  Some(comparison.Member(name: copy name, offset: read_unsigned(fields[0].value)?, bytes: read_unsigned(fields[1].value)?))
+}
+
+fn describe_table(
+  definitions: core.Program, type_name: String, fields: List[core.Field], value: constant_value.ConstantValue,
+) -> Option[comparison.Table]
+  can panic
+{
+  let Construct(fields: held, ..) = value else { return None }
+  if held.length() != fields.length() { return None }
+  if fields.all(fn(declared) { is_named(definitions, declared.type, field) }) {
+    var members: List[comparison.Member] = []
+    for index, declared in fields.enumerate() { mut members.push(describe_member(declared.name, held[index].value)?) }
+    return Some(comparison.Table.Layout(type: comparison.name_type(type_name), own members))
+  }
+  var values: List[(String, String)] = []
+  for index, declared in fields.enumerate() {
+    let Integer(value: number, ..) = held[index].value else { return None }
+    mut values.push((comparison.name_constant(declared.name), "${number}"))
+  }
+  Some(comparison.Table.Numbers(own values))
+}
+
+fn describe_constant(
+  definitions: core.Program, evaluations: compilation.Evaluations, constant: core.Definition.Constant, row: types.Type,
+) -> Option[BySystem]
+  can panic
+{
+  let Named(applied) = row else { return None }
+  let Some((shape: Record(fields, ..), ..)) = definitions.types.get(applied.definition) else { return None }
+  if fields.is_empty() { return None }
+  let Some(Evaluated(Construct(fields: systems, ..))) = evaluations.find_constant(constant.header.id) else { return None }
+  if systems.length() != 3 { return None }
+  let name = definitions.show_name(applied.definition)
+  Some(BySystem(
+    id: constant.header.id, linux_x86_64: describe_table(definitions, name, fields, systems[0].value)?,
+    linux_arm64: describe_table(definitions, name, fields, systems[1].value)?,
+    macos: describe_table(definitions, name, fields, systems[2].value)?,
+  ))
+}
+
+fn read_literal(expression: core.Expression) -> Option[String] {
+  match expression.kind {
+    Integer(value) => Some("${value}")
+    Convert(value, ..) | Copy(value) => read_literal(value)
+    _ => None
+  }
+}
+
+fn read_flag(expression: core.Expression) -> Option[String] {
+  (own read_literal(expression)).filter(fn(literal) { !(literal is "0" | "-1") })
+}
+
+fn is_target_match(expression: core.Expression) -> Bool {
+  expression.kind is Match(scrutinees, ..) && scrutinees.any(fn(scrutinee) {
+    scrutinee.kind is Call((callee: Direct(target, ..), ..))
+      && identity.find_intrinsic_operation(target.stable_key()) is Some(Runtime(Target))
+  })
+}
+
+fn find_literals_in_arms(expression: core.Expression) -> List[String] {
+  var literals: List[String] = []
+  if !is_target_match(expression) { return literals }
+  let Match(arms, ..) = expression.kind else { return literals }
+  for arm in arms {
+    walk.walk_block(walk.Reach.Run, fn(part) modifies literals {
+      if part is Expression(inner) && inner.kind is Integer(_) && own read_flag(inner) is Some(literal) { mut literals.push(own literal) }
+    }, arm.body)
+  }
+  literals
+}
+
+fn find_literal_arguments(definitions: core.Program, expression: core.Expression) -> List[String]
+  can panic
+{
+  let Call((callee: Direct(target: Function(called), ..), arguments, ..)) = expression.kind else { return [] }
+  let Some(function) = definitions.functions.get(identity.DefinitionId.Function(called)) else { return [] }
+  if find_library(function) is None { return [] }
+  var literals: List[String] = []
+  for index, argument in arguments.enumerate() {
+    let is_flag = function.parameters.get(index) is Some((type: (type: Primitive(Int32), ..), ..))
+    if is_flag && own read_flag(argument) is Some(literal) { mut literals.push(own literal) }
+  }
+  literals
+}
+
+fn find_literal_problems(definitions: core.Program, function: core.Definition.Function) -> List[String]
+  can panic
+{
+  var problems: List[String] = []
+  let place = definitions.show(function.header.id)
+  walk.walk_body(walk.Reach.Run, fn(part) modifies problems {
+    if part is Expression(expression) {
+      for literal in find_literals_in_arms(expression) {
+        mut problems.push("`${place}` writes ${literal} in an arm of `match intrinsic.target()`; write it in a table by system")
+      }
+      for literal in find_literal_arguments(definitions, expression) {
+        mut problems.push("`${place}` passes ${literal} to a function of a library; name it in a table by system")
+      }
+    }
+  }, function)
+  problems
+}
+
+public fn find(definitions: core.Program, evaluations: compilation.Evaluations) -> LibraryDeclarations
+  can panic
+{
+  var compared = LibraryDeclarations(functions: [], tables: [], problems: [])
+  for expected in [by_system, field] {
+    if !(exists id in definitions.types.keys() => definitions.read_path(id) == expected) {
+      mut compared.problems.push("the library has no type `${expected}`, by which tables are found")
+    }
+  }
+  for id, function in definitions.functions {
+    if function.header.test_only { continue }
+    mut compared.problems.append(find_literal_problems(definitions, function))
+    if function.kind is Foreign(binding) && find_library(function) is Some(library) {
+      match describe_function(function, binding.c_name) {
+        Some(declared) => mut compared.functions.push(LibraryFunction(id, own library, own declared))
+        None => mut compared.problems.push("`${definitions.show(id)}` has a parameter or a result that is not compared")
+      }
+    }
+  }
+  for id, constant in definitions.constants {
+    if constant.type is Named(applied) && is_named(definitions, constant.type, by_system) && applied.arguments.length() == 1 {
+      match describe_constant(definitions, evaluations, constant, applied.arguments[0]) {
+        Some(table) => mut compared.tables.push(own table)
+        None => mut compared.problems.push("`${definitions.show(id)}` is no table of fields alone or of integers alone")
+      }
+    }
+  }
+  own compared
+}
+
+public fn is_present(library: foreign.LibraryName, is_macos: Bool) -> Bool {
+  match library {
+    CLibrary => true
+    LinuxCLibrary => !is_macos
+    MacosCLibrary => is_macos
+  }
+}

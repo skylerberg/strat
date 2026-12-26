@@ -1,0 +1,48 @@
+#define ARE_NUMBERS(Type) (__is_integral(Type) || __is_enum(Type))
+template <class Type> struct pointee { static constexpr bool is_pointer = false; static constexpr unsigned long bytes = 0; };
+template <class Type> struct pointee<Type *> { static constexpr bool is_pointer = true; static constexpr unsigned long bytes = sizeof(Type); };
+template <> struct pointee<void *> { static constexpr bool is_pointer = true; static constexpr unsigned long bytes = 0; };
+template <> struct pointee<const void *> { static constexpr bool is_pointer = true; static constexpr unsigned long bytes = 0; };
+template <class Result, class... Inputs> struct pointee<Result (*)(Inputs...)> {
+  static constexpr bool is_pointer = true;
+  static constexpr unsigned long bytes = 0;
+};
+struct nothing {
+  template <class Type> static constexpr bool returns = __is_void(Type);
+};
+template <bool Signed, unsigned long Bytes> struct integer {
+  template <class Type> static constexpr bool receives() {
+    if constexpr (ARE_NUMBERS(Type)) return Bytes >= sizeof(Type); else return false;
+  }
+  template <class Type> static constexpr bool returns = [] {
+    if constexpr (ARE_NUMBERS(Type)) return Bytes == sizeof(Type) && Signed == (Type(-1) < Type(0)); else return false;
+  }();
+};
+template <unsigned long Bytes> struct real {
+  template <class Type> static constexpr bool receives() {
+    if constexpr (__is_floating_point(Type)) return Bytes == sizeof(Type); else return false;
+  }
+  template <class Type> static constexpr bool returns = receives<Type>();
+};
+struct address {
+  template <class Type> static constexpr bool receives() {
+    if constexpr (ARE_NUMBERS(Type)) return sizeof(Type) == 8; else return pointee<Type>::is_pointer;
+  }
+  template <class Type> static constexpr bool returns = receives<Type>();
+};
+struct memory {
+  template <class Type> static constexpr bool receives() { return pointee<Type>::is_pointer; }
+};
+template <unsigned long Bytes> struct block {
+  template <class Type> static constexpr bool receives() { return pointee<Type>::is_pointer && Bytes >= pointee<Type>::bytes; }
+};
+template <class Output, class... Declared> struct declaration {
+  template <class Result, class... Inputs> static constexpr bool agrees() {
+    if constexpr (sizeof...(Declared) != sizeof...(Inputs)) return false;
+    else return Output::template returns<Result> && (Declared::template receives<Inputs>() && ...);
+  }
+  template <class Result, class... Inputs> static constexpr bool is_fixed(Result (*)(Inputs...)) { return agrees<Result, Inputs...>(); }
+  template <class Result, class... Inputs> static constexpr bool is_variadic(Result (*)(Inputs..., ...)) { return agrees<Result, Inputs...>(); }
+  static constexpr bool is_fixed(...) { return false; }
+  static constexpr bool is_variadic(...) { return false; }
+};

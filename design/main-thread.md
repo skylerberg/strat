@@ -33,6 +33,9 @@ main_thread.hold(fn() {
 - The branches of a `concurrent` block inside the work are ordinary tasks.
   They run on other threads while the holder waits for them.
 
+A program that opens an AppKit window inside a hold was tried by hand on
+macOS 27 on arm64, and it worked. No test covers it.
+
 A task can ask at any time. The thread first finishes what it runs: another
 task until that task suspends, or a foreign function until it returns.
 

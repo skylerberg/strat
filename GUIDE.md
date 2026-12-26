@@ -55,6 +55,9 @@ and ARM64) and macOS (ARM64). It requires a C compiler for foreign code (`clang`
 or `cc`, override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`)
 on `PATH`. A program for Linux needs glibc 2.34 or later; systems with musl, such
 as Alpine, are not supported.
+The standard library still has C behind printing, files, and tasks, so a program
+that uses them needs a C compiler, and so does `strat test`. A program that only
+computes does not.
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
