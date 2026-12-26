@@ -129,8 +129,8 @@ let pollfd: system.BySystem[Pollfd] = system.BySystem(
   macos: Pollfd(fd: system.Field(offset: 0, bytes: 4), events: system.Field(offset: 4, bytes: 2)),
 )
 
-foreign fn poll(requests: mut Array[UInt64, 1], count: UInt64, timeout: Int32) -> Result[Int32, Int32] from "libc"
-  requires count <= 1
+foreign fn poll(requests: mut Array[UInt64, 2], count: UInt64, timeout: Int32) -> Result[Int32, Int32] from "libc"
+  requires count <= 2
   can system.foreign_io
 
 foreign fn mkdir(path: c_string.CString, mode: UInt32) -> Result[Int32, Int32] from "libc"
@@ -175,13 +175,46 @@ foreign fn resolve_on_macos(path: c_string.CString, resolved: system.Address) ->
 foreign fn getcwd(path: system.Address, length: UInt64) -> Result[system.Address, Int32] from "libc"
   can system.foreign_io
 
-internal foreign nonblocking fn keep_ended_children()
+type Sigaction(sa_handler: system.Field)
+  invariant sa_handler.is_inside(19)
+
+let sigaction: system.BySystem[Sigaction] = system.BySystem(
+  linux_x86_64: Sigaction(sa_handler: system.Field(offset: 0, bytes: 8)),
+  linux_arm64: Sigaction(sa_handler: system.Field(offset: 0, bytes: 8)),
+  macos: Sigaction(sa_handler: system.Field(offset: 0, bytes: 8)),
+)
+
+type SignalNumbers(sigkill: Int32, sigchld: Int32, sigusr1: Int32, sigusr2: Int32)
+
+internal let signal_numbers: system.BySystem[SignalNumbers] = system.BySystem(
+  linux_x86_64: SignalNumbers(sigkill: 9, sigchld: 17, sigusr1: 10, sigusr2: 12),
+  linux_arm64: SignalNumbers(sigkill: 9, sigchld: 17, sigusr1: 10, sigusr2: 12),
+  macos: SignalNumbers(sigkill: 9, sigchld: 20, sigusr1: 30, sigusr2: 31),
+)
+
+type WaitNumbers(wnohang: Int32)
+
+let wait_numbers: system.BySystem[WaitNumbers] = system.BySystem(
+  linux_x86_64: WaitNumbers(wnohang: 1), linux_arm64: WaitNumbers(wnohang: 1), macos: WaitNumbers(wnohang: 1),
+)
+
+let default_handler: system.Address = system.Address(number: 0)
+
+let ignoring_handler: system.Address = system.Address(number: 1)
+
+foreign nonblocking fn read_signal_action(
+  number: Int32, action: system.Address, previous: mut Array[UInt64, 19],
+) -> Result[Int32, Int32]
+  = "sigaction" from "libc"
   can system.foreign_io
 
-foreign fn await_process(process: Int32, code: mut UInt8, ending_signal: mut Int32) -> Int32
+foreign nonblocking fn handle_signal(number: Int32, handler: system.Address) -> system.Address = "signal" from "libc"
   can system.foreign_io
 
-foreign nonblocking fn send_signal(process: Int32, number: Int32) -> Int32
+foreign fn waitpid(process: Int32, status: mut Int32, options: Int32) -> Result[Int32, Int32] from "libc"
+  can system.foreign_io
+
+foreign nonblocking fn kill(process: Int32, number: Int32) -> Result[Int32, Int32] from "libc"
   can system.foreign_io
 
 internal type Access = Read | Write | ReadWrite
@@ -296,13 +329,30 @@ fn poll_timeout(limit: Option[UInt64]) -> Int32 {
 internal fn is_ready(descriptor: Int32, writing: Bool, timeout: Int32) -> Result[Bool, Int32]
   can system.foreign_io
 {
+  var requests: Array[UInt64, 2] = [0, 0]
+  request_events(descriptor, writing, words: mut requests[0..1])
+  Ok(poll(mut requests, count: 1, timeout)? > 0)
+}
+
+fn request_events(descriptor: Int32, writing: Bool, words: mut List[UInt64])
+  requires words.length() == 1
+  modifies words[..]
+  can system.foreign_io
+{
   let numbers = poll_numbers.here()
   let layout = pollfd.here()
   let events = if writing { numbers.pollout } else { numbers.pollin }
-  var request: Array[UInt64, 1] = [0]
-  layout.fd.write(intrinsic.convert(descriptor.to_unsigned_bits()), words: mut request[..])
-  layout.events.write(intrinsic.convert(events), words: mut request[..])
-  Ok(poll(mut request, count: 1, timeout)? > 0)
+  layout.fd.write(intrinsic.convert(descriptor.to_unsigned_bits()), mut words)
+  layout.events.write(intrinsic.convert(events), mut words)
+}
+
+internal fn await_input(first: Int32, second: Int32)
+  can system.foreign_io
+{
+  var requests: Array[UInt64, 2] = [0, 0]
+  request_events(first, writing: false, words: mut requests[0..1])
+  request_events(second, writing: false, words: mut requests[1..2])
+  let _ = poll(mut requests, count: 2, timeout: -1)
 }
 
 fn block_until_ready(descriptor: Int32, writing: Bool, limit: Option[UInt64]) -> Bool
@@ -642,22 +692,45 @@ internal fn wait_for(process: Int32) -> Result[ProcessEnd, Int32]
   can run_forever, system.foreign_io
 {
   while true {
-    var code: UInt8 = 0
-    var ending_signal: Int32 = 0
-    let error = await_process(process, mut code, mut ending_signal)
-    if error == 0 {
-      return Ok(ProcessEnd(code, ending_signal))
+    var status: Int32 = 0
+    match waitpid(process, mut status, options: 0) {
+      Ok(_) => return Ok(describe_end(status.to_unsigned_bits()))
+      Err(error) => if !can_retry(error) { return Err(error) }
     }
-    if !can_retry(error) {
-      return Err(error)
-    }
+  }
+}
+
+fn describe_end(status: UInt32) -> ProcessEnd {
+  let ending_signal = status & 127
+  let code = (status >> 8) & 255
+  ProcessEnd(code: if ending_signal == 0 { intrinsic.convert(code) } else { 0 }, ending_signal: intrinsic.convert(ending_signal))
+}
+
+internal fn end_process(process: Int32)
+  can run_forever, system.foreign_io
+{
+  var status: Int32 = 0
+  if waitpid(process, mut status, options: wait_numbers.here().wnohang) != Ok(0) { return }
+  let _ = kill(process, number: signal_numbers.here().sigkill)
+  while waitpid(process, mut status, options: 0) == Err(errors.error_numbers.here().eintr) {}
+}
+
+internal fn keep_ended_children()
+  can system.foreign_io
+{
+  let number = signal_numbers.here().sigchld
+  var action: Array[UInt64, 19] = intrinsic.array_filled(0)
+  let is_read = read_signal_action(number, action: system.Address(number: 0), previous: mut action) is Ok(_)
+  if is_read && sigaction.here().sa_handler.read(action[..]) == ignoring_handler.number {
+    let _ = handle_signal(number, handler: default_handler)
   }
 }
 
 internal fn signal_process(process: Int32, number: Int32) -> Result[Unit, Int32]
   can system.foreign_io
 {
-  done(send_signal(process, number))
+  let _ = kill(process, number)?
+  Ok(Unit)
 }
 
 internal fn current_directory() -> Result[intrinsic.Storage[UInt8], Int32]
