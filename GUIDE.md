@@ -181,6 +181,10 @@ type. An empty collection requires an expected type, as in
 | `Never` | Uninhabited type of diverging expressions (`return`, `break`, `continue`) |
 | `Array[Element, count]` | Fixed-size inline array; literal `[a, b, c]` when an array type is expected |
 
+Radix prefixes and decimal exponent markers accept either case. For example,
+`0XFF`, `0B1010`, `0O755`, and `1E9` have the same values as `0xff`, `0b1010`,
+`0o755`, and `1e9`.
+
 **Integer types never convert implicitly.** Use `standard.numbers.integers`
 for conversions. `from_integer` requires a proof that the value fits or the
 `panic` capability. `try_from_integer` returns a `Result`. The operator
