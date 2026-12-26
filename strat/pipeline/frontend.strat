@@ -115,6 +115,7 @@ fn infer(
 ) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], kv.Error]
   can kv.Read, panic, run_forever
 {
+  workspace.report_stage(workspace.Stage.LoadCore)
   var inputs = type_checker.Inputs.empty()
   let pending = Set.from_elements(prepared.pending.map(fn(id) { id.stable_key() }))
   var failure: Option[kv.Error] = None
@@ -135,15 +136,19 @@ fn infer(
     }
     Ok(_) => {}
   }
+  let total = prepared.pending.length()
+  workspace.report_step(workspace.Stage.Typecheck, completed: 0, total, stored: None)
   let checked = provide type_checker.CoreInput from Selection(failure: mut failure) {
     type_checker.check_batch(
-      prepared.pending, prepared.declaration_table, prepared.file_table, mut resolutions, mut inputs,
+      prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs,
     )
   }
+  workspace.report_step(workspace.Stage.Typecheck, completed: total, total, stored: None)
   if failure is Some(error) { return Err(copy error) }
   var selections = own checked.selections
   let program: Result[core.Program, List[type_checker.CheckFailure]] = match own checked.program {
     Ok(program) => {
+      workspace.report_stage(workspace.Stage.CheckGrants)
       let granted = provide type_checker.CoreInput from Selection(failure: mut failure) {
         grants.check(program, mut inputs, prepared.package_grants, prepared.pending, mut selections)
       }
@@ -159,9 +164,9 @@ fn infer(
   Ok(Ok(type_checker.CheckedBatch(own program, own selections)))
 }
 
-fn signature_hash(definition: core.Definition, encoded: List[UInt8]) -> List[UInt8] {
+fn encode_function_interface(definition: core.Definition) -> Option[List[UInt8]] {
   let Function(header, kind, generics, parameters, result, effects, contract, body: Written(phase, ..)) = definition else {
-    return workspace.sha256_bytes(encoded)
+    return None
   }
   var encoder = binary.Encoder.new()
   binary.write_value(header.id, mut encoder)
@@ -174,7 +179,16 @@ fn signature_hash(definition: core.Definition, encoded: List[UInt8]) -> List[UIn
   binary.write_value(effects, mut encoder)
   binary.write_value(contract, mut encoder)
   binary.write_value(phase, mut encoder)
-  workspace.sha256_bytes(own encoder.finish())
+  Some(own encoder.finish())
+}
+
+fn has_same_interface(written: core.Definition, stored: List[UInt8]) -> Result[Bool, kv.Error] {
+  let Some(interface) = encode_function_interface(written) else { return Ok(false) }
+  let decoded: Result[core.Definition, binary.DecodeError] = binary.decode(stored)
+  let Ok(previous) = decoded else {
+    return Err(database.corrupt("Invalid stored Core for ${written.id().stable_key().to_string()}"))
+  }
+  Ok(encode_function_interface(previous) == Some(own interface))
 }
 
 internal fn publish(
@@ -188,16 +202,17 @@ internal fn publish(
       return Err(database.corrupt("No checked definition for ${id.stable_key().to_string()}"))
     }
     let selected = checked.selections[id]
-    let encoded = binary.encode(definition)
-    let interface_hash = signature_hash(definition, encoded)
     mut writes.push(database.CoreWrite(
       definition_id: id,
-      definition: own encoded, own interface_hash,
+      definition: binary.encode(definition),
       implementing: if definition is Function(kind: CapabilityMethod(owner, ..), ..) { Some(owner) } else { None },
       signature: copy selected.signature, body: copy selected.body,
     ))
   }
-  mut store.write_core(writes)
+  mut store.write_core(writes, has_same_interface: fn(write, stored) {
+    let Some(written) = checked.program.find(write.definition_id) else { return Ok(false) }
+    has_same_interface(written, stored)
+  })
 }
 
 public type Analysis(
@@ -212,23 +227,19 @@ public type Analysis(
 
 internal type CheckedPending(program: core.Program, selections: Map[identity.DefinitionId, type_checker.Selections])
 
-internal fn check_pending[capability Granted](
+internal fn check_pending(
   store: mut database.Store,
   prepared: mut frontend_database.Prepared,
   resolutions: mut resolve.ResolutionTable,
-  report_progress: (fn(workspace.Progress) can Granted),
 ) -> Result[CheckedPending, pipeline.Failure]
-  can panic, run_forever, Granted
+  can panic, run_forever
 {
   if resolve.resolve_into(
     mut resolutions, prepared.symbol_table, prepared.package_graph, prepared.file_table, prepared.declaration_table,
-    prepared.pending, fn(activity, completed, total) {
-      report_progress(workspace.Progress.Step(activity: copy activity, completed, total, stored: None))
+    prepared.pending, fn(completed, total) {
+      workspace.report_step(workspace.Stage.ResolveNames, completed, total, stored: None)
     },
   ) is Err(errors) { return Err(resolution_errors(prepared, errors)) }
-  report_progress(workspace.Progress.Step(
-    activity: "checking definitions", completed: 0, total: prepared.pending.length(), stored: None,
-  ))
   let checked = mut store.infer(fn() modifies resolutions, prepared { infer(mut prepared, mut resolutions) })
   let (program, selections) = match own checked {
     Err(error) => return Err(pipeline.Failure.Store(own error))
@@ -241,30 +252,25 @@ internal fn check_pending[capability Granted](
   }
 }
 
-public fn analyze[capability Granted](
+public fn analyze(
   all_packages: List[project.Package],
   target_packages: List[path.Package],
   store: mut database.Store,
   prebuilt_packages: Set[path.Package],
-  report_progress: (fn(workspace.Progress) can Granted),
 ) -> Result[Analysis, pipeline.Failure]
-  can panic, run_forever, Granted
+  can panic, run_forever
 {
   var prepared = frontend_database.prepare_and_sync_frontend(
-    all_packages, target_packages, mut store, prebuilt_packages, report_progress,
+    all_packages, target_packages, mut store, prebuilt_packages,
   )?
   var resolutions = resolve.ResolutionTable.empty()
   var definitions = core.Program.empty()
   if !prepared.pending.is_empty() {
-    let checked = check_pending(mut store, mut prepared, mut resolutions, report_progress)?
-    report_progress(workspace.Progress.Step(
-      activity: "checking definitions", completed: prepared.pending.length(), total: prepared.pending.length(), stored: None,
-    ))
-    report_progress(workspace.Progress.Activity(text: "storing Core"))
+    let checked = check_pending(mut store, mut prepared, mut resolutions)?
+    workspace.report_stage(workspace.Stage.StoreCore)
     publish(mut store, prepared, checked).map_error(fn(error) { pipeline.Failure.Store(own error) })?
     definitions = own checked.program
   }
-  report_progress(workspace.Progress.StageEnded)
   Ok(Analysis(
     symbol_table: own prepared.symbol_table, package_graph: own prepared.package_graph,
     file_table: own prepared.file_table, declaration_table: own prepared.declaration_table,
