@@ -80,9 +80,10 @@ no extra unit to return. A zero charge is valid only for an empty batch.
 Every potentially unbounded computation must encounter positive charges on
 each cycle or consume a finite, prepaid batch.
 
-Centralize overflow checks in `spend_sum` and `spend_product` using checked
-arithmetic so callers do not repeat overflow proofs. If the mathematical cost
-exceeds `UInt64`, no allowance can pay it; return `Exhausted` before mutation.
+`spend_sum` and `spend_product` compute the batch size with checked arithmetic
+and delegate to `spend`. Only `spend` compares the charge with the remaining
+count and deducts it. A batch size that exceeds `UInt64` exceeds every
+allowance. Return `Exhausted` before mutation.
 Split estimates into smaller charges where the cost depends on intermediate
 results. Never wrap, saturate or manufacture a sentinel.
 
@@ -135,17 +136,17 @@ bounded traversal with explicit wraparound. Delete the schedule module if the
 traversal fits directly in `refine`.
 
 A continuously productive pursuit gets a turn within one cycle of successful
-refinements. This says nothing about how often earlier phases reach `refine`,
-or how much work one visit costs. One-step rotation also demotes cheap,
-terminating refinements (`Arrange`, `Rounding`, `Cuts`, `ScaledBounds`) behind
-branching and depth-increasing pursuits (`NearestInstances`, `IntroduceProducts`,
-`Split`) after a single productive step, and removing eager scaling moves
-`ScaledBounds` to the seventh slot. Measure both effects in Slice 2. If
-rotation regresses coverage, reorder `pursuits` or keep terminating refinements
-ahead of branching pursuits using a purely structural rule. Remove the eager
-scaled bounds pass and `scaling_share`. Keep scaled bounds in the rotation.
-Preserve the precedence of propagation, contradiction detection and model
-correction.
+refinements. This guarantee applies only when search reaches `refine`. Measure
+how often it does and how much work each visit costs. `Arrange` can issue a
+decision, and `ScaledBounds` can rebuild a tableau for each inconsistent factor.
+Keep all pursuits in one rotation.
+
+Evaluate rotation with the existing declared order first. Then remove the eager
+scaled bounds pass and `scaling_share`, leaving `ScaledBounds` seventh in the
+rotation. Measure the effect of each change on the same queries. If coverage
+regresses, test a change to the declared order separately and retain the
+one-cycle fairness guarantee. Preserve the precedence of propagation,
+contradiction detection and model correction.
 
 ### Bound speculation inside arithmetic
 
@@ -157,17 +158,19 @@ the subsequent attempts until a result or a new batch of facts. Count rounds
 locally. A final result in the last permitted round succeeds. If another round
 is needed, discard the unfinished examination and return `Outcome.Abandoned`.
 Keep this as the sole representation of a local stop. No other theory or meter
-needs a cap field, a second spending method or a second error type.
+needs a cap field, a separate spending policy or a second error type.
 
 A round can be expensive. Inside a single round, `known.solve` (simplex
 pivots), `cuts.separate` inside `multiply_violated`, `projection.relate_factors`,
 and `multiply_each` can each consume large work. Charge all inner operations
 globally. Measure work per round and the proportion of requests that exhaust
-inside the first round. If round-1 exhaustion is frequent, replace or pair the
-round limit with a structural cap on simplex pivots, separation trials, or
-candidate generation inside speculative mode, and compare strategies on the
-same queries. Keep any such cap independent of work accounting, and do not
-stack limits without evidence of independent failure modes.
+inside the first round. If first-round exhaustion prevents other pursuits
+from running, identify the dominant operation on the affected queries. Test
+replacing the round limit with one structural bound on that operation, such
+as a count of pivots, separation trials or candidate pairs. Compare coverage
+and work on the same queries. Add a second limit only if measurements show
+two independent failure modes and neither limit alone addresses both. Keep
+all speculative limits independent of work accounting.
 
 The final examinations in `finish_arithmetic` have no speculative limit. They
 remain subject to global exhaustion. An abandoned examination supplies no
@@ -218,11 +221,16 @@ that Slices 2 and 3 delete. Record the following for each measured request.
   inputs separately. Keep the rendering available only on demand for
   investigating mismatches.
 - Record native outcome, elapsed native time, initial allowance, consumed work,
-  denied operation and charge, and coarse subsystem totals. On the baseline,
-  record only enough per-attempt outcome and total work to identify retry wins.
-- For Slice 2 evaluation, count arithmetic abandonments and round-1 exhaustions
-  plus pursuit productive steps; keep these counters minimal so they can be
-  retained or removed cleanly.
+  logical step count and work by subsystem. Record the denied operation and
+  charge when a spend fails. On the baseline, retain each attempt's outcome
+  and total work to identify retry wins. Count loan work once.
+- Count calls to `refine`. For each pursuit record visits, productive steps
+  and work consumed during the visit. End attribution when the pursuit
+  returns. Keep these measurements separate from subsystem totals.
+- Count arithmetic examinations, rounds started, local abandonments and
+  first-round global exhaustions by scope and phase. Separate speculative
+  examinations, final examinations and minimization trials. For focused
+  comparisons record work per round and the size of learned clauses.
 - For differential runs, retain the corresponding Z3 outcome per query.
   For fallback measurements, distinguish native time from total request time.
   Do not infer a native success from a successful combined answer.
@@ -269,10 +277,13 @@ the identity where required. Prepay from input sizes only when they bound the
 traversal. Otherwise expose incremental work through the existing traversal,
 using a fallible visitor where necessary. A merge delta or explanation length
 alone cannot bound the work of finding it. Do not duplicate a shared algorithm
-inside the native solver to meter it. Because fallible visitors add capability
-polymorphism across shared package boundaries, gate them on Slice 1 and
-Slice 5 measurements and instrument only traversals that appear as uncharged
-hotspots.
+inside the native solver to meter it.
+
+Use profiling to order the audit. For every input-dependent traversal, including
+those absent from the measured corpus, identify the prepaid bound or the
+incremental charge that covers it. Test a shared expression with repeated
+operands during model validation. Verify that the meter covers repeated visits
+or that evaluation reuses the result under the same bindings.
 
 ## Delivery sequence
 
@@ -284,12 +295,12 @@ slice so a lost proof can be attributed to a particular change.
    comparisons. Preserve both attempts and all existing strategy decisions.
    Capture native outcomes, retry wins, timing distributions and expensive
    failures. Confirm that telemetry leaves behavior unchanged.
-2. **Separate strategy from accounting.** Replace the scheduler and remove
-   eager scaling. In a separate commit replace loans and waste tracking with
-   the arithmetic round limit. Use the existing global meter throughout this
-   slice. Keep global exhaustion distinct from local abandonment during the
-   transition. Compare completed traces with ample allowance. Defer strict
-   interruption claims until slice 4.
+2. **Separate strategy from accounting.** Introduce rotation, remove eager
+   scaling, then replace loans and waste tracking with the arithmetic round
+   limit. Commit and measure each change separately. Use the existing global
+   meter throughout this slice. Keep global exhaustion distinct from local
+   abandonment during the transition. Compare completed traces with ample
+   allowance. Defer strict interruption claims until slice 4.
 3. **Run once.** Remove retry and restart copies. With the old cost model,
    compare one run at the first allowance, the former retry allowance and the
    former combined allowance on retry-sensitive obligations. Use the smallest
@@ -324,7 +335,8 @@ contract. Retain declared order for the initial traversal. No Strat language
 semantics change.
 
 - Test an exact fit, one unit too little, a denied batch without mutation,
-  an oversized product, and an empty batch. Check failure before side effects.
+  an overflowing sum, an overflowing product, and an empty batch. Check failure
+  before side effects.
 - Test cursor wraparound, an unproductive pursuit before a productive one,
   a complete unsuccessful cycle and two continuously productive pursuits.
 - Test local abandonment with global work left, completion on the final
@@ -380,7 +392,7 @@ successes and frequently undecided comparisons. Reserve independent queries
 for validation. Treat observations from different revisions or machines as
 separate samples.
 
-First select the smallest structural round limit that preserves the required
+First select the simplest structural limit that preserves the required
 native results without repeated expensive speculative failures. Measure the
 effect on final examinations and minimization. Then freeze that strategy.
 Use completed work counts under a generous allowance to estimate coverage
