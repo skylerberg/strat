@@ -11,6 +11,7 @@ use type_properties
 public type SinkProblem =
   | Cycle(origin: core.Origin, capability: identity.DefinitionId.Capability)
   | ReentersMain(origin: core.Origin, capability: identity.DefinitionId.Capability)
+  | InnerScheduler(origin: core.Origin, capability: identity.DefinitionId.Capability)
 
 public fn SinkProblem.describe(self, definitions: core.Program) -> diagnostic.Description[front_diagnostics.Node] {
   match self {
@@ -28,11 +29,20 @@ public fn SinkProblem.describe(self, definitions: core.Program) -> diagnostic.De
       message: front_diagnostics.say("`main` can call itself while it provides sink `${definitions.show_name(capability)}`"),
       notes: [],
     )
+    InnerScheduler(origin, capability) => diagnostic.Description(
+      code: diagnostic.Code.Capabilities(diagnostic.CapabilitiesCode.MonitorNeedsTasks),
+      location: front_diagnostics.at(origin.node()),
+      message: front_diagnostics.say(
+        "tasks of another `provide tasks.Run` can call sink `${definitions.show_name(capability)}`, whose implementation changes its state; provide `tasks.Run` in a `provide` that encloses this one",
+      ),
+      notes: [],
+    )
   }
 }
 
 type WiredProvider(
   origin: core.Origin,
+  is_mutable: Bool,
   methods: List[identity.DefinitionId.Function],
   capabilities: List[identity.DefinitionId.Capability],
   captured: List[UInt64],
@@ -85,7 +95,7 @@ fn wire_provider(
 ) -> Result[WiredProvider, identity.DefinitionId]
   can run_forever
 {
-  var wired = WiredProvider(origin: provider.origin, methods: [], capabilities: [], captured: [], carried: [])
+  var wired = WiredProvider(origin: provider.origin, is_mutable: provider.receiver is Mutable(_), methods: [], capabilities: [], captured: [], carried: [])
   collect_function_types(definitions, provider.value.type, mut wired.carried)
   for binding in provider.provides {
     let function, capability = require_implemented(definitions, binding.method)?
@@ -253,6 +263,78 @@ fn Search.finish(mut self, definitions: core.Program, values: List[FunctionValue
   }
 }
 
+type TaskScope(enclosed: List[core.Origin], carried: List[types.FunctionType], facts: CodeFacts)
+
+fn provides_tasks(definitions: core.Program, providers: List[core.Provider]) -> Bool {
+  providers.any(fn(provider) {
+    provider.provides.any(fn(binding) {
+      definitions.functions.get(binding.method) is Some((kind: CapabilityMethod(implemented, ..), ..))
+        && types.Capability.Named(implemented).is_tasks()
+    })
+  })
+}
+
+fn read_task_scope(definitions: core.Program, body: core.Block) -> Result[TaskScope, identity.DefinitionId]
+  can panic, run_forever
+{
+  var enclosed: List[core.Origin] = []
+  var carried: List[types.FunctionType] = []
+  walk.walk_block(walk.Reach.Run, fn(part) modifies enclosed, carried {
+    match part {
+      Expression((kind: Provide(providers, ..), ..)) => for provider in providers { mut enclosed.push(provider.origin) }
+      Place((root: Local(type, ..), ..)) => collect_function_types(definitions, type, mut carried)
+      _ => {}
+    }
+  }, body)
+  Ok(TaskScope(own enclosed, own carried, facts: CodeFacts.of(definitions, call_edges.Code.Block(body))?))
+}
+
+fn list_task_scopes(
+  definitions: core.Program, id: identity.DefinitionId,
+) -> Result[List[TaskScope], identity.DefinitionId]
+  can panic, run_forever
+{
+  var scopes: List[TaskScope] = []
+  let Some(definition) = definitions.find(id) else { return Ok([]) }
+  var missing: Option[identity.DefinitionId] = None
+  walk.walk_body(walk.Reach.Run, fn(part) modifies scopes, missing {
+    if part is Expression((kind: Provide(providers, body), ..)) && provides_tasks(definitions, providers) {
+      match read_task_scope(definitions, body) {
+        Ok(scope) => mut scopes.push(own scope)
+        Err(id) => missing = Some(id)
+      }
+    }
+  }, definition)
+  if missing is Some(id) { return Err(id) }
+  Ok(own scopes)
+}
+
+fn find_unlocked_sink(
+  definitions: core.Program, values: List[FunctionValue], providers: List[WiredProvider],
+  reached: Set[identity.DefinitionId], main: identity.DefinitionId,
+) -> Result[Option[SinkProblem], identity.DefinitionId]
+  can panic, run_forever
+{
+  let changing = providers.filter(fn(provider) { provider.is_mutable })
+  if changing.is_empty() { return Ok(None) }
+  for id in reached {
+    for scope in list_task_scopes(definitions, id)? {
+      var search = Search.start(pending: [], carried: copy scope.carried)
+      mut search.include(scope.facts)
+      mut search.finish(definitions, values)?
+      for provider in changing {
+        if id == main && scope.enclosed.contains(provider.origin) { continue }
+        for capability in provider.capabilities {
+          if search.emitted.contains(capability) {
+            return Ok(Some(SinkProblem.InnerScheduler(origin: provider.origin, capability)))
+          }
+        }
+      }
+    }
+  }
+  Ok(None)
+}
+
 fn list_successors(
   definitions: core.Program, values: List[FunctionValue], providers: List[WiredProvider], provider: WiredProvider,
 ) -> Result[List[UInt64], identity.DefinitionId]
@@ -289,9 +371,9 @@ public fn find_sink_problem(
     return Ok(Some(SinkProblem.ReentersMain(origin: first.origin, capability)))
   }
   mut program.entered.insert(main)
-  let values = if providers.all(fn(provider) { provider.carried.is_empty() }) { [] } else {
-    list_function_values(definitions, program.entered)?
-  }
+  let values = list_function_values(definitions, program.entered)?
+  let unlocked = find_unlocked_sink(definitions, values, providers, program.entered, main)?
+  if unlocked is Some(_) { return Ok(own unlocked) }
   var successors: Map[UInt64, List[UInt64]] = [:]
   for index, provider in providers.enumerate() {
     mut successors.insert(index, list_successors(definitions, values, providers, provider)?)

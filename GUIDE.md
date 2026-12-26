@@ -1410,6 +1410,7 @@ test "a sink without a provider does nothing" can panic {
 The program is checked for a provider whose methods can emit to that provider
 again, which would not return (`prover.sink_cycle`). In a program with
 concurrent tasks, a lock guards each implementation with a `mut self` method.
+The tasks that call it must run under the scheduler in scope at its `provide`.
 The order of the calls of concurrent tasks is unspecified.
 
 Pass cheap values to a sink and let the implementation format them. Where
