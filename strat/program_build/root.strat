@@ -24,6 +24,7 @@ use foreign.object_errors
 use foreign.shared_libraries
 use foreign.units
 use kv
+use packages.manifest
 use mir.signature as callable
 use program_build.preparation
 use program_closure
@@ -60,18 +61,27 @@ fn describe_referent(referent: symbol.Referent) -> String {
   }
 }
 
+type Unresolved(undefined: List[resolution.Undefined], skipped_frameworks: List[String])
+
+fn describe_skipped(frameworks: List[String]) -> String {
+  if frameworks.is_empty() { return "" }
+  let names = frameworks.map(fn(name) { "`${name}.framework`" })
+  "; this build skips ${format.join(names, separator: " and ")}, because only macOS has frameworks"
+}
+
 fn describe_build_error(
-  error: build.BuildError, undefined: List[resolution.Undefined],
+  error: build.BuildError, unresolved: Unresolved,
 ) -> String {
   if error is FailedLink(Undefined(symbol: target, ..)) {
-    for (name, is_weak, refusal) in undefined {
+    for (name, is_weak, refusal) in unresolved.undefined {
       if target == symbol.c_symbol(name) {
         if refusal is Some(reason) {
           return "foreign code refers to `${name}`, which cannot be linked: ${object_errors.describe(reason)}"
         }
         let kind = if is_weak { "weak function" } else { "function" }
         let reason = if is_weak { "; Strat gives a missing function no null address" } else { "" }
-        return "foreign code refers to the ${kind} `${name}`, which no C file or library defines${reason}"
+        let skipped = describe_skipped(unresolved.skipped_frameworks)
+        return "foreign code refers to the ${kind} `${name}`, which no C file or library defines${reason}${skipped}"
       }
     }
   }
@@ -101,7 +111,7 @@ fn describe_build_error(
   }
 }
 
-type Foreign(linkage: resolution.Linkage, undefined: List[resolution.Undefined])
+type Foreign(linkage: resolution.Linkage, unresolved: Unresolved)
 
 fn link_foreign(
   foreign_code: own units.ForeignCode,
@@ -110,11 +120,12 @@ fn link_foreign(
   can environment.Read, files.Read, processes.Run, run_forever
 {
   let nothing = Foreign(
-    linkage: resolution.Linkage(definitions: definitions_module.Definitions.empty(), directories: [:]), undefined: [],
+    linkage: resolution.Linkage(definitions: definitions_module.Definitions.empty(), directories: [:]),
+    unresolved: Unresolved(undefined: [], skipped_frameworks: []),
   )
   let Compiled(c_compiler, units: foreign_units) = own foreign_code else { return Ok(own nothing) }
-  var names: List[String] = foreign_units.flat_map(fn(unit) { copy unit.libraries })
-  mut names.sort_unique()
+  var libraries: List[manifest.Library] = foreign_units.flat_map(fn(unit) { copy unit.libraries })
+  mut libraries.sort_unique()
   var objects: List[contents.CompiledObject] = []
   for unit in own foreign_units {
     let (objects: compiled, ..) = own unit
@@ -124,7 +135,7 @@ fn link_foreign(
   let system = c_compiler.system
   let working_directory = environment.current_directory()
     .map_error(fn(error) { "cannot find the working directory: ${format.system_error(error)}" })?
-  var (shared, archives) = own (shared_libraries.find(c_compiler, system, names, working_directory)?)
+  var (shared, archives) = own (shared_libraries.find(c_compiler, system, libraries, working_directory)?)
   var defined: Set[symbol.Symbol] = []
   for function, origin in origins { if origin.provenance is Runtime(..) { mut defined.insert(function) } }
   var undefined = resolution.list_undefined(objects, defined, shared)
@@ -143,7 +154,8 @@ fn link_foreign(
       DirectVariable(access) => object_errors.describe_direct_access(access)
     }
   })?
-  Ok(Foreign(own linkage, own undefined))
+  let skipped_frameworks = shared_libraries.list_skipped_frameworks(system, libraries)
+  Ok(Foreign(own linkage, unresolved: Unresolved(own undefined, own skipped_frameworks)))
 }
 
 type SiteTable(
@@ -232,7 +244,7 @@ type LoweredBuild[Code: Storable](
   linking: linker.Input,
   origins: Map[symbol.Symbol, program_closure.Origin],
   directories: Map[String, object.SearchDirectory],
-  undefined: List[resolution.Undefined],
+  unresolved: Unresolved,
 )
 
 fn refuse_unfinished(
@@ -253,7 +265,7 @@ fn refuse_unfinished(
   Err(preparation.Failure.Refused(refused.map(fn(refusal) { refusal.describe(named) })))
 }
 
-fn lower_loaded[Code: Storable, capability Granted](
+fn lower_loaded[Code: Storable](
   store: mut database.Store,
   loaded: own preparation.LoadedProgram,
   files: locations.SourceMap,
@@ -261,9 +273,8 @@ fn lower_loaded[Code: Storable, capability Granted](
   target: target.Target,
   build_profile: profile.Profile,
   generate: (fn(own program_closure.LoweredFunction) -> Code can panic, run_forever),
-  report_progress: (fn(workspace.Progress) can Granted),
 ) -> Result[LoweredBuild[Code], preparation.Failure]
-  can environment.Read, files.Read, panic, processes.Run, run_forever, tasks.Run, Granted
+  can environment.Read, files.Read, panic, processes.Run, run_forever, tasks.Run
 {
   let (inputs, entries: started, foreign_code) = own loaded
   let definitions = inputs.definitions
@@ -276,9 +287,9 @@ fn lower_loaded[Code: Storable, capability Granted](
     inputs, Some(copy start), dispatch, worker_count: environment.platform().processor_count, generate,
   )
   if build_profile is Release { refuse_unfinished(mut store, files, proof_graph, facts, start.entries)? }
-  report_progress(workspace.Progress.Activity(stage: workspace.Stage.ResolveForeign))
+  workspace.report_stage(workspace.Stage.ResolveForeign)
   let fail = fn(message: own String) { preparation.Failure.FailedBuild(own message) }
-  let (linkage, undefined) = own (link_foreign(own foreign_code, origins).map_error(fail)?)
+  let (linkage, unresolved) = own (link_foreign(own foreign_code, origins).map_error(fail)?)
   let (definitions: linked, directories) = own linkage
   if own describe_failures(definitions, failures) is Some(failure) { return Err(own failure) }
   let distinct = list_distinct(origins, linked.list_fragments())
@@ -288,7 +299,7 @@ fn lower_loaded[Code: Storable, capability Granted](
   for _, fragment in own static_data { mut defined.define(own fragment).map_error(contradict)? }
   let entry = routines.routine_symbol(runtime_routines.find_start(start.entries))
   let linking = linker.Input(definitions: own defined, entry, own distinct, system: target.system, files: [], frames: [:])
-  Ok(LoweredBuild(own functions, own linking, own origins, own directories, own undefined))
+  Ok(LoweredBuild(own functions, own linking, own origins, own directories, own unresolved))
 }
 
 type StoredKey(owner: identity.StableKey, function: symbol.Symbol)
@@ -433,40 +444,39 @@ fn refuse_functions(
   preparation.Failure.Rejected(workspace.render_errors(files, own reported))
 }
 
-public fn build_executable[capability Granted](
+public fn build_executable(
   store: mut database.Store,
   prepared: own preparation.Prepared,
   target: target.Target,
   output: Output,
-  report_progress: (fn(workspace.Progress) can Granted),
 ) -> Result[Unit, preparation.Failure]
-  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run, Granted
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
   let worker_count = environment.platform().processor_count
   let (path, build_profile) = output
   let (program: loaded, files, proof_graph) = own prepared
-  let (code, linking, origins, directories, undefined) = match build_profile {
+  let (code, linking, origins, directories, unresolved) = match build_profile {
     Release => {
-      report_progress(workspace.Progress.Activity(stage: workspace.Stage.LowerSsa))
-      let (functions, linking, origins, directories, undefined) = own lower_loaded(
-        mut store, own loaded, files, proof_graph, target, build_profile, generate: define_function, report_progress,
+      workspace.report_stage(workspace.Stage.LowerSsa)
+      let (functions, linking, origins, directories, unresolved) = own lower_loaded(
+        mut store, own loaded, files, proof_graph, target, build_profile, generate: define_function,
       )?
       let program = program_optimization.LiveProgram.of(own functions, linking.definitions, roots: [linking.entry])
       let known = program.index_statics(linking.definitions)
-      report_progress(workspace.Progress.Activity(stage: workspace.Stage.Optimize))
+      workspace.report_stage(workspace.Stage.Optimize)
       let optimized = generation.optimize_program(own program, known, target.facts, worker_count)
         .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
-      report_progress(workspace.Progress.Activity(stage: workspace.Stage.EmitCode))
+      workspace.report_stage(workspace.Stage.EmitCode)
       let generated = generation.emit_program(target, own optimized, known, worker_count)
         .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
-      (own generated, own linking, own origins, own directories, own undefined)
+      (own generated, own linking, own origins, own directories, own unresolved)
     }
     Development => {
-      report_progress(workspace.Progress.Activity(stage: workspace.Stage.LoadObjects))
+      workspace.report_stage(workspace.Stage.LoadObjects)
       let stored = load_stored_code(mut store, loaded.inputs.reached.map(fn(id) { id.stable_key() }))
         .map_error(fn(error) { preparation.Failure.Store(own error) })?
-      report_progress(workspace.Progress.Activity(stage: workspace.Stage.CompileFunctions))
-      let (functions, linking, origins, directories, undefined) = own lower_loaded(
+      workspace.report_stage(workspace.Stage.CompileFunctions)
+      let (functions, linking, origins, directories, unresolved) = own lower_loaded(
         mut store, own loaded, files, proof_graph, target, build_profile,
         generate: fn(lowered) {
           let (symbol, owner) = (lowered.symbol, lowered.origin.provenance.definition().stable_key())
@@ -474,24 +484,23 @@ public fn build_executable[capability Granted](
           let source = program_optimization.Source(symbol, name: copy lowered.origin.name)
           OwnedCode(owner, compiled: stored_code.compile_alone(target, source, own lowered.function, known))
         },
-        report_progress,
       )?
-      report_progress(workspace.Progress.Activity(stage: workspace.Stage.StoreObjects))
+      workspace.report_stage(workspace.Stage.StoreObjects)
       let generated = store_compiled(mut store, own functions, own stored, worker_count)
         .map_error(fn(error) { preparation.Failure.Store(own error) })?
         .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
-      (own generated, own linking, own origins, own directories, own undefined)
+      (own generated, own linking, own origins, own directories, own unresolved)
     }
   }
-  report_progress(workspace.Progress.Activity(stage: workspace.Stage.BuildTraces))
+  workspace.report_stage(workspace.Stage.BuildTraces)
   let site_tables = collect_sites(files, origins)
   var unlinked = own linking
   unlinked.files = copy site_tables.files
   unlinked.frames = site_tables.trace(code, origins)
   mut unlinked.definitions.define_all(own code)
     .map_error(fn(duplicate) { preparation.Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
-  report_progress(workspace.Progress.Activity(stage: workspace.Stage.Link))
+  workspace.report_stage(workspace.Stage.Link)
   build.link_executable(path, target.format, target.facts.code_unit_bytes, own unlinked, directories)
-    .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, undefined)) })?
+    .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
   Ok(Unit)
 }
