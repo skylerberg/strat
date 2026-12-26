@@ -6,30 +6,41 @@ use support.grant
 use support.path
 use type_checker
 use type_checker.interface_diagnostics as interface
+use type_checker.resolve
 use type_checker.visibility
 
-public type Grant(
-  production: Set[identity.DefinitionId.Capability],
-  tests: Set[identity.DefinitionId.Capability],
+public type Grant(production: Set[identity.StableKey], tests: Set[identity.StableKey])
+
+type ExpandedGrant(
+  production: Map[identity.DefinitionId.Capability, identity.DefinitionId],
+  tests: Map[identity.DefinitionId.Capability, identity.DefinitionId],
 )
 
-public fn resolve(
-  packages: visibility.PackageGraph,
-  capabilities: List[grant.Capability],
-) -> Set[identity.DefinitionId.Capability] {
-  var ids: Set[identity.DefinitionId.Capability] = []
-  for capability in capabilities {
-    let module_path, name = match capability {
-      Prelude(name) => (grant.prelude_capability_module(), copy name)
-      FullPath(module_path, name) => {
-        let Some(module) = packages.split_module(module_path) else { continue }
-        (own module, copy name)
+public fn locate(packages: visibility.PackageGraph, capabilities: List[grant.Capability]) -> Set[identity.StableKey] {
+  Set.from_elements(capabilities.map(fn(capability) {
+    identity.make_definition_key(capability.locate(fn(package) { packages.is_known(package) }))
+  }))
+}
+
+fn expand(
+  current: core.Program, inputs: mut type_checker.Inputs, granted: Set[identity.StableKey],
+) -> Result[Map[identity.DefinitionId.Capability, identity.DefinitionId], Unit]
+  uses type_checker.CoreInput, RunForever
+{
+  var expanded: Map[identity.DefinitionId.Capability, identity.DefinitionId] = [:]
+  for key in granted {
+    let set = identity.DefinitionId.CapabilitySet(key)
+    let atom = identity.DefinitionId.Capability(key)
+    if current.find(atom) is None && current.find(set) is None { mut inputs.load(key)? }
+    if current.find(atom).or(inputs.program.find(atom)) is Some(_) {
+      mut expanded.insert(atom, atom)
+    } else if current.find(set).or(inputs.program.find(set)) is Some(CapabilitySet(members, ..)) {
+      for member in members {
+        if !expanded.contains(member) { mut expanded.insert(member, set) }
       }
     }
-    let key = identity.make_definition_key(path.ItemPath.Top(own module_path, own name))
-    mut ids.insert(identity.DefinitionId.Capability(key))
   }
-  own ids
+  Ok(own expanded)
 }
 
 public fn visit_targets(
@@ -44,7 +55,7 @@ public fn visit_targets(
       Method(method: (target, ..), origin) => visit(target, origin)
       Expression((kind: FunctionValue(target, ..), origin, ..)) => visit(target, origin)
       Expression((kind: Provide(providers, ..), ..)) => for provider in providers {
-        for provision in provider.provides { visit(provision.implementation, provider.origin) }
+        for binding in provider.provides { visit(binding.method, provider.origin) }
       }
       _ => {}
     }
@@ -56,8 +67,7 @@ public fn requirements(caller: core.Definition, callee: core.Definition) -> List
   let to, _ = callee.source()
   if from.package == to.package || to.package == path.standard_package() { return [] }
   let required = match callee {
-    Function(effects, ..) | Helper(effects, ..) | ImplementationMethod(effects, ..) => effects.uses
-    Implementation(uses, ..) => uses
+    Function(effects, ..) => effects.capabilities
     _ => return []
   }
   required.members.filter_map(fn(requirement) {
@@ -72,13 +82,13 @@ public fn requirements(caller: core.Definition, callee: core.Definition) -> List
 fn check_target(
   current: core.Program,
   loaded: core.Program,
-  grants: Map[(path.Package, path.Package), Grant],
+  grants: Map[(path.Package, path.Package), ExpandedGrant],
   caller: core.Definition,
   target: identity.DefinitionId,
   origin: core.Origin,
-) -> Result[Unit, type_checker.Failure] {
+) -> Result[List[identity.DefinitionId], type_checker.Failure] {
   let Some(callee) = current.find(target).or(loaded.find(target)) else {
-    if identity.find_intrinsic_operation(target.stable_key()) is Some(_) { return Ok(Unit) }
+    if identity.find_intrinsic_operation(target.stable_key()) is Some(_) { return Ok([]) }
     return Err(type_checker.Failure.MissingInput)
   }
   let from, _ = caller.source()
@@ -89,39 +99,73 @@ fn check_target(
     )))
   }
   let allowed = grants.get((copy from.package, copy to.package))
+  var relied_on: List[identity.DefinitionId] = []
   for capability in requirements(caller, callee) {
-    if allowed is Some(entry) && (entry.production.contains(capability) || (caller.test_only() && entry.tests.contains(capability))) {
-      continue
+    if allowed is Some(entry) {
+      if entry.production.get(capability) is Some(source) {
+        mut relied_on.push(source)
+        continue
+      }
+      if caller.test_only() && entry.tests.get(capability) is Some(source) {
+        mut relied_on.push(source)
+        continue
+      }
     }
     let granted = match callee {
-      Implementation(capability: provided, for_type, ..) =>
-        interface.Granted.ProvidedImplementation(capability_definition: provided, for_type: types.Type.Named(copy for_type))
+      Function(kind: CapabilityMethod(implemented, receiver, ..), ..) =>
+        interface.Granted.ProvidedImplementation(capability_definition: implemented, for_type: copy receiver.type)
       _ => interface.Granted.Function(function: target)
     }
     return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.NotGranted(
       origin: origin.node(), own granted, package: copy to.package, capability_definition: capability,
     )))
   }
-  Ok(Unit)
+  Ok(own relied_on)
 }
 
 public fn check(
   current: core.Program,
-  loaded: core.Program,
+  inputs: mut type_checker.Inputs,
   grants: Map[(path.Package, path.Package), Grant],
   definitions: List[identity.DefinitionId],
+  selections: mut Map[identity.DefinitionId, type_checker.Selections],
 ) -> Result[Unit, List[type_checker.CheckFailure]]
-  uses Panic
+  uses type_checker.CoreInput, Panic, RunForever
 {
+  var callers: Map[path.Package, identity.DefinitionId] = [:]
+  for id in definitions {
+    let module, _ = current.find(id).expect("checked declaration").source()
+    if !callers.contains(module.package) { mut callers.insert(copy module.package, id) }
+  }
+  var expanded: Map[(path.Package, path.Package), ExpandedGrant] = [:]
+  for (caller, callee), granted in grants {
+    let Some(id) = callers.get(caller) else { continue }
+    let production = expand(current, mut inputs, granted.production)
+    let tests = expand(current, mut inputs, granted.tests)
+    match own production, own tests {
+      Ok(production), Ok(tests) =>
+        mut expanded.insert((copy caller, copy callee), ExpandedGrant(own production, own tests))
+      _, _ => return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)])
+    }
+  }
   var failures: List[type_checker.CheckFailure] = []
   for id in definitions {
     let caller = current.find(id).expect("checked declaration")
-    let check = fn(target: identity.DefinitionId, origin: core.Origin) modifies failures {
-      if check_target(current, loaded, grants, caller, target, origin) is Err(reason) {
-        mut failures.push(type_checker.CheckFailure(id, own reason))
+    var relied_on: Set[identity.DefinitionId] = []
+    visit_targets(caller, fn(target, origin) modifies failures, relied_on {
+      match check_target(current, inputs.program, expanded, caller, target, origin) {
+        Ok(sources) => for source in sources { mut relied_on.insert(source) }
+        Err(reason) => mut failures.push(type_checker.CheckFailure(id, own reason))
       }
+    })
+    let Some(selected) = mut selections.take(id) else {
+      return Err([type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput)])
     }
-    visit_targets(caller, check)
+    var extended = own selected
+    for source in relied_on {
+      if source is CapabilitySet(_) { mut extended.insert(resolve.DefinitionPart.Body, source) }
+    }
+    mut selections.insert(id, own extended)
   }
   if failures.is_empty() { Ok(Unit) } else { Err(own failures) }
 }
