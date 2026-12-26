@@ -1,15 +1,15 @@
 use backend.object
-use backend.registers
-use backend.registers.constraints
+use backend.register_machine
 use backend.selection
 use backend.selection.alignment
-use backend.selection.arithmetic
 use backend.selection.computations
 use backend.selection.demand
 use backend.selection.switch_positions
 use backend.selection.walk
 use backend.ssa.addressing
+use backend.ssa.costs
 use backend.ssa.frame_size
+use backend.ssa.machine_facts
 use backend.symbol
 use backend.x86_64.assembly
 use backend.x86_64.block_drafts
@@ -26,81 +26,57 @@ use backend.x86_64.stack_frame
 use backend.x86_64.wide_products
 use support.x86_64_level
 
-public let foldable_strides: addressing.Addressing = addressing.Addressing.AnyScale
-
-let upper_bits: arithmetic.UpperBits = arithmetic.UpperBits.Undefined
-
-type Unselected =
-  | TooLarge(excess: frame_size.FrameTooLarge)
-  | Unsound(defect: constraints.Defect)
+public let facts: machine_facts.MachineFacts = machine_facts.MachineFacts(
+  prices: costs.prices_of_register_machines, addressing: addressing.Addressing.AnyScale, foreign_tail_values: machine_facts.ForeignTailValues.FullRegisters,
+  upper_bits: machine_facts.UpperBits.Undefined,
+  code_unit_bytes: 1,
+)
 
 fn select(
   scheduled: selection.ScheduledFunction, level: x86_64_level.Level, callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[stack_frame.Selection, Unselected]
+) -> Result[walk.Selection[machine.Instruction, machine.Exit], frame_size.FrameTooLarge]
   can panic
 {
-  let (layout, slots) = match walk.place_contents(scheduled, conventions.conventions) {
-    Ok(placed) => own placed
-    Err(excess) => return Err(Unselected.TooLarge(excess))
-  }
-  let computations = computations.Computations.of(scheduled, slots.offsets, upper_bits)
+  let contents = walk.place_contents(scheduled, conventions.conventions)?
+  let computations = computations.Computations.of(scheduled, contents.slots.offsets)
   let products = wide_products.WideProducts.of(computations)
-  let (blocks: selected, classes) = own walk.select_backward(
-    computations,
+  Ok(walk.select_backward(
+    computations, contents,
     select_exit: fn(
       point, demanded: mut demand.Demand, code: mut List[machine.Instruction], positions: mut switch_positions.Positions, exit,
     ) {
-      exit_selection.select_exit(point, mut demanded, mut code, mut positions, layout, exit, callee_clobbers)
+      exit_selection.select_exit(point, mut demanded, mut code, mut positions, contents.layout, exit, callee_clobbers)
     },
     select_node: fn(point, demanded: mut demand.Demand, code: mut List[machine.Instruction], node, has_flag_reader) {
       node_selection.select_node(point, mut demanded, mut code, level, products, node, callee_clobbers, has_flag_reader)
     },
     repeat_flags: comparison_selection.repeat_flags,
     sets_flags: fn(described) { machine.sets_flags(described) },
-    receive_arguments: fn(demanded: mut demand.Demand) { call_selection.receive_arguments(computations, mut demanded, layout) },
-  )
-  let regions = scheduled.heat().regions()
-  let drafts = block_drafts.close_blocks(own selected, regions.regions.length())
-  let separated = block_drafts.separate(own drafts, register_count: classes.length(), regions.regions.length())
-  let (blocks: code_blocks, operands: described_blocks, constants) = match own separated {
-    Ok(separation) => own separation
-    Err(defect) => return Err(Unselected.Unsound(defect))
-  }
-  let described = registers.Problem.create(
-    own classes, constants: own constants.homes, blocks: own described_blocks, needs: code_blocks.map(stack_frame.describe_need),
-    regions: copy regions, general: conventions.general_registers, floating_point: conventions.vector_registers,
-    callee_saved: conventions.conventions.of(scheduled.function().signature()).saved_registers(layout),
-  )
-  let problem = match own described {
-    Ok(accepted) => own accepted
-    Err(defect) => return Err(Unselected.Unsound(defect))
-  }
-  Ok(stack_frame.Selection(
-    own problem, blocks: own code_blocks, constants: own constants.values, slots_end: slots.end,
+    receive_arguments: fn(demanded: mut demand.Demand) { call_selection.receive_arguments(computations, mut demanded, contents.layout) },
   ))
+}
+
+fn generate_code(
+  scheduled: selection.ScheduledFunction, name: String, level: x86_64_level.Level, callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> Result[object.Generated[UInt64], register_machine.Failure]
+  can panic
+{
+  let selected = select(scheduled, level, callee_clobbers).map_error(fn(excess) { register_machine.Failure.TooLarge(excess) })?
+  let separation = block_drafts.separate(own selected)?
+  let allocated = register_machine.allocate(separation.problem, separation.slots_end, stack_frame.measure_saved)?
+  let alignment = alignment.align_function(scheduled.function().signature(), rendering.instruction_alignment)
+  let options = encoding.Options(use_vex: level.has_three_operand_floats(), has_fixed_addresses: true)
+  let fragment = assembly.assemble(scheduled.symbol(), name, alignment, separation, allocated.allocation, allocated.frame, options)
+    .map_error(fn(failure) { register_machine.Failure.Unencoded(cause: failure.describe()) })?
+  Ok(object.Generated(own fragment, summary: allocated.find_clobbers()))
 }
 
 public fn generate(
   scheduled: selection.ScheduledFunction, name: String, level: x86_64_level.Level, callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[object.Generated, frame_size.FrameTooLarge]
+) -> Result[object.Generated[UInt64], frame_size.FrameTooLarge]
   can panic
 {
-  let selected = match select(scheduled, level, callee_clobbers) {
-    Ok(selection) => own selection
-    Err(TooLarge(excess)) => return Err(excess)
-    Err(Unsound(defect)) => panic("instruction selection for x86-64: ${defect.describe()} in ${name}")
-  }
-  let allocation = match registers.allocate(selected.problem) {
-    Ok(allocation) => own allocation
-    Err(refusal) => panic("${name} has no register allocation: ${refusal.describe()}")
-  }
-  let frame = stack_frame.arrange_frame(selected.slots_end, allocation)?
-  let options = encoding.Options(use_vex: level.has_three_operand_floats(), has_fixed_addresses: true)
-  let alignment = alignment.align_function(scheduled.function().signature(), rendering.instruction_alignment)
-  match assembly.assemble(scheduled.symbol(), name, alignment, selected, allocation, frame, options) {
-    Ok(generated) => Ok(own generated)
-    Err(failure) => panic("${name} has no machine code: ${failure.describe()}")
-  }
+  register_machine.refuse_or_crash(generate_code(scheduled, name, level, callee_clobbers), name)
 }
 
 public fn generate_machine_routine(routine: symbol.AssembledRoutine) -> object.Fragment

@@ -2,11 +2,11 @@ use backend.meaning
 use backend.profile
 use backend.scalar
 use backend.schedule
-use backend.selection.arithmetic
 use backend.selection.heat
 use backend.ssa
 use backend.ssa.costs
 use backend.ssa.graph
+use backend.ssa.machine_facts
 use backend.ssa.members
 use backend.ssa.switch_forms
 use backend.ssa.switches
@@ -76,7 +76,7 @@ fn are_below(targets: List[UInt64], count: UInt64) -> Bool
 
 public type Block(source: tables.Id[ssa.Block], is_added: Bool, exit: Exit, heat: profile.Heat)
 
-public type ControlFlow(blocks: List[Block], ranks: List[UInt64], shared_targets: Set[UInt64])
+public type ControlFlow(blocks: List[Block], ranks: List[UInt64])
   invariant ranks.length() == blocks.length()
 
 type Ranked[Item](rank: UInt64, item: Item)
@@ -102,11 +102,33 @@ public fn ControlFlow.arrange[Item: Storable](self, items: own List[Item]) -> Li
   arranged
 }
 
-type AddedBlocks(blocks: List[Block], first: UInt64, node_count: UInt64, proof region_count: UInt64)
+public transparent proof fn is_target(edges: List[ssa.Edge], target: UInt64) -> Bool {
+  exists i in 0..edges.length() => edges[i].target.index == target
+}
+
+public transparent proof fn stays_at_source(target: UInt64, edges: List[ssa.Edge], block_count: UInt64, first: UInt64, end: UInt64) -> Bool {
+  if target < block_count { is_target(edges, target) } else { first <= target && target < end }
+}
+
+public transparent proof fn exit_stays_at_source(
+  exit: Exit, edges: List[ssa.Edge], block_count: UInt64, first: UInt64, end: UInt64,
+) -> Bool {
+  match exit {
+    Jump(target, ..) => stays_at_source(target, edges, block_count, first, end)
+    Branch(yes, no, ..) => stays_at_source(yes, edges, block_count, first, end) && stays_at_source(no, edges, block_count, first, end)
+    Order(equal, below, above, ..) =>
+      stays_at_source(equal, edges, block_count, first, end) && stays_at_source(below, edges, block_count, first, end)
+        && stays_at_source(above, edges, block_count, first, end)
+    Table(landings, ..) => forall i in 0..landings.length() => stays_at_source(landings[i], edges, block_count, first, end)
+    Return(_) | TailCall(..) | Unreachable(_) => true
+  }
+}
+
+type AddedBlocks(blocks: List[Block], block_count: UInt64, first: UInt64, node_count: UInt64, proof region_count: UInt64, proof edges: List[ssa.Edge])
   invariant forall i in 0..blocks.length() => blocks[i].heat.region.index < region_count
-  invariant first <= core.maximum_length
-  invariant forall i in 0..blocks.length() => blocks[i].source.index < first
-  invariant forall i in 0..blocks.length() => exit_targets_below(blocks[i].exit, count: first + blocks.length())
+  invariant block_count <= first && first <= core.maximum_length
+  invariant forall i in 0..blocks.length() => blocks[i].source.index < block_count
+  invariant forall i in 0..blocks.length() => exit_stays_at_source(blocks[i].exit, edges, block_count, first, end: first + i)
   invariant forall i in 0..blocks.length() =>
     exit_refers_below(blocks[i].exit, node_count) && !(blocks[i].exit is Return(_) | TailCall(..))
 
@@ -117,19 +139,32 @@ fn AddedBlocks.end(self) -> UInt64
   self.first + self.blocks.length()
 }
 
+transparent proof fn AddedBlocks.shares_source(self, earlier: AddedBlocks) -> Bool {
+  self.first == earlier.first && self.block_count == earlier.block_count && self.region_count == earlier.region_count
+    && self.node_count == earlier.node_count && identical(self.edges, earlier.edges) && self.end() >= earlier.end()
+}
+
+transparent proof fn AddedBlocks.leads(self, exit: Exit) -> Bool {
+  exit_stays_at_source(exit, self.edges, self.block_count, self.first, self.end())
+}
+
+transparent proof fn AddedBlocks.reaches(self, target: UInt64) -> Bool {
+  stays_at_source(target, self.edges, self.block_count, self.first, self.end())
+}
+
 fn AddedBlocks.add(mut self, source: tables.Id[ssa.Block], exit: own Exit, heat: profile.Heat) -> UInt64
-  requires source.index < self.first && exit_targets_below(exit, count: self.end())
+  requires source.index < self.block_count && exit_stays_at_source(exit, self.edges, self.block_count, self.first, self.end())
   requires heat.region.index < self.region_count
   requires exit_refers_below(exit, self.node_count) && !(exit is Return(_) | TailCall(..))
-  ensures self.first == old(self.first) && self.region_count == old(self.region_count) && self.node_count == old(self.node_count)
-  ensures self.end() == old(self.end()) + 1 && result < self.end()
+  ensures self.shares_source(old(self)) && self.end() == old(self.end()) + 1
+  ensures self.first <= result && result < self.end()
 {
   let index = self.end()
   mut self.blocks.push(Block(source, is_added: true, own exit, heat))
   index
 }
 
-fn find_shared_targets(flow: graph.Graph) -> Set[UInt64] {
+public fn find_shared_targets(flow: graph.Graph) -> Set[UInt64] {
   var shared: Set[UInt64] = []
   for index in 0..flow.block_count() {
     if flow.incoming(tables.Id(index)).length() > 1 { mut shared.insert(index) }
@@ -139,19 +174,19 @@ fn find_shared_targets(flow: graph.Graph) -> Set[UInt64] {
 
 type Origin(
   node_count: UInt64, heat: view heat.BlockHeat, shared_targets: view Set[UInt64], source: tables.Id[ssa.Block],
-  upper_bits: arithmetic.UpperBits,
+  upper_bits: machine_facts.UpperBits, prices: view costs.MachinePrices,
 )
 
 transparent proof fn Origin.serves(self, added: AddedBlocks) -> Bool {
-  added.first == self.heat.block_count()
+  added.block_count == self.heat.block_count()
     && added.region_count == self.heat.regions().regions.length()
     && added.node_count == self.node_count
 }
 
 fn Origin.split(self, added: mut AddedBlocks, edge: ssa.Edge, frequency: Float64) -> UInt64
-  requires self.serves(added) && self.source.index < added.first && edge.target.index < added.first
+  requires self.serves(added) && self.source.index < added.block_count && edge.target.index < added.block_count && is_target(added.edges, edge.target.index)
   requires ssa.names_nodes(edge.arguments, count: added.node_count)
-  ensures added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end()) && result < added.end()
+  ensures added.shares_source(old(added)) && added.reaches(result)
 {
   mut added.add(
     self.source,
@@ -161,9 +196,9 @@ fn Origin.split(self, added: mut AddedBlocks, edge: ssa.Edge, frequency: Float64
 }
 
 fn Origin.connect(self, added: mut AddedBlocks, edge: ssa.Edge, frequency: Float64) -> UInt64
-  requires self.serves(added) && self.source.index < added.first && edge.target.index < added.first
+  requires self.serves(added) && self.source.index < added.block_count && edge.target.index < added.block_count && is_target(added.edges, edge.target.index)
   requires ssa.names_nodes(edge.arguments, count: added.node_count)
-  ensures added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end()) && result < added.end()
+  ensures added.shares_source(old(added)) && added.reaches(result)
 {
   if !edge.arguments.is_empty() || self.shared_targets.contains(edge.target.index) {
     self.split(mut added, edge, frequency)
@@ -173,9 +208,9 @@ fn Origin.connect(self, added: mut AddedBlocks, edge: ssa.Edge, frequency: Float
 }
 
 fn Origin.continue_with(self, added: mut AddedBlocks, exit: own Exit, frequency: Float64) -> UInt64
-  requires self.serves(added) && self.source.index < added.first && exit_targets_below(exit, count: added.end())
+  requires self.serves(added) && self.source.index < added.block_count && added.leads(exit)
   requires exit_refers_below(exit, added.node_count) && !(exit is Return(_) | TailCall(..))
-  ensures added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end()) && result < added.end()
+  ensures added.shares_source(old(added)) && added.reaches(result)
 {
   mut added.add(self.source, own exit, heat: self.heat.at(self.source) with (frequency: frequency))
 }
@@ -187,6 +222,10 @@ fn total_of(cases: List[switch_forms.Case]) -> Float64 {
 transparent proof fn are_cases_below(cases: List[switch_forms.Case], count: UInt64, node_count: UInt64) -> Bool {
   forall i in 0..cases.length() =>
     cases[i].edge.target.index < count && ssa.names_nodes(cases[i].edge.arguments, count: node_count)
+}
+
+transparent proof fn lead_to_targets(cases: List[switch_forms.Case], edges: List[ssa.Edge]) -> Bool {
+  forall i in 0..cases.length() => is_target(edges, cases[i].edge.target.index)
 }
 
 fn Origin.measure_from(self, value: tables.Id[ssa.Node], width: scalar.Width, first: UInt64, is_new: Bool) -> Scrutinee
@@ -211,12 +250,13 @@ fn Origin.build_table(
   greatest: UInt64,
   is_contiguous: Bool,
 ) -> Exit
-  requires self.serves(added) && self.source.index < added.first
-  requires otherwise.target.index < added.first && are_cases_below(cases, count: added.first, added.node_count)
+  requires self.serves(added) && self.source.index < added.block_count
+  requires otherwise.target.index < added.block_count && is_target(added.edges, otherwise.target.index)
+  requires are_cases_below(cases, count: added.block_count, added.node_count) && lead_to_targets(cases, added.edges)
   requires ssa.names_nodes(otherwise.arguments, count: added.node_count)
   requires greatest < costs.most_table_entries && (forall read: tables.Id[ssa.Node] in scrutinee => read.index < added.node_count)
-  ensures added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end())
-  ensures exit_targets_below(result, count: added.end()) && exit_refers_below(result, added.node_count)
+  ensures added.shares_source(old(added))
+  ensures added.leads(result) && exit_refers_below(result, added.node_count)
   ensures !(result is Return(_) | TailCall(..))
 {
   var frequencies: Map[ssa.Edge, Float64] = [:]
@@ -233,8 +273,8 @@ fn Origin.build_table(
   var entries: List[UInt64] = []
   var next: UInt64 = 0
   for offset in 0..=greatest
-    invariant added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end())
-    invariant are_below(entries, count: landings.length()) && are_below(landings, count: added.end())
+    invariant added.shares_source(old(added))
+    invariant are_below(entries, count: landings.length()) && (forall i in 0..landings.length() => added.reaches(landings[i]))
   {
     var edge: view ssa.Edge = otherwise
     if cases.get(next) is Some(case) && integers.wrapping_subtract(case.range.first, first) <= offset {
@@ -348,11 +388,12 @@ fn Origin.search(
   otherwise: ssa.Edge,
   missed: Float64,
 ) -> Exit
-  requires self.serves(added) && self.source.index < added.first
-  requires otherwise.target.index < added.first && are_cases_below(cases, count: added.first, added.node_count)
+  requires self.serves(added) && self.source.index < added.block_count
+  requires otherwise.target.index < added.block_count && is_target(added.edges, otherwise.target.index)
+  requires are_cases_below(cases, count: added.block_count, added.node_count) && lead_to_targets(cases, added.edges)
   requires ssa.names_nodes(otherwise.arguments, count: added.node_count)
-  ensures added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end())
-  ensures exit_targets_below(result, count: added.end()) && exit_refers_below(result, added.node_count)
+  ensures added.shares_source(old(added))
+  ensures added.leads(result) && exit_refers_below(result, added.node_count)
   ensures !(result is Return(_) | TailCall(..))
   requires value.index < added.node_count
   decreases cases.length(), 0
@@ -362,7 +403,7 @@ fn Origin.search(
   }
   let (least, most) = (first.range.first, last.range.last)
   let greatest = integers.wrapping_subtract(most, least)
-  let form = costs.choose_form(cases, missed)
+  let form = self.prices.choose_form(cases, missed)
   let are_all_listed = bounds.are_filled(first: least, last: most)
   if are_all_listed && (form is Equality | Bound) { return Exit.Jump(target: first.edge.target.index, arguments: copy first.edge.arguments) }
   let whole = Scrutinee.Value(value, width)
@@ -444,10 +485,11 @@ fn Origin.search_beside(
   self, added: mut AddedBlocks, value: tables.Id[ssa.Node], width: scalar.Width, bounds: Bounds, cases: List[switch_forms.Case], otherwise: ssa.Edge,
   missed: Float64,
 ) -> UInt64
-  requires self.serves(added) && self.source.index < added.first
-  requires otherwise.target.index < added.first && are_cases_below(cases, count: added.first, added.node_count)
+  requires self.serves(added) && self.source.index < added.block_count
+  requires otherwise.target.index < added.block_count && is_target(added.edges, otherwise.target.index)
+  requires are_cases_below(cases, count: added.block_count, added.node_count) && lead_to_targets(cases, added.edges)
   requires ssa.names_nodes(otherwise.arguments, count: added.node_count) && value.index < added.node_count
-  ensures added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end()) && result < added.end()
+  ensures added.shares_source(old(added)) && added.reaches(result)
   decreases cases.length(), 1
 {
   if cases.is_empty() { return self.split(mut added, otherwise, frequency: missed) }
@@ -461,12 +503,12 @@ fn weigh_cases(
   requires cases.length() <= edges.length()
   requires forall i in 0..edges.length() =>
     edges[i].target.index < block_count && ssa.names_nodes(edges[i].arguments, count: node_count)
-  ensures are_cases_below(result, count: block_count, node_count)
+  ensures are_cases_below(result, count: block_count, node_count) && lead_to_targets(result, edges)
 {
   var weighed: List[switch_forms.Case] = List.with_capacity(cases.length())
   let ranges = cases.ranges()
   for index in 0..ranges.length()
-    invariant are_cases_below(weighed, count: block_count, node_count)
+    invariant are_cases_below(weighed, count: block_count, node_count) && lead_to_targets(weighed, edges)
   {
     mut weighed.push(switch_forms.Case(range: ranges[index], edge: edges[index], frequency: frequencies.get(index).unwrap_or(0.0)))
   }
@@ -475,12 +517,13 @@ fn weigh_cases(
 
 fn Origin.lower_exit(self, added: mut AddedBlocks, exit: ssa.Exit, ends_in_call: Bool) -> Exit
   can panic
-  requires self.serves(added) && self.source.index < added.first
+  requires self.serves(added) && self.source.index < added.block_count
   requires ssa.names_nodes(exit.operands, count: added.node_count)
   requires forall i in 0..exit.edges.length() =>
-    exit.edges[i].target.index < added.first && ssa.names_nodes(exit.edges[i].arguments, count: added.node_count)
-  ensures added.first == old(added.first) && added.region_count == old(added.region_count) && added.node_count == old(added.node_count) && added.end() >= old(added.end())
-  ensures exit_targets_below(result, count: added.end()) && exit_refers_below(result, added.node_count)
+    exit.edges[i].target.index < added.block_count && ssa.names_nodes(exit.edges[i].arguments, count: added.node_count)
+  requires identical(added.edges, exit.edges)
+  ensures added.shares_source(old(added))
+  ensures added.leads(result) && exit_refers_below(result, added.node_count)
 {
   let frequencies = self.heat.frequencies_of_edges(self.source)
   let (operands, edges, ..) = exit
@@ -494,7 +537,7 @@ fn Origin.lower_exit(self, added: mut AddedBlocks, exit: ssa.Exit, ends_in_call:
     Switch(cases) => {
       if cases.length() >= edges.length() { panic("a switch of block ${self.source.index} has no edge for the other values") }
       let otherwise: view ssa.Edge = edges[cases.length()]
-      let weighed = weigh_cases(cases, edges, frequencies, block_count: added.first, added.node_count)
+      let weighed = weigh_cases(cases, edges, frequencies, block_count: added.block_count, added.node_count)
       let missed = frequencies.get(cases.length()).unwrap_or(0.0)
       self.search(mut added, value: operands[0], cases.width(), Bounds(low: 0, high: meaning.maximum_of(cases.width())), weighed, otherwise, missed)
     }
@@ -573,8 +616,50 @@ fn number_hottest_first(blocks: List[Block], schedule: schedule.Schedule) -> Lis
   numbered.map(fn(entry) { entry.number })
 }
 
+transparent proof fn are_lowered(blocks: List[Block], block_count: UInt64, end: UInt64, region_count: UInt64, node_count: UInt64) -> Bool {
+  forall i in 0..blocks.length() =>
+    blocks[i].source.index < block_count && blocks[i].heat.region.index < region_count && exit_refers_below(blocks[i].exit, node_count)
+      && exit_targets_below(blocks[i].exit, count: end)
+}
+
+public type SourceExit(exit: Exit, added: List[Block])
+
+public transparent proof fn SourceExit.stays(self, edges: List[ssa.Edge], block_count: UInt64, first: UInt64) -> Bool
+  requires first <= core.maximum_length
+{
+  exit_stays_at_source(self.exit, edges, block_count, first, end: first + self.added.length())
+    && forall i in 0..self.added.length() => exit_stays_at_source(self.added[i].exit, edges, block_count, first, end: first + i)
+}
+
+public transparent proof fn SourceExit.refers_below(self, node_count: UInt64) -> Bool {
+  exit_refers_below(self.exit, node_count) && forall i in 0..self.added.length() => exit_refers_below(self.added[i].exit, node_count)
+}
+
+public fn lower_source(
+  function: ssa.Function, schedule: schedule.Schedule, heat: view heat.BlockHeat, shared_targets: view Set[UInt64], source: tables.Id[ssa.Block],
+  upper_bits: machine_facts.UpperBits, prices: view costs.MachinePrices, first: UInt64,
+) -> SourceExit
+  can panic
+  requires heat.block_count() == function.blocks().length() && schedule.block_count() == function.blocks().length()
+  requires schedule.node_count() == function.nodes().length() && function.blocks().knows(source)
+  requires function.blocks().length() <= first && first <= core.maximum_length
+  ensures result.stays(function.block(source).exit.edges, block_count: function.blocks().length(), first)
+  ensures result.refers_below(function.nodes().length())
+  ensures forall i in 0..result.added.length() =>
+    result.added[i].source.index < function.blocks().length() && result.added[i].heat.region.index < heat.regions().regions.length()
+{
+  let written = function.block(source).exit
+  var added = AddedBlocks(
+    blocks: [], block_count: function.blocks().length(), first, node_count: function.nodes().length(),
+    region_count: heat.regions().regions.length(), edges: written.edges,
+  )
+  let origin = Origin(node_count: function.nodes().length(), heat, shared_targets, source, upper_bits, prices)
+  let exit = origin.lower_exit(mut added, written, ends_in_call: ends_with_diverging_call(function, schedule, source))
+  SourceExit(own exit, added: own added.blocks)
+}
+
 public fn lower(
-  function: ssa.Function, schedule: schedule.Schedule, heat: view heat.BlockHeat, upper_bits: arithmetic.UpperBits,
+  function: ssa.Function, schedule: schedule.Schedule, heat: view heat.BlockHeat, upper_bits: machine_facts.UpperBits, prices: view costs.MachinePrices,
 ) -> ControlFlow
   can panic
   requires heat.block_count() == function.blocks().length() && schedule.block_count() == function.blocks().length()
@@ -588,30 +673,33 @@ public fn lower(
   let count = sources.length()
   let node_count = function.nodes().length()
   let shared_targets = find_shared_targets(function.flow())
-  var added = AddedBlocks(blocks: [], first: count, node_count, region_count: heat.regions().regions.length())
+  let region_count = heat.regions().regions.length()
+  var added: List[Block] = []
   var blocks: List[Block] = List.with_capacity(count)
+  var created: List[Created] = List.generate(count, fn(index) { Created(source: index, index) })
   for index in 0..count
-    invariant blocks.length() == index && added.first == count && added.node_count == node_count
-    invariant forall i in 0..blocks.length() =>
-      exit_refers_below(blocks[i].exit, node_count)
-    invariant forall i in 0..blocks.length() => blocks[i].source.index < count
-    invariant added.region_count == heat.regions().regions.length()
-    invariant forall i in 0..blocks.length() => blocks[i].heat.region.index < added.region_count
-    invariant forall i in 0..blocks.length() => exit_targets_below(blocks[i].exit, count: added.end())
+    invariant blocks.length() == index && are_lowered(blocks, count, created.length(), region_count, node_count)
+    invariant created.length() == count + added.length() && are_lowered(added, count, created.length(), region_count, node_count)
+    invariant forall i in 0..created.length() => created[i].index < created.length()
   {
     let source = sources.key(index)
-    let origin = Origin(node_count, heat, shared_targets, source, upper_bits)
-    let exit = origin.lower_exit(mut added, function.block(source).exit, ends_in_call: ends_with_diverging_call(function, schedule, source))
+    let first = created.length()
+    let (exit, added: added_here) = lower_source(function, schedule, heat, shared_targets, source, upper_bits, prices, first)
     mut blocks.push(Block(source, is_added: false, own exit, heat: heat.at(source)))
+    for position in 0..added_here.length()
+      invariant created.length() == first + position && (forall i in 0..created.length() => created[i].index < created.length())
+    {
+      mut created.push(Created(source: index, index: created.length()))
+    }
+    proof {
+      assert are_lowered(added, count, created.length(), region_count, node_count)
+      assert are_lowered(blocks, count, created.length(), region_count, node_count)
+      assert are_lowered(added_here, count, created.length(), region_count, node_count)
+    }
+    mut added.append(own added_here)
   }
-  mut blocks.append(own added.blocks)
+  mut blocks.append(own added)
   let numbers = number_hottest_first(blocks, schedule)
-  var created: List[Created] = List.with_capacity(blocks.length())
-  for index in 0..blocks.length()
-    invariant forall i in 0..created.length() => created[i].index < blocks.length()
-  {
-    mut created.push(Created(source: blocks[index].source.index, index))
-  }
   mut created.sort()
   var ordered: List[Block] = List.with_capacity(created.length())
   var ranks: List[UInt64] = List.with_capacity(created.length())
@@ -628,5 +716,5 @@ public fn lower(
     mut ordered.push(Block(source, is_added, exit: renumber(copy exit, numbers), heat))
     mut ranks.push(numbers[index])
   }
-  ControlFlow(blocks: own ordered, own ranks, own shared_targets)
+  ControlFlow(blocks: own ordered, own ranks)
 }
