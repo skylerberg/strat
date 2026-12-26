@@ -116,6 +116,7 @@ stores the new Core:
 | Core | `Evaluation` transitively |
 | Core | `Reference` transitively, then `ProofEvaluation` |
 | Core | `Signature`, `Body` and `Evaluation` transitively, for the results of tests |
+| Core | `Signature` and `Body` transitively, for the sink check of `main` |
 
 The interface of a function includes its contract. The interface of every other
 definition is its whole Core, so the interface of a transparent proof function
@@ -128,13 +129,28 @@ Later passes compute the results that are missing and invalidate nothing. The
 exception is the C code of a foreign declaration, which is not part of Core.
 
 A stored edge describes the inputs of the stored result. The walk therefore
-follows the edges from before the change. One rule also reads the
-new edges: a changed body can close a recursion through functions that did not
+follows the edges from before the change. Two rules read the
+new edges. The first concerns recursion: a changed body can close a recursion through functions that did not
 change, whose proofs assumed that they do not recurse. After `write_core`
 stores the new edges, it discards the proof of each function that reaches a
 replaced definition and that the definition reaches, by `Signature`, `Body` and
 `Reference` edges. A new definition starts no such walk, because a stored proof
 can reach it only through a replaced one.
+
+The second concerns the sink check of `main`, which depends on every body that
+`main` reaches. The declaration of an entry point records whether its sink check
+is pending, passed, or unneeded because `main` provides no sink. After
+`write_core` stores the new edges, a passed check becomes pending if `main`
+reaches a changed definition. `main` keeps its ownership facts, evaluations and
+proof, which do not depend on those bodies. A rejected check stays pending.
+
+The sink check reads the stored edges to select the Core that it loads. A
+definition emits to a sink only if it reaches a definition with a `Body` edge to
+the sink, because an implementing method names its capability in its signature.
+The check loads the whole program only if a provider carries a function, `main`
+may call itself, or a function may provide `tasks.Run` beside a sink that
+changes its provider. The database stores no edge from a definition to itself,
+so the check reads the Core of `main` for a direct call of `main`.
 
 ## Boundaries
 
