@@ -49,6 +49,7 @@ internal fn frontend_stats_for_test(store: mut database.Store, output: frontend_
 type CheckedDatabaseResult(
   output: frontend_module.Analysis,
   stats: DatabaseStats,
+  parsed_files: UInt64,
   package_ids: Map[path.Package, UInt64],
 )
 
@@ -60,12 +61,14 @@ fn inspect_core(store: mut database.Store, checked: own frontend_module.Analysis
   can panic, run_forever
 {
   var output = own checked
+  let parsed_files = output.file_table.sources.files.length()
   let ids = database.list_declaration_ids(mut store, output.session.active_package_ids).expect("read all declarations")
   let roots = database.list_declaration_ids(mut store, output.session.checked_package_ids).expect("read checked declarations")
   let _ = compilation.prepare_inputs(mut store, mut output.definitions, roots, compiled: []).expect("prepare checked Core")
   workspace.load_diagnostic_sources(mut store, mut output.file_table.sources, output.definitions, ids).expect("read diagnostic sources")
   CheckedDatabaseResult(
     stats: stats(output, ids),
+    parsed_files,
     package_ids: copy output.session.package_ids, own output,
   )
 }
@@ -82,14 +85,13 @@ internal fn check_in_database(
     [path.Package(parts: [copy target])],
     mut store,
     list_prebuilt_packages(all_packages),
-    report_progress: fn(_) {},
   ) {
     Ok(result) => inspect_core(mut store, checked: own result)
     Err(Rejected(errors, ..)) => {
       let details = errors.diagnostics.map(fn(item) { "${item.diagnostic.message}" })
       panic("expected database frontend check to succeed, got ${errors.diagnostics.length()} diagnostics: ${format.join(details, separator: "; ")}")
     }
-    Err(UndeclaredGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
+    Err(InvalidGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
     Err(Store(error)) => panic("unexpected store error: ${error.message}")
   }
 }
@@ -106,11 +108,10 @@ internal fn expect_database_errors(
     [path.Package(parts: [copy target])],
     mut store,
     list_prebuilt_packages(all_packages),
-    report_progress: fn(_) {},
   ) {
     Ok(_) => panic("expected database frontend check to fail")
     Err(Rejected(errors, ..)) => own errors
-    Err(UndeclaredGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
+    Err(InvalidGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
     Err(Store(error)) => panic("unexpected store error: ${error.message}")
   }
 }
@@ -138,6 +139,7 @@ fn describe_package_interfaces(
         "fn ${shown}(${parameters.length()}) -> ${type_display.show(display, result)}"
       Type(..) => "type ${shown}"
       Capability(body: Marker, ..) => "capability ${shown}"
+      Capability(body: Sink(..), ..) => "sink ${shown}"
       CapabilitySet(members, ..) => "capability ${shown} = ${members.length()}"
       Constant(type, ..) => "let ${shown}: ${type_display.show(display, type)}"
       Test(..) => "test ${shown}"
@@ -348,29 +350,18 @@ test "a new record duplicates an earlier sum without redeclaring its variants"
   )
 }
 
-test "a later duplicate leaves the first declaration unparsed" can panic, run_forever {
+test "a later duplicate reports a duplicate definition without invalidating the first file" can panic, run_forever {
   var store = open_memory_store()
   let first = frontend_module.ModuleFileSource(modules: [], name: "root", text: "type Entry()\n")
   let original = frontend_module.make_multi_file_package("app", [copy first])
   let _ = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own original], target: "app")
   let second = frontend_module.ModuleFileSource(modules: [], name: "root.tests", text: "type Entry()\n")
   let edited = frontend_module.make_multi_file_package("app", [own first, own second])
-  var log = ProgressLog.empty()
-  let outcome = provide record from mut log {
-    frontend_module.analyze(
-      [frontend_module.make_clean_standard_package(), own edited],
-      [path.Package(parts: ["app"])],
-      mut store,
-      [],
-      report_progress: fn(progress) { record(progress) },
-    )
-  }
-  match outcome {
-    Err(Rejected(..)) => expect_last_step(log, activity: "parsing", expected: "1/1, 2 stored")
-    Ok(_) => panic("expected a duplicate definition")
-    Err(UndeclaredGrants(_)) => panic("expected a duplicate definition")
-    Err(Store(error)) => panic("unexpected store error: ${error.message}")
-  }
+  let errors = expect_database_errors(mut store, [frontend_module.make_clean_standard_package(), own edited], target: "app")
+  let _ = testing.expect_diagnostic(
+    frontend_module.list_package_diagnostics(errors.diagnostics, package: "app"),
+    code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
+  )
 }
 
 test "a second implementation of a capability is reported beside an unchanged one" can panic, run_forever {
@@ -737,12 +728,11 @@ test "interface progress counts a dependency chain in one pass"
     frontend_module.make_clean_standard_package(),
     frontend_module.make_source_package("app", text: original),
   ], target: "app")
-  let _, log = check_in_database_with_progress(mut store, [
+  let checked = check_in_database(mut store, [
     frontend_module.make_clean_standard_package(),
     frontend_module.make_source_package("app", text: edited),
-  ])
-  expect_last_step(log, activity: "checking definitions", expected: "2/2, no stored count")
-  expect_last_step(log, activity: "resolving names", expected: "2/2, no stored count")
+  ], target: "app")
+  assert checked.stats.computed == 2
 }
 
 test "a type edit propagates through an unchanged enclosing type to its signature dependents"
@@ -959,85 +949,7 @@ test "mutually recursive type edit converges updates type facts for the scc and 
   assert holds_function(reloaded.output, type_name: "NodeB")
 }
 
-internal type RecordedStep(
-  activity: String,
-  completed: UInt64,
-  total: UInt64,
-  stored: Option[UInt64],
-)
-
-internal capability fn record(progress: workspace.Progress)
-
-internal type ProgressLog(
-  steps: List[RecordedStep],
-  activities: List[String],
-)
-
-internal fn ProgressLog.empty() -> ProgressLog {
-  ProgressLog(steps: [], activities: [])
-}
-
-capability fn ProgressLog.record(mut self, progress: workspace.Progress)
-  implements record
-{
-  match progress {
-    Step(activity, completed, total, stored) => mut self.steps.push(
-      RecordedStep(activity: copy activity, completed, total, stored),
-    )
-    Activity(text) => mut self.activities.push(copy text)
-    StageEnded => {}
-  }
-}
-
-internal fn find_last_step(log: ProgressLog, activity: String) -> Option[RecordedStep] {
-  var latest: Option[RecordedStep] = None
-  for step in log.steps {
-    if step.activity == activity {
-      latest = Some(copy step)
-    }
-  }
-  latest
-}
-
-internal fn list_unfinished_stages(log: ProgressLog) -> List[String] {
-  var unfinished: List[String] = []
-  for index, step in log.steps.enumerate() {
-    let is_last_of_stage = match log.steps.get(index + 1) {
-      Some(next) => next.activity != step.activity
-      None => true
-    }
-    if is_last_of_stage && step.completed != step.total {
-      mut unfinished.push("${step.activity} ${step.completed}/${step.total}")
-    }
-  }
-  unfinished
-}
-
-fn check_in_database_with_progress(
-  store: mut database.Store,
-  all_packages: List[project.Package],
-) -> (CheckedDatabaseResult, ProgressLog)
-  can panic, run_forever
-{
-  var log = ProgressLog.empty()
-  let result = provide record from mut log {
-    match frontend_module.analyze(
-      all_packages,
-      [path.Package(parts: ["app"])],
-      mut store,
-      list_prebuilt_packages(all_packages),
-      report_progress: fn(progress) { record(progress) },
-    ) {
-      Ok(output) => inspect_core(mut store, checked: own output)
-      Err(Rejected(errors, ..)) => panic("expected database frontend check to succeed, got ${errors.diagnostics.length()} diagnostics")
-      Err(UndeclaredGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
-      Err(Store(error)) => panic("unexpected store error: ${error.message}")
-    }
-  }
-  (own result, own log)
-}
-
-test "frontend database check reports work performed on cold, warm, and partial runs"
+test "frontend database check recomputes only changed definitions on cold, warm, and partial runs"
   can panic, run_forever
 {
   var store = open_memory_store()
@@ -1067,109 +979,19 @@ test "frontend database check reports work performed on cold, warm, and partial 
     frontend_module.make_source_package("app", text: source_v1),
   ]
 
-  let first, cold_log = check_in_database_with_progress(
-    mut store,
-    packages_v1,
-  )
-  let total = first.output.file_table.sources.list_ids().length()
-  assert total > 0
-  assert find_last_step(cold_log, activity: "resolving names")
-    == Some(RecordedStep(activity: "resolving names", completed: total, total: total, stored: None))
-  assert find_last_step(cold_log, activity: "checking definitions")
-    == Some(RecordedStep(activity: "checking definitions", completed: total, total: total, stored: None))
+  let cold = check_in_database(mut store, packages_v1, target: "app")
+  let total = cold.output.file_table.sources.list_ids().length()
+  assert total > 0 && cold.stats.computed == total && cold.stats.reused == 0
 
-  let _, warm_log = check_in_database_with_progress(
-    mut store,
-    packages_v1,
-  )
-  assert find_last_step(warm_log, activity: "resolving names") is None
-  assert find_last_step(warm_log, activity: "checking definitions") is None
+  let warm = check_in_database(mut store, packages_v1, target: "app")
+  assert warm.stats.computed == 0 && warm.stats.reused == total
 
   let packages_v2 = [
     frontend_module.make_clean_standard_package(),
     frontend_module.make_source_package("app", text: source_v2),
   ]
-  let _, partial_log = check_in_database_with_progress(
-    mut store,
-    packages_v2,
-  )
-  assert find_last_step(partial_log, activity: "resolving names")
-    == Some(RecordedStep(activity: "resolving names", completed: 1, total: 1, stored: None))
-  assert find_last_step(partial_log, activity: "checking definitions")
-    == Some(RecordedStep(activity: "checking definitions", completed: 1, total: 1, stored: None))
-  if !partial_log.activities.contains("storing Core") {
-    panic("expected Core publication after a body edit, got ${format.list_strings(partial_log.activities)}")
-  }
-}
-
-test "every counted stage of a cold frontend check ends with all its items completed"
-  can panic, run_forever
-{
-  var store = open_memory_store()
-  let source = """
-    public type Pair(left: Int64, right: Int64)
-
-    public let limit: Int64 = 3
-
-    public fn first(pair: Pair) -> Int64 {
-      pair.left
-    }
-
-    """
-  let _, log = check_in_database_with_progress(
-    mut store,
-    [frontend_module.make_clean_standard_package(), frontend_module.make_source_package("app", text: source)],
-  )
-  testing.expect_strings("the unfinished stages", expected: [], actual: list_unfinished_stages(log))
-}
-
-fn show_step(step: Option[RecordedStep]) -> String {
-  match step {
-    Some(recorded) => {
-      let stored = match recorded.stored {
-        Some(count) => "${count} stored"
-        None => "no stored count"
-      }
-      "${recorded.completed}/${recorded.total}, ${stored}"
-    }
-    None => "no step"
-  }
-}
-
-fn find_first_step(log: ProgressLog, activity: String) -> Option[RecordedStep] {
-  for step in log.steps {
-    if step.activity == activity {
-      return Some(copy step)
-    }
-  }
-  None
-}
-
-internal fn expect_last_step(log: ProgressLog, activity: String, expected: String)
-  can panic
-{
-  testing.expect_strings(
-    "the last ${activity} step",
-    expected: [copy expected],
-    actual: [show_step(find_last_step(log, activity))],
-  )
-}
-
-test "instantiation cycle detection skips packages without instantiation edges"
-  can panic, run_forever
-{
-  var store = open_memory_store()
-  let source = """
-    public fn answer() -> Int64 {
-      42
-    }
-
-    """
-  let _, log = check_in_database_with_progress(
-    mut store,
-    [frontend_module.make_clean_standard_package(), frontend_module.make_source_package("app", text: source)],
-  )
-  expect_last_step(log, activity: "checking instantiation cycles", expected: "no step")
+  let partial = check_in_database(mut store, packages_v2, target: "app")
+  assert partial.stats.computed == 1 && partial.stats.reused == total - 1
 }
 
 test "checking stores the integer value of a referenced constant"
@@ -1196,33 +1018,7 @@ test "checking stores the integer value of a referenced constant"
   if value.to_uint64() != Some(3) { panic("Expected 3, got ${format.big_integer(value)}") }
 }
 
-test "the initial definition count includes types and constants"
-  can panic, run_forever
-{
-  var store = open_memory_store()
-  let source = """
-    public type Pair(left: Int64, right: Int64)
-
-    public let limit: Int64 = 3
-
-    public fn first(pair: Pair) -> Int64 {
-      pair.left
-    }
-
-    """
-  let checked, log = check_in_database_with_progress(
-    mut store,
-    [frontend_module.make_clean_standard_package(), frontend_module.make_source_package("app", text: source)],
-  )
-  let total = checked.output.file_table.sources.list_ids().length()
-  testing.expect_strings(
-    "the first checking definitions step",
-    expected: ["0/${total}, no stored count"],
-    actual: [show_step(find_first_step(log, activity: "checking definitions"))],
-  )
-}
-
-test "checking progress counts only pending definitions"
+test "checking recomputes only pending definitions when dependencies are warm"
   can panic, run_forever
 {
   var store = open_memory_store()
@@ -1243,52 +1039,12 @@ test "checking progress counts only pending definitions"
     [copy standard_package],
     target: "standard",
   )
-  let _, log = check_in_database_with_progress(
+  let checked = check_in_database(
     mut store,
     [own standard_package, frontend_module.make_source_package("app", text: app_source)],
+    target: "app",
   )
-  expect_last_step(log, activity: "checking definitions", expected: "1/1, no stored count")
-}
-
-test "frontend database check reports each read and write of the code database as a stage"
-  can panic, run_forever
-{
-  var store = open_memory_store()
-  let source = """
-    public fn answer() -> Int64 {
-      42
-    }
-
-    """
-  let packages = [
-    frontend_module.make_clean_standard_package(),
-    frontend_module.make_source_package("app", text: source),
-  ]
-
-  let _, cold_log = check_in_database_with_progress(mut store, packages)
-  testing.expect_strings(
-    "cold run stages",
-    expected: [
-      "hashing source files",
-      "synchronizing packages",
-      "loading file hashes",
-      "loading modules",
-      "syncing code database",
-      "loading invalid definitions",
-      "storing Core",
-    ],
-    actual: cold_log.activities,
-  )
-
-  let _, warm_log = check_in_database_with_progress(mut store, packages)
-  testing.expect_strings(
-    "warm run stages",
-    expected: [
-      "hashing source files",
-      "synchronizing packages",
-    ],
-    actual: warm_log.activities,
-  )
+  assert checked.stats.computed == 1
 }
 
 test "clean non-target dependency skips resolution while dirty constant dependencies still evaluate"
@@ -1613,11 +1369,10 @@ test "a dependency whose check stopped after storing its declarations is elabora
     [path.Package(parts: ["app"])],
     mut store,
     prebuilt_packages: [],
-    report_progress: fn(_) {},
   ) {
     Ok(_) => {}
     Err(Rejected(errors, ..)) => panic("expected the declarations to be stored, got ${errors.diagnostics.length()} diagnostics")
-    Err(UndeclaredGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
+    Err(InvalidGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
     Err(Store(error)) => panic("unexpected store error: ${error.message}")
   }
 
@@ -1684,8 +1439,8 @@ test "a body edit parses only the edited module"
     frontend_module.mod_file("helper", "internal fn value() -> Int64 { 2 }\n"),
   ])
   let _ = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own before], target: "app")
-  let _, log = check_in_database_with_progress(mut store, [frontend_module.make_clean_standard_package(), own after])
-  expect_last_step(log, activity: "parsing", expected: "1/1, 2 stored")
+  let checked = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own after], target: "app")
+  assert checked.parsed_files == 1
 }
 
 test "deleting a file parses none of the remaining files"
@@ -1697,8 +1452,8 @@ test "deleting a file parses none of the remaining files"
   let before = frontend_module.make_multi_file_package("app", [copy retained, own removed])
   let after = frontend_module.make_multi_file_package("app", [own retained])
   let _ = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own before], target: "app")
-  let _, log = check_in_database_with_progress(mut store, [frontend_module.make_clean_standard_package(), own after])
-  expect_last_step(log, activity: "parsing", expected: "0/0, 2 stored")
+  let checked = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own after], target: "app")
+  assert checked.parsed_files == 0
 }
 
 test "deleting a type invalidates the owner of an unchanged method" can panic, run_forever {
@@ -1840,8 +1595,8 @@ test "a new dependency symbol does not cause the importer to be parsed"
 
     """)
   let _ = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own before, copy app], target: "app")
-  let _, log = check_in_database_with_progress(mut store, [frontend_module.make_clean_standard_package(), own after, own app])
-  expect_last_step(log, activity: "parsing", expected: "1/1, 2 stored")
+  let checked = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own after, own app], target: "app")
+  assert checked.parsed_files == 1
 }
 
 test "adding a module type leaves a generic function with a shadowing type parameter clean"
@@ -1951,9 +1706,8 @@ test "a check of an unchanged target package and its dependency parses none of t
   ]
   let cold = check_in_database(mut store, packages, target: "app")
 
-  let warm, warm_log = check_in_database_with_progress(mut store, packages)
-  assert find_last_step(warm_log, activity: "parsing")
-    == Some(RecordedStep(activity: "parsing", completed: 0, total: 0, stored: Some(3)))
+  let warm = check_in_database(mut store, packages, target: "app")
+  assert warm.parsed_files == 0
   assert warm.stats.computed == 0
   testing.expect_strings(
     "the target's interfaces",
@@ -1985,11 +1739,10 @@ test "a resumed check reconstructs the same interfaces from stored source"
     [path.Package(parts: ["app"])],
     mut store,
     prebuilt_packages: [],
-    report_progress: fn(_) {},
   ) {
     Ok(_) => {}
     Err(Rejected(errors, ..)) => panic("expected the declarations to be stored, got ${errors.diagnostics.length()} diagnostics")
-    Err(UndeclaredGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
+    Err(InvalidGrants(problems)) => panic(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "; "))
     Err(Store(error)) => panic("unexpected store error: ${error.message}")
   }
 
@@ -2076,9 +1829,8 @@ test "an unparsed target package keeps the paths and text of its files on disk"
   ]
   let _ = check_in_database(mut store, packages, target: "app")
 
-  var warm, warm_log = check_in_database_with_progress(mut store, packages)
-  assert find_last_step(warm_log, activity: "parsing")
-    == Some(RecordedStep(activity: "parsing", completed: 0, total: 0, stored: Some(2)))
+  var warm = check_in_database(mut store, packages, target: "app")
+  assert warm.parsed_files == 0
   let Some(file_id) = warm.output.file_table.sources.find_file(app_file) else {
     panic("the unparsed target's file is missing from the file table")
   }
@@ -3198,7 +2950,7 @@ test "a warm semantic check retains physical paths without loading source record
   let app = path.Package(parts: ["app"])
   let packages = [frontend_module.make_clean_standard_package(), frontend_module.make_source_package("app", "fn main() {}\n")]
   let _ = check_in_database(mut store, packages, target: "app")
-  let result = pipeline.check_program(packages, [app], mut store, [], report_progress: fn(_) {})
+  let result = pipeline.check_program(packages, [app], mut store, [])
   let Ok((sources, ..)) = result else { panic("expected a warm semantic check") }
   let file = packages[1].files[0]
   testing.expect_strings("physical path", [copy file.path], [sources.show_file(file.file)])
@@ -3212,7 +2964,7 @@ test "a warm frontend leaves the application's stored declarations in Core"
   let app = path.Package(parts: ["app"])
   let packages = [frontend_module.make_clean_standard_package(), frontend_module.make_source_package("app", "public fn answer() -> Int64 { 42 }\n")]
   let _ = check_in_database(mut store, packages, target: "app")
-  let result = frontend_module.analyze(packages, [copy app], mut store, [], report_progress: fn(_) {})
+  let result = frontend_module.analyze(packages, [copy app], mut store, [])
   let Ok(prepared) = result else { panic("expected a clean warm check") }
   let count = prepared.declaration_table.list_package_definitions(app).length()
   if count != 0 { panic("expected no application headers, loaded ${count}") }
@@ -3226,8 +2978,8 @@ test "removing a companion leaves importers of the production module unparsed" c
   let before = frontend_module.make_multi_file_package("app", [copy usage, copy library, own companion])
   let after = frontend_module.make_multi_file_package("app", [own usage, own library])
   let _ = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own before], target: "app")
-  let _, log = check_in_database_with_progress(mut store, [frontend_module.make_clean_standard_package(), own after])
-  expect_last_step(log, activity: "parsing", expected: "0/0, 3 stored")
+  let checked = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own after], target: "app")
+  assert checked.parsed_files == 0
 }
 
 test "deleting the last file of an unused import invalidates the import"
@@ -3289,7 +3041,7 @@ test "a body edit leaves the caller in another module unloaded" can panic, run_f
   let edited = frontend_module.make_multi_file_package("app", [frontend_module.mod_file("data", "public fn value() -> Bool { false }\n"), own reader])
   let _ = check_in_database(mut store, [frontend_module.make_clean_standard_package(), own original], target: "app")
   let app = path.Package(parts: ["app"])
-  let result = frontend_module.analyze([frontend_module.make_clean_standard_package(), own edited], [copy app], mut store, [], report_progress: fn(_) {})
+  let result = frontend_module.analyze([frontend_module.make_clean_standard_package(), own edited], [copy app], mut store, [])
   let Ok(prepared) = result else { panic("expected the body edit to check") }
   let reader_module = path.ModulePath(package: own app, modules: ["reader"])
   let reader_id = identity.DefinitionId.Function(identity.make_definition_key(path.ItemPath.Top(module_path: own reader_module, name: "read")))
@@ -3307,11 +3059,11 @@ test "a qualified reference loads its declaration without loading the prelude or
   ])
   var store = open_memory_store()
   let _ = frontend_module.analyze(
-    [copy standard], [copy path.standard_package()], mut store, [], report_progress: fn(_) {},
+    [copy standard], [copy path.standard_package()], mut store, [],
   ).expect("check standard library")
   let app = frontend_module.make_source_package("app", "use standard.values as numbers\nfn run() -> Int64 { numbers.answer() }\n")
   let checked = frontend_module.analyze(
-    [copy standard, own app], [path.Package(parts: ["app"])], mut store, [], report_progress: fn(_) {},
+    [copy standard, own app], [path.Package(parts: ["app"])], mut store, [],
   ).expect("check qualified call")
   let caller = identity.DefinitionId.Function(identity.make_definition_key(path.ItemPath.Top(
     module_path: path.ModulePath(package: path.Package(parts: ["app"]), modules: []), name: "run",
@@ -3353,7 +3105,7 @@ test "a qualified builtin call loads only its named method from an archive"
   let app = frontend_module.make_source_package("app", text: "fn read() -> Int64 { Int64.zero() }\n")
   let Ok(prepared) = frontend_module.analyze(
     [own standard with (files: []), own app], [path.Package(parts: ["app"])],
-    mut store, [copy path.standard_package()], report_progress: fn(_) {},
+    mut store, [copy path.standard_package()],
   ) else { panic("Expected the archived Int64.zero call to check") }
   let owner = identity.make_builtin_type_key(language.BuiltinType.Int64)
   let methods = mut store.list_requirements(prepared.file_table.sources.list_ids().map(fn(id) { id.stable_key() }), compiled: []).expect("stored selections")
@@ -3384,7 +3136,7 @@ test "one body can call two methods of an archived type without loading its othe
     """)
   let Ok(prepared) = frontend_module.analyze(
     [own standard with (files: []), own app], [path.Package(parts: ["app"])],
-    mut store, [copy path.standard_package()], report_progress: fn(_) {},
+    mut store, [copy path.standard_package()],
   ) else { panic("Expected both archived methods to check") }
   let owner = identity.make_definition_key(path.ItemPath.Top(module_path: path.make_standard_module(["units"]), name: "Meter"))
   let methods = mut store.list_requirements(prepared.file_table.sources.list_ids().map(fn(id) { id.stable_key() }), compiled: []).expect("stored selections")
@@ -3554,7 +3306,7 @@ test "a package's source hash does not depend on the directory that holds it" {
   assert hash_in("", "system/clock.c") == hash_in("/library", "/library/system/clock.c")
 }
 
-fn list_undeclared_grants(store: mut database.Store, library: project.Package, capability: grant.Capability) -> List[String]
+fn list_invalid_grants(store: mut database.Store, library: project.Package, capability: grant.Capability) -> List[String]
   can panic, run_forever
 {
   let app = frontend_module.make_source_package("app", "fn unrelated() {}\n") with (dependencies: [
@@ -3564,13 +3316,16 @@ fn list_undeclared_grants(store: mut database.Store, library: project.Package, c
   ])
   let checked = frontend_module.analyze(
     [frontend_module.make_clean_standard_package(), copy library, own app], [path.Package(parts: ["app"])],
-    mut store, prebuilt_packages: [], report_progress: fn(_) {},
+    mut store, prebuilt_packages: [],
   )
   match own checked {
     Ok(_) => []
-    Err(UndeclaredGrants(problems)) => problems.map(fn(problem) {
-      let UndeclaredGrant(capability: written, ..) = problem.problem else { panic("expected an undeclared grant") }
-      "${problem.file}: ${written}"
+    Err(InvalidGrants(problems)) => problems.map(fn(problem) {
+      match problem.problem {
+        UndeclaredGrant(capability: written, ..) => "${problem.file}: ${written}"
+        SinkGrant(capability: written, ..) => "${problem.file}: sink ${written}"
+        _ => panic("expected an invalid grant")
+      }
     })
     Err(Rejected(errors, ..)) => panic("expected valid code, got ${errors.diagnostics.length()} diagnostics")
     Err(Store(error)) => panic("unexpected store error: ${error.message}")
@@ -3580,7 +3335,7 @@ fn list_undeclared_grants(store: mut database.Store, library: project.Package, c
 test "a grant of a capability that no module declares is reported at its manifest" can panic, run_forever {
   var store = open_memory_store()
   let library = frontend_module.make_source_package("library", "public capability fn read() -> Int64\n")
-  let shown = list_undeclared_grants(mut store, library, grant.Capability(module_path: ["library"], name: "raed"))
+  let shown = list_invalid_grants(mut store, library, grant.Capability(module_path: ["library"], name: "raed"))
   testing.expect_strings("grants", expected: ["app/strat.toml: library.raed"], actual: shown)
 }
 
@@ -3591,15 +3346,27 @@ test "a grant of an operation or of a set is declared" can panic, run_forever {
     public capability All = read
     """)
   for name in ["read", "All"] {
-    let shown = list_undeclared_grants(mut store, library, grant.Capability(module_path: ["library"], name: copy name))
+    let shown = list_invalid_grants(mut store, library, grant.Capability(module_path: ["library"], name: copy name))
     testing.expect_strings("grants", expected: [], actual: shown)
+  }
+}
+
+test "a grant of a sink or of a sink set is reported at its manifest" can panic, run_forever {
+  var store = open_memory_store()
+  let library = frontend_module.make_source_package("library", """
+    public sink capability fn emit()
+    public sink capability All = emit
+    """)
+  for name in ["emit", "All"] {
+    let shown = list_invalid_grants(mut store, library, grant.Capability(module_path: ["library"], name: copy name))
+    testing.expect_strings("grants", expected: ["app/strat.toml: sink library.${name}"], actual: shown)
   }
 }
 
 test "a grant of a type is not a grant of a capability" can panic, run_forever {
   var store = open_memory_store()
   let library = frontend_module.make_source_package("library", "public type Reader()\n")
-  let shown = list_undeclared_grants(mut store, library, grant.Capability(module_path: ["library"], name: "Reader"))
+  let shown = list_invalid_grants(mut store, library, grant.Capability(module_path: ["library"], name: "Reader"))
   testing.expect_strings("grants", expected: ["app/strat.toml: library.Reader"], actual: shown)
 }
 
@@ -3607,8 +3374,8 @@ test "an undeclared grant is reported again when no source changes" can panic, r
   var store = open_memory_store()
   let library = frontend_module.make_source_package("library", "public capability fn read() -> Int64\n")
   let misspelled = grant.Capability(module_path: ["library"], name: "raed")
-  let _ = list_undeclared_grants(mut store, library, misspelled)
-  let shown = list_undeclared_grants(mut store, library, misspelled)
+  let _ = list_invalid_grants(mut store, library, misspelled)
+  let shown = list_invalid_grants(mut store, library, misspelled)
   testing.expect_strings("grants", expected: ["app/strat.toml: library.raed"], actual: shown)
 }
 
@@ -3616,8 +3383,8 @@ test "removing a granted capability reports the grant of an unchanged package" c
   var store = open_memory_store()
   let granted = grant.Capability(module_path: ["library"], name: "read")
   let original = frontend_module.make_source_package("library", "public capability fn read() -> Int64\n")
-  testing.expect_strings("grants", expected: [], actual: list_undeclared_grants(mut store, original, granted))
+  testing.expect_strings("grants", expected: [], actual: list_invalid_grants(mut store, original, granted))
   let edited = frontend_module.make_source_package("library", "public fn answer() -> Int64 { 42 }\n")
-  let shown = list_undeclared_grants(mut store, edited, granted)
+  let shown = list_invalid_grants(mut store, edited, granted)
   testing.expect_strings("grants", expected: ["app/strat.toml: library.read"], actual: shown)
 }

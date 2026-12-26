@@ -83,6 +83,31 @@ Expand every capability set during resolution. Requirements, callees, costs
 and bindings then name atomic capabilities only. Keep the declaration of a
 set for other modules and for invalidation.
 
+Give a sink its own variant of `CapabilityBody`. A `Callable` with a result,
+effects or a postcondition could then never be a sink, and a consumer needs no
+check of a flag. A call of a sink uses the existing capability callee and
+requires no capability, because no requirement in Core names a sink. A
+provider of a sink uses the existing `Provide` form with the mode `own`. The
+kind of a capability set separates sets of sinks from the sets that a `can`
+clause names.
+
+MIR separates `SinkStart` and `SinkEnd` from `ProvideStart` and `ProvideEnd`.
+A sink is not part of the scope that a call packs, so passes over that scope
+ignore sinks. `SinkStart` holds a loan, because an owned provider may hold
+views of the locals of `main`. Codegen gives each provided sink one static
+slot, which holds the provider's record while its `provide` block runs.
+
+Core has no form for `echo`. `standard.debug.echo` is a sink whose built-in
+provider is the runtime operation `report_echo`. Codegen lowers the operation at
+the site of the call, so the output shows that site without a rule of the
+language.
+
+Check the providers of `main` for cycles over the whole program. The check
+treats a provider as one node, because two methods of one provider share its
+state and its lock. An edge follows each sink that a provider's methods reach,
+each capability that they capture from `main`, and each callback that they may
+receive.
+
 Pack the providers of a call when lowering it to MIR. A function with runtime
 capabilities receives one hidden pointer to a struct with one slot for each
 capability. Markers and `panic` need no slot. The operations of `tasks.Run`
