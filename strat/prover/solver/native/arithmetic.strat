@@ -1,0 +1,640 @@
+use prover.logic
+use prover.solver.native.budget
+use prover.solver.native.constraint
+use prover.solver.native.definitions
+use prover.solver.native.formula
+use prover.solver.native.interval
+use prover.solver.native.polynomial
+use prover.solver.native.projection
+use prover.solver.native.rational
+use prover.solver.native.relaxation
+use prover.solver.native.satisfiability
+use prover.solver.native.squares
+use prover.solver.native.world
+use standard.math
+
+fn read_constraint(
+  world: world.World,
+  formulas: formula.Formulas,
+  literal: satisfiability.Literal,
+) -> Option[constraint.Constraint]
+  uses Panic
+{
+  match formulas.read(world.assignment.atoms.term_of(literal)) {
+    Binary(operator: LessEqual, left, right) => {
+      let excess = polynomial.read_difference(formulas.arena, left, right)
+      let nonpositive = if literal.is_positive() {
+        own excess
+      } else {
+        excess.negate().add(math.BigInteger.from_integer(1))
+      }
+      Some(constraint.Constraint.given(nonpositive, constraint.Relation.Nonpositive, [literal]))
+    }
+    Binary(operator: Equal, left, right) if !literal.is_positive() && formulas.kind_of(left) is Integer => {
+      let difference = polynomial.read_difference(formulas.arena, left, right)
+      Some(constraint.Constraint.given(difference, constraint.Relation.Nonzero, [literal]))
+    }
+    _ => None
+  }
+}
+
+type Link(left: logic.Term, right: logic.Term, difference: polynomial.Polynomial)
+
+fn list_links(world: world.World, formulas: formula.Formulas) -> List[Link]
+  uses Panic
+{
+  var links: List[Link] = []
+  var visited: Set[logic.Term] = []
+  let classes = world.assignment.classes
+  for term in world.universe.terms {
+    if formulas.kind_of(term) is Integer && classes.contains(term) && mut visited.insert_new(classes.root(term)) {
+      for member in classes.members(term) {
+        if classes.linked_term(member) is Some(linked) {
+          let difference = polynomial.read_difference(formulas.arena, member, linked)
+          mut links.push(Link(left: member, right: linked, own difference))
+        }
+      }
+    }
+  }
+  links
+}
+
+fn list_connected(polynomials: List[polynomial.Polynomial], origins: List[polynomial.Polynomial]) -> Set[UInt64]
+  uses Panic, RunForever
+{
+  var positions: Map[logic.Term, List[UInt64]] = [:]
+  for position, polynomial in polynomials.enumerate() {
+    for unknown in polynomial.list_unknowns() {
+      mut positions.get_or_insert(unknown, default: []).push(position)
+    }
+  }
+  var pending: List[logic.Term] = []
+  for origin in origins {
+    for unknown in origin.list_unknowns() { mut pending.push(unknown) }
+  }
+  var connected: Set[UInt64] = []
+  while mut pending.try_pop() is Some(unknown) {
+    for position in copy positions.get(unknown).unwrap_or([]) {
+      if mut connected.insert_new(position) {
+        for reached in polynomials[position].list_unknowns() { mut pending.push(reached) }
+      }
+    }
+  }
+  connected
+}
+
+type Situation(stated: List[constraint.Constraint], equations: List[constraint.Constraint])
+
+fn list_situation(world: world.World, formulas: formula.Formulas, budget: mut budget.Budget) -> Situation
+  uses Panic, RunForever
+{
+  let stated = world.assignment.truths.trail.filter_map(fn(literal) { read_constraint(world, formulas, literal) })
+  let links = list_links(world, formulas)
+  mut budget.charge(stated.length() + world.universe.terms.length() + links.length())
+  var polynomials = stated.map(fn(given) { copy given.polynomial })
+  mut polynomials.append(links.map(fn(link) { copy link.difference }))
+  let products = world.universe.products.map(fn(product) { polynomial.read(formulas.arena, product) })
+  let connected = list_connected(polynomials, origins: products)
+  var facts: List[constraint.Constraint] = []
+  for position, given in stated.enumerate() {
+    if connected.contains(position) { mut facts.push(copy given) }
+  }
+  var equations: List[constraint.Constraint] = []
+  for position, link in links.enumerate() {
+    if connected.contains(stated.length() + position) {
+      let premises = world.assignment.explain_equality(formulas, link.left, link.right)
+      mut equations.push(constraint.Constraint.given(link.difference, constraint.Relation.Zero, premises))
+    }
+  }
+  mut equations.sort_by_key_stable(fn(equation) { world.assignment.truths.highest_level(equation.premises) })
+  mut equations.append(list_met_bounds(facts))
+  Situation(stated: own facts, own equations)
+}
+
+fn list_met_bounds(stated: List[constraint.Constraint]) -> List[constraint.Constraint]
+  uses Panic
+{
+  var by_polynomial: Map[polynomial.Polynomial, constraint.Constraint] = [:]
+  var equations: List[constraint.Constraint] = []
+  for bound in stated {
+    if !(bound.relation is Nonpositive) {
+      continue
+    }
+    if by_polynomial.get(bound.polynomial.negate()) is Some(opposite) {
+      let premises = constraint.join_premises(bound.premises, opposite.premises)
+      mut equations.push(constraint.Constraint.given(bound.polynomial, constraint.Relation.Zero, premises))
+    }
+    mut by_polynomial.insert(copy bound.polynomial, value: copy bound)
+  }
+  equations
+}
+
+fn list_divisors(monomials: List[polynomial.Monomial]) -> List[polynomial.Monomial]
+  uses Panic
+{
+  monomials.flat_map(fn(monomial) { monomial.list_divisors() }).distinct()
+}
+
+fn divide(
+  valuation: constraint.Valuation,
+  multiplier: polynomial.Monomial,
+  bound: constraint.Constraint,
+) -> Option[constraint.Valuation]
+  uses Panic
+{
+  let distance = valuation.evaluate(bound.polynomial)?
+  if distance.sign() == 0 {
+    return None
+  }
+  var quotients: Map[polynomial.Monomial, rational.Rational] = [:]
+  for monomial, _ in valuation.values {
+    if monomial.divide(multiplier) is Some(cofactor) && valuation.values.contains(cofactor)
+      && valuation.evaluate(bound.polynomial.multiply(polynomial.Polynomial.of(cofactor))) is Some(product)
+    {
+      mut quotients.insert(copy cofactor, value: product.divide(distance))
+    }
+  }
+  Some(constraint.Valuation(values: own quotients))
+}
+
+fn list_bounds(known: relaxation.Relaxation, monomial: polynomial.Monomial) -> List[constraint.Constraint]
+  uses Panic
+{
+  var bounds: List[constraint.Constraint] = []
+  if known.find_sign(monomial) is Some(sign) {
+    mut bounds.push(copy sign)
+  }
+  for side in interval.sides {
+    if known.find_bound(monomial, side) is Some(tightest) && tightest.is_given()
+      && bounds.all(fn(bound) { bound.polynomial != tightest.polynomial })
+    {
+      mut bounds.push(copy tightest)
+    }
+  }
+  bounds
+}
+
+fn multiply_violated(
+  known: relaxation.Relaxation,
+  valuation: constraint.Valuation,
+  budget: mut budget.Budget,
+) -> List[constraint.Constraint]
+  uses Panic, RunForever
+{
+  var products: List[constraint.Constraint] = []
+  for divisor in list_divisors(valuation.list_inconsistent()) {
+    if budget.is_exhausted() {
+      return products
+    }
+    if known.find_sign(divisor) is Some(sign)
+      && divide(valuation, divisor, sign) is Some(quotients)
+      && !quotients.agrees_with(valuation)
+      && known.find_violated(quotients, divisor, mut budget) is Some(violated)
+    {
+      mut products.push(violated.multiply(sign))
+    }
+  }
+  products
+}
+
+fn list_given(known: relaxation.Relaxation) -> List[constraint.Constraint] {
+  known.inequalities.filter(fn(inequality) { inequality.is_given() })
+}
+
+fn list_factor_bounds(
+  known: relaxation.Relaxation,
+  products: List[polynomial.Monomial],
+) -> List[constraint.Constraint]
+  uses Panic
+{
+  let factors = Set.from_elements(list_factors(products))
+  known.inequalities.filter(fn(bound) {
+    bound.is_given() && bound.polynomial.degree() == 1
+      && bound.polynomial.list_monomials().all(fn(monomial) { factors.contains(monomial) })
+  })
+}
+
+fn list_signs(known: relaxation.Relaxation, monomials: List[polynomial.Monomial]) -> List[constraint.Constraint]
+  uses Panic
+{
+  monomials.filter_map(fn(monomial) { known.find_sign(monomial) })
+}
+
+fn multiply_each(
+  budget: mut budget.Budget,
+  left: List[constraint.Constraint],
+  right: List[constraint.Constraint],
+  admits: (fn(constraint.Constraint) -> Bool uses Panic),
+) -> List[constraint.Constraint]
+  uses Panic
+{
+  var products: List[constraint.Constraint] = []
+  for first in left {
+    if budget.is_exhausted() {
+      return products
+    }
+    mut budget.charge(right.length())
+    for second in right {
+      let product = second.multiply(first)
+      if admits(product) { mut products.push(own product) }
+    }
+  }
+  products.distinct()
+}
+
+internal type Split(sum: polynomial.Polynomial, limit: math.BigInteger)
+
+internal type Refutation(premises: List[satisfiability.Literal], derived: List[constraint.Constraint])
+
+internal type Outcome =
+  | Refuted(refutation: Refutation)
+  | Open(splits: List[Split])
+  | Satisfied
+  | Satisfiable(witness: constraint.Valuation)
+  | Abandoned
+
+fn list_factors(monomials: List[polynomial.Monomial]) -> List[polynomial.Monomial] {
+  monomials.flat_map(fn(monomial) {
+    monomial.factors.map(fn(factor) { polynomial.Monomial.of(factor) })
+  }).distinct()
+}
+
+fn list_split_candidates(valuation: constraint.Valuation) -> List[polynomial.Monomial]
+  uses Panic
+{
+  let inconsistent = valuation.list_inconsistent()
+  if inconsistent.is_empty() {
+    return valuation.list_fractional_factors()
+  }
+  var candidates = list_factors(inconsistent)
+  mut candidates.append(list_factors(valuation.list_nonlinear()))
+  candidates.distinct()
+}
+
+fn is_within(difference: rational.Rational, distance: rational.Rational) -> Bool
+  uses Panic
+{
+  let limit = if distance.sign() < 0 { distance.negate() } else { copy distance }
+  difference.is_below(limit) && limit.negate().is_below(difference)
+}
+
+fn list_close_multiples(valuation: constraint.Valuation) -> List[polynomial.Polynomial]
+  uses Panic
+{
+  var differences: List[polynomial.Polynomial] = []
+  for divisor in list_divisors(valuation.list_inconsistent()) {
+    let Some(distance) = valuation.values.get(divisor) else { continue }
+    var multiples: List[(polynomial.Polynomial, rational.Rational)] = []
+    for monomial, value in valuation.values {
+      if monomial.divide(divisor) is Some(cofactor) && cofactor.degree() > 0 {
+        mut multiples.push((polynomial.Polynomial.of(cofactor), copy value))
+      }
+    }
+    for position, (first, value) in multiples.enumerate() {
+      for (second, other) in multiples[position + 1..] {
+        if is_within(value.subtract(other), distance) { mut differences.push(first.plus(second.negate())) }
+        if is_within(value.add(other), distance) { mut differences.push(first.plus(second)) }
+      }
+    }
+  }
+  differences.distinct()
+}
+
+fn split_near(
+  known: relaxation.Relaxation,
+  sum: polynomial.Polynomial,
+  nearest: math.BigInteger,
+) -> Option[Split]
+  uses Panic
+{
+  let at_most = Split(sum: copy sum, limit: copy nearest)
+  let at_least = Split(sum: sum.negate(), limit: nearest.negate())
+  copy [own at_most, own at_least].find(fn(split) { !known.settles(split.sum, split.limit) })
+}
+
+fn split_at_value(
+  known: relaxation.Relaxation,
+  valuation: constraint.Valuation,
+  sum: polynomial.Polynomial,
+) -> Option[Split]
+  uses Panic
+{
+  split_near(known, sum, nearest: valuation.evaluate(sum)?.floor())
+}
+
+fn split_quotients(known: relaxation.Relaxation, valuation: constraint.Valuation) -> List[Split]
+  uses Panic
+{
+  var splits: List[Split] = []
+  for monomial in valuation.list_inconsistent() {
+    for divisor in monomial.list_divisors() {
+      if monomial.divide(divisor) is Some(cofactor) && cofactor.degree() > 0
+        && valuation.values.get(divisor) is Some(distance) && distance.sign() != 0
+      {
+        let nearest = valuation.values[monomial].divide(distance).floor()
+        if split_near(known, polynomial.Polynomial.of(cofactor), nearest) is Some(split) { mut splits.push(copy split) }
+      }
+    }
+  }
+  splits
+}
+
+fn split_sign(known: relaxation.Relaxation, sum: polynomial.Polynomial) -> Option[Split]
+  uses Panic
+{
+  let zero = math.BigInteger.zero()
+  let is_open = !known.settles(sum, zero) && !known.settles(sum, math.BigInteger.from_integer(-1))
+  if is_open { Some(Split(sum: copy sum, limit: copy zero)) } else { None }
+}
+
+fn split_zero(known: relaxation.Relaxation, factor: polynomial.Polynomial) -> Option[Split]
+  uses Panic
+{
+  let zero = math.BigInteger.zero()
+  let below_zero = math.BigInteger.from_integer(-1)
+  if known.settles(factor, zero) == known.settles(factor, below_zero) {
+    return None
+  }
+  Some(Split(sum: copy factor, limit: if known.settles(factor, zero) { own below_zero } else { own zero }))
+}
+
+fn list_sign_splits(known: relaxation.Relaxation, valuation: constraint.Valuation) -> List[Split]
+  uses Panic
+{
+  let factors = list_split_candidates(valuation).map(fn(factor) { polynomial.Polynomial.of(factor) })
+  factors.filter_map(fn(factor) { split_sign(known, factor) })
+}
+
+fn list_splits(known: relaxation.Relaxation, valuation: constraint.Valuation) -> List[Split]
+  uses Panic
+{
+  let factors = list_split_candidates(valuation).map(fn(factor) { polynomial.Polynomial.of(factor) })
+  let cofactors = list_close_multiples(valuation)
+  let fractional = valuation.list_fractional_factors().map(fn(factor) { polynomial.Polynomial.of(factor) })
+  var splits = cofactors.filter_map(fn(cofactor) { split_sign(known, cofactor) })
+  mut splits.append(list_sign_splits(known, valuation))
+  mut splits.append(cofactors.filter_map(fn(sum) { split_at_value(known, valuation, sum) }))
+  mut splits.append(split_quotients(known, valuation))
+  for sums in [fractional, factors] {
+    mut splits.append(sums.filter_map(fn(sum) { split_at_value(known, valuation, sum) }))
+  }
+  splits
+}
+
+internal fn Split.state(self, formulas: mut formula.Formulas) -> logic.Term
+  uses Panic
+{
+  let term = self.sum.state(mut formulas.arena)
+  mut formulas.at_most(term, mut formulas.arena.integer(copy self.limit))
+}
+
+internal type Scope = MentionedProducts | AllProducts
+
+type Attempt =
+  | Signs
+  | Cuts
+  | MentionedProducts
+  | Squares
+  | RelatedFactors
+  | OpenSigns
+  | SignedBounds
+  | OpenZeros
+  | NewProducts
+  | OpenValues
+
+let attempts: List[Attempt] = [
+  Attempt.Signs,
+  Attempt.Cuts,
+  Attempt.MentionedProducts,
+  Attempt.Squares,
+  Attempt.RelatedFactors,
+  Attempt.OpenSigns,
+  Attempt.SignedBounds,
+  Attempt.OpenZeros,
+  Attempt.NewProducts,
+  Attempt.OpenValues,
+]
+
+type Progress =
+  | Derived(facts: List[constraint.Constraint])
+  | Divided(splits: List[Split])
+
+fn Attempt.make(
+  self,
+  known: relaxation.Relaxation,
+  valuation: constraint.Valuation,
+  budget: mut budget.Budget,
+) -> Progress
+  uses Panic, RunForever
+{
+  let nonlinear = valuation.list_nonlinear()
+  let inconsistent = valuation.list_inconsistent()
+  Progress.Derived(facts: match self {
+    Signs => {
+      let signs = list_signs(known, list_divisors(nonlinear))
+      multiply_each(mut budget, signs, signs, fn(product) {
+        product.polynomial.list_monomials().all(fn(monomial) {
+          nonlinear.contains(monomial) && known.find_sign(monomial) is None
+        })
+      })
+    }
+    Cuts => multiply_violated(known, valuation, mut budget)
+    MentionedProducts => {
+      let bounds = list_factor_bounds(known, products: inconsistent)
+      multiply_each(mut budget, bounds, bounds, fn(product) {
+        valuation.mentions(product.polynomial) && valuation.violates(product)
+      })
+    }
+    Squares => squares.list_violated_squares(valuation, known.inequalities)
+    RelatedFactors if inconsistent.is_empty() => []
+    RelatedFactors => {
+      let relations = projection.relate_factors(list_given(known), mut budget)
+      var bounds = list_factor_bounds(known, products: inconsistent)
+      mut bounds.append_items(relations)
+      multiply_each(mut budget, relations, bounds, fn(product) {
+        valuation.mentions(product.polynomial) && valuation.violates(product)
+      })
+    }
+    OpenSigns if inconsistent.is_empty() => []
+    OpenSigns => return Progress.Divided(splits: list_sign_splits(known, valuation))
+    OpenZeros => {
+      let factors = list_factors(inconsistent).map(fn(factor) { polynomial.Polynomial.of(factor) })
+      return Progress.Divided(splits: factors.filter_map(fn(factor) { split_zero(known, factor) }))
+    }
+    SignedBounds => {
+      let signs = list_signs(known, list_factors(nonlinear))
+      let bounds = list_factor_bounds(known, products: nonlinear)
+      multiply_each(mut budget, signs, bounds, fn(product) {
+        product.polynomial.list_monomials().any(fn(monomial) { inconsistent.contains(monomial) })
+          && valuation.violates(product)
+      })
+    }
+    NewProducts => {
+      let degree = nonlinear.map(fn(monomial) { monomial.degree() }).maximum().unwrap_or(0)
+      let bounds = list_divisors(nonlinear).flat_map(fn(divisor) { list_bounds(known, divisor) })
+      var given = list_given(known)
+      mut given.append(projection.relate_factors(given, mut budget))
+      multiply_each(mut budget, bounds, given, fn(product) {
+        product.polynomial.degree() <= degree && valuation.violates(product)
+      })
+    }
+    OpenValues => return Progress.Divided(splits: list_splits(known, valuation))
+  })
+}
+
+fn saturate(
+  given: List[constraint.Constraint],
+  definitions: definitions.Definitions,
+  budget: mut budget.Budget,
+  scope: Scope,
+) -> Outcome
+  uses Panic, RunForever
+{
+  var known = relaxation.Relaxation.create()
+  var added = copy given
+  while !budget.is_exhausted() {
+    let valuation = match mut known.solve(added, mut budget) {
+      Refuted(premises) => {
+        let derived = known.inequalities.filter(fn(inequality) { !inequality.is_given() })
+        return Outcome.Refuted(refutation: Refutation(own premises, own derived))
+      }
+      Abandoned => return Outcome.Abandoned
+      Satisfied(valuation) => own valuation
+    }
+    mut budget.charge(valuation.values.length() * valuation.list_inconsistent().length() + valuation.values.length())
+    added = []
+    for attempt in attempts {
+      if attempt is NewProducts && !(scope is AllProducts) {
+        continue
+      }
+      match attempt.make(known, valuation, mut budget) {
+        Divided(splits) => if !splits.is_empty() {
+          return Outcome.Open(splits: copy splits)
+        }
+        Derived(facts) => if !facts.is_empty() {
+          added = copy facts
+          break
+        }
+      }
+    }
+    if added.is_empty() {
+      return Outcome.Satisfiable(witness: definitions.extend(valuation))
+    }
+  }
+  Outcome.Abandoned
+}
+
+fn investigate(
+  stated: List[constraint.Constraint],
+  equations: List[constraint.Constraint],
+  budget: mut budget.Budget,
+  scope: Scope,
+) -> Outcome
+  uses Panic, RunForever
+{
+  let factors = definitions.list_factors([stated, equations])
+  let definitions = definitions.solve(equations, factors, mut budget)
+  var constraints = copy definitions.unsolved
+  for given in stated { mut constraints.push(definitions.apply(given, mut budget)) }
+  match constraints.find(fn(given) { given.is_contradiction() }) {
+    Some(contradiction) => Outcome.Refuted(refutation: Refutation(premises: copy contradiction.premises, derived: []))
+    None => saturate(constraints.flat_map(fn(given) { given.list_inequalities() }), definitions, mut budget, scope)
+  }
+}
+
+fn list_resting_on(
+  constraints: List[constraint.Constraint],
+  premises: List[satisfiability.Literal],
+) -> List[constraint.Constraint] {
+  constraints.filter(fn(given) { given.premises.all(fn(premise) { premises.contains(premise) }) })
+}
+
+fn drop_unneeded(
+  world: world.World,
+  stated: List[constraint.Constraint],
+  equations: List[constraint.Constraint],
+  refutation: Refutation,
+  budget: mut budget.Budget,
+) -> List[satisfiability.Literal]
+  uses Panic, RunForever
+{
+  let truths = world.assignment.truths
+  var shortest = copy refutation
+  var guesses = refutation.premises.filter(fn(premise) { truths.highest_level([premise]) > 0 })
+  mut guesses.sort_by_key_stable(fn(premise) { truths.highest_level([premise]) })
+  for guess in guesses.reversed() {
+    if !shortest.premises.contains(guess) || budget.is_exhausted() {
+      continue
+    }
+    let others = shortest.premises.filter(fn(premise) { premise != guess })
+    var constraints = list_resting_on(stated, others)
+    mut constraints.append(list_resting_on(shortest.derived, others))
+    let without_guess = investigate(
+      constraints,
+      list_resting_on(equations, others),
+      mut budget,
+      Scope.MentionedProducts,
+    )
+    if own without_guess is Refuted(shorter) {
+      shortest = own shorter
+    }
+  }
+  copy shortest.premises
+}
+
+fn read_whole_number(world: world.World, formulas: formula.Formulas, term: logic.Term) -> Option[rational.Rational]
+  uses Panic
+{
+  let value = world.number(formulas, term)?
+  if value.is_integer() { Some(own value) } else { None }
+}
+
+fn is_witnessed(world: world.World, formulas: formula.Formulas, product: logic.Term) -> Option[Bool]
+  uses Panic
+{
+  let Binary(operator: Multiply, left, right) = formulas.read(product) else { return None }
+  let expected = read_whole_number(world, formulas, left)?.multiply(read_whole_number(world, formulas, right)?)
+  Some(world.number(formulas, product)? == expected)
+}
+
+internal fn list_witnessed(world: world.World, formulas: formula.Formulas) -> List[logic.Term]
+  uses Panic
+{
+  var witnessed: List[logic.Term] = []
+  for term in world.universe.products {
+    if is_witnessed(world, formulas, term) == Some(true)
+      && formulas.read(term) is Binary(operator: Multiply, left, right)
+    {
+      mut witnessed.append([term, left, right])
+    }
+  }
+  witnessed.distinct()
+}
+
+internal fn satisfies_products(world: world.World, formulas: formula.Formulas) -> Bool
+  uses Panic
+{
+  world.universe.products.all(fn(product) { is_witnessed(world, formulas, product) == Some(true) })
+}
+
+internal fn examine(
+  world: world.World,
+  formulas: formula.Formulas,
+  budget: mut budget.Budget,
+  scope: Scope,
+) -> Outcome
+  uses Panic, RunForever
+{
+  mut budget.charge(world.universe.products.length())
+  if satisfies_products(world, formulas) {
+    return Outcome.Satisfied
+  }
+  let (stated, equations) = list_situation(world, formulas, mut budget)
+  match investigate(stated, equations, mut budget, scope) {
+    Refuted(refutation) => {
+      let premises = drop_unneeded(world, stated, equations, refutation, mut budget)
+      Outcome.Refuted(refutation: Refutation(own premises, derived: own refutation.derived))
+    }
+    outcome => own outcome
+  }
+}
