@@ -1,0 +1,164 @@
+use core
+use core.identity
+use core.types
+use core.walk
+use support.language
+use syntax
+use type_checker
+use type_checker.inference_diagnostics as inference
+use type_checker.interface_diagnostics as interface
+use type_properties
+
+fn show_parameter(parameter: core.Parameter) -> String {
+  match parameter.binding.name {
+    Some(name) => copy name
+    None => ""
+  }
+}
+
+internal fn check_signature(
+  signature: syntax.Signature, parameters: List[core.Parameter], returned: types.Type,
+) -> Result[Unit, type_checker.Failure] {
+  if signature.output is Some(annotation) && returned != core.sink_result {
+    return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.SinkNonUnitResult(origin: annotation.id)))
+  }
+  for parameter in parameters {
+    if parameter.type.mode is Mut {
+      return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.SinkMutableParameter(
+        origin: parameter.binding.origin.node(), parameter: show_parameter(parameter),
+      )))
+    }
+  }
+  for clause in signature.clauses {
+    if !(clause.syntax is Requires(_)) {
+      return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.SinkClause(origin: clause.id)))
+    }
+  }
+  Ok(Unit)
+}
+
+fn has_effects(function: types.FunctionType) -> Bool {
+  !function.effects.capabilities.members.is_empty() || function.effects.modifies_captures
+    || function.parameters.any(fn(parameter) { parameter.mode is Mut })
+}
+
+internal fn check_parameters(
+  callees: type_checker.Callees, cache: mut type_checker.Inputs, parameters: List[core.Parameter], body: mut type_checker.Body,
+) -> Result[Unit, type_checker.Failure]
+  can panic, run_forever, type_checker.CoreInput
+{
+  for parameter in parameters {
+    let origin = parameter.binding.origin.node()
+    if callees.holds_function(mut cache, parameter.type.type, has_effects, mut body)? {
+      return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.SinkCallback(
+        origin, parameter: show_parameter(parameter),
+      )))
+    }
+    let records = callees.records(cache)
+    if type_properties.holds_mut(fn(id) { Some(records.find(id)?.facts) }, parameter.type.type) {
+      return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.SinkMutableParameter(
+        origin, parameter: show_parameter(parameter),
+      )))
+    }
+  }
+  Ok(Unit)
+}
+
+internal fn check_implementation(
+  capability: identity.DefinitionId.Capability, method: core.Definition.Function,
+) -> Result[Unit, type_checker.Failure] {
+  for requirement in method.effects.capabilities.members {
+    if requirement.capability is Builtin(effect) && effect is Panic | RunForever {
+      return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.SinkImplementationNotTotal(
+        origin: method.header.origin.node(), capability, effect,
+      )))
+    }
+  }
+  Ok(Unit)
+}
+
+type Region =
+  | Main(provided: Set[identity.DefinitionId.Capability])
+  | Elsewhere
+
+type Declarations(current: view core.Program, loaded: view core.Program)
+
+fn Declarations.find_sink(self, method: identity.DefinitionId.Function) -> Option[identity.DefinitionId.Capability] {
+  let Some((kind: CapabilityMethod(implemented, ..), ..)) =
+    self.current.functions.get(method).or(self.loaded.functions.get(method)) else { return None }
+  let capability = self.current.capabilities.get(implemented).or(self.loaded.capabilities.get(implemented))?
+  if capability.body is Sink(..) { Some(implemented) } else { None }
+}
+
+fn Region.enter(self, declarations: Declarations, providers: List[core.Provider]) -> Result[Region, type_checker.Failure] {
+  var entered = copy self
+  for provider in providers {
+    let implementation = provider.origin.node()
+    for binding in provider.provides {
+      let Some(capability) = declarations.find_sink(binding.method) else { continue }
+      let Main(provided) = mut entered else {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.SinkProvideOutsideMain(implementation, capability)]))
+      }
+      if !mut provided.insert_new(capability) {
+        return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.SinkProvideNested(implementation, capability)]))
+      }
+    }
+  }
+  Ok(own entered)
+}
+
+fn Region.check_block(self, declarations: Declarations, block: core.Block) -> Result[Unit, type_checker.Failure]
+  can run_forever
+{
+  var outcome: Result[Unit, type_checker.Failure] = Ok(Unit)
+  walk.walk_block_children(walk.Reach.Run, fn(child) modifies outcome {
+    if outcome is Ok(_) { outcome = self.check(declarations, child) }
+  }, block)
+  own outcome
+}
+
+fn Region.check(self, declarations: Declarations, part: walk.Part) -> Result[Unit, type_checker.Failure]
+  can run_forever
+{
+  var outcome: Result[Unit, type_checker.Failure] = Ok(Unit)
+  match part {
+    Statement(statement) => {
+      let region = if statement.kind is Concurrent(_) | For(mode: Concurrent, ..) { Region.Elsewhere } else { copy self }
+      walk.walk_statement_children(walk.Reach.Run, fn(child) modifies outcome {
+        if outcome is Ok(_) { outcome = region.check(declarations, child) }
+      }, statement)
+    }
+    Expression(expression) => {
+      if expression.kind is Provide(providers, body) {
+        for provider in providers { self.check(declarations, walk.Part.Expression(provider.value))? }
+        return self.enter(declarations, providers)?.check_block(declarations, body)
+      }
+      let region = if expression.kind is Lambda(..) { Region.Elsewhere } else { copy self }
+      walk.walk_expression_children(walk.Reach.Run, fn(child) modifies outcome {
+        if outcome is Ok(_) { outcome = region.check(declarations, child) }
+      }, expression)
+    }
+    Place(place) => walk.walk_place_children(walk.Reach.Run, fn(child) modifies outcome {
+      if outcome is Ok(_) { outcome = self.check(declarations, child) }
+    }, place)
+    Pattern(_) | Callee(..) | Method(..) | LoopClause(_) => {}
+  }
+  own outcome
+}
+
+internal fn check_provisions(
+  current: core.Program, loaded: core.Program, caller: core.Definition,
+) -> Result[Unit, type_checker.Failure]
+  can run_forever
+{
+  let declarations = Declarations(current, loaded)
+  match caller {
+    Function(header, body: Written(phase: Runtime, body), ..) => {
+      let region = if header.path.is_entry_point() { Region.Main(provided: []) } else { Region.Elsewhere }
+      region.check_block(declarations, body)
+    }
+    Test(body, ..) | TestGroup(body, ..) => Region.Elsewhere.check_block(declarations, body)
+    Constant(value, ..) => Region.Elsewhere.check(declarations, walk.Part.Expression(value))
+    _ => Ok(Unit)
+  }
+}
