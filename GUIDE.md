@@ -2004,12 +2004,25 @@ test "cent amounts support addition and structural ordering" {
   `Copyable`. Pass an existing one-shot value with `own` when forwarding
   it to an owner. A borrowed one-shot function cannot be invoked.
 - Write `fn() own item { own item }` to transfer an item into a closure.
-  Creation acquires the binding like an `own` argument. The closure can
-  be called at most once. If discarded, it drops the owned captures.
+  Creation acquires the binding like an `own` argument. An owned
+  capture makes the closure one-shot unless a repeatable function type
+  is expected. Discarding a one-shot closure drops its owned captures.
   Invocation transfers them to the body, which can return an owned value
   or a view it carries. A view into the capture's own storage cannot escape.
   List owned bindings before `modifies`.
-- A one-shot closure can outlive the call that created it when it owns
+- A repeatable function type lets the closure retain its owned fields
+  between calls. For example, `let length: fn() -> UInt64 = fn() own text { text.length() }`
+  keeps the string until the owner drops the closure. An invocation
+  can read those fields and update a captured `var`. The latter requires
+  `modifies captures`. A call cannot move out of a private field or
+  return a view into its storage.
+- Both function types have unique ownership. Neither satisfies `Plain`
+  or `Copyable`. Passing a repeatable function to a read parameter
+  borrows it. Move it with `own` to transfer ownership. Converting a
+  repeatable binding to a one-shot callback borrows the owner through
+  invocation or discard. To transfer ownership instead, use a one-shot
+  lambda with an explicit `own` capture.
+- A closure can outlive the call that created it when it owns
   every runtime capture. A view carried by an owned capture still
   borrows its original referent. Returning a capturing closure allocates
   its environment once. A loop that retains jobs across iterations
