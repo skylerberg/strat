@@ -411,8 +411,7 @@ test "parameter modes" {
 
 ### Views and mutable borrows
 
-A read-only argument or a `let` binding copies a `Plain` value unless its type
-contains an array. For example, reading an integer from a list leaves the list
+A read-only argument or a `let` binding copies a `Plain` value. For example, reading an integer from a list leaves the list
 free to change. A read of the list itself borrows its storage. Slices are
 *views* of their owner. Write `view T` when returning a view from a function or
 storing one in a record field or `var` (`view List[Int64]`, `view String`).
