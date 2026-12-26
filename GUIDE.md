@@ -2087,12 +2087,17 @@ test "a lambda reads one field while the call mutates another" {
   when the caller proves that every element is positive. Widening the type
   to `(fn(Int64) -> Int64 can panic)` drops the guarantee.
 - **Returning and storing functions:** a function value carries the dependencies
-  of its captures. You can store it, pass it as `own`, or return it as long as
-  the environment and its borrowed bindings remain live. Moving a function
-  or copying a repeatable function preserves
-  these dependencies. A return clause `views in callback` permits the result
-  to carry the dependencies of `callback`. Returning a lambda that captures
-  a local whose lifetime ends at return is invalid.
+  of its captures and owns any bindings acquired with `own`. A function value
+  with only `own` captures can outlive its creating frame—be returned, stored
+  in structs and collections, or retained across loop iterations—as long as any
+  carried views remain live. When an expected repeatable `fn(...)` type is
+  present, `own` captures become persistent environment fields (read-only for
+  `let`, private mutable with `modifies captures` for `var`) that are dropped
+  when the function owner is dropped. Function values are neither `Plain` nor
+  `Copyable`: pass them by read borrow to call them, and move them with `own`
+  to transfer ownership. A return clause `views in callback` permits the result
+  to carry the dependencies of `callback`. Returning a lambda that borrows a
+  local whose lifetime ends at return is invalid.
 
 ```strat
 use standard.console

@@ -68,6 +68,7 @@ type Entry(
   declared: view callables.Declared,
   are_checked: Bool,
   captures: Option[view List[UInt64]],
+  frees_environment: Bool,
   implemented: Option[mir.Provision],
 )
 
@@ -82,11 +83,14 @@ type Source(
   are_checked: Bool,
 )
 
+type HeapEnvironment(address: tables.Id[ssa.Node], bytes: UInt64)
+
 type Function(
   name: symbol.Symbol,
   task: Option[tasks.Entered],
   returns: Bool,
   result_address: Option[tables.Id[ssa.Node]],
+  heap_environment: Option[HeapEnvironment],
 )
 
 type Producer(spawner: tasks.Spawner, join: UInt64, resumption: Option[mir.Resumption])
@@ -294,9 +298,21 @@ fn lower_statement(
       let sum = places.locate(shapes, mut builder, mut requests, mut reports, locals, place)
       mut vacancies.vacate(shapes, mut builder, step, sum, variant)
     }
-    Added(Close(target, body, captures, environment)) => {
+    Added(Close(target, body, captures, storage)) => {
       let closed = places.locate(shapes, mut builder, mut requests, mut reports, locals, target)
-      let bound = places.locate(shapes, mut builder, mut requests, mut reports, locals, mir.Place.local(environment))
+      let (bound, frees_storage) = match storage {
+        Stack(environment) => (places.locate(shapes, mut builder, mut requests, mut reports, locals, mir.Place.local(environment)), false)
+        Heap(payload_type) => {
+          let payload_shape = shapes.find_named(payload_type)
+          let size = shapes.read(payload_shape).layout.size
+          let address = if size == 0 {
+            expansion.make_null(mut builder)
+          } else {
+            mut builder.allocate(mut builder.word(size), Some(mut reports.enter(statement.origin)))
+          }
+          (values.behind(shapes, mut builder, address, payload_shape), size > 0)
+        }
+      }
       var needs_cleanup = false
       for (index, capture) in captures.enumerate() {
         let captured = places.locate(shapes, mut builder, mut requests, mut reports, locals, capture.place)
@@ -308,10 +324,8 @@ fn lower_statement(
         })
       }
       places.write_function_words(mut builder, closed, places.lambda_symbol(root, body), environment: bound.address(mut builder))
-      if shapes.read(closed.shape()).type is Function((multiplicity: Once, ..)) {
-        let payload = if needs_cleanup { bound.shape() } else { shapes.primitive(language.Primitive.Unit) }
-        places.write_cleanup(shapes, mut builder, mut requests, closed, payload)
-      }
+      let payload = if needs_cleanup || frees_storage { bound.shape() } else { shapes.primitive(language.Primitive.Unit) }
+      places.write_cleanup(shapes, mut builder, mut requests, closed, payload, frees_storage)
     }
     Added(ReturnRanges(value, storage: lent, headers)) => {
       let returned = places.locate(shapes, mut builder, mut requests, mut reports, locals, value)
@@ -419,9 +433,24 @@ fn return_operand(
   match returned {
     Some(operand) => {
       let value = operands.read_operand(shapes, mut builder, mut requests, mut reports, locals, operand)
+      if function.heap_environment is Some(heap) {
+        if function.result_address is Some(address) {
+          values.write(shapes, mut builder, values.at(address, value.shape()), value)
+          mut builder.free(heap.address, bytes: mut builder.word(heap.bytes), origin: None)
+          return mut builder.return_values([])
+        }
+        let registers = value.registers(shapes, mut builder)
+        mut builder.free(heap.address, bytes: mut builder.word(heap.bytes), origin: None)
+        return mut builder.return_values(own registers)
+      }
       value_calls.return_value(shapes, mut builder, function.result_address, value)
     }
-    None => mut builder.return_values([])
+    None => {
+      if function.heap_environment is Some(heap) {
+        mut builder.free(heap.address, bytes: mut builder.word(heap.bytes), origin: None)
+      }
+      mut builder.return_values([])
+    }
   }
 }
 
@@ -533,7 +562,7 @@ fn end_block(
       let group = tasks.open_group(shapes, program.callees, mut builder, mut requests, capabilities, origin)
       let works = tasks.plan(locals, source.entry_locals, fork, work_set)
       for work in own works {
-        let closure = tasks.write_work(shapes, program.callees, function.name, mut builder, locals, capabilities, group, work)
+        let closure = tasks.write_work(shapes, program.callees, function.name, mut builder, mut requests, locals, capabilities, group, work)
         let spawner = tasks.Spawner(group, work: own closure, origin)
         if work.parameter is Some(_) {
           producer = Some(Producer(own spawner, join: join.expect("a producer must have a join"), resumption: copy resumption))
@@ -640,7 +669,7 @@ fn receive_captures(
     let field = held.locate_field(shapes, position)
     let form = locals.body.locals[local].kind.capture_form()
     mut locals.bindings.insert(local, match form {
-      Value if locals.body.locals[local].is_assignable() => {
+      Value if locals.body.locals[local].kind is Variable(is_assignable: true) => {
         let value = values.read(shapes, mut builder, field)
         places.Binding.At(places.store(shapes, mut builder, value, field.shape()))
       }
@@ -674,7 +703,7 @@ public fn lower_graph(
   let entry = Entry(
     name, callable: declared.function.callable, declared: declared.declared,
     are_checked: callables.can_panic(specialization.remove_capabilities(written.uses, instance.withheld)),
-    captures: None, implemented: callable.find_implemented(shapes.definitions, instance),
+    captures: None, frees_environment: false, implemented: callable.find_implemented(shapes.definitions, instance),
   )
   var functions = lower_body(program, name, entry, graph.root, graph_shapes.root, dependencies.root)
   for (index, lambda) in graph.lambdas.enumerate() {
@@ -682,6 +711,7 @@ public fn lower_graph(
     let closure = Entry(
       name: places.lambda_symbol(name, index), callable: entered.callable, declared: entered.declared,
       are_checked: callables.can_panic(lambda.function_type.effects.capabilities), captures: Some(lambda.captures),
+      frees_environment: lambda.is_heap_environment && lambda.function_type.multiplicity is Once,
       implemented: None,
     )
     mut functions.append(lower_body(program, name, closure, lambda.body, graph_shapes.lambdas[index], dependencies.lambdas[index]))
@@ -709,9 +739,14 @@ fn lower_body(
   var locals = places.Locals.create(body, local_shapes)
   var entry_locals = copy body.parameters
   var next_parameter: UInt64 = 0
+  var heap_environment: Option[HeapEnvironment] = None
   if entry.captures is Some(captured) {
     let environment = body_shapes.environment.expect("a closure has no environment")
     receive_captures(shapes, mut builder, mut locals, parameters[0][0], environment, captured)
+    if entry.frees_environment {
+      let bytes = shapes.read(environment).layout.size
+      if bytes > 0 { heap_environment = Some(HeapEnvironment(address: parameters[0][0], bytes)) }
+    }
     mut entry_locals.append_items(captured)
     next_parameter = 1
   }
@@ -746,7 +781,7 @@ fn lower_body(
   }
   let vacancies = vacancies_module.plan(shapes, body, local_shapes)
   let source = Source(body, local_shapes, root, own sharing, own regions, own vacancies, own entry_locals, are_checked: entry.are_checked)
-  let function = Function(name: entry.name, task: None, returns: entry.callable.returned is Some(_), result_address)
+  let function = Function(name: entry.name, task: None, returns: entry.callable.returned is Some(_), result_address, heap_environment)
   lower_blocks(
     program, source, function, own builder, own requests, own reports, own locals, own capabilities, entry: 0,
   )
@@ -770,7 +805,7 @@ fn lower_task(program: Program, source: Source, name: symbol.Symbol, task: Outli
     tasks.receive_item(shapes, mut builder, locals, parameter, parameters[1][0])
   }
   let function = Function(
-    name, task: Some(tasks.Entered(task: copy work.task, group: received.group)), returns: entered.callable.returned is Some(_), result_address,
+    name, task: Some(tasks.Entered(task: copy work.task, group: received.group)), returns: entered.callable.returned is Some(_), result_address, heap_environment: None,
   )
   lower_blocks(
     program, source, function, own builder, lowered.Requests.none(program.callees), lowered.Reports.of_function(
