@@ -21,6 +21,15 @@ use standard.time
 use standard.tasks
 use standard.network
 
+public fn choose(left: String, class: Int16, right: String) -> String {
+  if class == -1 { copy left } else { copy right }
+}
+public fn before_panic() can console.print, panic {
+  console.print("incomplete line")
+  panic("original panic")
+}
+public fn mutable(value: mut UInt32) { value = 1 }
+public fn generic[T](value: T) {}
 public fn identity(x: UInt32) -> UInt32 { x }
 public fn negative(x: Int8) -> Bool { x == -1 }
 public fn wide(x: UInt64) -> UInt64 { x }
@@ -259,7 +268,7 @@ try {
   assert.deepEqual(Object.keys(api), ['identity'])
   assert.equal(api.identity(1), 1)
   assert.equal(api.identity(2), 2)
-  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser'])
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'choose', 'before_panic'])
   const module = compile()
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
@@ -275,6 +284,9 @@ try {
   assert.throws(() => app.identity(1.5), RangeError)
   assert.throws(() => app.identity(), TypeError)
   assert.throws(() => app.echo('\ud800'), TypeError)
+  assert.equal(app.choose('first', -1, 'second'), 'first')
+  assert.equal(app.choose('', 0, 'third'), 'third')
+  assert.throws(() => app.choose('left', -32769, 'right'), /choose\.class/)
   assert.equal(app.echo(''), '')
   assert.equal(app.echo('\ufeff🚲\0'), '\ufeff🚲\0')
   const bytes = new Uint8Array([1, 2, 3, 4])
@@ -287,14 +299,30 @@ try {
   assert.equal(typeof app.now(), 'bigint')
   assert(app.monotonic() >= 0n)
   assert.equal(typeof app.random_word(), 'bigint')
+  const dateTime = Intl.DateTimeFormat
+  try {
+    Intl.DateTimeFormat = () => { throw new Error('missing time zone') }
+    assert.equal(app.zone(), '')
+    assert.equal(app.identity(9), 9)
+  } finally {
+    Intl.DateTimeFormat = dateTime
+  }
   const log = console.log
   try {
+    const lines = []
+    console.log = text => lines.push(text)
+    const interrupted = await instantiate(module)
+    assert.throws(() => interrupted.before_panic(), /original panic/)
+    assert.deepEqual(lines, ['incomplete line'])
+    assert.throws(() => interrupted.identity(0), /Failed Strat instance/)
     console.log = text => {
       assert.equal(text, 'line')
       assert.throws(() => app.identity(1), /Reentrant/)
     }
     app.print('line')
     console.log = () => { throw new Error('host failure') }
+    const reporting = await instantiate(module)
+    assert.throws(() => reporting.before_panic(), error => error.message.includes('original panic') && error.cause.message === 'host failure')
     assert.throws(() => app.print('line'), /host failure/)
   } finally {
     console.log = log
@@ -304,6 +332,7 @@ try {
   assert.throws(() => failing.fail(), /browser failure[\s\S]*root\.strat:/)
   assert.throws(() => failing.echo(''), /Failed Strat instance/)
   assert.equal(api.identity(3), 3)
+  assert.match(readFileSync(file('app.d.mts'), 'utf8'), /choose: \(left: string, _class: number, right: string\) => string/)
   writeFileSync(file('consumer.mts'), `
     import { instantiate } from './app.mjs'
     const api = await instantiate(new ArrayBuffer(0))
@@ -365,9 +394,11 @@ test group "isolation" {
   assert.equal(run.status, 1, run.stdout + run.stderr)
   assert.match(run.stdout + run.stderr, /browser failure/)
   assert.match(run.stdout + run.stderr, /1 failed, 3 passed/)
-  refuse('guarded', /caller evidence/)
+  refuse('mutable', /mutable parameter .value./)
+  refuse('generic', /generic or capability parameters/)
+  refuse('guarded', /requires.*preconditions/)
   refuse('missing', /unknown browser export/)
-  refuse('hidden', /public monomorphic/)
+  refuse('hidden', /must be public/)
   refuse('unbound', /no provider for/, 1)
   refuse('unsupported', /app\.unsupported ->/, 1)
   refuse('then', /reserved browser export/)

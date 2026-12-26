@@ -73,7 +73,7 @@ function pages(module) {
 }
 
 function pagesAfterTransfer(module, length) {
-  const host = { fail() { throw new Error('Wasm panic') }, result() {}, write() {} }
+  const host = { fail() { throw new Error('Wasm panic') }, return_bytes() {}, write() {} }
   const raw = new WebAssembly.Instance(module, { strat_browser: host }).exports
   raw._initialize()
   const address = raw.strat_alloc(BigInt(length))
