@@ -224,7 +224,7 @@ ExpressionKind =
   | If(condition: Expression, then: Block, otherwise: Block?)
   | Match(scrutinees: Expression+, arms: Arm*) | Block(Block)
   | Provide(Provider+, body: Block)
-  | Return(Expression?) | Break | Continue | Unreachable | Todo | Echo(Expression)
+  | Return(Expression?) | Break | Continue | Unreachable | Todo
   | Reflect(subject: Type, ReflectionArm*) | TypeName(Type)
   | MemberCount(Type) | Member(MemberId, property: Name | Index)
   | FieldCount(MemberId.Variant) | VariantMatches(MemberId.Variant, Expression)

@@ -97,6 +97,11 @@ ignore sinks. `SinkStart` holds a loan, because an owned provider may hold
 views of the locals of `main`. Codegen gives each provided sink one static
 slot, which holds the provider's record while its `provide` block runs.
 
+Core has no form for `echo`. `standard.debug.echo` is a sink whose built-in
+provider is the runtime operation `report_echo`. Codegen lowers the operation at
+the site of the call, so the output shows that site without a rule of the
+language.
+
 Check the providers of `main` for cycles over the whole program. The check
 treats a provider as one node, because two methods of one provider share its
 state and its lock. An edge follows each sink that a provider's methods reach,
