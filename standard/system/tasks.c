@@ -56,16 +56,6 @@ CONDITION(pool)
 CONDITION(monitor)
 CONDITION(main_thread)
 
-static uint64_t held_task;
-
-void change_held_task(uint64_t task) { __atomic_store_n(&held_task, task, __ATOMIC_SEQ_CST); }
-
-bool is_held_task(uint64_t task) { return __atomic_load_n(&held_task, __ATOMIC_SEQ_CST) == task; }
-
-void rouse_held_task(uint64_t task) {
-  if (is_held_task(task) && !(lock_main_thread() && signal_main_thread() && unlock_main_thread())) abort();
-}
-
 bool broadcast_pool(void) { return pthread_cond_broadcast(&pool_condition) == 0; }
 
 static void create_caller_key(void) {
