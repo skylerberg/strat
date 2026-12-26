@@ -1,41 +1,43 @@
 # Remove named tuple declarations
 
-This proposal removes `tuple type` from Strat. It also removes the standard
-library's nominal pairs and the compiler's dependency on the declaration of
-`standard.map.Entry`. The baseline is commit `51e0f7a938`. The language and
-library changes below need review before implementation.
+Keep two product forms. Use records for named fields and tuples for ordered
+components. Remove `tuple type`, `core.Pair`, `core.Indexed` and `map.Entry`.
+The compiler should know how to check a tuple and call a collection
+constructor. It should have no knowledge of a map entry declaration.
+
+| Delete | Reuse |
+| --- | --- |
+| The declaration modifier, record kind and positional record checker | Ordinary record construction and binding |
+| Synthetic entry constructors, field metadata and dependencies | Tuple expressions, list literals and `from_entries` |
+| Nominal pairs in iterators, queries and sorted storage | Tuple patterns, list views, cursors and slices |
+| Private helpers that return an unused key or repeat list operations | `SortedMap.take`, `value_at` and existing list methods |
+| Fixtures that only group positional arguments | Tuple literals or direct arguments |
+
+Keep a helper when it owns a distinct operation or proof obligation.
+Add a shared function only when it replaces concrete duplicated logic.
+Keep one implementation of each operation through the migration. Make
+the compiler and library changes in one PR without a transition release.
 
 ## Decisions and compatibility
 
-1. **Records bind by name.** A declaration such as `type Span(start: UInt64, end: UInt64)`
-   defines a nominal type. Keep labels in any order, matching variable shorthand,
-   the single-field exception, source evaluation order, visibility, proof
-   fields, invariants, methods, updates and named patterns with `..`. Remove
-   the modifier and its two-field minimum. A nominal span with an invariant
-   should remain a record.
-2. **Tuples bind by position.** Keep structural tuple types, expressions,
-   nested patterns, lambda parameters and the existing arity rules. Keep
-   both `let left, right = pair` and `let (left, right) = pair`. Parentheses
-   alone cannot disambiguate a record pattern from a tuple pattern. The
-   scrutinee still determines the interpretation. Leave numeric field
-   access, rest patterns on tuples and tuple annotations on unparenthesized
-   patterns subject to the existing rules.
-3. **Map entries are ordered pairs.** Use `(Key, Value)` throughout both map
-   APIs, including constructors, queries, models and iteration. A change
-   from borrowed to owned iteration preserves the pattern and changes
-   ownership. Use existing tuple inference for entries in map literals.
-4. **Names carry no positional checks.** In `for value, key in names` over
-   `Map[String, String]`, the binding named `value` receives the key. This
-   formerly rejected program becomes valid. The same applies to swapped
-   names in enumeration, zipped pairs and splits. Document this loss of
-   checking. Require a migration audit of same-typed components. Do not
-   infer intent from identifier spelling or reserve names in the library.
+Confirm these breaking changes before implementation.
 
-The third decision breaks callers that name `map.Entry`, including users of
-sorted queries and LRU eviction. It removes a second representation of an
-entry, per-iterator conversions and the need to synthesize record labels
-for literals. Accept this API change explicitly. Preserve nominal user
-records wherever names, distinct type identity or invariants matter.
+1. **Records bind by name.** Keep label reordering, matching variable
+   shorthand, single-field construction, source evaluation order, proof
+   fields, visibility, invariants, updates and named patterns with `..`.
+   Preserve nominal identity when it carries meaning.
+2. **Tuples bind by position.** Keep both `let left, right = pair` and
+   `let (left, right) = pair`. The scrutinee disambiguates parenthesized
+   patterns. Keep existing arity, annotation, rest and projection rules.
+3. **Map entries are ordered pairs.** Use `(Key, Value)` throughout both
+   map families. Borrowed and owned iteration use the same patterns.
+   This also changes sorted queries, range slices, LRU eviction and
+   direct calls to `from_entries`.
+4. **Names carry no positional checks.** In `for value, key in names`
+   over `Map[String, String]`, the binding named `value` receives the key.
+   This formerly rejected program becomes valid. Audit same-typed
+   components in maps, enumeration, zip and splits. Document the lost
+   check. Do not recreate it through identifier spelling.
 
 | Existing use | Migration |
 | --- | --- |
@@ -60,52 +62,39 @@ Use one implementation worktree under `~/.worktrees/truss/`. Read
 [Core](../strat/CORE.md) and [Core decisions](../strat/CORE_DECISIONS.md).
 Implement one slice at a time. Keep the released compiler and its installed
 library intact. Review correctness, simplification and test coverage
-independently. Keep the coupled compiler and library changes in one PR.
+independently. Refresh the inventory against the implementation base.
 
 ### 1. Establish the constraints before deleting declarations
 
-**Core approval.** Submit the proposed change to the frontend lead. The
-current form can represent every surviving record as `Plain`. Removing the
-modifier alone does not authorize a schema edit. Show the construction in
-`type_checker/records.strat`, the two consumers in `root.strat` and
-`patterns.strat`, and the absence of a remaining producer for `Tuple` as a
-record kind. State the desired invariant that a record has exactly one
-construction and binding discipline. Request only the removal described
-in step 5. Obtain explicit approval before changing the frozen form or
-`CORE_SYNTAX.md`. Continue independent work during review. If the lead
-declines, retain the approved shape with `Plain` at construction and report
-the remaining field. Do not encode the distinction elsewhere.
+**Core approval.** Ask the frontend lead to review the minimal change in
+step 5. Show the producer in `type_checker/records.strat` and consumers
+in `root.strat` and `patterns.strat`. Once records have one binding
+discipline, no declaration produces `RecordKind.Tuple`. The frozen form
+can still represent every record as `Plain`. Obtain explicit approval
+before changing the form or `CORE_SYNTAX.md`. Continue independent work
+during review. If declined, construct `Plain` and report the retained
+field. Do not encode the distinction elsewhere.
 
-**Feasibility.** Exercise these cases first with focused tests in the
-packages that own the behavior. Start with ordinary tuples under the
-release. Run the actual changed library cases with the checkout compiler
-as soon as the literal change is available.
+**Prove the risky operations first.** Work on the actual consumers.
+Use existing tests and contracts as the baseline. Capture the current
+result and solver work for the same small obligations before changing
+them. Use focused pipeline or prover tests under the release for tuple
+behavior. Leave whole-library proof measurements to CI.
 
-- Borrow a tuple of noncopyable elements from an indexed list. Return a
-  view of its second element. Destructure a mutable borrow, return the
-  borrowed value and replace it without moving or mutating the key. Check
-  `SortedMap.get_mut`, `get_or_insert`, `replace_value_at`, the mutable
-  indexing method and `value_at` against their original signatures and
-  contracts. Verify that a mutation updates the original slot.
-- Prove preservation of the ordered keys across value replacement.
-  Express component facts by destructuring in a block or a match.
-  `pair.0` is rejected by the parser. Test quantified facts over a sequence
-  of tuples and the view returned by `element`. Check the existing
-  element-wise view normalization in `type_properties` against actual
-  construction, binding and escape analysis.
-- Check inferred and explicitly typed map literals, including a narrow
-  integer key and an owned value. Verify the constructor's expected
-  element type reaches both expressions.
-- Check that a sorted range still borrows a contiguous slice in logarithmic
-  time with zero allocations. Owned traversal must move each element once.
-  Retain the existing list cursor and reversed list implementation.
+| First change | Evidence required before broad migration |
+| --- | --- |
+| Borrow the second component of an indexed pair in `SortedMap.value_at` | A noncopyable key stays in place. A write through the returned borrow updates the original value. A view cannot outlive its source. |
+| Destructure tuple entries in `entries_strictly_ascending` and the retained-prefix invariant of `SortedMap.retain` | The doubly quantified ordering facts still prove. Compare solver outcomes and times on the same inputs. Investigate new timeouts or material regressions. |
+| Check `[1: 2]` with the archived `from_entries` signature | The selected method receives one list of tuples. Context reaches a narrow key and both components retain their source locations. Also check an inferred literal and an owned payload. |
+| Return a borrowed range and consume a sorted map | The range remains a contiguous slice with logarithmic search and zero allocations. The existing list cursor moves each element once. |
 
-If a case fails, isolate the smallest failing program. Fix a defect in
-existing tuple support at the responsible pass. If a case requires new
-language semantics, return the map representation decision for review
-before proceeding with dependent edits. Preserve the original bounds,
-proof strength, lifetimes and capabilities. Avoid projection intrinsics,
-unchecked casts, copied ranges and parallel entry APIs.
+Keep these checks in the packages that own the behavior. Do not add a
+second test suite or assert elapsed time in tests. Run the changed library
+with the checkout compiler once step 3 is available. If a check fails,
+isolate the smallest program. Fix existing tuple support in the responsible
+pass. Reopen the representation decision if new semantics are needed.
+Preserve costs, lifetimes, proof strength and capabilities. No projection
+intrinsic, cast, copied range or compatibility wrapper is part of the plan.
 
 ### 2. Make consumers compile with either library
 
@@ -116,15 +105,18 @@ that the release already accepts on its named pairs. Avoid introducing
 a tuple type annotation on a value that still has a nominal type under
 Stage 0. Preserve explicit ownership at the point of consumption.
 
-- In `strat/prover/logic.strat`, remove `GroupMember` if the only operations
-  remain construction and iteration. Store `List[(TriggerGroup, PendingSymbols)]`
+- In `strat/prover/logic.strat`, delete `GroupMember`. Store
+  `List[(TriggerGroup, PendingSymbols)]`
   in `group_waiters` and push the pair directly. Preserve the proof that each
-  pending count is positive. In
-  `integration-tests/incremental/root.strat`, remove `Expectation` and
+  pending count is positive.
+- In `integration-tests/incremental/root.strat`, remove `Expectation` and
   return `(String, Bool)` from the match arms. Preserve the mismatch report.
 - In `strat/kv/memory.strat`, use byte-list pairs for `Image.entries`,
   `to_image` and `sort_entries`. Construct each pair explicitly from the
-  loop bindings. Keep duplicate-key rejection. Change `select_range` to
+  loop bindings. Keep the loop in `sort_entries` and its call to
+  `replace`. A previous value means the image repeats a key. Reject it
+  as corrupt. Both `insert` and sorted bulk construction discard the
+  evidence needed for that check. Change `select_range` to
   compute a `core.Range[List[UInt8]]` and call `in_range` once in
   `scan_range`, so the library determines the slice type. Destructure
   `last()` positionally. Preserve empty tables, all bound combinations,
@@ -148,7 +140,9 @@ Stage 0. Preserve explicit ownership at the point of consumption.
   `foreign/{shared_libraries,c_compiler,adapters.tests}` and
   `pipeline/resolve.tests`. Check `strat-doctest`, `strat-advisor`,
   `strat-doc`, `strat-diff`, `strat-declarations` and the compiler corpus.
-  Match `Some((left, right))` directly and discard unused parts with `_`.
+  Bind `(left, right)` directly for list and string `split_at`. Match
+  `Some((left, right))` for `split_once` and `split_once_last`. Discard
+  unused components with `_` and preserve the absent case.
 - Review each remaining field selection by receiver type. Include
   `.index`, `.element`, `.first`, `.second`, `.key`, `.value`, labeled
   patterns, nested options, method chains, lambdas, contracts, fixtures
@@ -157,48 +151,48 @@ Stage 0. Preserve explicit ownership at the point of consumption.
 
 ### 3. Change map literal checking and the map library together
 
-The current [literal checker](../strat/type_checker/sequences.strat)
-requests the well-known `Entry` definition and passes two unlabeled
-arguments to record construction. An ordinary two-field record would
-reject literal expressions such as `[1: 2]`. The release also expects
-that declaration when checking the checkout library. Build Stage 1 with
-the installed library before running the changed library tests.
+The release constructs `Entry` with two unlabeled arguments for `[1: 2]`.
+An ordinary record would reject those arguments. Land the new checker
+and both `from_entries` signatures together. Build Stage 1 with the
+installed library before running the changed library tests.
 
-#### Literal inference and dependencies
+#### Delete the nominal entry path from literal checking
 
-1. Keep the specification path for `FiniteMapLiteral`, including
-   `syntax.Entry` and `core.Entry`. Those nodes represent source and proof
-   terms. Keep `Map` as the default runtime owner and select `SortedMap`
-   from the expected type as today.
-2. For a known target, derive the tuple context from its key and value
-   arguments. For an inferred target, infer the first pair and use its
-   component types to check subsequent pairs. Preserve conversions,
-   generic constraints and diagnostic locations. Check each component
-   against its expected type even when the expression can infer a
-   different type. Keep the undetermined-type error for untyped `[:]`.
-3. Share the tuple expression logic in `type_checker/root.strat` for
-   contextual element inference and construction of `core.ExpressionKind.Tuple`.
-   Preserve written origins for source tuples and desugared origins for
-   synthesized pairs. Evaluate keys before values, once each, in source
-   order. Remove synthetic unlabeled `syntax.Argument` lists, the
-   `entry_id` lookup, record constructor inference and extraction of
-   arguments from a nominal entry. Make the record `construct` helper
-   private once its last external call disappears.
-4. Typed empty literals call `empty`. Nonempty literals pass one owned
-   `List[(Key, Value)]` to `from_entries`. Preserve constructor signature,
-   list and owner dependencies, accessibility and proof obligations.
-   Keep name resolution and invalidation in their current layers.
-5. Remove `Item.Entry`, `Field.EntryKey` and `Field.EntryValue` from
+Keep the parsed `syntax.Entry` with its two source nodes. Keep the
+`FiniteMapLiteral` branch and `core.Entry` for proof terms. The remaining
+runtime work in [sequences.map_literal](../strat/type_checker/sequences.strat)
+is selecting the owner and passing a list of pairs to its constructor.
+
+1. Use the expected `SortedMap` or default to `Map`. Dispatch a typed
+   empty literal directly to `construct_empty`. Preserve `TypesUndetermined`
+   for an untyped `[:]`. Empty literals need no entry, list or
+   `from_entries` dependency.
+2. For a known target use its key and value arguments as the tuple
+   context. Otherwise infer the first pair once and use its component
+   types for the target and subsequent entries. Keep one traversal.
+   Evaluate key then value in source order. Preserve integer narrowing,
+   variant inference, diverging expressions and ownership conversions.
+3. Use `infer_owned` for runtime components and check their types at the
+   original expressions. Share the construction of a typed Core tuple
+   with the `Tuple` arm in [root.strat](../strat/type_checker/root.strat).
+   Pass already checked elements and an origin. A written tuple keeps
+   its origin. A synthesized pair gets a fresh Core node and a desugared
+   origin. Do not build temporary syntax, clone expressions, borrow a
+   key's node ID or infer a component twice.
+4. Reuse `list_type`, `constructor` and the local `sequences.construct`
+   for the owned list and `from_entries` call. Keep the existing input
+   and result checks. Share the final sequence construction with
+   `sequences.literal` if it is identical. Keep array, viewed-list and
+   proof cases out of the map path. Avoid a generic literal framework.
+5. Delete the `entry_id` requirement, synthetic arguments, record
+   inference and extraction of nominal type arguments. Make the separate
+   record helper `type_checker.construct` private. Retain dependencies
+   on the actual target, types and selected method. Preserve name
+   resolution, accessibility and invalidation at their existing layers.
+6. Remove `Item.Entry`, `Field.EntryKey` and `Field.EntryValue` from
    `standard_library/well_known.strat`, including enumeration, paths,
-   synthesis, field owners, indices and names. Follow the deletion through
-   dependency registration and generated fixtures. Keep `EntryCursor`,
-   the map types and their still-used methods. Check for newly unused
-   imports and helpers.
-
-Compare the result with `sequences.literal`. Share existing list construction,
-element validation and constructor calls where their semantics agree.
-Preserve inference for variants, diverging expressions and numeric literals.
-Avoid manufacturing syntax nodes or reusing a key's node ID for a pair.
+   synthesis, owners, indices and names. Remove any now-unused imports,
+   registration and fixtures. Keep `EntryCursor` and its protocol.
 
 #### One representation for entries
 
@@ -206,7 +200,7 @@ Avoid manufacturing syntax nodes or reusing a key's node ID for a pair.
 | --- | --- |
 | `Map.element`, `SortedMap.element` | `view (Key, Value)` |
 | `Map.map` | A callback with one tuple parameter, preserving effects and cost |
-| `Map.remove_at`, `SortedMap.take_entry`, LRU eviction | An owned pair, inside the existing option where applicable |
+| `Map.remove_at`, LRU eviction | An owned pair, inside the existing option where applicable |
 | `EntryCursor.model`, `EntryCursor.next` | `Sequence[(Key, Value)]`, `Option[(Key, Value)]` |
 | Both `from_entries` methods and sorted storage | `own List[(Key, Value)]` on input, one list in sorted storage |
 | Sorted `first`, `last`, `before`, `after`, `at_or_before`, `at_or_after` | `Option[(view Key, view Value)]` borrowing the receiver |
@@ -214,51 +208,68 @@ Avoid manufacturing syntax nodes or reusing a key's node ID for a pair.
 | Sorted `in_range`, keys and values storage | `view List[(Key, Value)]` |
 | Sorted `cursor`, `reversed` | `list.ListCursor[(Key, Value)]`, `list.Reversed[(Key, Value)]` |
 
-In [map.strat](../standard/map.strat), delete the public `Entry` declaration.
-Keep `StoredEntry` for the hash, chain link and stored fields. Destructure
-the input once in `from_entries`, hash before moving the key, and retain
-the storage capacity and linking proofs. Return the removed pair directly
-from `remove_at`. Discard the key in `take`. Keep `EntryCursor` because it
-consumes stored entries and omits table metadata. Do not copy keys or
-values to satisfy a borrow.
+#### Hash maps and proofs
 
-- Convert `entry_pairs` and `entries_model` together. Keep one ordered
-  sequence projection shared by the map model and cursor. Use tuple
-  patterns in the functions passed to `to_map`. Preserve identity of each
-  component, uniqueness, length, membership, lookup and size in
-  `modeled_keys`. Audit rehashing, insertion, replacement and removal proofs.
-- Rewrite `entry_values_sum`, both quantified measures in `Map.cursor`,
-  `EntryCursor.next` and the cursor model equations. Preserve the connection
-  to `values().model()`, the sum for every measure, the unconsumed suffix
-  and exact progress. Retain `entry_keys` and `entry_values` where consumers
-  depend on their separate projections.
-- Prefer destructuring once per contract block. For repeated quantified
-  access use a shared transparent proof projection only when it removes
-  repeated logic. Keep it internal and domain-specific. Use `identical`
-  for identity claims. Equality can collapse distinct representatives.
+Delete the public `Entry` declaration in [map.strat](../standard/map.strat).
+Keep `StoredEntry` because it also stores the hash and chain link. Keep
+`EntryCursor` because it consumes those entries and yields only the pair.
+Destructure once in `from_entries`, hash before moving the key, and
+preserve capacity and linking proofs. Let `remove_at` return the pair
+needed for LRU eviction. Discard the key in `Map.take`.
 
-In [collections.strat](../standard/collections.strat), migrate `SortedMap`,
-`SortedMapKeys`, `SortedMapValues` and `ordered_entries` together. Preserve
-strict ordering, lower and upper bound lemmas, search indices, last-value
-selection for duplicate keys in sorted construction, and the distinct-key
-precondition on hash map construction. Keep the same ordering algorithm
-and comparator on keys alone. Comparing whole tuples would impose a
-constraint on `Value` and change duplicate handling.
+- Convert `entry_pairs` and `entries_model` in place. Keep one ordered
+  projection shared by the map model and cursor. Both map families use
+  `entries_model` and `Sequence.to_map`. Destructure in its two callbacks.
+  Retain `entry_keys` and `entry_values` for the set, hashing and value
+  models. Preserve length, identity, uniqueness, lookup and size through
+  insertion, rehashing, replacement and removal.
+- In `Map.cursor` and `EntryCursor.next`, preserve exact remaining length,
+  head identity, the unconsumed suffix, agreement with `values().model()`
+  and the sum for every measure. Use `identical` for identity claims.
+- `stored_entry_values_sum` and `entry_values_sum` both remove the last
+  element to prove equal sums. Replace both inductions with one private
+  theorem over two equal-length sequences whose measures agree at each
+  index. The existing `sum_of_equal_measures` covers one sequence.
+  Discharge the pointwise premise at the cursor and removal sites from
+  the existing projection contracts. Keep this reduction only if it
+  deletes both recursions without adding adapters or weakening proofs.
 
-Reuse `value_at` for mutable access when the caller has the required bounds
-and its postconditions suffice. Destructure the borrowed slot once there.
-Preserve key identity, callback count, `views` clauses and failure behavior
-in `update`, indexing and replacement. Review `retain`, `take`, LRU
-`insert` and removal for partial moves. Remove a private helper only when
-its last distinct obligation has disappeared. Keep direct slices, list
-cursors and reversed views. No new cursor or list conversion is needed.
+#### Sorted maps
+
+Use a single list of pairs in [collections.strat](../standard/collections.strat).
+Borrow it for keys, values and ranges. Return its existing cursor and
+reversed view. Preserve last-value selection in `ordered_entries` and the
+distinct-key precondition of hash map construction. Sort by key alone.
+Comparing whole tuples would constrain `Value` and change duplicate handling.
+
+- Move the body of private `take_entry` into `take`. Destructure the
+  removed pair once and return its value. Have `remove` discard the
+  result of `take`. Neither caller needs the removed key. Delete
+  `take_entry` and the option-remapping match. Preserve the search,
+  ordering lemmas, absence proof and `views in self`.
+- Use `entries.first()` and `entries.last()` directly. Use
+  `entries.get(position)` after `index_at_or_after` or `index_after`
+  for successor queries. Keep the positive-index check before subtracting
+  one in predecessor queries. Keep `pop_last` on `try_pop` and keep
+  `in_range` as a slice. Verify the list view types and postconditions
+  discharge each existing public contract.
+- Destructure the mutable slot in `value_at`. Route `get_mut`,
+  `get_or_insert`, `at_mut` and `update` through it when their bounds
+  and borrow contracts suffice. Preserve the exact key identities in
+  `replace_value_at` and the single callback invocation in `update`.
+  Preserve the precise place when a proof needs it. Avoid a second
+  accessor or fresh lookup.
+- Destructure once in a contract block or match. Use a shared internal
+  transparent proof function only for a repeated projection that cannot
+  be expressed clearly at its use sites. Keep quantifier triggers
+  effective. Preserve the strict-order, search, range and retention
+  invariants. Strat rejects `pair.0`.
 
 Migrate `binary.write_map`, the map writer in `serialization`,
 `FixedEnvironment.variables` and memory filesystem operations in `files`.
-Preserve key-before-value output, iteration order and duplicate handling.
-Check both generic reflection of a standalone pair and the dedicated map
-encoding. A tuple reflects as `Tuple` and a nominal record as `Record`.
-A tree encoder may change a standalone entry from an object to a list.
+Preserve key-before-value output and iteration order. Check standalone
+pairs separately from dedicated map encoding. Generic reflection sees
+`Tuple` instead of `Record`, so an entry may serialize as a list.
 
 ### 4. Remove the other nominal pairs
 
@@ -291,14 +302,16 @@ Paths in this section are relative to `strat/` unless stated otherwise.
 - In `lexer/root.strat`, remove the `tuple` lookahead for a following
   `type` and the `internal` recovery starter. Keep normal identifier
   lexing. In `parser/atoms.strat`, remove `ContextualKeyword.Tuple` and
-  both spelling mappings. Remove it from `begins_after_internal`.
-- In `parser/definitions.strat`, remove the modifier branch, optional
-  span, validity test and `MisplacedTuple` report. Parse fields directly.
+  both spelling mappings.
+- In `parser/definitions.strat`, remove `Tuple` from `begins_after_internal`.
+  Delete the modifier branch, optional span, validity test and
+  `MisplacedTuple` report. Parse fields directly.
   Collapse the extra arguments at every caller. Remove the special
-  unexpected-name branch before `type`. Simplify `report_unexpected_name`
-  for its remaining `const` and `static` use. Preserve recovery at the next
-  definition. Ensure an old declaration always produces a diagnostic,
-  even if recovery parses the following record.
+  unexpected-name branch before `type`. Inline `report_unexpected_name`
+  at its only remaining call for `const` and `static`. Pass the reserved
+  word code and suggestion directly to `report_quoting`. Keep the quoted
+  span and token consumption. Recover at the next definition. Diagnose the
+  obsolete modifier even when recovery parses the following record.
 - Keep tuple expressions, types, statement patterns, parenthesized
   patterns and the capitalized `Tuple` reflection arm. Leave the
   `type` contextual keyword and foreign type parsing intact.
@@ -321,7 +334,7 @@ Paths in this section are relative to `strat/` unless stated otherwise.
   `backend/structural`, `prover/{occurrences,encoding}` and `compilation`.
 - Bump `database/tables.strat`'s format version once for the combined
   incompatible persisted changes. Use the next free version at merge
-  time, currently 101. Include changes to encoded syntax, diagnostic
+  time. Include changes to encoded syntax, diagnostic
   discriminants and well-known items in the audit even if Core stays
   frozen. Verify the existing version mismatch path rejects or rebuilds
   stale data before decoding rows. Keep normal incremental reuse within
@@ -340,15 +353,17 @@ Paths in this section are relative to `strat/` unless stated otherwise.
   dispatch paths into it. Delete the temporary list built from record
   fields, positional field lookup, named-field order scan and its
   diagnostic payload. Preserve the distinction between bare tuple
-  patterns and parenthesized fields. Share tuple arity and child binding
-  logic where possible without allocating a converted pattern tree.
+  patterns and parenthesized fields. Reuse recursive `bind` and the same
+  arity diagnostic. Keep the two small syntax traversals if merging
+  them would require a temporary list, an adapter or a mode flag.
   Reject labels and rest on a tuple as before. Preserve refinement
   unwrapping in the existing path. Check diagnostic precedence for
   opaque or inaccessible records explicitly.
 - Retain named record and variant matching, singleton shorthand, rest,
   visibility, repeated and omitted fields, substitutions and proof
-  erasure. Consolidate duplicate field lookup for a labeled pattern
-  and a same-name binding if both still report the correct source node.
+  erasure. Resolve the name and child for labeled fields and shorthand,
+  then use one lookup and one unknown-field diagnostic at the name.
+  Handle rest and the single-field exception before lookup.
   Leave coverage checking and MIR lowering on existing Core forms.
 
 **Diagnostics and tools**
@@ -412,17 +427,18 @@ as retired claims in the PR.
 
 - In `integration-tests/inference/tuples`, preserve the previous-binding
   initializer test with a tuple swap. Keep wrong arity on a map loop,
-  tuple length mismatch, positional patterns on ordinary records and
+  tuple length mismatch, rejection of bare positional patterns on records and
   the nine-element hash bound. Rename the existing parenthesized map
   loop test and the lambda test in `inference/patterns` to describe their
   actual inputs. Keep the first matching alternative in the codegen
   or-pattern test observable. Keep tests of early exit and temporary
   lifetimes.
-- In `strat/backend/ssa/{members,switch_forms,switches}.tests.strat`
-  and `backend/optimization/threading.tests.strat`, migrate `Written` and
-  `Computed`. Keep records when fields distinguish same-typed bounds or
-  targets. Use tuples for positional data with no named consumers.
-  Preserve the optimization assertions. In `pipeline/resolve.tests.strat`,
+- Delete the three `Written` declarations in `strat/backend/ssa`.
+  Use pairs in `members.tests.strat` and triples in `switch_forms.tests.strat`
+  and `switches.tests.strat`. Retain the existing range validation,
+  dispatch and result assertions. In `backend/optimization/threading.tests.strat`,
+  replace the `Computed` constructor and its immediate destructuring
+  with a tuple parameter to `join_computed`. In `pipeline/resolve.tests.strat`,
   delete `ExpectedMessage` and its one-element loop. Pass the only input
   directly to the existing diagnostic check.
 - Migrate map stubs in `pipeline/{frontend_database,whole_programs}.tests.strat`
@@ -443,51 +459,45 @@ as retired claims in the PR.
   borrow, eviction and early termination with owned elements. Check
   a borrowed element cannot escape a temporary. Use small distinct
   inputs that reveal swaps. Keep dedicated map serialization tests and
-  check round trips for the memory store, including malformed images.
+  check memory store round trips. In a separate test, load an otherwise
+  valid image with a correct checksum and two entries for one key.
+  Expect corruption from duplicate detection. A damaged checksum would
+  exercise the wrong path.
 - Preserve tuple ordering and map-key behavior in `core.tests.strat`,
   stable sorting with equal keys, enumeration indices, zip short
   circuiting, moved option payloads, split endpoints, UTF-8 byte offsets
   and view provenance. Check the changed proof contracts in CI. Preserve
   actual parser, binary, compression and Unicode behavior independently
   of representation.
-- Extend the incremental suite with an edit to a map constructor
-  dependency if existing scenarios do not exercise it. Change the expected map key type in an imported
-  application declaration so a literal crosses an integer bound. Compare
-  cached and clean reports in the runner's usual directions. Assert
-  exact dependency rows or recomputation in database or pipeline tests.
-  Exercise edits to the actual `from_entries` signature in a pipeline
-  database fixture with a stub library. Keep the archived-standard test
-  independent of source availability.
+- Exercise a change to the `from_entries` signature in the pipeline
+  database fixture with an archived stub library. Check invalidation
+  for nonempty literals and independence of the empty path. If existing
+  incremental scenarios miss the dependency, edit an imported map key
+  type so a literal crosses an integer bound. Let the incremental runner
+  compare cached and clean reports in both directions.
 
 ## Verification and delivery
 
-Start each command at the worktree root. Derive the package list from
-the actual diff and each enclosing `strat.toml`. Use the installed
-release for changed compiler packages and tools. A test of the checker
-can run under the release while exercising the new checker on a string.
-Use the checkout compiler for consumers that require the new library.
-On macOS first set the compiler and SDK as described in AGENTS.md.
+Work from the implementation worktree root. On macOS set the compiler
+and SDK as described in AGENTS.md.
 
-1. Run `strat test -C <package>` once per edited compiler package and
-   tool. Include the lexer, standard library metadata, nested backend
-   packages, pipeline and all migrated consumers. Check changed standalone
-   compiler corpus programs individually with the appropriate compiler.
-   The Tools workflow selects `tools/strat-*` and has separate handling
-   for Wasm. It does not cover every corpus program.
-2. Build the checkout toolchain following the [README](../README.md).
-   Keep the release on PATH. Rebuild after compiler changes. Run only
-   tests of changed standard modules with this toolchain. Adjust the
-   file list to match the final diff. Add a focused test for DER through
-   its existing caller or a new module test if required.
+1. With the release on PATH, run `strat test -C <package>` for each
+   edited compiler package and tool. Derive packages from the diff and
+   enclosing manifests, including nested backend packages. Check changed
+   standalone compiler corpus programs individually.
+2. Build Stage 1 following the [README](../README.md). Check the compiler
+   against the checkout library. Adjust module tests to the final diff.
+   Include `x509.tests.strat` for its existing call to `der.parse`.
 
 ```sh
 tools/make-toolchain-prefix.sh _build/toolchain
 strat install --skip-proofs --root _build/toolchain --name strat strat/driver
+_build/toolchain/bin/strat check --skip-proofs -C strat/driver
 _build/toolchain/bin/strat test -C standard --skip-proofs \
   core.tests.strat list.tests.strat option.tests.strat text.tests.strat \
   map.tests.strat collections.tests.strat unicode.tests.strat \
   compression.tests.strat binary.tests.strat serialization.tests.strat \
-  environment.tests.strat files.tests.strat
+  environment.tests.strat files.tests.strat x509.tests.strat
 ```
 
 3. For changed GUIDE blocks run all root and site doctests. Use the
@@ -516,7 +526,10 @@ _build/toolchain/bin/integration-tests-runner \
 
 5. Review the diff for obsolete imports, test-only grants, unreachable
    branches, redundant visibility, dead proof helpers and duplicate
-   projections. Search tracked paths as well as contents. Classify hits
+   projections. Check for obsolete paths after each replacement.
+   In particular, look for a second entry type, a second mutable slot
+   accessor, a second tuple checker or a third sum induction. Search
+   tracked paths as well as contents. Classify hits
    for `tuple type`, `RecordKind`, `is_tuple`, `MisplacedTuple`,
    `misplaced_tuple`, `types.out_of_order`, `TuplePatternOutOfOrder`,
    `bind_tuple_record`, `AnonymousTuplePatternArity`, `core.Indexed`,
@@ -524,18 +537,11 @@ _build/toolchain/bin/integration-tests-runner \
    Keep unrelated cursor, tuple, syntax and proof concepts. Check
    negative fixtures and historical prose manually. Inspect the final
    diff for weakened postconditions, added capabilities and hidden copies.
-6. Push and open the implementation PR as soon as the work is ready,
-   including when local tests are still running. List the accepted
-   decisions, retired claims, Core review outcome and verification status.
-   Leave the full standard proofs, self-hosted compiler build and proofs,
-   full integrations, tool matrix and document suite to CI. Fix failures
-   and push again. Wait for explicit merge instructions and passing CI.
-   After merging, delete the remote branch, worktree and local branch,
-   then update the main checkout.
+6. Push and open the implementation PR when ready, even if local tests
+   are running. Report the decisions, retired claims, Core review and
+   verification status. Leave full proofs, the Stage 2 build, full
+   integrations and the tools matrix to CI. Fix failures and push again.
+   Follow AGENTS.md for merge approval and cleanup.
 
-The change is complete when the release builds the compiler, the checkout
-compiler checks its own sources with the new library, both map families
-use the same pair representation, and the surviving language, ownership,
-proof, cost and incremental claims pass. Remove this implementation plan
-once the durable decisions and migration guidance are in the GUIDE and
-the approved Core documentation.
+Remove this plan when the GUIDE and approved Core documentation capture
+the lasting decisions and the implementation passes CI.
