@@ -18,6 +18,8 @@ use standard.console
 use standard.environment
 use standard.random
 use standard.time
+use standard.tasks
+use standard.network
 
 public fn identity(x: UInt32) -> UInt32 { x }
 public fn negative(x: Int8) -> Bool { x == -1 }
@@ -44,6 +46,47 @@ foreign nonblocking fn draw(bytes: List[UInt8]) -> UInt32 from "strat_applicatio
   can system.foreign_io
 
 public fn paint(bytes: List[UInt8]) -> UInt32 can system.foreign_io { draw(bytes) }
+public fn unsupported() -> Bool can network.resolve {
+  network.resolve("localhost") is Ok(_)
+}
+
+public fn parallel() -> Bool can tasks.Run, browser.fetch {
+  concurrent {
+    let left = download("/data", 3)
+    let right = download("/other", 3)
+  }
+  left == [1, 2, 3] && right == [4, 5]
+}
+
+public fn rendezvous(x: UInt32) -> UInt32 can tasks.Run, run_forever {
+  let queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
+  concurrent {
+    { let _ = queue.send(x) }
+    let received = queue.receive()
+  }
+  received.unwrap_or(0)
+}
+
+public fn nested() -> Bool can tasks.Run, time.Clock, run_forever {
+  concurrent {
+    let value = rendezvous(13)
+    let result = tasks.with_timeout(time.Duration.seconds(60), fn() { 7 })
+  }
+  value == 13 && result == Some(7)
+}
+
+public fn blocked() can tasks.Run, run_forever {
+  let queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
+  let _ = queue.receive()
+}
+
+public fn crash() can tasks.Run, panic, time.sleep {
+  concurrent {
+    { pause() }
+    { fail() }
+  }
+}
+
 fn hidden() {}
 `
 
@@ -88,7 +131,9 @@ try {
   await timer
   const received = await other
   const limited = await left.download('/data', 2)
-  const passed = timer instanceof Promise && blocked && left.identity(5) === 5
+  const parallel = await left.parallel()
+  const nested = await right.nested()
+  const passed = parallel && nested && timer instanceof Promise && blocked && left.identity(5) === 5
     && String(received) === '1,2,3' && limited.length === 0 && left.paint(received) === 1
     && String(first) === '255,127,0' && String(second) === '1'
     && fallback.identity(7) === 7 && image.browser() && typeof image.random_word() === 'bigint'
@@ -105,6 +150,7 @@ async function chromium() {
     const send = (type, body) => response.writeHead(200, { 'Content-Type': type }).end(body)
     switch (request.url) {
       case '/': return send('text/html', page)
+      case '/other': return send('application/octet-stream', Buffer.from([4, 5]))
       case '/data': return send('application/octet-stream', Buffer.from([1, 2, 3]))
       case '/async.mjs': return send('text/javascript', readFileSync(file('async.mjs')))
       case '/async.wasm': return send('application/wasm', readFileSync(file('async.wasm')))
@@ -198,7 +244,7 @@ try {
     const word: bigint = api.wide(3n)
   `)
   execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022', file('consumer.mts')])
-  select(['identity', 'paint', 'pause', 'download'])
+  select(['identity', 'paint', 'pause', 'download', 'parallel', 'nested', 'rendezvous', 'blocked', 'crash'])
   execFileSync(compiler, [...build, '-o', file('async.wasm')])
   const asyncModule = new WebAssembly.Module(readFileSync(file('async.wasm')))
   const asyncLibrary = await import(pathToFileURL(file('async.mjs')))
@@ -213,6 +259,13 @@ try {
     assert.throws(() => drawing.paint(output), /Reentrant/)
     await pending
     assert.equal(drawing.identity(2), 2)
+    assert.equal(await drawing.rendezvous(17), 17)
+    assert.equal(await drawing.nested(), true)
+    await assert.rejects(drawing.blocked(), /deadlock/)
+    assert.throws(() => drawing.identity(1), /Failed Strat instance/)
+    const crashing = await asyncLibrary.instantiate(asyncModule, { draw() { return 0 } })
+    await assert.rejects(crashing.crash(), /browser failure/)
+    assert.throws(() => crashing.identity(1), /Failed Strat instance/)
     const invalid = await asyncLibrary.instantiate(asyncModule, { draw() { return -1 } })
     assert.throws(() => invalid.paint(output), RangeError)
     assert.throws(() => invalid.identity(1), /Failed Strat instance/)
@@ -236,6 +289,7 @@ test group "isolation" {
   refuse('guarded', /caller evidence/)
   refuse('missing', /unknown browser export/)
   refuse('hidden', /public monomorphic/)
+  refuse('unsupported', /app\.unsupported ->/, 1)
   refuse('then', /reserved browser export/)
 } finally {
   rmSync(directory, { recursive: true, force: true, maxRetries: 3 })
