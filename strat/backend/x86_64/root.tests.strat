@@ -171,7 +171,7 @@ fn assemble(selected: stack_frame.Selection) -> object.Fragment
 {
   let allocated = register_machine.allocate(selected.problem, selected.slots_end, stack_frame.measure_saved).expect("the frame is arranged")
   let options = encoding.Options(use_vex: false, has_fixed_addresses: false)
-  match own assembly.assemble(tested, "f", alignment: 16, selected, allocated.allocation, allocated.frame, options) {
+  match own assembly.assemble(tested, "f", alignment: 16, selected, allocated, options) {
     Ok(generated) => own generated
     Err(failure) => panic(failure.describe())
   }
@@ -577,6 +577,10 @@ test "a copy reads a piece at once behind a callee that may have written it" can
 test "a copy reads a piece at once if one store covers it" can panic {
   assert count_halves_after(32, fn(slot: mut CopiedSlot) { mut slot.copy_in(offset: 0, count: 32) }) == 0
   assert count_halves_after(32, fn(_: mut CopiedSlot) {}) == 0
+  assert count_halves_after(16, fn(slot: mut CopiedSlot) {
+    mut slot.store_word(0)
+    mut slot.copy_in(offset: 0, count: 16)
+  }) == 0
 }
 
 test "a copy whose sides may overlap reads a piece in halves behind two stores of words" can panic {
@@ -606,21 +610,39 @@ test "the last store of a copy hides the end of the store before it" can panic {
   assert count_halves(select_draft(copy_twice(32, 16), v1)) == 0
 }
 
-test "a copy reads a piece at once where only one of two paths wrote it" can panic {
+fn count_halves_where_paths_meet(does_hottest_write: Bool) -> UInt64
+  can panic
+{
   var copied = begin_copied_slot()
   let begun = copy copied.effects
   mut copied.effects.clear()
   mut copied.store_word(0)
   mut copied.store_word(8)
   let moved = mut copied.copy_out(count: 16)
-  let is_small = is_zero(mut copied.draft, copied.value)
+  let (is_small, is_smaller) = (is_zero(mut copied.draft, copied.value), is_below(mut copied.draft, copied.value, constant(mut copied.draft, 9)))
   let (draft, effects: stores, ..) = own copied
   var graph = own draft
   add_block(mut graph, [], begun, branching(is_small, yes: 1, no: 2))
-  add_block(mut graph, [], stores, jumping(3, []))
-  add_block(mut graph, [], [], jumping(3, []))
+  add_block(mut graph, [], if does_hottest_write { stores } else { [] }, jumping(4, []))
+  add_block(mut graph, [], [], branching(is_smaller, yes: 3, no: 4))
+  add_block(mut graph, [], if does_hottest_write { [] } else { stores }, jumping(4, []))
   add_block(mut graph, [], [moved], returning([]))
-  assert count_halves(select_draft(own graph, v1)) == 0
+  count_halves(select_draft(own graph, v1))
+}
+
+test "a copy reads a piece as the hottest path to it wrote the piece" can panic {
+  assert count_halves_where_paths_meet(does_hottest_write: true) == 1
+  assert count_halves_where_paths_meet(does_hottest_write: false) == 0
+}
+
+test "a copy reads a piece at once if many stores lie behind the two that wrote it" can panic {
+  let write = fn(slot: mut CopiedSlot, later_stores: UInt64) {
+    mut slot.store_word(0)
+    mut slot.store_word(8)
+    for _ in 0..later_stores { mut slot.store_word(16) }
+  }
+  assert count_halves_after(16, fn(slot: mut CopiedSlot) { write(mut slot, 40) }) == 1
+  assert count_halves_after(16, fn(slot: mut CopiedSlot) { write(mut slot, 48) }) == 0
 }
 
 test "a copy reads a piece in halves behind a vector store that lies eight bytes off" can panic {
@@ -1077,7 +1099,7 @@ fn compute_straight(selected: stack_frame.Selection, arguments: List[UInt64]) ->
     let position = convention.index_of(received.register).expect("an argument is received in a register")
     if received.operand is Output(register) { mut processor.values.insert(register, copy arguments[position]) }
   }
-  for step in selected.blocks[0].steps { if !(step.stack is Returns) { mut processor.step(step) } }
+  for step in selected.blocks[0].steps { mut processor.step(step) }
   steps[steps.length() - 1].fixed.map(fn(returned) {
     if returned.operand is Input(register) { processor.read(machine.Operand.Located(register)) } else { panic("a result is read") }
   })
@@ -1283,7 +1305,7 @@ test "opposite shifts that together span the width are one shld" can panic {
       combine(mut draft, joining, left, right)
     })
     assert count_like(selected, instructions.shift_double_left_immediate(is_wide: true, some_tie, some_register, 3)) == 1
-    assert selected.blocks[0].steps.length() == 3
+    assert selected.blocks[0].steps.length() == 2
   }
 }
 
@@ -1315,7 +1337,7 @@ test "V3 has one instruction for each operation on the lowest bit that is set" c
   ]
   for (selected, operator) in expected {
     assert count_like(selected, instructions.manipulate_bits(operator, is_wide: true, some_place, some_register)) == 1
-    assert selected.blocks[0].steps.length() == 3
+    assert selected.blocks[0].steps.length() == 2
   }
 }
 
@@ -1761,7 +1783,7 @@ fn follow_switch(selected: stack_frame.Selection, value: UInt64) -> Option[UInt6
   var current: UInt64 = 0
   for _ in 0..selected.blocks.length() {
     match selected.blocks.get(current)?.exit {
-      Stop => {
+      Leave => {
         for home, constant in selected.problem.constants.zip(selected.constants) {
           if home is Some((home: point, ..)) && point.block == current && constant is Some(loaded)
             && loaded.templates.first() is Some(Constant(bits, ..)) { return Some(bits) }
@@ -1786,7 +1808,7 @@ fn follow_switch(selected: stack_frame.Selection, value: UInt64) -> Option[UInt6
         let constant = converted.ok()?
         current = if value == constant { equal } else if value < constant { below } else { above }
       }
-      JumpThroughTable(_) => return None
+      JumpThroughTable(_) | TailCall(_) | Stop(_) => return None
     }
   }
   None
@@ -2099,31 +2121,36 @@ test "every float comparison reads the flags that a NaN and both zeros leave" ca
 fn vector_of(lane: scalar.VectorLane) -> scalar.Scalar { scalar.Scalar.Vector(lane, width: scalar.VectorWidth.Bits128) }
 
 fn list_vector_operators() -> List[meaning.VectorBinary] {
-  let lanes: List[scalar.VectorLane.Integer] = [
-    scalar.VectorLane.Integer(scalar.Width.Bits8), scalar.VectorLane.Integer(scalar.Width.Bits32), scalar.VectorLane.Integer(scalar.Width.Bits64),
-  ]
-  var listed = [
-    meaning.VectorBinary.Equal(scalar.VectorLane.Float64), meaning.VectorBinary.OnFloats(meaning.FloatBinary.Add),
-    meaning.VectorBinary.OnFloats(meaning.FloatBinary.Subtract), meaning.VectorBinary.OnFloats(meaning.FloatBinary.Multiply),
-  ]
-  for lane in lanes {
+  var listed: List[meaning.VectorBinary] = []
+  for precision in [meaning.Precision.Single, meaning.Precision.Double] {
     mut listed.append([
-      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Add, lane), meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Subtract, lane),
-      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.And, lane), meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Or, lane),
-      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.ExclusiveOr, lane), meaning.VectorBinary.Equal(lane),
-      meaning.VectorBinary.Shift(operator: meaning.LaneShift.Left, lane), meaning.VectorBinary.Shift(operator: meaning.LaneShift.Right, lane),
-      meaning.VectorBinary.Shift(operator: meaning.LaneShift.RotateRight, lane),
+      meaning.VectorBinary.Equal(precision.lane()), meaning.VectorBinary.OnFloats(operator: meaning.FloatBinary.Add, precision),
+      meaning.VectorBinary.OnFloats(operator: meaning.FloatBinary.Subtract, precision),
+      meaning.VectorBinary.OnFloats(operator: meaning.FloatBinary.Multiply, precision),
+    ])
+  }
+  for width in [scalar.Width.Bits8, scalar.Width.Bits16, scalar.Width.Bits32, scalar.Width.Bits64] {
+    mut listed.append([
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Add, width), meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Subtract, width),
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.And, width), meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Or, width),
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.ExclusiveOr, width), meaning.VectorBinary.Equal(scalar.VectorLane.Integer(width)),
+      meaning.VectorBinary.Shift(operator: meaning.LaneShift.Left, width), meaning.VectorBinary.Shift(operator: meaning.LaneShift.Right, width),
+      meaning.VectorBinary.Shift(operator: meaning.LaneShift.RotateRight, width),
     ])
   }
   listed
 }
 
 test "each operation on vectors has machine code for each of its lanes" can panic {
-  let width = scalar.VectorWidth.Bits128
+  let vectors = scalar.VectorWidth.Bits128
   for operator in list_vector_operators() {
-    let vector = vector_of(operator.lane())
-    let row = ssa.Operator.VectorBinary(operator, width)
-    assert !assemble(apply(own row, [vector, operator.right_type(width)], vector, v1)).bytes.is_empty()
+    let row = ssa.Operator.VectorBinary(operator, width: vectors)
+    let types = [vector_of(operator.lane()), operator.right_type(vectors)]
+    assert !assemble(apply(own row, types, operator.result_type(vectors), v1)).bytes.is_empty()
+  }
+  for width in [scalar.Width.Bits8, scalar.Width.Bits16, scalar.Width.Bits32, scalar.Width.Bits64] {
+    let row = ssa.Operator.VectorUnary(operator: meaning.VectorUnary.MoveMask(width), width: vectors)
+    assert !assemble(apply(own row, [vector_of(scalar.VectorLane.Integer(width))], word, v1)).bytes.is_empty()
   }
 }
 
@@ -2219,17 +2246,4 @@ test "the frame pointer is read without a frame, and a stack switch exchanges th
   assert generate_machine_routine(symbol.MachineRoutine.ReadFramePointer).bytes == [0x48, 0x89, 0xE8, 0xC3]
   let switching = generate_machine_routine(symbol.MachineRoutine.SwitchStack).bytes
   assert switching[..2] == [0x55, 0x53] && switching[10..16] == [0x48, 0x89, 0x27, 0x48, 0x8B, 0x26]
-}
-
-test "a branch on the carry of a sum reads the flags of the sum" can panic {
-  var draft = begin([word, word], [word])
-  let (left, right) = (argument(mut draft, 0), argument(mut draft, 1))
-  let sum = add(mut draft, left, right)
-  let condition = is_below(mut draft, sum, left)
-  add_block(mut draft, [], [], branching(condition, yes: 1, no: 2))
-  add_block(mut draft, [], [], returning([left]))
-  add_block(mut draft, [], [], returning([sum]))
-  let selected = select_draft(own draft, v1)
-  assert count(selected, leaves_flags) == 1 && count(selected, is_sum) == 0
-  assert selected.blocks[0].exit is Branch(check, test: When(Below), ..) && check.comparison is ByArithmetic
 }

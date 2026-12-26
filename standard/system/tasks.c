@@ -35,38 +35,29 @@ static int signal_reader = -1, signal_writer = -1, poller = -1;
 static int timer = -1;
 #endif
 
-#define LOCK(name) \
-  static pthread_mutex_t name##_mutex = PTHREAD_MUTEX_INITIALIZER; \
-  bool lock_##name(void) { return pthread_mutex_lock(&name##_mutex) == 0; } \
-  bool unlock_##name(void) { return pthread_mutex_unlock(&name##_mutex) == 0; }
-#define CONDITION(name) \
-  static pthread_cond_t name##_condition = PTHREAD_COND_INITIALIZER; \
-  bool signal_##name(void) { return pthread_cond_signal(&name##_condition) == 0; } \
-  bool await_##name(void) { return pthread_cond_wait(&name##_condition, &name##_mutex) == 0; }
+static pthread_mutex_t start_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-LOCK(pool)
-LOCK(monitor)
-LOCK(main_thread)
-LOCK(interrupter)
-LOCK(timers)
-LOCK(poller)
-LOCK(signals)
-LOCK(preparation)
-CONDITION(pool)
-CONDITION(monitor)
-CONDITION(main_thread)
-
-static uint64_t held_task;
-
-void change_held_task(uint64_t task) { __atomic_store_n(&held_task, task, __ATOMIC_SEQ_CST); }
-
-bool is_held_task(uint64_t task) { return __atomic_load_n(&held_task, __ATOMIC_SEQ_CST) == task; }
-
-void rouse_held_task(uint64_t task) {
-  if (is_held_task(task) && !(lock_main_thread() && signal_main_thread() && unlock_main_thread())) abort();
+void lock_start(void) {
+  if (pthread_mutex_lock(&start_mutex) != 0) abort();
 }
 
-bool broadcast_pool(void) { return pthread_cond_broadcast(&pool_condition) == 0; }
+void unlock_start(void) {
+  if (pthread_mutex_unlock(&start_mutex) != 0) abort();
+}
+
+static pthread_cond_t conditions[] = { PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER };
+
+void signal_condition(uint64_t condition) {
+  if (pthread_cond_signal(&conditions[condition]) != 0) abort();
+}
+
+void broadcast_condition(uint64_t condition) {
+  if (pthread_cond_broadcast(&conditions[condition]) != 0) abort();
+}
+
+void await_condition(uint64_t condition, uint64_t mutex) {
+  if (pthread_cond_wait(&conditions[condition], (pthread_mutex_t *)(uintptr_t)mutex) != 0) abort();
+}
 
 static void create_caller_key(void) {
   if (pthread_key_create(&caller_key, NULL) != 0) abort();
@@ -99,20 +90,13 @@ void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, 
 
 static strat_callback_nothing worker_body, monitor_body, poller_body;
 static strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 waiter;
-static int has_callbacks;
-static pthread_mutex_t callbacks_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 void install_callbacks(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller,
                        strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 descriptor_waiter) {
-  if (pthread_mutex_lock(&callbacks_mutex) != 0) abort();
-  if (!has_callbacks) {
-    worker_body = worker;
-    monitor_body = monitor;
-    poller_body = event_poller;
-    waiter = descriptor_waiter;
-    has_callbacks = 1;
-  }
-  if (pthread_mutex_unlock(&callbacks_mutex) != 0) abort();
+  worker_body = worker;
+  monitor_body = monitor;
+  poller_body = event_poller;
+  waiter = descriptor_waiter;
 }
 
 int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, uint64_t ticket, bool has_limit,
