@@ -138,17 +138,22 @@ public type Problem(
   general: UInt64,
   floating_point: UInt64,
   callee_saved: UInt64,
+  definitions: List[Option[constraints.Definition]],
 )
   invariant constants.length() == classes.length() && needs.length() == blocks.length()
   invariant forall i in 0..blocks.length() => blocks[i].heat.region.index < regions.regions.length()
   invariant (general & floating_point) == 0
   invariant forall i in 0..blocks.length() => constraints.has_whole_edges(blocks, blocks[i])
   invariant constraints.has_no_critical_edge(blocks)
+  invariant definitions.length() == classes.length()
+  invariant forall i in 0..blocks.length() => constraints.records_block(definitions, index: i, blocks[i])
   invariant forall i in 0..blocks.length() => constraints.receives_variables(constants, blocks[i])
   invariant forall i in 0..blocks.length() =>
     forall j in 0..blocks[i].steps.length() =>
       constraints.defines_variables(constants, blocks[i].steps[j])
         && constraints.fits(classes, constants, blocks[i].steps[j], general, floating_point)
+        && (forall k in 0..blocks[i].steps[j].fixed.length() =>
+          constraints.is_fixed_soundly(classes, blocks[i].steps[j], general, floating_point, index: k))
 
 public fn Problem.create(
   classes: own List[RegisterClass], constants: own List[Option[Constant]], blocks: own List[Block], needs: own List[Need],
@@ -168,6 +173,8 @@ public fn Problem.create(
       forall j in 0..blocks[i].steps.length() =>
         constraints.defines_variables(constants, blocks[i].steps[j])
           && constraints.fits(classes, constants, blocks[i].steps[j], general, floating_point)
+          && (forall k in 0..blocks[i].steps[j].fixed.length() =>
+            constraints.is_fixed_soundly(classes, blocks[i].steps[j], general, floating_point, index: k))
   {
     let steps = blocks[index].steps
     if !constraints.has_whole_edges(blocks, blocks[index]) { return Err(constraints.Defect.WrongEdge(source: index)) }
@@ -175,22 +182,64 @@ public fn Problem.create(
     for before_step in 0..steps.length()
       invariant forall j in 0..before_step =>
         constraints.defines_variables(constants, steps[j]) && constraints.fits(classes, constants, steps[j], general, floating_point)
+          && (forall k in 0..steps[j].fixed.length() =>
+            constraints.is_fixed_soundly(classes, steps[j], general, floating_point, index: k))
     {
       let point = MovePoint(block: index, before_step)
       if !constraints.defines_variables(constants, steps[before_step]) { return Err(constraints.Defect.WrongDefinition(point)) }
+      if !constraints.reads_known_values(count: classes.length(), steps[before_step]) { return Err(constraints.Defect.UnknownValue(point)) }
+      if constraints.find_unsound_fixed(classes, steps[before_step], general, floating_point) is Some(fixed) {
+        return Err(constraints.Defect.WrongFixedOperand(point, index: fixed))
+      }
       if !constraints.fits(classes, constants, steps[before_step], general, floating_point) { return Err(constraints.Defect.UnfitStep(point)) }
     }
   }
+  let definitions = constraints.list_definitions(blocks, count: classes.length())?
   if constraints.find_critical_target(blocks) is Some(target) { return Err(constraints.Defect.CriticalEdge(target)) }
-  Ok(Problem(own classes, own constants, own blocks, own needs, own regions, general, floating_point, callee_saved))
+  Ok(Problem(own classes, own constants, own blocks, own needs, own regions, general, floating_point, callee_saved, own definitions))
 }
 
 public type Location =
   | InRegister(register: PhysicalRegister)
   | InSpillSlot(slot: UInt64)
 
-public type Move(source: Location, target: Location, class: RegisterClass)
-  invariant source is InRegister(_) || target is InRegister(_)
+public type Move =
+  | Between(class: RegisterClass, source: PhysicalRegister, target: PhysicalRegister)
+  | Load(class: RegisterClass, slot: UInt64, target: PhysicalRegister)
+  | Store(class: RegisterClass, source: PhysicalRegister, slot: UInt64)
+
+public fn Move.class(self) -> RegisterClass
+  ensures result == (match self { Between(class, ..) | Load(class, ..) | Store(class, ..) => class })
+  cost allocations == 0
+{
+  match self { Between(class, ..) | Load(class, ..) | Store(class, ..) => class }
+}
+
+public fn Move.source(self) -> Location
+  ensures result == (match self {
+    Between(source, ..) | Store(source, ..) => Location.InRegister(source)
+    Load(slot, ..) => Location.InSpillSlot(slot)
+  })
+  cost allocations == 0
+{
+  match self {
+    Between(source, ..) | Store(source, ..) => Location.InRegister(source)
+    Load(slot, ..) => Location.InSpillSlot(slot)
+  }
+}
+
+public fn Move.target(self) -> Location
+  ensures result == (match self {
+    Between(target, ..) | Load(target, ..) => Location.InRegister(target)
+    Store(slot, ..) => Location.InSpillSlot(slot)
+  })
+  cost allocations == 0
+{
+  match self {
+    Between(target, ..) | Load(target, ..) => Location.InRegister(target)
+    Store(slot, ..) => Location.InSpillSlot(slot)
+  }
+}
 
 public type Transfer =
   | Copy(move: Move)
@@ -210,7 +259,7 @@ public let no_frame: BlockFrame = BlockFrame(is_framed: false, exposes_stack: fa
 
 internal type Proposal(
   operands: List[List[StepLocations]],
-  transfers: List[InsertedTransfers],
+  transfers: Insertions,
   spill_slots: List[RegisterClass],
   occupied: UInt64,
   frames: List[BlockFrame],
@@ -237,7 +286,7 @@ public opaque type Allocation(problem: view Problem, proposal: Proposal)
   invariant checking.is_valid(problem, proposal)
 
 public fn mask_of(register: PhysicalRegister) -> UInt64
-  ensures result != 0
+  ensures result != 0 && result == power(2, register.index)
   cost time O(1)
   cost allocations == 0
 {
@@ -308,6 +357,17 @@ internal fn Problem.is_constant(self, register: VirtualRegister) -> Bool
   register.index < self.constants.length() && self.constants[register.index] is Some(_)
 }
 
+internal fn Problem.defining_block(self, register: VirtualRegister) -> Option[UInt64]
+  uses Panic
+  cost allocations == 0
+{
+  match self.constants[register.index], self.definitions[register.index] {
+    Some((home, ..)), _ => Some(home.block)
+    None, Some(definition) => Some(definition.block())
+    None, None => None
+  }
+}
+
 internal fn Problem.materializes_stack_address(self, register: VirtualRegister) -> Bool
   cost allocations == 0
 {
@@ -331,33 +391,51 @@ internal fn is_before(first: MovePoint, second: MovePoint) -> Bool
   first.block < second.block || (first.block == second.block && first.before_step < second.before_step)
 }
 
-internal transparent proof fn has_ordered_points(transfers: List[InsertedTransfers]) -> Bool {
-  forall i in 0..transfers.length() =>
-    forall j in 0..transfers.length() => i < j ==> is_before(transfers[i].point, transfers[j].point)
+internal type Insertions(items: List[InsertedTransfers])
+  invariant forall i in 0..items.length() => forall j in 0..items.length() => i < j ==> is_before(items[i].point, items[j].point)
+
+internal fn Insertions.ends_by(self, point: MovePoint) -> Bool
+  ensures result == (forall i in 0..self.items.length() => !is_before(point, self.items[i].point))
+  cost allocations == 0
+{
+  let count = self.items.length()
+  count == 0 || !is_before(point, self.items[count - 1].point)
 }
 
-internal transparent proof fn is_cursor(transfers: List[InsertedTransfers], cursor: UInt64, point: MovePoint) -> Bool {
-  cursor <= transfers.length()
-    && (forall i in 0..cursor => is_before(transfers[i].point, point))
-    && (forall i in cursor..transfers.length() => !is_before(transfers[i].point, point))
+internal fn Insertions.append(mut self, point: MovePoint, transfers: own List[Transfer])
+  requires self.ends_by(point)
+  ensures self.ends_by(point)
+  ensures forall later: MovePoint => old(self).ends_by(later) && !is_before(later, point) ==> self.ends_by(later)
+{
+  if transfers.is_empty() { return }
+  let length = self.items.length()
+  if length > 0 && self.items[length - 1].point == point {
+    mut self.items[length - 1].transfers.append(own transfers)
+  } else {
+    mut self.items.push(InsertedTransfers(point, own transfers))
+  }
 }
 
-internal fn find_first_insertion(transfers: List[InsertedTransfers], point: MovePoint) -> UInt64
-  ensures result <= transfers.length()
-  ensures has_ordered_points(transfers) ==> is_cursor(transfers, result, point)
+internal transparent proof fn Insertions.is_cursor(self, cursor: UInt64, point: MovePoint) -> Bool {
+  cursor <= self.items.length()
+    && (forall i in 0..cursor => is_before(self.items[i].point, point))
+    && (forall i in cursor..self.items.length() => !is_before(self.items[i].point, point))
+}
+
+internal fn Insertions.find_first(self, point: MovePoint) -> UInt64
+  ensures self.is_cursor(result, point)
   cost allocations == 0
 {
   var low: UInt64 = 0
-  var high = transfers.length()
+  var high = self.items.length()
   while low < high
-    invariant low <= high && high <= transfers.length()
-    invariant has_ordered_points(transfers) ==> (forall i in 0..low => is_before(transfers[i].point, point))
-    invariant has_ordered_points(transfers) ==>
-      (forall i in high..transfers.length() => !is_before(transfers[i].point, point))
+    invariant low <= high && high <= self.items.length()
+    invariant forall i in 0..low => is_before(self.items[i].point, point)
+    invariant forall i in high..self.items.length() => !is_before(self.items[i].point, point)
     cost allocations == 0
   {
     let middle = low + (high - low) / 2
-    if is_before(transfers[middle].point, point) {
+    if is_before(self.items[middle].point, point) {
       low = middle + 1
     } else {
       high = middle
@@ -366,14 +444,13 @@ internal fn find_first_insertion(transfers: List[InsertedTransfers], point: Move
   low
 }
 
-internal fn find_transfers(transfers: List[InsertedTransfers], point: MovePoint) -> Option[UInt64]
-  ensures result is Some(index) ==> index < transfers.length() && transfers[index].point == point
-  ensures has_ordered_points(transfers) ==>
-    (result is None ==> (forall i in 0..transfers.length() => transfers[i].point != point))
+internal fn Insertions.find(self, point: MovePoint) -> Option[UInt64]
+  ensures result is Some(index) ==> index < self.items.length() && self.items[index].point == point
+  ensures result is None ==> (forall i in 0..self.items.length() => self.items[i].point != point)
   cost allocations == 0
 {
-  let index = find_first_insertion(transfers, point)
-  if index < transfers.length() && transfers[index].point == point { Some(index) } else { None }
+  let index = self.find_first(point)
+  if index < self.items.length() && self.items[index].point == point { Some(index) } else { None }
 }
 
 public transparent proof fn is_in_class(problem: Problem, register: VirtualRegister, physical: PhysicalRegister) -> Bool {
@@ -394,8 +471,8 @@ public transparent proof fn is_located(
 
 public transparent proof fn is_performed(problem: Problem, transfer: Transfer, slot_count: UInt64) -> Bool {
   match transfer {
-    Copy(move) =>
-      (move.source is InSpillSlot(slot) ==> slot < slot_count) && (move.target is InSpillSlot(slot) ==> slot < slot_count)
+    Copy(Between(..)) => true
+    Copy(Load(slot, ..) | Store(slot, ..)) => slot < slot_count
     Rematerialize(register, ..) =>
       register.index < problem.constants.length() && problem.constants[register.index] is Some(_)
   }
@@ -470,6 +547,7 @@ public fn Allocation.frame_of(self, block: UInt64) -> BlockFrame
 
 public fn Allocation.insertions(self) -> view List[InsertedTransfers]
   views self
+  ensures identical(result, self.proposal.transfers.items)
   ensures forall i in 0..result.length() =>
     forall j in 0..result[i].transfers.length() =>
       is_performed(self.problem(), result[i].transfers[j], self.spill_slots().length())
@@ -477,7 +555,7 @@ public fn Allocation.insertions(self) -> view List[InsertedTransfers]
   cost allocations == 0
 {
   proof { checking.valid_transfers_are_performed(self.problem, self.proposal) }
-  self.proposal.transfers
+  self.proposal.transfers.items
 }
 
 public fn Allocation.transfers_at(self, point: MovePoint) -> Option[view List[Transfer]]
@@ -486,9 +564,8 @@ public fn Allocation.transfers_at(self, point: MovePoint) -> Option[view List[Tr
     (forall i in 0..transfers.length() => is_performed(self.problem(), transfers[i], self.spill_slots().length()))
   cost allocations == 0
 {
-  let insertions = self.insertions()
-  match find_transfers(insertions, point) {
-    Some(index) => Some(insertions[index].transfers)
+  match self.proposal.transfers.find(point) {
+    Some(index) => Some(self.insertions()[index].transfers)
     None => None
   }
 }
