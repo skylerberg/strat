@@ -170,6 +170,7 @@ fields of `List` nor the invariant of `Positive`.
 | Primitive, `Integer`, `Never` | Builtin identity with distinct specification and divergence rules |
 | Array | Element type and evaluated length |
 | Intrinsic storage or shared value | Intrinsic constructor and element type |
+| Vector or mask | Form and lane type, which is a number or a type parameter bounded by `Lane` |
 | Anonymous tuple | Ordered element types |
 | `view T` and `mut T` | Borrow kind and referent type |
 | Function | Ordered parameter types, modes, proof flags, result and effect requirements |

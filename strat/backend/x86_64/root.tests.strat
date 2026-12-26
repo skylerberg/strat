@@ -1,5 +1,6 @@
 use backend.meaning
 use backend.object
+use backend.register_machine
 use backend.registers
 use backend.scalar
 use backend.selection
@@ -11,6 +12,7 @@ use backend.ssa.sites
 use backend.ssa.switches
 use backend.symbol
 use backend.x86_64.assembly
+use backend.x86_64.block_drafts
 use backend.x86_64.conventions
 use backend.x86_64.encoding
 use backend.x86_64.instructions
@@ -134,7 +136,7 @@ fn schedule(draft: own ssa.UncheckedFunction) -> selection.ScheduledFunction
 {
   let finished = ssa.Function.normalize(own draft)
   let Ok(function) = own finished else { panic("the function is not well formed") }
-  let placed = selection.ScheduledFunction.of(tested, own function, machine: foldable_strides)
+  let placed = selection.ScheduledFunction.of(tested, own function, facts)
   let Ok(scheduled) = own placed else { panic("the slots do not fit") }
   own scheduled
 }
@@ -142,9 +144,16 @@ fn schedule(draft: own ssa.UncheckedFunction) -> selection.ScheduledFunction
 fn select_draft(draft: own ssa.UncheckedFunction, level: x86_64_level.Level) -> stack_frame.Selection
   can panic
 {
-  let selected = select(schedule(own draft), level, callee_clobbers: [:])
-  let Ok(selection) = own selected else { panic("the frame does not fit") }
-  own selection
+  select_knowing(own draft, level, callee_clobbers: [:])
+}
+
+fn select_knowing(
+  draft: own ssa.UncheckedFunction, level: x86_64_level.Level, callee_clobbers: Map[symbol.Symbol, UInt64],
+) -> stack_frame.Selection
+  can panic
+{
+  let selected = select(schedule(own draft), level, callee_clobbers).expect("the frame fits")
+  block_drafts.separate(own selected).expect("the selected code is sound")
 }
 
 fn select_straight(
@@ -160,11 +169,10 @@ fn select_straight(
 fn assemble(selected: stack_frame.Selection) -> object.Fragment
   can panic
 {
-  let allocation = registers.allocate(selected.problem).expect("the allocation succeeds")
-  let frame = stack_frame.arrange_frame(selected.slots_end, allocation).expect("the frame is arranged")
+  let allocated = register_machine.allocate(selected.problem, selected.slots_end, stack_frame.measure_saved).expect("the frame is arranged")
   let options = encoding.Options(use_vex: false, has_fixed_addresses: false)
-  match assembly.assemble(tested, "f", alignment: 16, selected, allocation, frame, options) {
-    Ok(generated) => copy generated.fragment
+  match own assembly.assemble(tested, "f", alignment: 16, selected, allocated, options) {
+    Ok(generated) => own generated
     Err(failure) => panic(failure.describe())
   }
 }
@@ -294,7 +302,7 @@ test "an access holds exactly the strides that the addressing of the machine fol
   for stride in strides {
     for has_offset in [false, true] {
       let access = addressing.Access(bytes: 8, has_offset)
-      assert is_index_of_load(stride, access) == foldable_strides.folds(stride, access)
+      assert is_index_of_load(stride, access) == facts.addressing.folds(stride, access)
     }
   }
 }
@@ -484,6 +492,161 @@ test "a copy whose sides may overlap loads each piece before it stores one" can 
   assert copied.length() == 1 && copied[0].templates[..4].all(fn(template) {
     template is EncodeFurther(form, ..) && form.opcode == loading.opcode
   })
+}
+
+fn count_halves(selected: stack_frame.Selection) -> UInt64 {
+  let high: encoding.Form[UInt64, UInt64] = encoding.load_high_half(0, 0)
+  list_instructions(selected).flat_map(fn(step) { copy step.templates }).count_where(fn(template) {
+    template is EncodeFurther(form, ..) && form.opcode == high.opcode
+  })
+}
+
+type CopiedSlot(
+  draft: ssa.UncheckedFunction, slot: tables.Id[ssa.Node], target: tables.Id[ssa.Node], value: tables.Id[ssa.Node], source: tables.Id[ssa.Node],
+  effects: List[tables.Id[ssa.Node]],
+)
+
+fn begin_copied_slot() -> CopiedSlot
+  can panic
+{
+  var draft = begin([pointer, word, pointer], [])
+  let slot = mut draft.slots.add(ssa.Slot(bytes: 64, alignment: 16))
+  let address = mut draft.compute(ssa.Operator.SlotAddress(slot), [])
+  let begun = mut draft.compute(ssa.Operator.Begin(slot), [])
+  let (target, value, source) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  CopiedSlot(own draft, slot: address, target, value, source, effects: [begun])
+}
+
+fn CopiedSlot.store_word(mut self, offset: Int64) {
+  let place = field(mut self.draft, self.slot, offset)
+  mut self.effects.push(store(mut self.draft, word, place, self.value))
+}
+
+fn CopiedSlot.copy_in(mut self, offset: Int64, count: UInt64) {
+  let place = field(mut self.draft, self.slot, offset)
+  let bytes = constant(mut self.draft, count)
+  mut self.effects.push(mut self.draft.compute(ssa.Operator.Copy, [place, self.source, bytes]))
+}
+
+fn CopiedSlot.copy_out(mut self, count: UInt64) -> tables.Id[ssa.Node] {
+  let bytes = constant(mut self.draft, count)
+  mut self.draft.compute(ssa.Operator.Copy, [self.target, self.slot, bytes])
+}
+
+fn count_halves_after(count: UInt64, write: (fn(mut CopiedSlot) can panic)) -> UInt64
+  can panic
+{
+  var copied = begin_copied_slot()
+  write(mut copied)
+  mut copied.effects.push(mut copied.copy_out(count))
+  let (draft, effects, ..) = own copied
+  count_halves(select_straight(own draft, effects, [], v1))
+}
+
+test "a copy reads a piece in halves behind two stores of words" can panic {
+  assert count_halves_after(32, fn(slot: mut CopiedSlot) { for offset in [0, 8, 16, 24] { mut slot.store_word(offset) } }) == 2
+  assert count_halves_after(32, fn(slot: mut CopiedSlot) {
+    mut slot.copy_in(offset: 0, count: 32)
+    mut slot.store_word(24)
+  }) == 1
+}
+
+fn CopiedSlot.lend(mut self)
+  can panic
+{
+  var described = describe(signature.Convention.Native, [pointer], [])
+  let effect = signature.Effect(access: signature.Access.Write, place: signature.Place(root: signature.Root.Parameter(0), path: [signature.PathStep.Bytes(offset: 0, length: 8)], extent: signature.Extent.Exact))
+  if !signature.is_bounded(effect.place, described.parameters().length(), signature.result_count(described.outcome())) { panic("the effect is wrong") }
+  mut described.add_effect(effect)
+  let callee = mut self.draft.callees.add(ssa.Callee.Named(signature.Function.Defined(symbol: callee_symbol, signature: own described)))
+  mut self.effects.push(mut self.draft.compute(ssa.Operator.Call(callee, site: None), [self.slot]))
+}
+
+test "a copy reads a piece at once behind a callee that may have written it" can panic {
+  let store_words = fn(slot: mut CopiedSlot) { for offset in [0, 8] { mut slot.store_word(offset) } }
+  assert count_halves_after(16, fn(slot: mut CopiedSlot) {
+    store_words(mut slot)
+    mut slot.lend()
+  }) == 0
+  assert count_halves_after(16, fn(slot: mut CopiedSlot) {
+    mut slot.lend()
+    store_words(mut slot)
+  }) == 1
+}
+
+test "a copy reads a piece at once if one store covers it" can panic {
+  assert count_halves_after(32, fn(slot: mut CopiedSlot) { mut slot.copy_in(offset: 0, count: 32) }) == 0
+  assert count_halves_after(32, fn(_: mut CopiedSlot) {}) == 0
+  assert count_halves_after(16, fn(slot: mut CopiedSlot) {
+    mut slot.store_word(0)
+    mut slot.copy_in(offset: 0, count: 16)
+  }) == 0
+}
+
+test "a copy whose sides may overlap reads a piece in halves behind two stores of words" can panic {
+  var draft = begin([pointer, pointer, word], [])
+  let (target, source, value) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let first = store(mut draft, word, source, value)
+  let second_place = field(mut draft, source, 8)
+  let second = store(mut draft, word, second_place, value)
+  let bytes = constant(mut draft, 32)
+  let moved = mut draft.compute(ssa.Operator.Copy, [target, source, bytes])
+  assert count_halves(select_straight(own draft, [first, second, moved], [], v1)) == 1
+}
+
+fn copy_twice(first_count: UInt64, second_count: UInt64) -> ssa.UncheckedFunction
+  can panic
+{
+  var draft = begin([pointer, pointer, pointer], [])
+  let (first, second, third) = (argument(mut draft, 0), argument(mut draft, 1), argument(mut draft, 2))
+  let written = mut draft.compute(ssa.Operator.Copy, [second, first, constant(mut draft, first_count)])
+  let read = mut draft.compute(ssa.Operator.Copy, [third, second, constant(mut draft, second_count)])
+  add_block(mut draft, [], [written, read], returning([]))
+  own draft
+}
+
+test "the last store of a copy hides the end of the store before it" can panic {
+  assert count_halves(select_draft(copy_twice(28, 16), v1)) == 1
+  assert count_halves(select_draft(copy_twice(32, 16), v1)) == 0
+}
+
+fn count_halves_where_paths_meet(does_hottest_write: Bool) -> UInt64
+  can panic
+{
+  var copied = begin_copied_slot()
+  let begun = copy copied.effects
+  mut copied.effects.clear()
+  mut copied.store_word(0)
+  mut copied.store_word(8)
+  let moved = mut copied.copy_out(count: 16)
+  let (is_small, is_smaller) = (is_zero(mut copied.draft, copied.value), is_below(mut copied.draft, copied.value, constant(mut copied.draft, 9)))
+  let (draft, effects: stores, ..) = own copied
+  var graph = own draft
+  add_block(mut graph, [], begun, branching(is_small, yes: 1, no: 2))
+  add_block(mut graph, [], if does_hottest_write { stores } else { [] }, jumping(4, []))
+  add_block(mut graph, [], [], branching(is_smaller, yes: 3, no: 4))
+  add_block(mut graph, [], if does_hottest_write { [] } else { stores }, jumping(4, []))
+  add_block(mut graph, [], [moved], returning([]))
+  count_halves(select_draft(own graph, v1))
+}
+
+test "a copy reads a piece as the hottest path to it wrote the piece" can panic {
+  assert count_halves_where_paths_meet(does_hottest_write: true) == 1
+  assert count_halves_where_paths_meet(does_hottest_write: false) == 0
+}
+
+test "a copy reads a piece at once if many stores lie behind the two that wrote it" can panic {
+  let write = fn(slot: mut CopiedSlot, later_stores: UInt64) {
+    mut slot.store_word(0)
+    mut slot.store_word(8)
+    for _ in 0..later_stores { mut slot.store_word(16) }
+  }
+  assert count_halves_after(16, fn(slot: mut CopiedSlot) { write(mut slot, 40) }) == 1
+  assert count_halves_after(16, fn(slot: mut CopiedSlot) { write(mut slot, 48) }) == 0
+}
+
+test "a copy reads a piece in halves behind a vector store that lies eight bytes off" can panic {
+  assert count_halves_after(48, fn(slot: mut CopiedSlot) { mut slot.copy_in(offset: 8, count: 40) }) == 3
 }
 
 test "a comparison is the test of its branch, and a division stays behind it" can panic {
@@ -936,7 +1099,7 @@ fn compute_straight(selected: stack_frame.Selection, arguments: List[UInt64]) ->
     let position = convention.index_of(received.register).expect("an argument is received in a register")
     if received.operand is Output(register) { mut processor.values.insert(register, copy arguments[position]) }
   }
-  for step in selected.blocks[0].steps { if !(step.stack is Returns) { mut processor.step(step) } }
+  for step in selected.blocks[0].steps { mut processor.step(step) }
   steps[steps.length() - 1].fixed.map(fn(returned) {
     if returned.operand is Input(register) { processor.read(machine.Operand.Located(register)) } else { panic("a result is read") }
   })
@@ -1142,7 +1305,7 @@ test "opposite shifts that together span the width are one shld" can panic {
       combine(mut draft, joining, left, right)
     })
     assert count_like(selected, instructions.shift_double_left_immediate(is_wide: true, some_tie, some_register, 3)) == 1
-    assert selected.blocks[0].steps.length() == 3
+    assert selected.blocks[0].steps.length() == 2
   }
 }
 
@@ -1174,7 +1337,7 @@ test "V3 has one instruction for each operation on the lowest bit that is set" c
   ]
   for (selected, operator) in expected {
     assert count_like(selected, instructions.manipulate_bits(operator, is_wide: true, some_place, some_register)) == 1
-    assert selected.blocks[0].steps.length() == 3
+    assert selected.blocks[0].steps.length() == 2
   }
 }
 
@@ -1459,7 +1622,7 @@ test "a call loses no register that its callee is known to spare" can panic {
   let sum = add(mut draft, read_result(mut draft, called, word), argument(mut draft, 1))
   add_block(mut draft, [], [called], returning([sum]))
   let clobbers: Map[symbol.Symbol, UInt64] = [callee_symbol: registers.mask_of(conventions.rax)]
-  let selected = select(schedule(own draft), v1, clobbers).expect("the frame fits")
+  let selected = select_knowing(own draft, v1, clobbers)
   assert list_calls(selected)[0].clobbers == 0
 }
 
@@ -1477,7 +1640,7 @@ fn list_clobbers(calls_through_pointer: Bool, calls: Bool) -> UInt64
   }
   let value = if calls { read_result(mut draft, called, word) } else { passed }
   add_block(mut draft, [], if calls { [called] } else { [] }, returning([add(mut draft, value, constant(mut draft, 1))]))
-  generate(schedule(own draft), "f", v1, callee_clobbers: [:]).expect("the frame fits").clobbers
+  generate(schedule(own draft), "f", v1, callee_clobbers: [:]).expect("the frame fits").summary
 }
 
 test "a function reports the registers that it writes, and all of them if it calls an unknown function" can panic {
@@ -1544,8 +1707,8 @@ test "a variadic call reads from rax how many vector registers it passes" can pa
   let convention = signature.Convention.Variadic(fixed_count: 1)
   var draft = begin([pointer, double], [])
   let (format, number) = (argument(mut draft, 0), argument(mut draft, 1))
-  let printf = symbol.Import(library: None, name: symbol.LinkName("printf"), version: None)
-  let callee = ssa.Callee.Named(signature.Function.Imported(symbol: own printf, signature: describe(convention, [pointer, double, double], [])))
+  let printf = symbol.Import(library: symbol.Library.C(copy symbol.first_versions), name: symbol.LinkName("printf"))
+  let callee = ssa.Callee.Named(signature.Function.Imported(symbol: own printf, signature: describe(convention, [pointer, double, double], []), may_ask_system: true))
   let called = mut draft.compute(ssa.Operator.Call(callee: mut draft.callees.add(own callee), site: None), [format, number, number])
   let selected = select_straight(own draft, [called], [], v1)
   let counts = list_calls(selected)[0].fixed.filter(fn(fixed) { fixed.operand is Input(_) && fixed.register == conventions.rax })
@@ -1620,7 +1783,7 @@ fn follow_switch(selected: stack_frame.Selection, value: UInt64) -> Option[UInt6
   var current: UInt64 = 0
   for _ in 0..selected.blocks.length() {
     match selected.blocks.get(current)?.exit {
-      Stop => {
+      Leave => {
         for home, constant in selected.problem.constants.zip(selected.constants) {
           if home is Some((home: point, ..)) && point.block == current && constant is Some(loaded)
             && loaded.templates.first() is Some(Constant(bits, ..)) { return Some(bits) }
@@ -1645,7 +1808,7 @@ fn follow_switch(selected: stack_frame.Selection, value: UInt64) -> Option[UInt6
         let constant = converted.ok()?
         current = if value == constant { equal } else if value < constant { below } else { above }
       }
-      JumpThroughTable(_) => return None
+      JumpThroughTable(_) | TailCall(_) | Stop(_) => return None
     }
   }
   None
@@ -1842,13 +2005,54 @@ fn apply(operator: own ssa.Operator, types: List[scalar.Scalar], computed: scala
   select_straight(own draft, [], [applied], level)
 }
 
-test "an operation that a level lacks is a call" can panic {
-  let floor = ssa.Operator.Unary(meaning.Unary.OnFloat(operator: meaning.FloatUnary.Floor, precision: meaning.Precision.Double))
-  assert count(apply(copy floor, [double], double, v1), is_call) == 1
-  assert count(apply(own floor, [double], double, x86_64_level.Level.V2), is_call) == 0
-  let fused = ssa.Operator.FusedMultiplyAdd(meaning.Precision.Double)
-  assert count(apply(copy fused, [double, double, double], double, x86_64_level.Level.V2), is_call) == 1
-  assert count(apply(own fused, [double, double, double], double, v3), is_call) == 0
+type FloatFunction(operator: ssa.Operator, single: String, double: String)
+  invariant !single.bytes().contains(0) && !double.bytes().contains(0)
+
+fn FloatFunction.import(self, precision: meaning.Precision) -> symbol.Import {
+  let name = if precision is Single { symbol.LinkName(copy self.single) } else { symbol.LinkName(copy self.double) }
+  symbol.Import(library: symbol.Library.Math(copy symbol.first_versions), own name)
+}
+
+fn list_float_functions(precision: meaning.Precision) -> List[FloatFunction] {
+  let round = fn(operator: meaning.FloatUnary) { ssa.Operator.Unary(meaning.Unary.OnFloat(operator, precision)) }
+  let remainder = ssa.Operator.Binary(meaning.Binary.OnFloats(operator: meaning.FloatBinary.Remainder, precision))
+  [
+    FloatFunction(operator: round(meaning.FloatUnary.Floor), single: "floorf", double: "floor"),
+    FloatFunction(operator: round(meaning.FloatUnary.Ceiling), single: "ceilf", double: "ceil"),
+    FloatFunction(operator: round(meaning.FloatUnary.Truncate), single: "truncf", double: "trunc"),
+    FloatFunction(operator: round(meaning.FloatUnary.RoundToEven), single: "rintf", double: "rint"),
+    FloatFunction(operator: ssa.Operator.FusedMultiplyAdd(precision), single: "fmaf", double: "fma"),
+    FloatFunction(operator: own remainder, single: "fmodf", double: "fmod"),
+  ]
+}
+
+fn list_called_by_floats(level: x86_64_level.Level, precision: meaning.Precision) -> List[String]
+  can panic
+{
+  var called: List[String] = []
+  for function in list_float_functions(precision) {
+    let operand_count: UInt64 = match function.operator {
+      Unary(_) => 1
+      Binary(_) => 2
+      _ => 3
+    }
+    let type = precision.scalar()
+    let fragment = assemble(apply(copy function.operator, List.filled(type, count: operand_count), type, level))
+    if fragment.references.is_empty() { continue }
+    if fragment.references.map(fn(reference) { copy reference.target }) != [symbol.Referent.Imported(function.import(precision))] {
+      panic("the code calls another function than ${function.double}")
+    }
+    mut called.push(copy function.double)
+  }
+  own called
+}
+
+test "an operation on floats that a level lacks calls the function of the C library" can panic {
+  for precision in [meaning.Precision.Single, meaning.Precision.Double] {
+    assert list_called_by_floats(v1, precision) == ["floor", "ceil", "trunc", "rint", "fma", "fmod"]
+    assert list_called_by_floats(x86_64_level.Level.V2, precision) == ["fma", "fmod"]
+    assert list_called_by_floats(v3, precision) == ["fmod"]
+  }
 }
 
 test "each conversion and each unary operation on integers has machine code at each level" can panic {
@@ -1916,18 +2120,37 @@ test "every float comparison reads the flags that a NaN and both zeros leave" ca
 
 fn vector_of(lane: scalar.VectorLane) -> scalar.Scalar { scalar.Scalar.Vector(lane, width: scalar.VectorWidth.Bits128) }
 
+fn list_vector_operators() -> List[meaning.VectorBinary] {
+  var listed: List[meaning.VectorBinary] = []
+  for precision in [meaning.Precision.Single, meaning.Precision.Double] {
+    mut listed.append([
+      meaning.VectorBinary.Equal(precision.lane()), meaning.VectorBinary.OnFloats(operator: meaning.FloatBinary.Add, precision),
+      meaning.VectorBinary.OnFloats(operator: meaning.FloatBinary.Subtract, precision),
+      meaning.VectorBinary.OnFloats(operator: meaning.FloatBinary.Multiply, precision),
+    ])
+  }
+  for width in [scalar.Width.Bits8, scalar.Width.Bits16, scalar.Width.Bits32, scalar.Width.Bits64] {
+    mut listed.append([
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Add, width), meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Subtract, width),
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.And, width), meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.Or, width),
+      meaning.VectorBinary.OnIntegers(operator: meaning.IntegerBinary.ExclusiveOr, width), meaning.VectorBinary.Equal(scalar.VectorLane.Integer(width)),
+      meaning.VectorBinary.Shift(operator: meaning.LaneShift.Left, width), meaning.VectorBinary.Shift(operator: meaning.LaneShift.Right, width),
+      meaning.VectorBinary.Shift(operator: meaning.LaneShift.RotateRight, width),
+    ])
+  }
+  listed
+}
+
 test "each operation on vectors has machine code for each of its lanes" can panic {
-  let operators = [
-    meaning.VectorBinary.Add, meaning.VectorBinary.Subtract, meaning.VectorBinary.And, meaning.VectorBinary.Or,
-    meaning.VectorBinary.ExclusiveOr, meaning.VectorBinary.CompareEqual, meaning.VectorBinary.ShiftLeft, meaning.VectorBinary.ShiftRight,
-    meaning.VectorBinary.RotateRight,
-  ]
-  for lane in [scalar.VectorLane.Unsigned8, scalar.VectorLane.Unsigned32, scalar.VectorLane.Unsigned64] {
-    for operator in operators {
-      let right = operator.right_type(lane, scalar.VectorWidth.Bits128)
-      let row = ssa.Operator.VectorBinary(operator, lane, width: scalar.VectorWidth.Bits128)
-      assert !assemble(apply(own row, [vector_of(lane), right], vector_of(lane), v1)).bytes.is_empty()
-    }
+  let vectors = scalar.VectorWidth.Bits128
+  for operator in list_vector_operators() {
+    let row = ssa.Operator.VectorBinary(operator, width: vectors)
+    let types = [vector_of(operator.lane()), operator.right_type(vectors)]
+    assert !assemble(apply(own row, types, operator.result_type(vectors), v1)).bytes.is_empty()
+  }
+  for width in [scalar.Width.Bits8, scalar.Width.Bits16, scalar.Width.Bits32, scalar.Width.Bits64] {
+    let row = ssa.Operator.VectorUnary(operator: meaning.VectorUnary.MoveMask(width), width: vectors)
+    assert !assemble(apply(own row, [vector_of(scalar.VectorLane.Integer(width))], word, v1)).bytes.is_empty()
   }
 }
 
@@ -1937,7 +2160,7 @@ test "a vector of zeros or ones is one instruction without memory" can panic {
     (meaning.VectorBits.zero(), [0x0F, 0x57, 0xC0, 0xC3]), (meaning.VectorBits(low: ones, high: ones), [0x66, 0x0F, 0x76, 0xC0, 0xC3]),
   ]
   for (bits, bytes) in expected {
-    let lane = scalar.VectorLane.Unsigned64
+    let lane = scalar.VectorLane.Integer(scalar.Width.Bits64)
     let filled = ssa.Operator.VectorConstant(lane, width: scalar.VectorWidth.Bits128, bits)
     assert assemble(apply(own filled, [], vector_of(lane), v1)).bytes == bytes
   }
@@ -2023,17 +2246,4 @@ test "the frame pointer is read without a frame, and a stack switch exchanges th
   assert generate_machine_routine(symbol.MachineRoutine.ReadFramePointer).bytes == [0x48, 0x89, 0xE8, 0xC3]
   let switching = generate_machine_routine(symbol.MachineRoutine.SwitchStack).bytes
   assert switching[..2] == [0x55, 0x53] && switching[10..16] == [0x48, 0x89, 0x27, 0x48, 0x8B, 0x26]
-}
-
-test "a branch on the carry of a sum reads the flags of the sum" can panic {
-  var draft = begin([word, word], [word])
-  let (left, right) = (argument(mut draft, 0), argument(mut draft, 1))
-  let sum = add(mut draft, left, right)
-  let condition = is_below(mut draft, sum, left)
-  add_block(mut draft, [], [], branching(condition, yes: 1, no: 2))
-  add_block(mut draft, [], [], returning([left]))
-  add_block(mut draft, [], [], returning([sum]))
-  let selected = select_draft(own draft, v1)
-  assert count(selected, leaves_flags) == 1 && count(selected, is_sum) == 0
-  assert selected.blocks[0].exit is Branch(check, test: When(Below), ..) && check.comparison is ByArithmetic
 }

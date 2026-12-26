@@ -1,5 +1,6 @@
 use backend.profile
 use backend.registers
+use backend.registers.claim_index
 use backend.registers.claims
 use backend.registers.flow
 use backend.registers.frame_paths
@@ -7,39 +8,21 @@ use backend.registers.masks
 use backend.registers.prices
 use standard.numbers.integers
 
-type Uses(accessed: List[UInt64], accesses_slots: List[Bool], exposes_stack: List[Bool])
+type Uses(touches_frame: List[Bool], accesses_slots: List[Bool], exposes_stack: List[Bool])
 
-fn mask_of_place(location: registers.Location, stack: UInt64) -> UInt64
-  cost allocations == 0
-{
-  if location is InSpillSlot(_) { stack } else { registers.mask_of_location(location) }
-}
-
-fn choose_stack_bit(problem: registers.Problem) -> UInt64
-  can panic
-  cost allocations == 0
-{
-  let reserved = ~(problem.general | problem.floating_point)
-  if reserved == 0 {
-    panic("every register is allocatable, and none is left for the stack pointer")
-  }
-  registers.mask_of(masks.first_register(reserved))
-}
-
-fn Uses.demanded_by(problem: registers.Problem, stack: UInt64) -> Uses
+fn Uses.demanded_by(problem: registers.Problem) -> Uses
   can panic
 {
-  var accessed: List[UInt64] = []
+  var touches_frame: List[Bool] = []
   for index, block in problem.blocks.enumerate() {
     let need = problem.needs[index]
-    var mask = if need.accesses_stack || need.exposes_stack { stack } else { 0 }
-    for step in block.steps {
-      mask = mask | (masks.mask_of_step(step) & problem.callee_saved)
-    }
-    mut accessed.push(mask)
+    mut touches_frame.push(
+      need.accesses_stack || need.exposes_stack
+        || block.steps.any(fn(step) { (masks.mask_of_step(step) & problem.callee_saved) != 0 }),
+    )
   }
   Uses(
-    own accessed,
+    own touches_frame,
     accesses_slots: problem.needs.map(fn(need) { need.accesses_stack }),
     exposes_stack: problem.needs.map(fn(need) { need.exposes_stack }),
   )
@@ -50,61 +33,45 @@ fn Uses.add_allocation(
   problem: registers.Problem,
   operands: List[List[registers.StepLocations]],
   transfers: List[registers.InsertedTransfers],
-  stack: UInt64,
 )
   can panic
 {
-  let relevant = problem.callee_saved | stack
   for index, steps in operands.enumerate() {
-    for step in steps {
-      var mask = registers.mask_of_registers(step.registers)
-      for location in step.places {
-        mask = mask | mask_of_place(location, stack)
-      }
-      self.accessed[index] = self.accessed[index] | (mask & relevant)
-    }
+    let is_touching = steps.any(fn(step) {
+      (registers.mask_of_registers(step.registers) & problem.callee_saved) != 0
+        || step.places.any(fn(location) { claim_index.is_in_frame(problem, location) })
+    })
+    if is_touching { self.touches_frame[index] = true }
   }
   for (point, transfers: inserted) in transfers {
     for transfer in inserted {
-      let mask = match transfer {
-        Copy(move) => mask_of_place(move.source(), stack) | mask_of_place(move.target(), stack)
+      let is_touching = match transfer {
+        Copy(move) => claim_index.is_in_frame(problem, move.source()) || claim_index.is_in_frame(problem, move.target())
         Rematerialize(register, target) => {
-          if problem.materializes_stack_address(register) {
-            self.exposes_stack[point.block] = true
-            registers.mask_of(target) | stack
-          } else {
-            registers.mask_of(target)
-          }
+          let exposes_stack = problem.materializes_stack_address(register)
+          if exposes_stack { self.exposes_stack[point.block] = true }
+          exposes_stack || registers.has_register(problem.callee_saved, target)
         }
       }
-      self.accessed[point.block] = self.accessed[point.block] | (mask & relevant)
+      if is_touching { self.touches_frame[point.block] = true }
     }
   }
-}
-
-fn as_seeds(flags: List[Bool]) -> List[UInt64] {
-  flags.map(fn(flag) { if flag { 1 } else { 0 } })
 }
 
 type Requirement(is_required: List[Bool], is_exposed: List[Bool], has_accessed_slots: List[Bool])
 
-fn as_flags(masks: List[UInt64]) -> List[Bool] {
-  masks.map(fn(mask) { mask != 0 })
-}
-
 fn find_requirement(problem: registers.Problem, graph: flow.Graph, uses_of_blocks: Uses) -> Requirement
   can panic
 {
-  let slots = as_seeds(uses_of_blocks.accesses_slots)
-  let accessed_before = flow.spread(graph.successors, slots)
-  let accessed_after = flow.spread(graph.predecessors, slots)
-  let exposed = flow.spread(graph.successors, as_seeds(uses_of_blocks.exposes_stack))
+  let accessed_before = flow.spread(graph.leaving, uses_of_blocks.accesses_slots)
+  let accessed_after = flow.spread(graph.entering, uses_of_blocks.accesses_slots)
+  let exposed = flow.spread(graph.leaving, uses_of_blocks.exposes_stack)
   var is_required: List[Bool] = List.with_capacity(problem.needs.length())
   for index, need in problem.needs.enumerate() {
-    let is_between = accessed_before[index] != 0 && accessed_after[index] != 0
-    mut is_required.push(need.needs_record || uses_of_blocks.accessed[index] != 0 || is_between || exposed[index] != 0)
+    let is_between = accessed_before[index] && accessed_after[index]
+    mut is_required.push(need.needs_record || uses_of_blocks.touches_frame[index] || is_between || exposed[index])
   }
-  Requirement(own is_required, is_exposed: as_flags(exposed), has_accessed_slots: as_flags(accessed_before))
+  Requirement(own is_required, is_exposed: own exposed, has_accessed_slots: own accessed_before)
 }
 
 fn fill_loops(is_framed: mut List[Bool], problem: registers.Problem, outermost_loops: List[Option[profile.RegionId]])
@@ -129,10 +96,10 @@ fn list_neighbors(graph: flow.Graph, block: UInt64) -> List[Neighbor]
   can panic
 {
   var neighbors: List[Neighbor] = []
-  for successor, carrier in graph.successors.at(block).zip(graph.carriers_after.at(block)) {
+  for (block: successor, carrier) in graph.leaving.at(block) {
     mut neighbors.push(Neighbor(block: successor, cost: prices.cost_at(graph.frequencies[carrier])))
   }
-  for predecessor, carrier in graph.predecessors.at(block).zip(graph.carriers_before.at(block)) {
+  for (block: predecessor, carrier) in graph.entering.at(block) {
     mut neighbors.push(Neighbor(block: predecessor, cost: prices.cost_at(graph.frequencies[carrier])))
   }
   neighbors
@@ -146,10 +113,6 @@ fn cost_outside(problem: registers.Problem, block: UInt64) -> Float64
   let entering = if block == 0 { cost } else { 0.0 }
   let leaving = if problem.needs[block].leaves { cost } else { 0.0 }
   entering + leaving
-}
-
-transparent proof fn count_frameless(is_framed: Sequence[Bool]) -> Integer {
-  is_framed.sum(fn(is_member) { if is_member { 0 } else { 1 } })
 }
 
 fn grow(is_framed: mut List[Bool], problem: registers.Problem, graph: flow.Graph)
@@ -166,13 +129,13 @@ fn grow(is_framed: mut List[Bool], problem: registers.Problem, graph: flow.Graph
     }
   }
   while mut pending.try_pop() is Some(block)
-    decreases count_frameless(is_framed.model()), pending.length()
+    decreases flow.count_unset(is_framed.model()), pending.length()
   {
-    proof let frameless: Integer = count_frameless(is_framed.model())
+    proof let frameless: Integer = flow.count_unset(is_framed.model())
     proof let remaining: Integer = pending.length()
     for (block: neighbor, cost) in list_neighbors(graph, block)
-      invariant count_frameless(is_framed.model()) < frameless
-        || (count_frameless(is_framed.model()) == frameless && pending.length() == remaining)
+      invariant flow.count_unset(is_framed.model()) < frameless
+        || (flow.count_unset(is_framed.model()) == frameless && pending.length() == remaining)
     {
       balances[neighbor] -= 2.0 * cost
       if !is_framed[neighbor] && balances[neighbor] <= 0.0 {
@@ -186,16 +149,16 @@ fn grow(is_framed: mut List[Bool], problem: registers.Problem, graph: flow.Graph
 fn keep_until_return(is_framed: mut List[Bool], graph: flow.Graph)
   can panic
 {
-  var frameless_entries = List.generate(is_framed.length(), fn(index) { graph.predecessors.at(index).length() })
+  var frameless_entries = List.generate(is_framed.length(), fn(index) { graph.entering.at(index).length() })
   var pending = List.generate(is_framed.length(), fn(index) { index }).filter(fn(index) { is_framed[index] })
   while mut pending.try_pop() is Some(block)
-    decreases count_frameless(is_framed.model()), pending.length()
+    decreases flow.count_unset(is_framed.model()), pending.length()
   {
-    proof let frameless: Integer = count_frameless(is_framed.model())
+    proof let frameless: Integer = flow.count_unset(is_framed.model())
     proof let remaining: Integer = pending.length()
-    for successor in graph.successors.at(block)
-      invariant count_frameless(is_framed.model()) < frameless
-        || (count_frameless(is_framed.model()) == frameless && pending.length() == remaining)
+    for (block: successor, ..) in graph.leaving.at(block)
+      invariant flow.count_unset(is_framed.model()) < frameless
+        || (flow.count_unset(is_framed.model()) == frameless && pending.length() == remaining)
     {
       frameless_entries[successor] -= 1
       if successor > 0 && !is_framed[successor] && frameless_entries[successor] == 0 {
@@ -218,7 +181,7 @@ fn is_cheaper_everywhere(is_framed: List[Bool], problem: registers.Problem, grap
     if is_member {
       partial += outside
     }
-    for successor, carrier in graph.successors.at(block).zip(graph.carriers_after.at(block)) {
+    for (block: successor, carrier) in graph.leaving.at(block) {
       if is_framed[successor] != is_member {
         partial += prices.cost_at(graph.frequencies[carrier])
       }
@@ -231,17 +194,17 @@ fn share_entries(is_framed: mut List[Bool], graph: flow.Graph, is_required: List
   can panic
 {
   for block, must_be_framed in is_required.enumerate() {
-    let entering = graph.predecessors.at(block)
+    let entering = graph.entering.at(block)
     let can_enter_here = must_be_framed
       && entering.length() > 1
-      && entering.all(fn(predecessor) {
-        !is_framed[predecessor]
-          || (!is_required[predecessor]
-            && graph.successors.at(predecessor).length() == 1
-            && graph.predecessors.at(predecessor).all(fn(source) { !is_framed[source] }))
+      && entering.all(fn(edge) {
+        !is_framed[edge.block]
+          || (!is_required[edge.block]
+            && graph.leaving.at(edge.block).length() == 1
+            && graph.entering.at(edge.block).all(fn(earlier) { !is_framed[earlier.block] }))
       })
     if can_enter_here {
-      for predecessor in entering {
+      for (block: predecessor, ..) in entering {
         is_framed[predecessor] = false
       }
     }
@@ -279,7 +242,7 @@ internal fn find_demanded_frame(
 ) -> DemandedFrame
   can panic
 {
-  let demanded = Uses.demanded_by(problem, stack: choose_stack_bit(problem))
+  let demanded = Uses.demanded_by(problem)
   let requirement = find_requirement(problem, graph, demanded)
   let is_framed = extend_requirement(requirement.is_required, problem, graph, outermost_loops)
   if !is_framed.any(fn(is_member) { is_member }) {
@@ -289,7 +252,7 @@ internal fn find_demanded_frame(
   var entry_cost = if is_framed[0] { prices.cost_at(problem.frequency_of(0)) } else { 0.0 }
   for block, is_member in is_framed.enumerate() {
     if !is_member {
-      for successor, carrier in graph.successors.at(block).zip(graph.carriers_after.at(block)) {
+      for (block: successor, carrier) in graph.leaving.at(block) {
         if is_framed[successor] {
           entry_cost += prices.cost_at(graph.frequencies[carrier])
         }
@@ -304,19 +267,19 @@ fn find_restored(is_framed: List[Bool], problem: registers.Problem, graph: flow.
 {
   var is_leaving: List[Bool] = List.with_capacity(is_framed.length())
   for block, is_member in is_framed.enumerate() {
-    let crosses = graph.successors.at(block).any(fn(successor) { !is_framed[successor] })
+    let crosses = graph.leaving.at(block).any(fn(edge) { !is_framed[edge.block] })
     mut is_leaving.push(is_member && (crosses || problem.needs[block].leaves))
   }
-  let restoring = flow.spread(graph.predecessors, as_seeds(is_leaving))
-  List.generate(is_framed.length(), fn(block) { is_leaving[block] || restoring[block] != 0 })
+  let restoring = flow.spread(graph.entering, is_leaving)
+  List.generate(is_framed.length(), fn(block) { is_leaving[block] || restoring[block] })
 }
 
 fn find_lost_slots(is_framed: List[Bool], has_accessed_slots: List[Bool], graph: flow.Graph) -> List[Bool]
   can panic
 {
   let is_losing = List.generate(is_framed.length(), fn(block) { !is_framed[block] && has_accessed_slots[block] })
-  let losing_before = flow.spread(graph.successors, as_seeds(is_losing))
-  List.generate(is_framed.length(), fn(block) { is_losing[block] || losing_before[block] != 0 })
+  let losing_before = flow.spread(graph.leaving, is_losing)
+  List.generate(is_framed.length(), fn(block) { is_losing[block] || losing_before[block] })
 }
 
 fn find_claimed(problem: registers.Problem, certificate: claims.Certificate) -> List[Bool]
@@ -362,9 +325,8 @@ internal fn frame_blocks(
 ) -> Framing
   can panic
 {
-  let stack = choose_stack_bit(problem)
-  var accesses = Uses.demanded_by(problem, stack)
-  mut accesses.add_allocation(problem, operands, transfers, stack)
+  var accesses = Uses.demanded_by(problem)
+  mut accesses.add_allocation(problem, operands, transfers)
   let is_held = find_claimed(problem, certificate)
   let (is_required, is_exposed, has_accessed_slots) = find_requirement(problem, graph, accesses)
   let is_needed = List.generate(is_required.length(), fn(block) { is_required[block] || is_held[block] })
@@ -403,7 +365,7 @@ internal fn frame_blocks(
     frames[0].at_start = Some(registers.Crossing.Enter(is_restored: is_restored[0]))
   }
   for block, is_member in is_framed.enumerate() {
-    for successor in graph.successors.at(block) {
+    for (block: successor, ..) in graph.leaving.at(block) {
       if is_framed[successor] == is_member {
         continue
       }
@@ -412,7 +374,7 @@ internal fn frame_blocks(
       } else {
         registers.Crossing.Enter(is_restored: is_restored[successor])
       }
-      if graph.predecessors.at(successor).all(fn(predecessor) { is_framed[predecessor] == is_member }) {
+      if graph.entering.at(successor).all(fn(edge) { is_framed[edge.block] == is_member }) {
         frames[successor].at_start = Some(crossing)
       } else {
         frames[block].at_end = Some(crossing)

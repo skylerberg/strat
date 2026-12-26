@@ -43,7 +43,21 @@ public type AccessKind = Read | Write | Begin | End
 
 public type Access(kind: AccessKind, area: Area)
 
-public opaque type Paths(of_nodes: tables.Table[ssa.Node, Address])
+type Place(start: tables.Id[ssa.Node], base: tables.Id[ssa.Node], offset: UInt64)
+
+type Path =
+  | Within(place: Place)
+  | LoadedBuffer(root: tables.Id[ssa.Node], holder: Option[tables.Id[ssa.Node]])
+
+transparent proof fn leads_back(path: Path, position: UInt64) -> Bool {
+  match path {
+    Within(place) => place.start.index <= position && place.base.index <= position
+    LoadedBuffer(root, ..) => root.index <= position
+  }
+}
+
+public opaque type Paths(of_nodes: tables.Table[ssa.Node, Path])
+  invariant forall key: tables.Id[ssa.Node] => of_nodes.knows(key) ==> leads_back(of_nodes.at(key), key.index)
 
 public fn Paths.with_room(node_count: UInt64) -> Paths
   ensures result.length() == 0
@@ -59,20 +73,14 @@ public fn Paths.length(self) -> UInt64
   self.of_nodes.length()
 }
 
-fn name_object(node: ssa.Node, key: tables.Id[ssa.Node], loaded_from: Option[Object]) -> Object
+fn Paths.locate(self, node: tables.Id[ssa.Node]) -> Place
+  requires self.of_nodes.knows(node)
+  ensures result.start.index <= node.index && result.base.index <= node.index
   cost allocations == 0
 {
-  match node.operator {
-    Load(Outward) if loaded_from is Some((root, held)) => {
-      let holder = if held is Some((pointer, ..)) { pointer } else { None }
-      Object(root, held: Some(Held(pointer: Some(key), holder)))
-    }
-    SlotAddress(slot) => Root.Slot(slot).whole()
-    SymbolAddress(referent: Defined(symbol), ..) => Root.Static(symbol).whole()
-    Allocate(_) => Root.Allocated(key).whole()
-    Argument(position, ..) => Root.Received(position).whole()
-    ResultAddress => Root.ResultMemory.whole()
-    _ => Root.Pointed(key).whole()
+  match self.of_nodes.at(node) {
+    Within(place) => place
+    LoadedBuffer(..) => Place(start: node, base: node, offset: 0)
   }
 }
 
@@ -81,17 +89,19 @@ public fn Paths.add(mut self, node: ssa.Node)
 {
   let key: tables.Id[ssa.Node] = tables.Id(self.of_nodes.length())
   let (operator, operands) = node
-  let beneath = if operands.length() > 0 && self.of_nodes.has(operands[0]) { Some(self.of_nodes.at(operands[0])) } else { None }
-  let address = match operator {
-    FieldAddress(distance) if beneath is Some((object, element, offset)) =>
-      Address(object, element, offset: integers.wrapping_add(offset, distance.to_unsigned_bits()))
-    ElementAddress(_) if beneath is Some((object, ..)) => Address(object, element: Some(key), offset: 0)
-    _ => Address(
-      object: name_object(node, key, loaded_from: beneath.map(fn(address) { address.object })), element: None,
-      offset: if operator is SymbolAddress(offset, ..) { offset } else { 0 },
-    )
+  let beneath = if operands.length() > 0 && self.of_nodes.has(operands[0]) { Some(self.locate(operands[0])) } else { None }
+  let path = match operator {
+    FieldAddress(distance) if beneath is Some(place) =>
+      Path.Within(place with (offset: integers.wrapping_add(place.offset, distance.to_unsigned_bits())))
+    ElementAddress(_) if beneath is Some((start, ..)) => Path.Within(Place(start, base: key, offset: 0))
+    Load(Outward) if beneath is Some((start: holder, ..)) => match self.of_nodes.at(holder) {
+      LoadedBuffer(root, ..) => Path.LoadedBuffer(root, holder: Some(holder))
+      Within(_) => Path.LoadedBuffer(root: holder, holder: None)
+    }
+    SymbolAddress(offset, ..) => Path.Within(Place(start: key, base: key, offset))
+    _ => Path.Within(Place(start: key, base: key, offset: 0))
   }
-  let _ = mut self.of_nodes.add(address)
+  let _ = mut self.of_nodes.add(path)
 }
 
 public fn Paths.truncate(mut self, count: UInt64)
@@ -100,11 +110,29 @@ public fn Paths.truncate(mut self, count: UInt64)
   mut self.of_nodes.truncate(count)
 }
 
-public fn Paths.describe(self, node: tables.Id[ssa.Node]) -> Address
-  requires node.index < self.length()
+fn name_root(node: ssa.Node, key: tables.Id[ssa.Node]) -> Root
   cost allocations == 0
 {
-  copy self.of_nodes.at(node)
+  match node.operator {
+    SlotAddress(slot) => Root.Slot(slot)
+    SymbolAddress(referent: Defined(symbol), ..) => Root.Static(symbol)
+    Allocate(_) => Root.Allocated(key)
+    Argument(position, ..) => Root.Received(position)
+    ResultAddress => Root.ResultMemory
+    _ => Root.Pointed(key)
+  }
+}
+
+public fn Paths.describe(self, nodes: tables.Table[ssa.Node, ssa.Node], node: tables.Id[ssa.Node]) -> Address
+  requires node.index < self.length() && self.length() <= nodes.length()
+  cost allocations == 0
+{
+  let (start, base, offset) = self.locate(node)
+  let object = match self.of_nodes.at(start) {
+    LoadedBuffer(root, holder) => Object(root: name_root(nodes.at(root), root), held: Some(Held(pointer: Some(start), holder)))
+    Within(_) => name_root(nodes.at(start), start).whole()
+  }
+  Address(object, element: if base == start { None } else { Some(base) }, offset)
 }
 
 fn area_at(function: ssa.Function, address: tables.Id[ssa.Node], count: Option[UInt64]) -> Area
@@ -225,6 +253,21 @@ fn are_apart(first: Object, second: Object) -> Bool
     (Received(_) | ResultMemory, _) => is_own(second.root)
     (_, Received(_) | ResultMemory) => is_own(first.root)
     _ => false
+  }
+}
+
+public fn Area.find_offset_of(self, part: Area) -> Option[UInt64] {
+  let Bytes(address: inner, count: inner_count) = part else { return None }
+  let Bytes(address: outer, count: outer_count) = self else { return None }
+  if inner.object != outer.object || inner.element != outer.element { return None }
+  let offset = integers.wrapping_subtract(inner.offset, outer.offset)
+  if offset <= outer_count && inner_count <= outer_count - offset { Some(offset) } else { None }
+}
+
+public fn Area.is_at_known_distance_from(self, other: Area) -> Bool {
+  match self, other {
+    Bytes(address: one, ..), Bytes(address: another, ..) => one.object == another.object && one.element == another.element
+    _, _ => false
   }
 }
 

@@ -1,5 +1,4 @@
 use backend.arm64
-use backend.arm64.machine as arm64_machine
 use backend.data
 use backend.object
 use backend.object.definitions as definitions_module
@@ -11,59 +10,25 @@ use backend.program_optimization.scheduling
 use backend.routines
 use backend.runtime
 use backend.selection
-use backend.ssa.addressing
+use backend.ssa
+use backend.ssa.frame_size
+use backend.ssa.machine_facts
 use backend.symbol
 use backend.target
 use backend.x86_64
 use schedule
 use standard.tasks
-use support.platform
-use support.x86_64_level
 
-type Machine =
-  | Arm64(system: platform.Os, features: arm64_machine.Features)
-  | X8664(level: x86_64_level.Level)
-
-fn find_machine(target: target.Target) -> Machine
-  cost time O(1)
-{
-  match target {
-    MacosArm64 => Machine.Arm64(
-      system: platform.Os.Macos, features: arm64_machine.Features(has_large_system_extensions: true, has_dot_product: true),
-    )
-    LinuxArm64 => Machine.Arm64(
-      system: platform.Os.Linux, features: arm64_machine.Features(has_large_system_extensions: false, has_dot_product: false),
-    )
-    LinuxX8664(level) => Machine.X8664(level)
-  }
-}
-
-internal fn find_addressing(target: target.Target) -> addressing.Addressing {
-  match find_machine(target) {
-    Arm64(..) => arm64.foldable_strides
-    X8664(_) => x86_64.foldable_strides
-  }
-}
-
-internal fn generate_function(
-  target: target.Target, scheduled: selection.ScheduledFunction, source: program_optimization.Source,
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[object.Generated, scheduling.Refusal]
+public fn generate_alone(
+  target: target.Target, source: program_optimization.Source, function: own ssa.Function,
+) -> Result[object.Fragment, scheduling.Refusal]
   can panic
 {
-  match find_machine(target) {
-    Arm64(system, features) => arm64.generate(scheduled, source.name, system, features, callee_clobbers)
-    X8664(level) => x86_64.generate(scheduled, source.name, level, callee_clobbers)
+  let scheduled = scheduling.schedule_alone(source, own function, target.facts)?
+  match target.machine {
+    Arm64(system: posix, features) => arm64.generate(scheduled, source.name, posix.os(), features, callee_clobbers: [:]).map(fn(generated) { own generated.fragment })
+    X8664(level) => x86_64.generate(scheduled, source.name, level, callee_clobbers: [:]).map(fn(generated) { own generated.fragment })
   }.map_error(fn(refused) { scheduling.refuse_frame(source, refused) })
-}
-
-fn generate_machine_routine(target: target.Target, routine: symbol.AssembledRoutine) -> object.Fragment
-  can panic
-{
-  match target.system().architecture {
-    Arm64 => arm64.generate_machine_routine(routine)
-    X8664 => x86_64.generate_machine_routine(routine)
-  }
 }
 
 public fn render_runtime(target: target.Target) -> List[object.Fragment]
@@ -76,56 +41,54 @@ public fn render_runtime(target: target.Target) -> List[object.Fragment]
     symbol.MachineRoutine.ReadFramePointer,
   ]
   for routine in assembled {
-    mut fragments.push(generate_machine_routine(target, routine))
+    mut fragments.push(match target.machine {
+      Arm64(..) => arm64.generate_machine_routine(routine)
+      X8664(_) => x86_64.generate_machine_routine(routine)
+    })
   }
   for static_object in routines.list_static_objects() {
-    mut fragments.push(runtime.render_static_object(static_object, target.system()))
+    mut fragments.push(runtime.render_static_object(static_object, target.system))
   }
   for text in runtime.list_runtime_texts() { mut fragments.push(data.render_text(text)) }
   own fragments
 }
 
-type Clobbering(function: symbol.Symbol, registers: UInt64)
+type Learned[Summary](function: symbol.Symbol, summary: Summary)
 
 type GeneratedComponent(fragments: List[object.Fragment], refused: List[scheduling.Refusal])
 
-fn generate_member(
-  target: target.Target, member: own components.Member[program_optimization.Definition], known: statics.Statics,
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> Result[object.Generated, scheduling.Refusal]
+fn generate_component[Summary: Storable + Copyable](
+  members: own List[components.Member[program_optimization.Definition]], beneath: List[List[Learned[Summary]]], known: statics.Statics,
+  facts: machine_facts.MachineFacts,
+  generate: (
+    fn(selection.ScheduledFunction, String, Map[symbol.Symbol, Summary]) -> Result[object.Generated[Summary], frame_size.FrameTooLarge] can panic
+  ),
+) -> schedule.Finished[GeneratedComponent, List[Learned[Summary]]]
   can panic
 {
-  let (symbol: function, definition) = own member
-  let source = copy definition.source()
-  let scheduled = scheduling.schedule_function(
-    function, source, (own definition).into_function(), optimization.release.finishing, known, find_addressing(target),
-  )?
-  generate_function(target, scheduled, source, callee_clobbers)
-}
-
-fn generate_component(
-  target: target.Target, members: own List[components.Member[program_optimization.Definition]], beneath: List[List[Clobbering]],
-  known: statics.Statics,
-) -> schedule.Finished[GeneratedComponent, List[Clobbering]]
-  can panic
-{
-  var callee_clobbers: Map[symbol.Symbol, UInt64] = [:]
-  for component in beneath { for (function, registers) in component { mut callee_clobbers.insert(function, registers) } }
-  var clobbering: List[Clobbering] = List.with_capacity(members.length())
+  var callees: Map[symbol.Symbol, Summary] = [:]
+  for component in beneath { for (function, summary) in component { mut callees.insert(function, copy summary) } }
+  var learned: List[Learned[Summary]] = List.with_capacity(members.length())
   var fragments: List[object.Fragment] = List.with_capacity(members.length())
   var refused: List[scheduling.Refusal] = []
-  for member in own members {
-    let function = member.symbol
-    match own generate_member(target, own member, known, callee_clobbers) {
-      Ok((fragment, clobbers)) => {
-        mut callee_clobbers.insert(function, clobbers)
-        mut clobbering.push(Clobbering(function, registers: clobbers))
+  for (symbol: function, definition) in own members {
+    let source = copy definition.source()
+    let scheduled = scheduling.schedule_function(
+      function, source, (own definition).into_function(), optimization.release.finishing, known, facts,
+    )
+    let generated = (own scheduled).and_then(fn(ready) {
+      generate(ready, source.name, callees).map_error(fn(excess) { scheduling.refuse_frame(source, excess) })
+    })
+    match own generated {
+      Ok((fragment, summary)) => {
+        mut callees.insert(function, copy summary)
+        mut learned.push(Learned(function, own summary))
         mut fragments.push(own fragment)
       }
       Err(refusal) => mut refused.push(own refusal)
     }
   }
-  schedule.Finished(output: GeneratedComponent(own fragments, own refused), passed: own clobbering)
+  schedule.Finished(output: GeneratedComponent(own fragments, own refused), passed: own learned)
 }
 
 fn weigh_component(members: List[components.Member[program_optimization.Definition]]) -> UInt64
@@ -136,26 +99,12 @@ fn weigh_component(members: List[components.Member[program_optimization.Definiti
   weight
 }
 
-public fn optimize_program(
-  program: own program_optimization.LiveProgram, known: statics.Statics, worker_count: UInt64,
-) -> Result[Map[symbol.Symbol, program_optimization.Definition], List[scheduling.Refusal]]
-  can panic, run_forever, tasks.Run
-{
-  match own program_optimization.optimize_program(own program, optimization.cleaning, optimization.release.canonical, known, worker_count) {
-    Ok(optimized) => Ok(own optimized)
-    Err(defects) => {
-      var refused: List[scheduling.Refusal] = []
-      for defect in own defects { mut refused.push(scheduling.Refusal.Malformed(own defect)) }
-      Err(own refused)
-    }
-  }
-}
-
-public fn emit_program(
-  target: target.Target,
-  functions: own Map[symbol.Symbol, program_optimization.Definition],
-  known: statics.Statics,
+fn generate_components[Summary: Storable + Copyable](
+  functions: own Map[symbol.Symbol, program_optimization.Definition], known: statics.Statics, facts: machine_facts.MachineFacts,
   worker_count: UInt64,
+  generate: (
+    fn(selection.ScheduledFunction, String, Map[symbol.Symbol, Summary]) -> Result[object.Generated[Summary], frame_size.FrameTooLarge] can panic
+  ),
 ) -> Result[List[object.Fragment], List[scheduling.Refusal]]
   can panic, run_forever, tasks.Run
 {
@@ -165,7 +114,7 @@ public fn emit_program(
   var outputs: schedule.Outputs[GeneratedComponent] = schedule.Outputs.with_length(grouped.members.length())
   schedule.run_graph(
     grouped.group(own functions), grouped.dependencies, worker_count, weigh: weigh_component,
-    work: fn(members, beneath: own List[List[Clobbering]]) { generate_component(target, own members, beneath, known) },
+    work: fn(members, beneath: own List[List[Learned[Summary]]]) { generate_component(own members, beneath, known, facts, generate) },
     absorb: fn(node, generated) modifies outputs { mut outputs.insert(node, own generated) },
   )
   var fragments: List[object.Fragment] = List.with_capacity(called.length())
@@ -177,6 +126,42 @@ public fn emit_program(
   if refused.is_empty() { Ok(own fragments) } else { Err(own refused) }
 }
 
+public fn optimize_program(
+  program: own program_optimization.LiveProgram, known: statics.Statics, facts: machine_facts.MachineFacts, worker_count: UInt64,
+) -> Result[Map[symbol.Symbol, program_optimization.Definition], List[scheduling.Refusal]]
+  can panic, run_forever, tasks.Run
+{
+  match own program_optimization.optimize_program(
+    own program, optimization.cleaning, optimization.release.canonical, known, facts, worker_count,
+  ) {
+    Ok(optimized) => Ok(own optimized)
+    Err(defects) => {
+      var refused: List[scheduling.Refusal] = []
+      for defect in own defects { mut refused.push(scheduling.Refusal.Malformed(own defect)) }
+      Err(own refused)
+    }
+  }
+}
+
+public fn emit_program(
+  target: target.Target, functions: own Map[symbol.Symbol, program_optimization.Definition], known: statics.Statics, worker_count: UInt64,
+) -> Result[List[object.Fragment], List[scheduling.Refusal]]
+  can panic, run_forever, tasks.Run
+{
+  match target.machine {
+    Arm64(system: posix, features) => generate_components(
+      own functions, known, target.facts, worker_count,
+      generate: fn(scheduled, name, callee_clobbers: Map[symbol.Symbol, UInt64]) {
+        arm64.generate(scheduled, name, posix.os(), features, callee_clobbers)
+      },
+    )
+    X8664(level) => generate_components(
+      own functions, known, target.facts, worker_count,
+      generate: fn(scheduled, name, callee_clobbers: Map[symbol.Symbol, UInt64]) { x86_64.generate(scheduled, name, level, callee_clobbers) },
+    )
+  }
+}
+
 public fn generate_program(
   target: target.Target, definitions: own Map[symbol.Symbol, program_optimization.Definition], data: definitions_module.Definitions,
   roots: List[symbol.Symbol], worker_count: UInt64,
@@ -185,6 +170,6 @@ public fn generate_program(
 {
   let program = program_optimization.LiveProgram.of(own definitions, data, roots)
   let known = program.index_statics(data)
-  let functions = optimize_program(own program, known, worker_count)?
+  let functions = optimize_program(own program, known, target.facts, worker_count)?
   emit_program(target, own functions, known, worker_count)
 }

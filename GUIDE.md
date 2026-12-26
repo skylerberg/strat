@@ -1202,6 +1202,7 @@ operation's clause.
 | `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
+| `main_thread.Hold` | Keeping a task on the main thread ([Chapter 9](#the-main-thread)) | `tasks.SeededTasks` |
 | `panic` | Crashing the process | None (uncatchable) |
 | `run_forever` | Unproven termination | None |
 
@@ -1777,6 +1778,29 @@ Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`,
 `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
 
+The bound `simd.Lane` of `standard.simd` holds for the ten fixed-width numeric
+types, `Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, and `Float64`. Each of the
+four numeric bounds implies `simd.Lane`. `sizeof` accepts a type parameter
+with any of the five.
+
+`simd.Vector128[Element]` holds 16 bytes of lanes, so it has
+`16 / sizeof(Element)` of them. An operation applies to each lane, and its
+bound says which elements have it: integers wrap, unsigned integers shift, and
+floats add and multiply. A comparison returns a `simd.Mask128[Element]`, which
+holds a `Bool` for each lane. `bits` returns the mask as an integer with the
+first lane in the lowest bit.
+
+```strat
+use standard.simd
+
+fn find_tag(tags: List[UInt8], offset: UInt64, tag: UInt8) -> UInt64
+  requires offset + 16 <= tags.length()
+  ensures forall i in 0..16 => (((result >> i) & 1) == 1) == (tags[offset + i] == tag)
+{
+  simd.Vector128.load(tags, offset).compare_equal(simd.Vector128.splat(tag)).bits()
+}
+```
+
 The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
 
 Reflection visits the runtime fields of opaque types across package boundaries.
@@ -2133,6 +2157,59 @@ test "concurrent reads and channels" can panic, run_forever {
 }
 ```
 
+### The main thread
+
+A task can continue on another thread after each suspension. Some libraries
+require the thread that started `main`: windows and events on macOS, and SDL or
+GLFW, which use them. `main_thread.hold` runs its work on that thread and keeps
+it there, also after the work sleeps, receives, or joins a `concurrent` block:
+
+```strat
+use standard.main_thread
+use standard.tasks
+
+fn draw_until_closed(events: tasks.Channel[String]) -> List[String]
+  can main_thread.Hold, tasks.Run, run_forever
+{
+  main_thread.hold(fn() {
+    var drawn: List[String] = []
+    while events.receive() is Some(event) {
+      if event == "close" { break }
+      mut drawn.push(own event)
+    }
+    drawn
+  })
+}
+
+test "a window draws each event until it closes" can panic, run_forever {
+  let events: tasks.Channel[String] = tasks.Channel.new(capacity: 3)
+  let drawn = provide (tasks.Run, main_thread.Hold) from tasks.SeededTasks.new(1) {
+    for event in ["key", "mouse", "close"] {
+      let _ = events.send(copy event)
+    }
+    draw_until_closed(events)
+  }
+  assert drawn == ["key", "mouse"]
+}
+```
+
+- No other task runs on the main thread during a hold. Branches of a
+  `concurrent` block inside it run on other threads, so they must not call
+  functions that need the main thread. The compiler does not check this.
+- A hold takes no thread from the other tasks: as many of them run at once as
+  without it, and the holder runs beside them.
+- A task can ask at any time. It waits until the task that runs on the main
+  thread suspends, and until another holder is done.
+- A branch that calls `main_thread.hold` while its parent holds the main thread
+  deadlocks, because the parent waits for the branch; return the result from the
+  branch, and let the parent call the function that needs the thread.
+  `tasks.SeededTasks` reports this deadlock.
+- Poll for events, as with `nextEventMatchingMask` or `SDL_PollEvent`. A loop
+  inside C, such as `NSApplication run`, returns to Strat only in callbacks,
+  which cannot use tasks.
+- An OpenGL context is current for one thread, on every system. Make it current
+  and draw within one hold.
+
 ## 10. Proof Engineering and Cost Bounds
 
 ### Specifications
@@ -2264,6 +2341,11 @@ its arguments' values after the call.
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
 | `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
 | `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
+
+Allocations are counted in the source, for the values of the program: an owned
+text literal that is not empty is one allocation, and a literal that is only
+read is none. The same holds for the reflected name of a type or a member. The
+records that a scheduler keeps for its tasks are not counted.
 
 A weighted invocation count sums an integer expression over calls to a
 callback. The verifier proves the expression nonnegative at each invocation.
@@ -2690,6 +2772,19 @@ the one at its own root:
 foreign = ["acme.sqlite"]
 ```
 
+A name that ends in `.framework` names a framework of the macOS SDK:
+
+```toml
+[foreign]
+"objc/message.h" = ["objc", "AppKit.framework"]
+```
+
+A build for Linux skips frameworks, so one manifest serves both systems. The C
+code must then leave out the calls, for example with `#ifdef __APPLE__`. If a
+call remains, the build fails and names the frameworks that it skipped. A
+library that only Linux has fails a build for macOS. A companion is a C file.
+It can call Objective-C through `objc_msgSend`.
+
 Approval trusts the whole package. Its C can reach the system without
 declaring `system.foreign_io`, so a grant such as `"acme.sqlite" = []` does not confine
 it, and a false `ensures` in it can make a false proof anywhere in the project.
@@ -2744,9 +2839,10 @@ tests that reach its module again.
   lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
   (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
-  `linux-arm64`, or `macos-arm64`. The C compiler must be `clang`, and
-  `STRAT_CFLAGS` must name the target's headers and libraries, with `-isysroot`
-  for macOS or `--sysroot` for Linux.
+  `linux-arm64`, or `macos-arm64`. For foreign code, which the standard
+  library has too, the C compiler must be `clang`, and `STRAT_CFLAGS` must
+  name the target's headers and libraries, with `-isysroot` for macOS or
+  `--sysroot` for Linux.
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
   override the C compiler, the flags of foreign code, and the Z3 path. Builds
   keep frame pointers and the names of functions; set the x86-64 CPU level under

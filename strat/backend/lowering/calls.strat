@@ -15,6 +15,7 @@ use backend.lowering.structures
 use backend.shapes
 use backend.ssa
 use backend.ssa.sites
+use backend.structural.relations
 use backend.values
 use backend.values.calls as value_calls
 use core
@@ -27,15 +28,11 @@ use support.tables
 
 internal type Completion = Completes | Diverges
 
-fn find_moved_local(shapes: shapes.Shapes, locals: places.Locals, operand: mir.Operand) -> Option[UInt64]
+fn gives_up_local(shapes: shapes.Shapes, locals: places.Locals, operand: mir.Operand) -> Bool
   can panic
 {
-  let Use(place: (root: Local(local), projections), operand_type, consumption: MayMove, ..) = operand else { return None }
-  if projections.is_empty() && locals.bindings.get(local) is Some(At(_) | Behind(_)) && !shapes.is_plain(operand_type) {
-    Some(local)
-  } else {
-    None
-  }
+  let Use(place: (root: Local(local), projections), operand_type, consumption: MayMove, ..) = operand else { return false }
+  projections.is_empty() && locals.bindings.get(local) is Some(At(_) | Behind(_)) && !shapes.is_plain(operand_type)
 }
 
 fn read_argument(
@@ -55,16 +52,6 @@ fn read_argument(
   } else {
     operands.read_operand(shapes, mut builder, mut requests, mut reports, locals, operand)
   }
-}
-
-fn can_give_up(shapes: shapes.Shapes, builder: emission.Builder, passed: List[values.Value], index: UInt64) -> Bool
-  can panic
-{
-  let Stored(place) = passed[index] else { return true }
-  for other, value in passed.enumerate() {
-    if other != index && values.may_meet(shapes, builder, place, value) { return false }
-  }
-  true
 }
 
 fn pass_each(
@@ -93,7 +80,7 @@ fn pass_each(
   }
   var settled: List[value_calls.Argument] = List.with_capacity(passed.length())
   for index, value in passed.enumerate() {
-    let is_given = find_moved_local(shapes, locals, operands_passed[index]) is Some(_) && can_give_up(shapes, builder, passed, index)
+    let is_given = gives_up_local(shapes, locals, operands_passed[index])
     mut settled.push(value_calls.Argument.Passed(
       if value.find_place() is Some(place) && received[index].access is Consume && !is_given { values.take(shapes, mut builder, place) } else { copy value },
     ))
@@ -102,14 +89,6 @@ fn pass_each(
 }
 
 internal fn pass_record(record: tables.Id[ssa.Node]) -> value_calls.Argument { value_calls.Argument.Word(record) }
-
-fn meets_no_argument(
-  shapes: shapes.Shapes, builder: emission.Builder, target: values.Place, arguments: List[value_calls.Argument],
-) -> Bool
-  can panic
-{
-  arguments.all(fn(argument) { !(argument is Passed(value) && values.may_meet(shapes, builder, target, value)) })
-}
 
 internal fn finish_call(
   shapes: shapes.Shapes,
@@ -132,8 +111,7 @@ internal fn finish_call(
     if destination is Some(place) { values.write(shapes, mut builder, place, values.Value.Held(registers: own results, shape: place.shape())) }
     return Completion.Completes
   }
-  let is_direct = destination is Some(place) && meets_no_argument(shapes, builder, place, arguments)
-  let address = if is_direct && destination is Some(place) {
+  let address = if destination is Some(place) {
     place.address(mut builder)
   } else {
     mut builder.begin_for_statement(values.describe_slot(produced))
@@ -141,9 +119,6 @@ internal fn finish_call(
   var operands = [address]
   mut operands.append(own registers)
   let _ = value_calls.call(mut builder, own target, called.signature, own operands, origin)
-  if !is_direct && destination is Some(place) {
-    values.write(shapes, mut builder, place, values.read(shapes, mut builder, values.at(address, place.shape())))
-  }
   Completion.Completes
 }
 
@@ -178,21 +153,21 @@ fn call_function(
   finish_call(shapes, mut builder, own target, function.callable, arguments, destination, origin)
 }
 
-fn select_method(
+internal fn select_method(
   builder: mut emission.Builder,
   requests: mut lowered.Requests,
-  dispatch: callable.Dispatch,
+  only_provision: Option[callable.SlotProvision],
   record: tables.Id[ssa.Node],
   capability: identity.DefinitionId.Capability,
 ) -> value_calls.CallTarget
   can panic
 {
-  if dispatch.find_only(callable.Slot.of(capability)) is Some(provision) {
-    return value_calls.CallTarget.Defined(
-      mut requests.generate(generated.Generated.MethodEntry(own provision, capability)),
+  match only_provision {
+    Some(provision) => value_calls.CallTarget.Defined(
+      mut requests.generate(generated.Generated.MethodEntry(provision: copy provision, capability)),
     )
+    None => value_calls.CallTarget.Address(load_method(mut builder, mut requests, record, capability))
   }
-  value_calls.CallTarget.Address(load_method(mut builder, mut requests, record, capability))
 }
 
 fn call_method(
@@ -219,8 +194,9 @@ fn call_method(
     return Completion.Diverges
   }
   let (declared: (written: signature, ..), callable: called) = callees.find_method(capability)
-  let record = capabilities.find(callable.Slot.of(capability))
-  let target = select_method(mut builder, mut requests, capabilities.dispatch(), record, capability)
+  let slot = callable.Slot.of(capability)
+  let record = capabilities.find(slot)
+  let target = select_method(mut builder, mut requests, capabilities.dispatch().find_only(slot), record, capability)
   var arguments = [pass_record(record)]
   mut arguments.append(
     pass_each(shapes, mut builder, mut requests, mut reports, locals, signature, called.parameters[1..], call),
@@ -263,27 +239,9 @@ fn select_sink(
 ) -> value_calls.CallTarget
   can panic
 {
-  if binding.synchronization() is Mutex {
-    return value_calls.CallTarget.Defined(mut requests.generate(generated.Generated.LockedEntry(capability)))
-  }
-  select_sink_method(mut builder, mut requests, binding, record, capability)
-}
-
-internal fn select_sink_method(
-  builder: mut emission.Builder,
-  requests: mut lowered.Requests,
-  binding: callable.SinkBinding,
-  record: tables.Id[ssa.Node],
-  capability: identity.DefinitionId.Capability,
-) -> value_calls.CallTarget
-  can panic
-{
-  match binding {
-    Direct(provision, ..) => {
-      let slot_provision = callable.SlotProvision(slot: callable.Slot.of(capability), methods: [copy provision])
-      value_calls.CallTarget.Defined(mut requests.generate(generated.Generated.MethodEntry(provision: own slot_provision, capability)))
-    }
-    Dynamic(..) => value_calls.CallTarget.Address(load_method(mut builder, mut requests, record, capability))
+  match binding.synchronization {
+    Mutex => value_calls.CallTarget.Defined(mut requests.generate(generated.Generated.LockedEntry(capability)))
+    Unsynchronized => select_method(mut builder, mut requests, binding.only_provision, record, capability)
   }
 }
 
@@ -348,7 +306,7 @@ fn call_sink(
   Completion.Completes
 }
 
-internal fn load_method(
+fn load_method(
   builder: mut emission.Builder,
   requests: mut lowered.Requests,
   record: tables.Id[ssa.Node],
@@ -374,7 +332,7 @@ internal fn call_capability(
   can panic
 {
   let called = callees.find_method(capability)
-  let target = select_method(mut builder, mut requests, dispatch, record, capability)
+  let target = select_method(mut builder, mut requests, dispatch.find_only(callable.Slot.of(capability)), record, capability)
   var passed = [pass_record(record)]
   mut passed.append(own arguments)
   let registers = value_calls.pass_arguments(shapes, mut builder, called.callable, passed)
@@ -446,11 +404,9 @@ fn apply_operation(
   }
   let left = operands.locate_operand(shapes, mut builder, mut requests, mut reports, locals, first)
   let right = operands.locate_operand(shapes, mut builder, mut requests, mut reports, locals, second)
-  if operation.operation is Ordered {
-    return structures.compare_order(shapes, mut builder, mut requests.routines, left, right, destination)
-  }
-  let is_equal = structures.compare_equal(shapes, mut builder, mut requests.routines, left, right)
-  values.write(shapes, mut builder, destination, values.hold_one(is_equal, destination.shape()))
+  let relation = if operation.operation is Ordered { relations.Relation.Order } else { relations.Relation.Equality }
+  let verdict = structures.relate(shapes, mut builder, mut requests.routines, relation, left, right)
+  values.write(shapes, mut builder, destination, values.hold_one(verdict, destination.shape()))
 }
 
 fn update_shared(
@@ -506,9 +462,9 @@ fn lower_intrinsic(
     Buffer(buffer) => buffers.lower_buffer(
       shapes, mut builder, mut requests, mut reports, locals, buffer, arguments, destination, origin,
     )
-    Vector(kind, operation: applied) =>
+    Vector(applied) =>
       intrinsics.lower_vector(
-        shapes, mut builder, mut requests, mut reports, locals, kind, applied, arguments, destination,
+        shapes, mut builder, mut requests, mut reports, locals, applied, element: type_arguments[0], arguments, destination,
       )
     IntegerProperty(property) =>
       intrinsics.lower_integer_property(shapes, mut builder, property, type_arguments[0], destination)
