@@ -25,8 +25,12 @@ type Extent(storage: storage_roles.Storage, start: UInt64, end: UInt64)
 type Placement(extents: List[Extent], occupants: Map[storage_roles.Storage, List[UInt64]])
 
 type Effect(
-  moves: List[Move], reads: List[UInt64], vacated: List[UInt64], written: Option[storage_roles.Storage],
+  step: UInt64, moves: List[Move], reads: List[UInt64], vacated: List[UInt64], copied: List[UInt64], written: Option[storage_roles.Storage],
 )
+
+internal type Sharing(residents: Map[UInt64, Position], dead_arguments: Map[Step, List[UInt64]])
+
+internal fn Sharing.list_dead_arguments(self, step: Step) -> List[UInt64] { copy self.dead_arguments.get(step).unwrap_or([]) }
 
 type Tracked(locals: collections.Interner[UInt64], sizes: List[UInt64], read_through: Map[UInt64, List[UInt64]])
 
@@ -311,22 +315,45 @@ fn list_provided(body: mir.Body[mir.Executable]) -> List[UInt64] {
   own provided
 }
 
+fn list_copied_arguments(shapes: shapes.Shapes, body: mir.Body[mir.Executable], statement: mir.Statement[mir.Executable]) -> List[UInt64]
+  can panic
+{
+  let Run(Call(call, ..)) = statement.kind else { return [] }
+  if call.callee.target is Intrinsic(..) | Operation(_) { return [] }
+  call.arguments.filter_map(fn(argument) {
+    if !(argument.mode is Own) || argument.is_proof { return None }
+    let Use(place, operand_type, ..) = argument.value else { return None }
+    let local = place.whole_local()?
+    if body.locals[local].holding is Value && shapes.is_plain(operand_type) { Some(local) } else { None }
+  })
+}
+
+fn list_all_copied(shapes: shapes.Shapes, body: mir.Body[mir.Executable], local_shapes: List[tables.Id[shapes.Shape]]) -> List[UInt64]
+  can panic
+{
+  body.blocks.flat_map(fn(block) {
+    block.statements.flat_map(fn(statement) { list_copied_arguments(shapes, body, statement) })
+  }).filter(fn(local) { !values.fits_registers(shapes, local_shapes[local]) })
+}
+
 fn track_locals(
   shapes: shapes.Shapes, body: mir.Body[mir.Executable], local_shapes: List[tables.Id[shapes.Shape]], dependencies: mir.BodyDependencies,
-  roles: storage_roles.Roles, moves: List[Move],
+  roles: storage_roles.Roles, moves: List[Move], copied: own List[UInt64],
 ) -> Tracked
   can panic, run_forever
 {
   var locals: collections.Interner[UInt64] = collections.Interner.default()
   var sizes: List[UInt64] = []
+  var considered = own copied
   for move in moves {
-    for span in [move.source, move.target] {
-      if span.storage is Local(local) && roles.find_owner(span.storage) is Some(_) && locals.index_of(local) is None
-        && !values.fits_registers(shapes, local_shapes[local])
-      {
-        let _ = mut locals.intern(local)
-        mut sizes.push(shapes.layout_of(local_shapes[local]).size)
-      }
+    for span in [move.source, move.target] { if span.storage is Local(local) { mut considered.push(local) } }
+  }
+  for local in considered {
+    if roles.find_owner(storage_roles.Storage.Local(local)) is Some(_) && locals.index_of(local) is None
+      && !values.fits_registers(shapes, local_shapes[local])
+    {
+      let _ = mut locals.intern(local)
+      mut sizes.push(shapes.layout_of(local_shapes[local]).size)
     }
   }
   let holders = list_holders(body, dependencies)
@@ -436,7 +463,7 @@ fn Tracked.list_vacated(self, shapes: shapes.Shapes, statement: mir.Statement[mi
 
 fn Tracked.trace_statement(
   self, shapes: shapes.Shapes, body: mir.Body[mir.Executable], local_shapes: List[tables.Id[shapes.Shape]], provided: List[UInt64],
-  statement: mir.Statement[mir.Executable],
+  step: UInt64, statement: mir.Statement[mir.Executable],
 ) -> Effect
   can panic, run_forever
 {
@@ -452,12 +479,13 @@ fn Tracked.trace_statement(
   let moves = if statement.kind is Run(Assign(target, value, ..)) && !reads.is_empty() {
     self.select_moves(list_moves(shapes, body, local_shapes, target, value), mut reads)
   } else { [] }
-  Effect(own moves, own reads, vacated: self.list_vacated(shapes, statement), own written)
+  let copied = list_copied_arguments(shapes, body, statement).filter_map(fn(local) { self.locals.index_of(local) })
+  Effect(step, own moves, own reads, vacated: self.list_vacated(shapes, statement), own copied, own written)
 }
 
 fn Tracked.trace_terminator(
   self, shapes: shapes.Shapes, body: mir.Body[mir.Executable], local_shapes: List[tables.Id[shapes.Shape]], returned: Option[tables.Id[shapes.Shape]],
-  terminator: mir.Terminator,
+  step: UInt64, terminator: mir.Terminator,
 ) -> Effect
   can panic, run_forever
 {
@@ -470,7 +498,7 @@ fn Tracked.trace_terminator(
     Return(_) if returned is Some(_) => Some(storage_roles.Storage.Result)
     _ => None
   }
-  Effect(own moves, own reads, vacated: [], own written)
+  Effect(step, own moves, own reads, vacated: [], copied: [], own written)
 }
 
 fn Tracked.trace(
@@ -485,10 +513,10 @@ fn Tracked.trace(
     invariant traced.length() == visited.length()
   {
     var effects: List[Effect] = []
-    for statement in block.statements {
-      mut effects.push(self.trace_statement(shapes, body, local_shapes, provided, statement))
+    for step, statement in block.statements.enumerate() {
+      mut effects.push(self.trace_statement(shapes, body, local_shapes, provided, step, statement))
     }
-    mut effects.push(self.trace_terminator(shapes, body, local_shapes, returned, block.terminator))
+    mut effects.push(self.trace_terminator(shapes, body, local_shapes, returned, step: block.statements.length(), block.terminator))
     mut effects.retain(fn(effect) { !effect.is_empty() })
     mut traced.push(own effects)
   }
@@ -582,11 +610,11 @@ fn Homes.separate(mut self, tracked: Tracked, placement: Placement, live: collec
 
 fn find_lives(
   shapes: shapes.Shapes, body: mir.Body[mir.Executable], local_shapes: List[tables.Id[shapes.Shape]], dependencies: mir.BodyDependencies,
-  returned: Option[tables.Id[shapes.Shape]], roles: storage_roles.Roles, moves: List[Move],
+  returned: Option[tables.Id[shapes.Shape]], roles: storage_roles.Roles, moves: List[Move], copied: own List[UInt64],
 ) -> Lives
   can panic, run_forever
 {
-  let tracked = track_locals(shapes, body, local_shapes, dependencies, roles, moves)
+  let tracked = track_locals(shapes, body, local_shapes, dependencies, roles, moves, own copied)
   let traced = tracked.trace(shapes, body, local_shapes, returned)
   let exit_flips = tracked.list_exit_flips(traced, body.dataflow_successors())
   Lives(own tracked, own traced, own exit_flips)
@@ -637,27 +665,38 @@ fn Homes.expect_separate(self, lives: Lives)
   }
 }
 
+fn Lives.list_dead_arguments(self) -> Map[Step, List[UInt64]]
+  can panic
+{
+  var dead: Map[Step, List[UInt64]] = [:]
+  self.visit_effects(fn(block, effect, live) modifies dead {
+    let ended = effect.copied.filter(fn(index) { !live[index] && effect.reads.count_where(fn(read) { read == index }) == 1 })
+    if !ended.is_empty() { mut dead.insert(Step(block, index: effect.step), ended.map(fn(index) { self.tracked.locals[index] })) }
+  })
+  own dead
+}
+
 internal fn share_storage(
   shapes: shapes.Shapes, body: mir.Body[mir.Executable], local_shapes: List[tables.Id[shapes.Shape]], dependencies: mir.BodyDependencies,
   returned: Option[tables.Id[shapes.Shape]],
-) -> Map[UInt64, Position]
+) -> Sharing
   can panic, run_forever
 {
   let moves = list_all_moves(shapes, body, local_shapes, returned)
-  if moves.is_empty() { return [:] }
+  let copied = list_all_copied(shapes, body, local_shapes)
+  if moves.is_empty() && copied.is_empty() { return Sharing(residents: [:], dead_arguments: [:]) }
   let roles = storage_roles.Roles.of_body(body)
   var homes = Homes(residences: [:], owners: [])
   mut homes.reside_in_destinations(shapes, body, local_shapes, returned, roles, moves)
   let has_destinations = !homes.residences.is_empty()
-  if !has_destinations && !(mut homes.reside_in_sources(shapes, body, local_shapes, roles, moves)) {
-    return [:]
-  }
-  let lives = find_lives(shapes, body, local_shapes, dependencies, returned, roles, moves)
+  let has_sources = !has_destinations && mut homes.reside_in_sources(shapes, body, local_shapes, roles, moves)
+  if !has_destinations && !has_sources && copied.is_empty() { return Sharing(residents: [:], dead_arguments: [:]) }
+  let lives = find_lives(shapes, body, local_shapes, dependencies, returned, roles, moves, own copied)
   mut homes.separate_all(lives)
   if has_destinations && mut homes.reside_in_sources(shapes, body, local_shapes, roles, moves) {
     mut homes.separate_all(lives)
   }
   homes.expect_separate(lives)
   let positions = homes.locate_residents()
-  own positions.residents
+  Sharing(residents: own positions.residents, dead_arguments: lives.list_dead_arguments())
 }
