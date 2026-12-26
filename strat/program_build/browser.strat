@@ -1,0 +1,214 @@
+use specialization.entries
+use standard.files
+use standard.json
+use standard.streams
+use support.format
+
+fn typescript(value: entries.Value) -> String {
+  match value {
+    Scalar(Unit) => "void"
+    Scalar(Bool) => "boolean"
+    Scalar(Int64 | UInt64) => "bigint"
+    Scalar(_) => "number"
+    Text => "string"
+    Bytes => "Uint8Array"
+  }
+}
+
+fn declarations(exports: List[entries.Export]) -> String {
+  let methods = exports.map(fn(entry) {
+    let arguments = entry.parameters.enumerate().map(fn((index, type)) { "arg${index}: ${typescript(type)}" })
+    "  readonly ${entry.name}: (${format.join(arguments, separator: ", ")}) => ${typescript(entry.result)}"
+  })
+  let source = "Response | ArrayBuffer | WebAssembly.Module"
+  "export declare function instantiate(source: ${source}): Promise<{\n${format.join(methods, separator: "\n")}\n}>\n"
+}
+
+let factory: String = """
+export async function instantiate(source) {
+  let wasm, result, busy = false
+  const host = Object.create(null)
+  const view = (address, length) => new Uint8Array(wasm.memory.buffer, Number(address) >>> 0, Number(length))
+
+"""
+
+let console_host: String = """
+  const pending = new Map()
+  function print(stream, line) {
+    if (stream === 1) console.log(line)
+    else if (stream === 2) console.error(line)
+    else throw new RangeError('Unknown console stream')
+  }
+  host.write = (stream, address, length) => {
+    const output = pending.get(stream) ?? { decoder: new TextDecoder('utf-8', { ignoreBOM: true }), line: '' }
+    const lines = (output.line + output.decoder.decode(view(address, length), { stream: true })).split('\n')
+    output.line = lines.pop()
+    pending.set(stream, output)
+    for (const line of lines) print(stream, line)
+  }
+  function flush() {
+    for (const [stream, output] of pending) {
+      const line = output.line + output.decoder.decode()
+      if (line) print(stream, line)
+    }
+    pending.clear()
+  }
+
+"""
+
+let zone: String = """
+  const timeZone = new TextEncoder().encode(Intl.DateTimeFormat().resolvedOptions().timeZone ?? '')
+  host.zone_size = () => timeZone.length
+  host.zone_name = (address, size) => {
+    if (size !== timeZone.length) throw new RangeError('Time zone length')
+    view(address, size).set(timeZone)
+  }
+
+"""
+
+let load: String = """
+  const imports = { strat_browser: host }
+  if (source instanceof WebAssembly.Module) {
+    wasm = new WebAssembly.Instance(source, imports).exports
+  } else {
+    if (source instanceof Response) {
+      if (!source.ok) throw new Error('Wasm response status ' + source.status)
+      if (WebAssembly.instantiateStreaming && source.headers.get('Content-Type') === 'application/wasm') {
+        wasm = (await WebAssembly.instantiateStreaming(source, imports)).instance.exports
+      } else {
+        source = await source.arrayBuffer()
+      }
+    }
+    if (!wasm) wasm = (await WebAssembly.instantiate(source, imports)).instance.exports
+  }
+  const api = Object.create(null)
+  for (const [name, parameters, output] of signatures) {
+    const key = [name, output, ...parameters].join(':')
+    if (typeof wasm[key] !== 'function') throw new TypeError('Missing export ' + name)
+    api[name] = (...args) => {
+      if (!wasm) throw new Error('Failed Strat instance')
+      if (busy) throw new Error('Reentrant Strat call')
+      busy = true
+      let entered = false
+      try {
+        if (args.length !== parameters.length) throw new TypeError('Wrong arity for ' + name)
+        const values = args.map((value, index) => input(parameters[index], value))
+
+"""
+
+let copy_inputs: String = """
+        let size = 0
+        for (const value of values) {
+          if (value instanceof Uint8Array) size += value.length
+          if (size > 0xffffffff) throw new RangeError('Inputs exceed wasm32 memory')
+        }
+        entered = true
+        const address = size ? wasm.strat_alloc(BigInt(size)) : 0n
+        const operands = []
+        let position = Number(address)
+        for (const value of values) {
+          if (value instanceof Uint8Array) {
+            if (value.length) view(position, value.length).set(value)
+            operands.push(position, value.length)
+            position += value.length
+          } else operands.push(value)
+        }
+        const scalar = wasm[key](...operands)
+        if (size) wasm.strat_free(address, BigInt(size))
+
+"""
+
+let complete: String = """
+        switch (output) {
+          case 'String': return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result)
+          case 'Bytes': return result
+          case 'Bool': return scalar !== 0
+          case 'UInt64': return BigInt.asUintN(64, scalar)
+          case 'UInt32': return scalar >>> 0
+          case 'Int16': return scalar << 16 >> 16
+          case 'Int8': return scalar << 24 >> 24
+          default: return scalar
+        }
+      } catch (error) {
+        if (entered) wasm = undefined
+        throw error
+      } finally {
+        busy = false
+        result = undefined
+      }
+    }
+  }
+  wasm._initialize()
+  return Object.freeze(api)
+}
+
+function input(type, value) {
+  if (type === 'Bool') {
+    if (typeof value !== 'boolean') throw new TypeError('Expected boolean')
+    return Number(value)
+  }
+  if (type === 'String') {
+    if (typeof value !== 'string' || /[\uD800-\uDFFF]/u.test(value)) throw new TypeError('Expected well-formed string')
+    return new TextEncoder().encode(value)
+  }
+  if (type === 'Bytes') {
+    if (!(value instanceof Uint8Array) || !(value.buffer instanceof ArrayBuffer)) throw new TypeError('Expected unshared Uint8Array')
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+  }
+  if (type === 'Int64' || type === 'UInt64') {
+    if (typeof value !== 'bigint') throw new TypeError('Expected bigint')
+    const convert = type === 'Int64' ? BigInt.asIntN : BigInt.asUintN
+    if (convert(64, value) !== value) throw new RangeError(type)
+    return value
+  }
+  const unsigned = type.startsWith('U')
+  const bits = Number(type.slice(unsigned ? 4 : 3))
+  const limit = 2 ** (unsigned ? bits : bits - 1)
+  if (!Number.isInteger(value) || value < (unsigned ? 0 : -limit) || value >= limit) throw new RangeError(type)
+  if (bits === 8) return value & 255
+  if (bits === 16) return value & 65535
+  return value
+}
+
+"""
+
+fn loader(exports: List[entries.Export], imports: List[String]) -> String can panic {
+  let signatures = exports.map(fn(entry) {
+    let parameters = json.encode(entry.parameters.map(fn(input) { input.name() })).expect("a list of type names is JSON")
+    "  [\"${entry.name}\", ${parameters}, \"${entry.result.name()}\"]"
+  })
+  var script = "const signatures = [\n${format.join(signatures, separator: ",\n")}\n]\n\n${factory}"
+  if imports.contains("result") { mut script.push("  host.result = (address, length) => { result = view(address, length).slice() }\n") }
+  if imports.contains("fail") {
+    mut script.push("  host.fail = (address, length) => { throw new Error(new TextDecoder().decode(view(address, length))) }\n")
+  }
+  if imports.contains("write") { mut script.push(console_host) }
+  if imports.contains("random_word_from_browser") {
+    mut script.push("  host.random_word_from_browser = () => crypto.getRandomValues(new BigUint64Array(1))[0]\n")
+  }
+  if imports.contains("clock_now") || imports.contains("clock_monotonic") {
+    mut script.push("  function clock(ns) { if (BigInt.asIntN(64, ns) !== ns) throw new RangeError('Clock overflow')\n    return ns }\n")
+  }
+  if imports.contains("clock_now") { mut script.push("  host.clock_now = () => clock(BigInt(Date.now()) * 1000000n)\n") }
+  if imports.contains("clock_monotonic") { mut script.push("  host.clock_monotonic = () => clock(BigInt(Math.floor(performance.now() * 1000000)))\n") }
+  if imports.contains("zone_size") || imports.contains("zone_name") { mut script.push(zone) }
+  mut script.push(load)
+  if exports.any(fn(entry) { entry.parameters.any(fn(type) { type is Text | Bytes }) }) {
+    mut script.push(copy_inputs)
+  } else {
+    mut script.push("        entered = true\n        const scalar = wasm[key](...values)\n")
+  }
+  if imports.contains("write") { mut script.push("        flush()\n") }
+  mut script.push(complete)
+  own script
+}
+
+internal fn write(path: files.Path, exports: List[entries.Export], imports: List[String]) -> Result[Unit, String]
+  can files.Write, streams.Handles, panic, run_forever
+{
+  for extension, contents in [("mjs", loader(exports, imports)), ("d.mts", declarations(exports))] {
+    let file = path.with_extension(extension)
+    files.write_text(file, contents).map_error(fn(error) { "cannot write ${format.path(file)}: ${format.system_error(error)}" })?
+  }
+  Ok(Unit)
+}

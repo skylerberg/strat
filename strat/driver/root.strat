@@ -690,6 +690,7 @@ fn list_target_package_names(
 type CheckedProgram(
   file_table: locations.SourceMap,
   entries: pipeline.EntryPoints,
+  reactor: Option[entries.Entries],
   core_definitions: core.Program,
   proof_graph: compilation.ProofGraph,
 )
@@ -726,7 +727,7 @@ fn run_checked_stages(
   proof_share: Option[Share],
   needs_reliance: Bool,
   needs_prover_roots: Bool,
-  choose_entries: fn(pipeline.EntryPoints) -> Option[entries.Entries],
+  command: CheckedCommand, time_limit_ms: UInt32,
   uses_prebuilt_standard: Bool,
 ) -> Result[(CheckedProgram, foreign_pass.Declarations, workspace.DatabaseSession), CheckFailure]
   can time.Clock, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
@@ -754,10 +755,29 @@ fn run_checked_stages(
     Err(Rejected(reported)) => return Err(CheckFailure.Rejected(workspace.render_errors(file_table, own reported)))
     Err(Store(error)) => return Err(CheckFailure.Store(own error))
   }
+  var reactor: Option[entries.Entries] = None
+  if command is BuildCommand(requested_system: Some(Wasm(Browser)), ..) {
+    if target_packages.length() != 1 { return Err(CheckFailure.CannotRun("a browser build requires one package")) }
+    let package = target_packages[0]
+    let selected = all_packages.find(fn(candidate) { candidate.name == package }).expect("the target package was loaded")
+    let names = selected.browser_exports
+    let functions: List[identity.DefinitionId] = names.map(fn(name) { entries.browser_function(package, name) })
+    let available = mut store.entry_ids([session.package_ids[package]], functions).map_error(fn(error) { CheckFailure.Store(own error) })?
+    workspace.load_required(mut store, mut core_definitions, available.map(fn(id) { id.stable_key() }))
+      .map_error(fn(error) { CheckFailure.Store(own error) })?
+    reactor = Some(entries.reactor(core_definitions, package, names).map_error(fn(message) { CheckFailure.CannotRun(own message) })?)
+  }
+  let run: Option[entries.Entries] = match command {
+    CheckCommand(..) => None
+    TestCommand(..) => Some(entries.Entries.Tests(tests: copy entry_points.tests, time_limit: time_limit_ms))
+    _ => if reactor is Some(_) { copy reactor } else if entry_points.mains.length() == 1 {
+      Some(entries.Entries.Program(entry_points.mains[0]))
+    } else { None }
+  }
   let analyzed = match compilation.lower_and_check(
     mut core_definitions,
     mut file_table,
-    proves: needs_prover_roots, run: choose_entries(entry_points),
+    proves: needs_prover_roots, run,
     mut store,
     session,
   ) {
@@ -769,7 +789,8 @@ fn run_checked_stages(
     return Err(CheckFailure.Rejected(workspace.render_errors(file_table, own errors)))
   }
   let worker_count = environment.platform().processor_count
-  match sink_pass.check_sinks(mut store, mut core_definitions, mut file_table, entry_points.mains, worker_count) {
+  let roots = if reactor is Some(started) { started.list_definitions() } else { copy entry_points.mains }
+  match sink_pass.check_sinks(mut store, mut core_definitions, mut file_table, roots, worker_count) {
     Ok(reported) => if !reported.is_empty() { return Err(CheckFailure.Rejected(workspace.render_errors(file_table, own reported))) }
     Err(error) => return Err(CheckFailure.Store(own error))
   }
@@ -816,7 +837,7 @@ fn run_checked_stages(
   Ok((
     CheckedProgram(
       own file_table,
-      entries: own entry_points,
+      entries: own entry_points, own reactor,
       own core_definitions,
       own proof_graph,
     ),
@@ -871,6 +892,7 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
   }
   let command, written_program_file = match options.command {
     NewCommand(name) => return new_command.report_new_package(working_directory, name)
+    PrebuiltTestsCommand(requested_system: Some(Wasm(Browser)), ..) => return report_cannot_run("browser tests require a browser host")
     PrebuiltTestsCommand(binary, share, requested_system) => return CommandOutcome.Exit(
       codegen_pass.run_prebuilt_tests_command(
         shown_path.place_path(working_directory, binary),
@@ -1036,6 +1058,9 @@ fn execute_checked_command(
     project_root, working_directory, x86_64, time_limit_ms, standard_archive, program_name,
     target_packages: initial_target_packages, all_packages, ..
   ) = own target
+  if command is RunCommand(requested_system: Some(Wasm(Browser)), ..) | TestCommand(requested_system: Some(Wasm(Browser)), ..) {
+    return report_cannot_run("use strat build --target wasm32-browser and load the generated ES module")
+  }
   let selected_paths = match command {
     TestCommand(written_paths, ..) => match resolve_selected_paths(working_directory, written_paths) {
       Ok(resolved) => own resolved
@@ -1061,13 +1086,6 @@ fn execute_checked_command(
   if export_package_path is Some(_) && target_packages.length() != 1 {
     return report_cannot_run("--export-package requires a single target package")
   }
-  let choose_entries: fn(pipeline.EntryPoints) -> Option[entries.Entries] = fn(declared) {
-    match command {
-      CheckCommand(..) => None
-      TestCommand(..) => Some(entries.Entries.Tests(tests: copy declared.tests, time_limit: time_limit_ms))
-      _ => if declared.mains.length() == 1 { Some(entries.Entries.Program(declared.mains[0])) } else { None }
-    }
-  }
   let checked_stages = run_checked_stages(
     mut store,
     project_root,
@@ -1077,7 +1095,7 @@ fn execute_checked_command(
     proof_share: proof_share,
     needs_reliance: !(command is CheckCommand(..)),
     needs_prover_roots: !options.skip_proofs || export_package_path is Some(_),
-    choose_entries,
+    command, time_limit_ms,
     uses_prebuilt_standard: standard_archive is Some(_),
   )
   var program, foreign_declarations, session = match own checked_stages {
@@ -1122,21 +1140,23 @@ fn execute_checked_command(
       }
     }
     BuildCommand(output, build_profile, requested_system) => {
-      let entry = match find_single_entry_point(program.core_definitions, program.entries) {
-        Ok(entry_point) => own entry_point
-        Err(message) => return report_cannot_run(message)
+      let (started, name) = match program.reactor {
+        Some(reactor) => (copy reactor, target_packages[0].to_string())
+        None => match find_single_entry_point(program.core_definitions, program.entries) {
+          Ok(entry) => (entries.Entries.Program(entry.definition_id), name_program(program_name, entry))
+          Err(message) => return report_cannot_run(message)
+        }
       }
       let output_path = match output {
         Some(written) => shown_path.place_path(working_directory, written)
         None => {
-          let name = name_program(program_name, entry)
           working_directory.join(match requested_system {
             Some(system) => system.name_executable(name)
             None => own name
           })
         }
       }
-      let built = codegen_pass.build_main(
+      let built = codegen_pass.build_program(
         project_root,
         foreign_declarations,
         is_colored,
@@ -1145,7 +1165,7 @@ fn execute_checked_command(
         x86_64,
         retain_build_inputs(own program),
         mut store,
-        entry.definition_id,
+        started,
         build_profile,
         output_path: Some(own output_path),
       )
@@ -1167,7 +1187,7 @@ fn execute_checked_command(
         Ok(entry_point) => own entry_point
         Err(message) => return report_cannot_run(message)
       }
-      let built = codegen_pass.build_main(
+      let built = codegen_pass.build_program(
         project_root,
         foreign_declarations,
         is_colored,
@@ -1176,7 +1196,7 @@ fn execute_checked_command(
         x86_64,
         retain_build_inputs(own program),
         mut store,
-        entry.definition_id,
+        entries.Entries.Program(entry.definition_id),
         build_profile,
         output_path: None,
       )

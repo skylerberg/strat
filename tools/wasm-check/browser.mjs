@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const compiler = resolve(process.argv[2])
+const directory = mkdtempSync(join(tmpdir(), 'strat-browser-'))
+const file = name => join(directory, name)
+const build = ['build', '--skip-proofs', '--target', 'wasm32-browser', '-C', directory]
+const source = `
+use standard.console
+use standard.environment
+use standard.random
+use standard.time
+
+public fn identity(x: UInt32) -> UInt32 { x }
+public fn negative(x: Int8) -> Bool { x == -1 }
+public fn wide(x: UInt64) -> UInt64 { x }
+public fn echo(text: String) -> String { copy text }
+public fn invert(bytes: List[UInt8]) -> List[UInt8] { bytes.map(fn(byte) { 255 - byte }) }
+public fn print(text: String) can console.print { console.print(text) }
+public fn fail() can panic { panic("browser failure") }
+public fn now() -> Int64 can time.now { time.now().unix_nanoseconds() }
+public fn monotonic() -> Int64 can time.monotonic { time.monotonic().total_nanoseconds() }
+public fn draw() -> UInt64 can random.next { random.next() }
+public fn zone() -> String can environment.local_zone { environment.local_zone().unwrap_or("") }
+public fn browser() -> Bool can environment.platform { environment.platform().architecture is WebAssembly32 }
+public fn guarded(x: UInt32) -> UInt32 requires x > 0 { x }
+public fn pause() can time.sleep { time.sleep(time.Duration.seconds(1)) }
+fn hidden() {}
+`
+
+function select(names) {
+  writeFileSync(file('strat.toml'), `[package]
+name = "app"
+strat = "0.1"
+[browser]
+exports = ${JSON.stringify(names)}
+`)
+}
+
+function compile(...flags) {
+  execFileSync(compiler, [...build, ...flags], { stdio: ['ignore', 'pipe', 'inherit'] })
+  return new WebAssembly.Module(readFileSync(file('app.wasm')))
+}
+
+function refuse(name, reason, status = 2) {
+  select([name])
+  const result = spawnSync(compiler, build, { encoding: 'utf8' })
+  assert.equal(result.status, status, result.stdout + result.stderr)
+  assert.match(result.stderr + result.stdout, reason)
+}
+
+const page = `<script type="module">
+try {
+  const { instantiate } = await import('./app.mjs')
+  const image = await instantiate(await fetch('./app.wasm'))
+  const first = image.invert(new Uint8Array([0, 128, 255]))
+  const second = image.invert(new Uint8Array([254]))
+  const fallback = await instantiate(await fetch('./fallback.wasm'))
+  const passed = String(first) === '255,127,0' && String(second) === '1'
+    && fallback.identity(7) === 7 && image.browser() && typeof image.draw() === 'bigint'
+  await fetch(passed ? '/pass' : '/fail')
+} catch (error) {
+  await fetch('/fail?' + encodeURIComponent(error.stack))
+}
+</script>`
+
+async function chromium() {
+  const chrome = process.env.CHROME || (process.platform === 'darwin'
+    ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome')
+  const server = createServer((request, response) => {
+    const send = (type, body) => response.writeHead(200, { 'Content-Type': type }).end(body)
+    switch (request.url) {
+      case '/': return send('text/html', page)
+      case '/app.mjs': return send('text/javascript', readFileSync(file('app.mjs')))
+      case '/app.wasm': return send('application/wasm', readFileSync(file('app.wasm')))
+      case '/fallback.wasm': return send('application/octet-stream', readFileSync(file('app.wasm')))
+      case '/favicon.ico': return response.writeHead(204).end()
+      default:
+        response.end()
+        server.emit('verdict', decodeURIComponent(request.url))
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const browser = spawn(chrome, ['--headless', '--disable-gpu', '--no-first-run',
+    '--user-data-dir=' + file('_build/profile'), 'http://127.0.0.1:' + server.address().port])
+  const exited = once(browser, 'exit')
+  browser.stderr.on('data', () => {})
+  try {
+    const verdict = once(server, 'verdict', { signal: AbortSignal.timeout(30000) })
+    const [result] = await Promise.race([verdict, exited])
+    assert.equal(result, '/pass')
+  } finally {
+    browser.kill()
+    server.close()
+    await exited
+  }
+}
+
+try {
+  writeFileSync(file('root.strat'), source)
+  select(['identity'])
+  const scalar = compile('--dev')
+  assert.equal(WebAssembly.Module.customSections(scalar, 'name').length, 1)
+  assert.deepEqual(WebAssembly.Module.imports(scalar), [])
+  const loader = pathToFileURL(file('app.mjs'))
+  const first = await import(loader)
+  const api = await first.instantiate(scalar)
+  assert.deepEqual(Object.keys(api), ['identity'])
+  assert.equal(api.identity(1), 1)
+  assert.equal(api.identity(2), 2)
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'draw', 'zone', 'browser'])
+  const module = compile()
+  assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
+  assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
+  const { instantiate } = await import(loader + '?full')
+  await assert.rejects(instantiate(scalar), /Missing export/)
+  const app = await instantiate(module)
+  assert.equal(app.identity(0xffffffff), 0xffffffff)
+  assert.equal(app.negative(-1), true)
+  assert.equal(app.wide(0xffffffffffffffffn), 0xffffffffffffffffn)
+  assert.throws(() => app.wide(0), TypeError)
+  assert.throws(() => app.wide(-1n), RangeError)
+  assert.throws(() => app.identity(0x100000000), RangeError)
+  assert.throws(() => app.identity(1.5), RangeError)
+  assert.throws(() => app.identity(), TypeError)
+  assert.throws(() => app.echo('\ud800'), TypeError)
+  assert.equal(app.echo(''), '')
+  assert.equal(app.echo('\ufeff🚲\0'), '\ufeff🚲\0')
+  const bytes = new Uint8Array([1, 2, 3, 4])
+  const output = app.invert(bytes.subarray(1, 3))
+  assert.deepEqual(app.invert(new Uint8Array()), new Uint8Array())
+  structuredClone(bytes, { transfer: [bytes.buffer] })
+  assert.throws(() => app.invert(bytes), TypeError)
+  assert.deepEqual(output, new Uint8Array([253, 252]))
+  assert.equal(app.zone(), Intl.DateTimeFormat().resolvedOptions().timeZone)
+  assert.equal(typeof app.now(), 'bigint')
+  assert(app.monotonic() >= 0n)
+  assert.equal(typeof app.draw(), 'bigint')
+  const log = console.log
+  try {
+    console.log = text => {
+      assert.equal(text, 'line')
+      assert.throws(() => app.identity(1), /Reentrant/)
+    }
+    app.print('line')
+    console.log = () => { throw new Error('host failure') }
+    assert.throws(() => app.print('line'), /host failure/)
+  } finally {
+    console.log = log
+  }
+  assert.throws(() => app.identity(0), /Failed Strat instance/)
+  const failing = await instantiate(new Response(readFileSync(file('app.wasm'))))
+  assert.throws(() => failing.fail(), /browser failure[\s\S]*root\.strat:/)
+  assert.throws(() => failing.echo(''), /Failed Strat instance/)
+  assert.equal(api.identity(3), 3)
+  writeFileSync(file('consumer.mts'), `
+    import { instantiate } from './app.mjs'
+    const api = await instantiate(new ArrayBuffer(0))
+    const bytes: Uint8Array = api.invert(new Uint8Array())
+    const word: bigint = api.wide(3n)
+  `)
+  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022', file('consumer.mts')])
+  await chromium()
+  refuse('guarded', /caller evidence/)
+  refuse('missing', /unknown browser export/)
+  refuse('hidden', /public monomorphic/)
+  refuse('pause', /app\.pause ->/, 1)
+} finally {
+  rmSync(directory, { recursive: true, force: true, maxRetries: 3 })
+}
