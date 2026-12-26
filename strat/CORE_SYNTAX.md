@@ -111,7 +111,8 @@ Type =
   | Vector(form: Vector128 | Mask128, lane: Type)
   | Tuple(Type*) | View(Type) | Mut(Type) | Function(FunctionType)
 AppliedType(definition: DefinitionId.Type, arguments: Type*)
-FunctionType(parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
+Multiplicity = Many | Once
+FunctionType(multiplicity: Multiplicity, parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
 ParameterType(mode: Mode, type: Type, isProof: Bool)
 Mode = Read | Own | Mut
 Parameter(binding: Binding, type: ParameterType, callback: CallbackContract?)
@@ -133,7 +134,7 @@ Desugaring = Rewrite | MutableIndex | ForLoop | Quantifier | Try | DefaultMeasur
 LocalId(index: UInt64)
 Binding(id: LocalId, name: String?, origin: Origin)
 Capture(local: LocalId, type: Type, access: CaptureAccess, isProof: Bool)
-CaptureAccess = Read | Modifies | Forward | Written
+CaptureAccess = Read | Modifies | Forward | Written | Owned
 MemberId = Field(index: UInt64) | Variant(index: UInt64)
 MemberBinding[K](id: K, origin: Origin)
 Node(index: UInt64)
@@ -231,7 +232,7 @@ ExpressionKind =
   | FieldCount(MemberId.Variant) | VariantMatches(MemberId.Variant, Expression)
   | Specification(Term)
 
-Conversion = Widen | Refine | ToView | ToOwned | RequireCopy
+Conversion = ToOnce | Widen | Refine | ToView | ToOwned | RequireCopy
 CallableId = DefinitionId.Function | DefinitionId.Theorem
 Call(callee: Callee, arguments: Expression*, capabilities: CapabilitySet,
      proofArguments: Set[UInt64])
