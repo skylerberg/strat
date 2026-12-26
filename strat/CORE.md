@@ -798,7 +798,8 @@ substitution uses the owner's ID and the slot. Source offsets and syntax
 node numbers play no role in either identity.
 
 An array's `elements.get(value)` denotes a view of the entire array.
-It needs no field binding. Lower it to a full range projection once
+It needs no field binding. The iteration of a checked construction binds
+each element as a field. Lower `elements.get(value)` to a full range projection once
 the array type is known. Use the projection's own origin and allocate
 generated expression IDs independently of member IDs.
 
