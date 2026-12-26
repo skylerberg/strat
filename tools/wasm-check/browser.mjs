@@ -168,6 +168,19 @@ try {
   `)
   execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022', file('consumer.mts')])
   await chromium()
+  writeFileSync(file('root.tests.strat'), `
+test "failure" can panic { fail() }
+test group "isolation" {
+  test "first" { assert identity(1) == 1 }
+  test "second" { assert identity(2) == 2 }
+}
+`)
+  const tests = ['test', '--target', 'wasm32-browser']
+  execFileSync(compiler, [...tests, '-C', directory, '-o', file('tests.wasm')])
+  const run = spawnSync(compiler, [...tests, '--run-binary', file('tests.wasm')], { encoding: 'utf8' })
+  assert.equal(run.status, 1, run.stdout + run.stderr)
+  assert.match(run.stdout + run.stderr, /browser failure/)
+  assert.match(run.stdout + run.stderr, /1 failed, 2 passed/)
   refuse('guarded', /caller evidence/)
   refuse('missing', /unknown browser export/)
   refuse('hidden', /public monomorphic/)
