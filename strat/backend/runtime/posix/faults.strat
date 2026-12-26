@@ -1,0 +1,215 @@
+use backend.emission
+use backend.meaning
+use backend.routines
+use backend.runtime
+use backend.runtime.objects
+use backend.runtime.posix.calls
+use backend.runtime.posix.guards
+use backend.runtime.posix.process
+use backend.runtime.posix.threads
+use backend.scalar
+use backend.ssa
+use backend.system
+use backend.system_library
+use support.tables
+
+internal let overflow_frame_limit: UInt64 = 64
+
+internal let relative_call: UInt64 = 0xE8
+
+internal let relative_call_length: UInt64 = 5
+
+let store_frame_record: UInt64 = 0xA9BF_7BFD
+
+fn locate_registers(body: mut runtime.Body, system: system.Posix, context: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  let registers = (mut body.locate(context, system_library.find_field(system_library.Field.MachineContext, system))).address
+  match system {
+    Linux(_) => registers
+    Macos => mut body.builder.load(runtime.pointer, registers)
+  }
+}
+
+type PendingFrame(is_pending: tables.Id[ssa.Node], return_address: tables.Id[ssa.Node])
+
+fn find_pending_frame(body: mut runtime.Body, system: system.Posix, registers: tables.Id[ssa.Node]) -> PendingFrame {
+  let interrupted = mut body.load_field(
+    registers, system_library.find_field(system_library.Field.InterruptedInstruction, system),
+  )
+  let instruction = mut body.to_pointer(interrupted)
+  match system {
+    Linux(X8664) => {
+      let opcode = mut body.builder.load(runtime.byte, instruction)
+      let expected = mut body.builder.constant(runtime.byte, relative_call)
+      let is_pending = mut body.compare(
+        meaning.IntegerComparison.Equal, scalar.Width.Bits8, left: opcode, right: expected,
+      )
+      PendingFrame(is_pending, return_address: mut body.to_word(mut body.builder.offset(instruction, relative_call_length)))
+    }
+    Linux(Arm64) | Macos => {
+      let encoded = mut body.builder.load(runtime.int, instruction)
+      let expected = mut body.builder.constant(runtime.int, store_frame_record)
+      let is_pending = mut body.compare(
+        meaning.IntegerComparison.Equal, scalar.Width.Bits32, left: encoded, right: expected,
+      )
+      let frame_record = (mut body.locate(registers, system_library.find_field(system_library.Field.InterruptedFrame, system))).address
+      PendingFrame(is_pending, return_address: mut body.load_field(frame_record, objects.frame.return_address))
+    }
+  }
+}
+
+fn find_interrupted_frame(
+  body: mut runtime.Body, system: system.Posix, context: tables.Id[ssa.Node], guard: guards.StackGuard,
+) -> tables.Id[ssa.Node] {
+  let is_accessible = guards.remove_guard(mut body, system, guard)
+  let registers = locate_registers(mut body, system, context)
+  let entered = mut body.load_field(registers, system_library.find_field(system_library.Field.InterruptedFrame, system))
+  let pending = find_pending_frame(mut body, system, registers)
+  let is_completed = mut body.select(runtime.byte, condition: is_accessible, yes: pending.is_pending, no: is_accessible)
+  let frames = mut body.builder.branch(is_completed)
+  mut body.builder.resume(frames.yes)
+  let stack_pointer = mut body.load_field(registers, system_library.find_field(system_library.Field.InterruptedStack, system))
+  let completed = mut body.subtract(stack_pointer, mut body.builder.word(objects.frame.size))
+  let record = mut body.to_pointer(completed)
+  mut body.store_field(record, objects.frame.caller, value: mut body.to_pointer(entered))
+  mut body.store_field(record, objects.frame.return_address, value: pending.return_address)
+  let after_completion = mut body.builder.leave([completed])
+  mut body.builder.resume(frames.no)
+  let without_completion = mut body.builder.leave([entered])
+  let frame = mut body.join_value([own after_completion, own without_completion], runtime.word)
+  let stack_bytes = mut body.load_static(routines.StaticObject.StackBytes)
+  let guard_start = mut body.to_word(guard.start)
+  let stack_start = mut body.add(guard_start, guard.bytes)
+  let stack_end = mut body.add(stack_start, stack_bytes)
+  let lowest = mut body.select(runtime.word, condition: is_accessible, yes: guard_start, no: stack_start)
+  let is_on_stack = mut body.is_less(mut body.subtract(frame, lowest), mut body.subtract(stack_end, lowest))
+  let is_aligned = mut body.is_zero(scalar.Width.Bits64, mut body.mask(frame, bits: objects.frame.size - 1))
+  let address = mut body.to_pointer(frame)
+  let no_frame = mut body.null()
+  let aligned = mut body.select(runtime.pointer, condition: is_aligned, yes: address, no: no_frame)
+  mut body.select(runtime.pointer, condition: is_on_stack, yes: aligned, no: no_frame)
+}
+
+fn report_overflow(body: mut runtime.Body, frame: tables.Id[ssa.Node]) {
+  let text = mut body.text(runtime.stack_overflow)
+  mut body.report_failure(runtime.Outcome.Panicked, text, frame: frame, frame_limit: overflow_frame_limit)
+}
+
+fn report_directly(body: mut runtime.Body, system: system.Posix, message: String) {
+  let stderr = mut body.builder.constant(runtime.int, bits: 2)
+  for part in [runtime.panic_heading, message, runtime.line_end] {
+    let text = mut body.text(part)
+    mut body.write_text(stderr, text)
+  }
+  process.exit(mut body, system, mut body.builder.constant(runtime.int, bits: runtime.crashed_status))
+}
+
+fn forget_handler(body: mut runtime.Body, system: system.Posix, number: tables.Id[ssa.Node]) {
+  let action = calls.zeroed_record(mut body, system, system_library.Record.SignalAction)
+  let forgetting = calls.attempt(
+    mut body, system, system_library.SystemCall.Sigaction(number, action, previous: mut body.null()),
+  )
+  mut body.builder.resume(forgetting.refused)
+  report_directly(mut body, system, routines.Failure.RefusedSignalHandling.message())
+  mut body.builder.resume(forgetting.succeeded)
+}
+
+internal fn lower_fault_handler(body: mut runtime.Body, system: system.Posix) {
+  let number = mut body.parameter()
+  let information = mut body.parameter()
+  let context = mut body.parameter()
+  var other_faults: List[emission.Arrival] = []
+  let thread = threads.find_present_thread(mut body, system, leave_without_thread: fn(foreign) modifies other_faults {
+    mut other_faults.push(mut foreign.builder.leave([]))
+  })
+  let coroutine = mut body.load_field(thread, objects.thread.coroutine)
+  let fiber = mut body.load_field(thread, objects.thread.fiber)
+  let strand = mut body.select(runtime.pointer, condition: mut body.is_null(coroutine), yes: fiber, no: coroutine)
+  let strands = mut body.builder.branch(mut body.is_null(strand))
+  mut body.builder.resume(strands.yes)
+  mut other_faults.push(mut body.builder.leave([]))
+  mut body.builder.resume(strands.no)
+  let stack = mut body.load_field(strand, objects.strand.stack)
+  let fault_pointer = mut body.load_field(information, system_library.find_field(system_library.Field.SignalAddress, system))
+  let fault_address = mut body.to_word(fault_pointer)
+  let low = mut body.to_word(stack)
+  let guard = mut body.load_static(routines.StaticObject.PageBytes)
+  let guard_start = mut body.subtract(low, guard)
+  let distance = mut body.subtract(fault_address, guard_start)
+  let is_overflow = mut body.is_less(distance, guard)
+  let faults = mut body.builder.branch(is_overflow)
+  mut body.builder.resume(faults.yes)
+  let acquired = mut body.try_lock_failure_text()
+  let locks = mut body.builder.branch(acquired)
+  mut body.builder.resume(locks.yes)
+  let frame = find_interrupted_frame(mut body, system, context, guards.StackGuard(start: mut body.to_pointer(guard_start), bytes: guard))
+  report_overflow(mut body, frame)
+  mut body.builder.resume(locks.no)
+  report_directly(mut body, system, runtime.stack_overflow)
+  mut body.builder.resume(faults.no)
+  mut other_faults.push(mut body.builder.leave([]))
+
+  mut body.join(own other_faults)
+  forget_handler(mut body, system, number)
+  mut body.builder.return_values([])
+}
+
+internal fn lower_signal_installation(body: mut runtime.Body, system: system.Posix) {
+  let null = mut body.null()
+  let refusal = routines.Failure.RefusedSignalHandling
+  if system is Macos {
+    let child = mut body.symbol_address(routines.routine_symbol(routines.Routine.RestoreSignalStack))
+    calls.require_success(
+      mut body, system, system_library.SystemCall.PthreadAtfork(prepare: null, parent: null, child, null),
+      routines.Failure.RefusedForkHandler,
+    )
+  }
+  let action = calls.zeroed_record(mut body, system, system_library.Record.SignalAction)
+  let handler = mut body.symbol_address(routines.routine_symbol(routines.Routine.HandleFault))
+  let delivery = [system_library.Constant.PassInformation, system_library.Constant.UseSignalStack]
+  let flags = calls.combine_constants(mut body, system, delivery)
+  mut body.store_field(action, system_library.find_field(system_library.Field.ActionHandler, system), value: handler)
+  mut body.store_field(action, system_library.find_field(system_library.Field.ActionFlags, system), value: flags)
+  for constant in [system_library.Constant.SegmentationFault, system_library.Constant.BusError] {
+    let number = calls.constant(mut body, system, constant)
+    calls.require_success(mut body, system, system_library.SystemCall.Sigaction(number, action, previous: null), refusal)
+  }
+  let broken_pipe = calls.constant(mut body, system, system_library.Constant.BrokenPipe)
+  let ignored = system_library.evaluate_constant(system_library.Constant.IgnoreSignal, system).to_unsigned_bits()
+  let ignore = mut body.builder.constant(runtime.pointer, bits: ignored)
+  calls.require_success(mut body, system, system_library.SystemCall.Signal(number: broken_pipe, handler: ignore), refusal)
+  let signals = mut body.slot(system_library.size_of(system_library.Record.SignalSet, system))
+  calls.require_success(mut body, system, system_library.SystemCall.Sigemptyset(signals), refusal)
+  for constant in [system_library.Constant.SegmentationFault, system_library.Constant.BusError, system_library.Constant.UrgentData] {
+    let number = calls.constant(mut body, system, constant)
+    calls.require_success(mut body, system, system_library.SystemCall.Sigaddset(signals, number), refusal)
+  }
+  let operation = calls.constant(mut body, system, system_library.Constant.UnblockSignals)
+  calls.require_success(mut body, system, system_library.SystemCall.PthreadSigmask(operation, signals, previous: null), refusal)
+  mut body.builder.return_values([])
+}
+
+internal let signal_stack_size: UInt64 = 65536
+
+internal fn use_signal_stack(body: mut runtime.Body, system: system.Posix, base: tables.Id[ssa.Node]) -> calls.Attempt {
+  let stack = calls.zeroed_record(mut body, system, system_library.Record.SignalStack)
+  let size = mut body.builder.word(signal_stack_size)
+  mut body.store_field(stack, system_library.find_field(system_library.Field.SignalStackBase, system), value: base)
+  mut body.store_field(stack, system_library.find_field(system_library.Field.SignalStackSize, system), value: size)
+  calls.attempt(mut body, system, system_library.SystemCall.Sigaltstack(stack, previous: mut body.null()))
+}
+
+internal fn disable_signal_stack(body: mut runtime.Body, system: system.Posix) -> calls.Attempt {
+  let stack = calls.zeroed_record(mut body, system, system_library.Record.SignalStack)
+  let flags = calls.constant(mut body, system, system_library.Constant.DisableSignalStack)
+  mut body.store_field(stack, system_library.find_field(system_library.Field.SignalStackFlags, system), value: flags)
+  calls.attempt(mut body, system, system_library.SystemCall.Sigaltstack(stack, previous: mut body.null()))
+}
+
+internal fn lower_signal_stack_restore(body: mut runtime.Body, system: system.Posix) {
+  let thread = threads.find_present_thread(mut body, system, leave_without_thread: fn(foreign) { mut foreign.builder.return_values([]) })
+  let signal_stack = use_signal_stack(mut body, system, base: mut body.load_field(thread, objects.thread.mapping))
+  mut body.builder.resume(signal_stack.refused)
+  report_directly(mut body, system, routines.Failure.RefusedSignalStack.message())
+  mut body.builder.resume(signal_stack.succeeded)
+  mut body.builder.return_values([])
+}

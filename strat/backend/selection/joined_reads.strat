@@ -1,0 +1,122 @@
+use backend.scalar.pieces
+use backend.selection.computations
+use backend.selection.copy_plans
+use backend.ssa
+use backend.ssa.memory
+use standard.numbers.integers
+use support.tables
+
+public opaque type JoinedReads(offsets: Map[tables.Id[ssa.Node], List[UInt64]])
+
+fn cut_copy(copied: copy_plans.InlineCopy) -> List[pieces.Piece] {
+  if copied.bytes == 0 { [] } else { pieces.cut(copied.bytes, most_in_tail: if copied.can_overlap { 1 } else { 2 }) }
+}
+
+fn take_pieces(area: memory.Area, cut: List[pieces.Piece]) -> List[memory.Area] {
+  let Bytes(address, ..) = area else { return [] }
+  cut.map(fn(piece) {
+    memory.Area.Bytes(
+      address: (copy address) with (offset: integers.wrapping_add(address.offset, piece.offset)), count: piece.bytes,
+    )
+  })
+}
+
+fn list_stored_pieces(
+  computations: computations.Computations, limits: copy_plans.InlineLimits, effect: tables.Id[ssa.Node],
+) -> List[memory.Area]
+  can panic
+{
+  let written = computations.list_accesses(effect).filter(fn(access) { access.kind is Write })
+  match computations.node(effect).operator {
+    Store(_) => written.map(fn(access) { copy access.area })
+    Copy => match limits.find_inline_copy(computations, copied: effect) {
+      Some(copied) => written.flat_map(fn(access) { take_pieces(access.area, cut_copy(copied)) })
+      None => []
+    }
+    Exchange(bytes) => written.flat_map(fn(access) { take_pieces(access.area, pieces.divide(bytes)) })
+    _ => []
+  }
+}
+
+type Read(offset: UInt64, area: memory.Area)
+
+fn Read.meets(self, stored: memory.Area) -> Bool {
+  stored.is_at_known_distance_from(self.area) && memory.may_meet(stored, self.area)
+}
+
+fn find_hottest_predecessor(computations: computations.Computations, block: tables.Id[ssa.Block]) -> Option[tables.Id[ssa.Block]] {
+  let flow = computations.function().flow()
+  let heat = computations.scheduled().heat()
+  if block.index >= flow.block_count() { return None }
+  var hottest: Option[tables.Id[ssa.Block]] = None
+  var greatest: Float64 = 0.0
+  for (source, position) in flow.incoming(block) {
+    if source.index >= heat.block_count() { continue }
+    if heat.frequencies_of_edges(source).get(position) is Some(frequency) && frequency > greatest {
+      hottest = Some(source)
+      greatest = frequency
+    }
+  }
+  hottest
+}
+
+let store_queue_entries_of_zen_2: UInt64 = 48
+
+fn find_joined(
+  computations: computations.Computations, limits: copy_plans.InlineLimits, block: tables.Id[ssa.Block], position: UInt64, reads: own List[Read],
+) -> List[UInt64]
+  can panic
+{
+  let blocks = computations.function().blocks()
+  var undecided = own reads
+  var joined: List[UInt64] = []
+  var current = block
+  var before = position
+  for _ in 0..store_queue_entries_of_zen_2 {
+    if undecided.is_empty() { return joined }
+    if before == 0 {
+      let Some(source) = find_hottest_predecessor(computations, current) else { return joined }
+      current = source
+      before = if blocks.has(source) { blocks.at(source).effects.length() } else { 0 }
+      continue
+    }
+    before -= 1
+    let effect = if blocks.has(current) { copy blocks.at(current).effects.get(before) } else { None }
+    let Some(writer) = effect else { return joined }
+    if computations.node(writer).operator is Call(..) { return joined }
+    for stored in list_stored_pieces(computations, limits, effect: writer).reversed() {
+      for (offset, area) in undecided.filter(fn(read) { read.meets(stored) }) { if stored.find_offset_of(area) is None { mut joined.push(offset) } }
+      undecided = undecided.filter(fn(read) { !read.meets(stored) })
+    }
+  }
+  joined
+}
+
+public fn JoinedReads.of(computations: computations.Computations, limits: copy_plans.InlineLimits) -> JoinedReads
+  can panic
+{
+  var offsets: Map[tables.Id[ssa.Node], List[UInt64]] = [:]
+  let blocks = computations.function().blocks()
+  for index in 0..blocks.length() {
+    let block = blocks.key(index)
+    for position, effect in blocks.at(block).effects.enumerate() {
+      if !(computations.node(effect).operator is Copy) { continue }
+      let Some(copied) = limits.find_inline_copy(computations, copied: effect) else { continue }
+      if copied.bytes < pieces.largest_piece { continue }
+      let Some((area: source, ..)) = computations.list_accesses(effect).find(fn(access) { access.kind is Read }) else { continue }
+      let cut = cut_copy(copied).filter(fn(piece) { piece.bytes == pieces.largest_piece })
+      var reads: List[Read] = []
+      for piece, area in cut.zip(take_pieces(source, cut)) { mut reads.push(Read(offset: piece.offset, area: copy area)) }
+      let joined = find_joined(computations, limits, block, position, own reads)
+      if !joined.is_empty() { mut offsets.insert(effect, own joined) }
+    }
+  }
+  JoinedReads(own offsets)
+}
+
+public fn JoinedReads.at(self, copied: tables.Id[ssa.Node]) -> List[UInt64] {
+  match self.offsets.get(copied) {
+    Some(offsets) => copy offsets
+    None => []
+  }
+}

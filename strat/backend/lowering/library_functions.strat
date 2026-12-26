@@ -1,0 +1,195 @@
+use backend.callables.table as callable_table
+use backend.emission
+use backend.expansion
+use backend.imports
+use backend.lowering.adapters
+use backend.lowering.foreign_functions
+use backend.lowering.lowered
+use backend.lowering.places
+use backend.meaning
+use backend.numbers
+use backend.routines
+use backend.scalar
+use backend.shapes
+use backend.signature
+use backend.signature.scalar_functions
+use backend.ssa
+use backend.ssa.sites
+use backend.symbol
+use backend.system
+use backend.system_library
+use backend.values
+use backend.values.calls as value_calls
+use core
+use core.foreign
+use core.types
+use foreign.adapters as c_adapters
+use specialization
+use standard_library.well_known
+use support.format
+use support.platform
+use support.tables
+
+fn name_version(numbers: List[UInt64]) -> symbol.LinkName
+  can panic
+{
+  symbol.LinkName.create("GLIBC_${format.join(numbers.map(fn(number) { "${number}" }), separator: ".")}")
+    .expect("a version holds digits and points")
+}
+
+fn is_present(library: foreign.LibraryName, posix: system.Posix) -> Bool {
+  match library {
+    CLibrary => true
+    LinuxCLibrary => posix is Linux(_)
+    MacosCLibrary => posix is Macos
+  }
+}
+
+fn describe_value(value: foreign.LibraryValue) -> scalar_functions.Returned.Number
+  can panic
+{
+  match value {
+    Address => scalar_functions.Returned.Number(scalar.Scalar.Integer(scalar.Width.Bits64))
+    Number(primitive) => scalar_functions.Returned.Number(c_adapters.find_scalar(primitive))
+  }
+}
+
+fn read_error_number(builder: mut emission.Builder, posix: system.Posix, origin: sites.Origin) -> tables.Id[ssa.Node]
+  can panic
+{
+  let call: imports.CalledImport[UInt64] = system_library.describe_infallible_call(system_library.InfallibleCall.Errno, posix)
+  let located = mut builder.call(ssa.Callee.Named(imports.define_import(call.function)), [], Some(origin))
+  mut builder.load(scalar.Scalar.Integer(scalar.Width.Bits32), located[0])
+}
+
+type LibraryCall(parameters: List[scalar_functions.Passed], arguments: List[tables.Id[ssa.Node]])
+
+fn LibraryCall.pass(mut self, parameter: own scalar_functions.Passed, argument: tables.Id[ssa.Node]) {
+  mut self.parameters.push(own parameter)
+  mut self.arguments.push(argument)
+}
+
+fn LibraryCall.pass_pointer(mut self, memory: scalar_functions.PointedMemory, address: tables.Id[ssa.Node]) {
+  mut self.pass(scalar_functions.Passed.Pointer(memory, is_retained: false), address)
+}
+
+fn choose_access(is_writable: Bool) -> signature.Access.Read | signature.Access.Write {
+  if is_writable { signature.Access.Write } else { signature.Access.Read }
+}
+
+fn LibraryCall.add(
+  mut self, shapes: shapes.Shapes, builder: mut emission.Builder, passing: foreign.LibraryPassing, value: values.Value,
+)
+  can panic, run_forever
+{
+  let located = if value.find_place() is Some(place) { place } else { places.store(shapes, mut builder, value, value.shape()) }
+  match passing {
+    Number(primitive) => {
+      let number = located.load_word(mut builder, offset: 0, ssa.Loaded.plain(c_adapters.find_scalar(primitive)))
+      let promoted = foreign_functions.promote(mut builder, primitive, number)
+      mut self.pass(scalar_functions.Passed.Number(foreign_functions.find_promoted_scalar(primitive)), promoted)
+    }
+    Address => {
+      let word = scalar.Scalar.Integer(scalar.Width.Bits64)
+      mut self.pass(scalar_functions.Passed.Number(word), located.load_word(mut builder, offset: 0, ssa.Loaded.plain(word)))
+    }
+    Reference(_) =>
+      mut self.pass_pointer(scalar_functions.PointedMemory.Object(signature.Access.Write), located.address(mut builder))
+    Block(is_writable, ..) =>
+      mut self.pass_pointer(scalar_functions.PointedMemory.Object(choose_access(is_writable)), located.address(mut builder))
+    Elements(is_writable, ..) => {
+      let start = expansion.open_buffer(shapes, located).sequence.start(mut builder)
+      mut self.pass_pointer(scalar_functions.PointedMemory.Elements(choose_access(is_writable)), start)
+    }
+    Text => {
+      let start = expansion.open_buffer(shapes, located).sequence.start(mut builder)
+      mut self.pass_pointer(scalar_functions.PointedMemory.Elements(signature.Access.Read), start)
+    }
+  }
+}
+
+fn is_failure(builder: mut emission.Builder, value: foreign.LibraryValue, returned: tables.Id[ssa.Node]) -> tables.Id[ssa.Node]
+  can panic
+{
+  let (width, comparison): (scalar.Width, meaning.IntegerComparison) = match value {
+    Address => (scalar.Width.Bits64, meaning.IntegerComparison.Equal)
+    Number(Int32) => (scalar.Width.Bits32, meaning.IntegerComparison.Less(scalar.Signedness.Signed))
+    Number(Int64) => (scalar.Width.Bits64, meaning.IntegerComparison.Less(scalar.Signedness.Signed))
+    Number(_) => panic("a function that can fail returns another number")
+  }
+  let zero = mut builder.constant(scalar.Scalar.Integer(width), bits: 0)
+  numbers.compare_integers(mut builder, comparison, width, left: returned, right: zero)
+}
+
+fn write_part(
+  shapes: shapes.Shapes, builder: mut emission.Builder, target: values.Place, variant: well_known.Variant, part: tables.Id[ssa.Node],
+)
+  can panic
+{
+  let index = types.VariantIndex(variant.index())
+  let shape = shapes.list_parts(target.shape(), Some(index))[0].shape
+  values.write_variant(shapes, mut builder, target, index, components: [values.hold_one(part, shape)])
+}
+
+public fn lower(
+  shapes: shapes.Shapes,
+  callees: callable_table.CallableTable,
+  instance: specialization.Instance,
+  function: core.Definition.Function,
+  binding: core.ForeignBinding,
+  library: foreign.Library,
+  system: system.System,
+) -> Option[lowered.Lowered]
+  can panic, run_forever
+{
+  let Posix(posix) = system
+  if !is_present(library.name, posix) { return None }
+  let (declared: (parameters: received, output, ..), function: declared) = callees.find_function(instance)
+  var opened = adapters.open(callees, declared.symbol, declared.callable)
+  let origin = copy opened.origin
+  var call = LibraryCall(parameters: [], arguments: [])
+  for index, parameter in function.parameters.enumerate() {
+    let passing = foreign.classify_library_parameter(parameter.type).expect("a parameter that the C library cannot receive")
+    let value = mut opened.receive(shapes, index, received[index].shape)
+    mut call.add(shapes, mut opened.builder, passing, value)
+  }
+  let (parameters, arguments) = own call
+  let returning = foreign.classify_library_result(function.result).expect("a result that the C library cannot return")
+  let returned: scalar_functions.Returned = match returning {
+    Nothing => scalar_functions.Returned.Nothing
+    Returned(value) | Fallible(value) => describe_value(value)
+  }
+  let callee = signature.Function.Imported(
+    symbol: symbol.Import(
+      library: symbol.Library.C(symbol.Versions(
+        x86_64: name_version(library.version_on(platform.Architecture.X8664)),
+        arm64: name_version(library.version_on(platform.Architecture.Arm64)),
+      )),
+      name: symbol.LinkName.create(binding.c_name).expect("the name of a function holds no zero byte"),
+    ),
+    signature: scalar_functions.describe(signature.Convention.Foreign, parameters, returned, signature.ExternalAccess.Written),
+    may_ask_system: true,
+  )
+  let is_blocking = binding.form is Blocking
+  if is_blocking { foreign_functions.call_hook(mut opened.builder, routines.Routine.BeginBlocking, origin) }
+  let results = mut opened.builder.call(ssa.Callee.Named(own callee), own arguments, Some(origin))
+  let Fallible(value) = returning else {
+    if is_blocking { foreign_functions.call_hook(mut opened.builder, routines.Routine.EndBlocking, origin) }
+    return Some((own opened).finish(declared.callable, own results))
+  }
+  let target = values.begin_storage(shapes, mut opened.builder, output.expect("a function that can fail returns no result"))
+  let failed = is_failure(mut opened.builder, value, results[0])
+  let arms = mut opened.builder.branch(failed)
+  mut opened.builder.resume(arms.yes)
+  let error = read_error_number(mut opened.builder, posix, origin)
+  if is_blocking { foreign_functions.call_hook(mut opened.builder, routines.Routine.EndBlocking, origin) }
+  write_part(shapes, mut opened.builder, target, well_known.Variant.ResultErr, error)
+  let refused = mut opened.builder.leave([])
+  mut opened.builder.resume(arms.no)
+  if is_blocking { foreign_functions.call_hook(mut opened.builder, routines.Routine.EndBlocking, origin) }
+  write_part(shapes, mut opened.builder, target, well_known.Variant.ResultOk, results[0])
+  let _ = mut opened.builder.join([own refused, mut opened.builder.leave([])], types: [])
+  let outcome = values.read(shapes, mut opened.builder, target)
+  value_calls.return_value(shapes, mut opened.builder, opened.result_address, outcome)
+  Some((own opened).finish_diverging())
+}

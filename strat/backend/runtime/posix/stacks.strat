@@ -1,0 +1,136 @@
+use backend.meaning
+use backend.routines
+use backend.runtime
+use backend.runtime.posix.calls
+use backend.runtime.posix.guards
+use backend.runtime.posix.memory
+use backend.scalar
+use backend.ssa
+use backend.ssa.frame_size
+use backend.system
+use backend.system_library
+use support.tables
+
+internal let default_stack_bytes: UInt64 = 8388608
+
+internal let least_stack_bytes: UInt64 = 65536
+
+internal fn lower_stack_measurement(body: mut runtime.Body, system: system.Posix) {
+  let page = mut body.widen(calls.call_library(mut body, system, system_library.InfallibleCall.Getpagesize))
+  mut body.store_static(routines.StaticObject.PageBytes, value: page)
+  if system is Linux(_) { guards.detect_guard_markers(mut body, system) }
+  let limit = mut body.slot(system_library.size_of(system_library.Record.ResourceLimit, system))
+  let default_bytes = mut body.builder.word(default_stack_bytes)
+  let resource = calls.constant(mut body, system, system_library.Constant.StackLimit)
+  let inquiry = calls.attempt(mut body, system, system_library.SystemCall.Getrlimit(resource, limit))
+  mut body.builder.resume(inquiry.refused)
+  let without_limit = mut body.builder.leave([default_bytes])
+  mut body.builder.resume(inquiry.succeeded)
+  let current = mut body.load_field(limit, system_library.find_field(system_library.Field.LimitCurrent, system))
+  let least = mut body.builder.word(least_stack_bytes)
+  let greatest = mut body.builder.word(frame_size.greatest_stack_bytes)
+  let unlimited = mut body.builder.word(
+    system_library.evaluate_constant(system_library.Constant.UnlimitedResource, system).to_unsigned_bits(),
+  )
+  let is_small = mut body.is_less(current, least)
+  let is_unlimited = mut body.equals(current, unlimited)
+  let bounded = mut body.minimum(current, greatest)
+  let limited = mut body.select(runtime.word, condition: is_unlimited, yes: default_bytes, no: bounded)
+  let accepted = mut body.select(runtime.word, condition: is_small, yes: default_bytes, no: limited)
+  let with_limit = mut body.builder.leave([accepted])
+  let requested = mut body.join_value([own without_limit, own with_limit], runtime.word)
+  let bytes = mut body.round_up(requested, power_of_two: page)
+  mut body.store_static(routines.StaticObject.StackBytes, value: bytes)
+  mut body.builder.return_values([])
+}
+
+internal fn lower_stack_acquisition(body: mut runtime.Body, system: system.Posix) {
+  mut body.lock_runtime()
+  let cached = mut body.load_static(routines.StaticObject.StackCacheLength)
+  let is_empty = mut body.is_zero(scalar.Width.Bits64, cached)
+  let caches = mut body.builder.branch(is_empty)
+  mut body.builder.resume(caches.no)
+  let one = mut body.builder.word(1)
+  let last = mut body.subtract(cached, one)
+  let cache = mut body.static_address(routines.StaticObject.StackCache)
+  let entry = mut body.builder.element(cache, index: last, stride: 8)
+  let reused = mut body.builder.load(runtime.pointer, entry)
+  mut body.store_static(routines.StaticObject.StackCacheLength, value: last)
+  mut body.unlock_runtime()
+  mut body.builder.return_values([reused])
+
+  mut body.builder.resume(caches.yes)
+  mut body.unlock_runtime()
+  let guard = mut body.load_static(routines.StaticObject.PageBytes)
+  let bytes = mut body.load_static(routines.StaticObject.StackBytes)
+  let mapped_bytes = mut body.add(guard, bytes)
+  let mapping = memory.map_memory(
+    mut body, system, hint: mut body.null(),
+    bytes: mapped_bytes,
+    [
+      system_library.Constant.MapPrivate, system_library.Constant.MapAnonymous, system_library.Constant.MapNoReserve,
+      system_library.Constant.MapStack,
+    ],
+    refusal: routines.Failure.OutOfStacks,
+  )
+  guards.install_guard(mut body, system, guards.StackGuard(start: mapping, bytes: guard))
+  let stack = mut body.builder.element(mapping, index: guard, stride: 1)
+  mut body.builder.return_values([stack])
+}
+
+internal let retained_stack_bytes: UInt64 = 65536
+
+let sampled_stack_words: UInt64 = 16
+
+fn release_deep_pages(body: mut runtime.Body, system: system.Posix, stack: tables.Id[ssa.Node]) {
+  let stack_bytes = mut body.load_static(routines.StaticObject.StackBytes)
+  let deep_bytes = mut body.subtract(stack_bytes, mut body.builder.word(retained_stack_bytes))
+  let stacks = mut body.builder.branch(mut body.is_zero(scalar.Width.Bits64, deep_bytes))
+  mut body.builder.resume(stacks.yes)
+  let without_deep_part = mut body.builder.leave([])
+  mut body.builder.resume(stacks.no)
+  let sample = mut body.builder.element(stack, index: mut body.subtract(deep_bytes, mut body.builder.word(sampled_stack_words * 8)), stride: 1)
+  let zero = mut body.builder.word(0)
+  var written = zero
+  for index in 0..sampled_stack_words {
+    let content = mut body.builder.load(runtime.word, mut body.builder.offset(sample, index * 8))
+    written = mut body.binary(meaning.IntegerBinary.Or, left: written, right: content)
+  }
+  let uses = mut body.builder.branch(mut body.is_zero(scalar.Width.Bits64, written))
+  mut body.builder.resume(uses.yes)
+  let without_deep_use = mut body.builder.leave([])
+  mut body.builder.resume(uses.no)
+  for index in 0..sampled_stack_words { mut body.builder.store(mut body.builder.offset(sample, index * 8), value: zero) }
+  memory.purge_pages(mut body, system, start: stack, bytes: deep_bytes)
+  let released = mut body.builder.leave([])
+  mut body.join([own without_deep_part, own without_deep_use, own released])
+}
+
+internal fn lower_stack_release(body: mut runtime.Body, system: system.Posix) {
+  let stack = mut body.parameter()
+  release_deep_pages(mut body, system, stack)
+  mut body.lock_runtime()
+  let cached = mut body.load_static(routines.StaticObject.StackCacheLength)
+  let capacity = mut body.builder.word(runtime.stack_cache_capacity)
+  let has_room = mut body.is_less(cached, capacity)
+  let caches = mut body.builder.branch(has_room)
+  mut body.builder.resume(caches.yes)
+  let cache = mut body.static_address(routines.StaticObject.StackCache)
+  let entry = mut body.builder.element(cache, index: cached, stride: 8)
+  mut body.builder.store(entry, value: stack)
+  let one = mut body.builder.word(1)
+  let length = mut body.add(cached, one)
+  mut body.store_static(routines.StaticObject.StackCacheLength, value: length)
+  mut body.unlock_runtime()
+  mut body.builder.return_values([])
+  mut body.builder.resume(caches.no)
+  mut body.unlock_runtime()
+  let guard = mut body.load_static(routines.StaticObject.PageBytes)
+  let bytes = mut body.load_static(routines.StaticObject.StackBytes)
+  let zero = mut body.builder.word(0)
+  let distance = mut body.subtract(zero, guard)
+  let mapping = mut body.builder.element(stack, index: distance, stride: 1)
+  let mapped_bytes = mut body.add(guard, bytes)
+  memory.unmap_pages(mut body, mapping, mapped_bytes)
+  mut body.builder.return_values([])
+}

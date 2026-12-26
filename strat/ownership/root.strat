@@ -830,6 +830,60 @@ fn Holders.collect(mut self, flow: kernel.Flow, holder: kernel.Root) {
   }
 }
 
+fn list_modified(dependencies: mir.BodyDependencies, holder: UInt64) -> List[mir.Dependency]
+  can panic, run_forever
+{
+  var modified: List[mir.Dependency] = []
+  var visited: Set[mir.Dependency] = []
+  var pending = copy dependencies.locals[holder].held
+  while mut pending.try_pop() is Some(dependency) {
+    if dependency.access is Shared || !mut visited.insert_new(copy dependency) { continue }
+    let reached: view List[mir.Dependency] = match dependency.source.root {
+      Storage(local) => dependencies.locals[local].held
+      Incoming(local) => dependencies.locals[local].behind
+      Static | External => continue
+    }
+    for nested in reached { mut pending.push(mir.Dependency(path: copy dependency.path, source: copy nested.source, access: nested.access)) }
+    mut modified.push(own dependency)
+  }
+  own modified
+}
+
+fn place_parts(path: List[mir.PathPart]) -> List[kernel.Part] {
+  path.filter_map(fn(part) {
+    match part {
+      Field(field) => Some(kernel.Part.Field(index: field.index))
+      TupleElement(index) => Some(kernel.Part.Tuple(index))
+      VariantField(variant, field) => Some(kernel.Part.Payload(variant: variant.index, index: field.index))
+      Elements => Some(kernel.Part.AnyElement)
+      DerefMut | DerefView => None
+    }
+  })
+}
+
+type ModifiedCapture(function: UInt64, path: List[kernel.Part], modified: kernel.Place)
+
+fn list_modified_captures(
+  properties: Properties, dependencies: mir.BodyDependencies, captures: List[mir.Capture], lambda: mir.LambdaBody[mir.Written],
+) -> List[ModifiedCapture]
+  can panic, run_forever
+{
+  var modified: List[ModifiedCapture] = []
+  for capture, function in captures.zip(lambda.captures) {
+    let Some(holder) = capture.place.whole_local() else { continue }
+    if capture.access is Read || !type_properties.may_invoke_mut(properties.carriers(lambda.body.locals[function].local_type)) { continue }
+    for dependency in list_modified(dependencies, holder) {
+      let Storage(changed) | Incoming(changed) = dependency.source.root else { continue }
+      for other, local in captures.zip(lambda.captures) {
+        if local == function || other.place.whole_local() != Some(changed) { continue }
+        let place = kernel.Place(root: kernel.Root.Local(index: local), path: place_parts(dependency.source.path))
+        mut modified.push(ModifiedCapture(function, path: place_parts(dependency.path), modified: own place))
+      }
+    }
+  }
+  own modified
+}
+
 fn Properties.typing(self) -> typing_module.Typing
   views in self
 {
@@ -1311,7 +1365,7 @@ fn OwnershipResult.statement(
 
 fn OwnershipResult.body(
   mut self, properties: Properties, body: mir.Body[mir.Written],
-  captures: List[UInt64], contract: Contract,
+  captures: List[UInt64], modified_captures: List[ModifiedCapture], contract: Contract,
 ) -> mir.BodyOwnership
   requires forall i in 0..captures.length() => captures[i] < body.locals.length()
   can panic, run_forever
@@ -1324,7 +1378,7 @@ fn OwnershipResult.body(
   let live = moves.compute_liveness(analysis, body, edges)
   let depth = projection_depth(body)
   let calls = invocations(properties, body, analysis, contract.kind)
-  var initial = incoming(properties, body, captures)
+  var initial = incoming(properties, body, captures, modified_captures)
   var holders = Holders.create(body.locals.length())
   for index in 0..body.locals.length() {
     mut holders.collect(initial, kernel.Root.Local(index))
@@ -1402,15 +1456,35 @@ fn OwnershipResult.graph(
   mut self, core_definitions: core.Program, bounds: type_properties.Bounds, graph: mir.Graph[mir.Written], contract: Contract,
 ) -> mir.GraphOwnership can panic, run_forever {
   let properties = Properties(core_definitions, bounds, find_type: fn(id) { type_properties.program_type_shape(core_definitions, id) })
-  let root = mut self.body(properties, graph.root, [], contract)
-  var lambdas: List[mir.BodyOwnership] = []
-  for lambda in graph.lambdas {
+  let root = mut self.body(properties, graph.root, [], [], contract)
+  let count = graph.lambdas.length()
+  var modified_captures: List[List[ModifiedCapture]] = List.filled([], count)
+  properties.enter_lambdas(graph.lambdas, graph.root, root.dependencies, mut modified_captures)
+  var lambdas: List[mir.BodyOwnership] = List.with_capacity(count)
+  for distance in 0..count {
+    let index = count - 1 - distance
+    let lambda = graph.lambdas[index]
     let kind = if contract.kind is Initializer { BodyKind.Initializer } else { BodyKind.Runtime }
-    mut lambdas.push(mut self.body(properties, lambda.body, lambda.captures,
+    let checked = mut self.body(properties, lambda.body, lambda.captures, modified_captures[index],
       Contract(modifies: lambda.function_type.effects.modifies, views: lambda.function_type.effects.views, kind,
-        lent: callable.list_sequences_returnable_by_closure(core_definitions, lambda.function_type))))
+        lent: callable.list_sequences_returnable_by_closure(core_definitions, lambda.function_type)))
+    properties.enter_lambdas(graph.lambdas[..index], lambda.body, checked.dependencies, mut modified_captures)
+    mut lambdas.push(own checked)
   }
+  mut lambdas.reverse()
   mir.GraphOwnership(own root, own lambdas)
+}
+
+fn Properties.enter_lambdas(
+  self, lambdas: List[mir.LambdaBody[mir.Written]], maker: mir.Body[mir.Written], dependencies: mir.BodyDependencies,
+  modified_captures: mut List[List[ModifiedCapture]],
+) can panic, run_forever {
+  for block in maker.blocks {
+    for statement in block.statements {
+      let Run(Assign(value: Lambda(body: index, captures), ..)) = statement.kind else { continue }
+      mut modified_captures[index].append(list_modified_captures(self, dependencies, captures, lambdas[index]))
+    }
+  }
 }
 
 public fn check(
@@ -1908,7 +1982,9 @@ fn input_value(properties: Properties, body: mir.Body[mir.Written], local: UInt6
   own value
 }
 
-fn incoming(properties: Properties, body: mir.Body[mir.Written], captures: List[UInt64]) -> kernel.Flow
+fn incoming(
+  properties: Properties, body: mir.Body[mir.Written], captures: List[UInt64], modified_captures: List[ModifiedCapture],
+) -> kernel.Flow
   can panic, run_forever
 {
   var flow = kernel.Flow.empty()
@@ -1916,7 +1992,11 @@ fn incoming(properties: Properties, body: mir.Body[mir.Written], captures: List[
     mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local))
   }
   for local in captures {
-    mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local))
+    var value = input_value(properties, body, local)
+    for (function, path, modified) in modified_captures {
+      if function == local { mut value.embed(path, kernel.Value.single(copy modified, kernel.Relation.MutCapture)) }
+    }
+    mut flow.bind(kernel.Holder.Binding(local), own value)
   }
   flow
 }
