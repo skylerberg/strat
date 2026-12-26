@@ -705,6 +705,7 @@ test "sum types and Option" {
 | `400..=499` | Inclusive integer or character range |
 | `301 \| 302` | Either pattern (both branches must bind the same names, with the same types, and with the same modes unless the type is `Plain`) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
+| `Move as movement` | The whole `Move` variant, binding `movement` with its variant type |
 | `(x, y)` | Record fields by name or tuple elements by position |
 | `low, high` | Tuple elements by position in a binding or loop |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
@@ -780,8 +781,10 @@ name, as in `Message.at_origin(movement)`.
 - **Variant unions:** `Message.Move | Message.Stop` accepts any of the listed
   variants of the same sum; a `match` on a union needs to cover only those
   variants.
-- **Binding a variant in `match`:** `Move as movement` binds the matched
-  variant value directly so you can pass it or call methods that require that variant.
+- **Binding a variant:** `Move as movement` binds the whole value as
+  `Message.Move`. Only a bare variant name can precede `as`. The pattern can
+  nest inside another pattern, as in `Some(Move as movement)`. A match
+  guard can use the binding, as in `Move as movement if movement.x > 0`.
 
 ```strat
 type Message =
