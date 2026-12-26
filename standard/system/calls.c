@@ -22,3 +22,5 @@ int32_t make_nonblocking(int32_t number) {
 }
 
 int32_t close_on_execution(int32_t number) { return error_of(fcntl(number, F_SETFD, FD_CLOEXEC)); }
+
+bool is_open(int32_t number) { return fcntl(number, F_GETFD) >= 0; }
