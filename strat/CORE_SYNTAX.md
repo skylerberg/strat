@@ -61,7 +61,7 @@ FunctionBody = Written(phase: Phase, Block) | TransparentProof(Block)
              | Intrinsic(Intrinsic)
 ConstantOutcome = Known(BigInteger) | InvalidCount(CountError) | Unevaluated
 
-Shape = Record(kind: Plain | Tuple, fields: Field*) | Sum(Variant+)
+Shape = Record(fields: Field*) | Sum(Variant+)
       | Refinement(base: Type)
 Field(name: String, origin: Origin, type: Type, isProof: Bool)
 Variant(name: String, origin: Origin, fields: Field*?, indirect: Bool)
