@@ -32,7 +32,8 @@ same `bin` directory, which `STRAT_HOME` also moves.
 
 The compiler generates and links machine code itself. It compiles the C of
 foreign functions with a C compiler, `clang` or `cc` on `PATH` or the one that
-`STRAT_CC` names. Native programs that use C bindings and the native test runner need a C compiler.
+`STRAT_CC` names. Native programs that use C bindings and the native test
+runner need a C compiler.
 A program that only computes does not. The compiler proves programs with Z3
 5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
 
