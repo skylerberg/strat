@@ -20,3 +20,5 @@ int32_t make_nonblocking(int32_t number) {
   int flags = fcntl(number, F_GETFL);
   return flags < 0 ? errno : error_of(fcntl(number, F_SETFL, flags | O_NONBLOCK));
 }
+
+int32_t close_on_execution(int32_t number) { return error_of(fcntl(number, F_SETFD, FD_CLOEXEC)); }
