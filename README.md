@@ -32,10 +32,31 @@ same `bin` directory, which `STRAT_HOME` also moves.
 
 The compiler generates and links machine code itself. It compiles the C of
 foreign functions with a C compiler, `clang` or `cc` on `PATH` or the one that
-`STRAT_CC` names. The standard library still has C behind printing, files, and
-tasks, so a program that uses them needs a C compiler, and so does `strat test`.
+`STRAT_CC` names. Native programs that use C bindings and the native test runner need a C compiler.
 A program that only computes does not. The compiler proves programs with Z3
 5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
+
+## Running WebAssembly
+
+`strat run --target wasm32-wasi` and `strat test --target wasm32-wasi` use
+Node.js with WASI Preview 1. A WASI build needs no C compiler. Set
+`STRAT_WASM_RUNNER` to an executable to run programs with another host.
+The test runner uses Node.js for test discovery, output capture and time limits.
+
+```sh
+strat test --target wasm32-wasi -o tests.wasm
+strat test --target wasm32-wasi --run-binary tests.wasm
+```
+
+The Node.js host passes the environment and preopens the working directory
+as `.` and the filesystem root as `/`. Run only trusted code. A different host
+can supply a narrower set of preopened directories.
+
+WASI Preview 1 omits Unix mode bits. For WASI filesystem metadata,
+`permissions.is_synthetic()` returns true. The virtual mode is `0755` for
+directories and `0644` otherwise. These modes convey no host access rights.
+`files.copy` skips synthetic modes and `files.set_permissions` returns
+`SystemError.Unsupported`.
 
 ## Building the compiler
 

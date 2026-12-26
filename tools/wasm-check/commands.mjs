@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { run } from './wasi.mjs'
@@ -59,7 +59,16 @@ assert.deepEqual(timeouts, [1000000n, 900000n, 800000n])
 
 const workDir = mkdtempSync(join(tmpdir(), 'strat-wasi-fs-'))
 try {
-  const fsOut = run(build('files'), { args: ['files', '/work'], preopens: { '/work': workDir } }).toString()
+  for (let index = 0; index < 20; index++) writeFileSync(join(workDir, 'x'.repeat(200) + index), '')
+  let lookups = 0
+  const fsOut = run(build('files'), {
+    args: ['files', '/work'], preopens: { '/work': workDir },
+    imports: (_, host) => {
+      const get = host.fd_prestat_get
+      return { fd_prestat_get(...args) { lookups++; return get(...args) } }
+    },
+  }).toString()
+  assert.equal(lookups, 2)
   assert.equal(fsOut, 'hello wasi fs|13|1|0|hello WASI|hello WASI\n')
 } finally {
   rmSync(workDir, { recursive: true })
@@ -82,16 +91,77 @@ const runOut = execFileSync(process.argv[2], [
 ], { encoding: 'utf8' })
 assert.ok(runOut.endsWith('one\ntwo\n'))
 
+function report(args, expectedStatus) {
+  const result = spawnSync(process.argv[2], ['test', '--json', ...args], { encoding: 'utf8', timeout: 30000 })
+  assert.equal(result.status, expectedStatus, result.stderr + result.stdout)
+  return JSON.parse(result.stdout).tests
+}
+
 const testDir = mkdtempSync(join(tmpdir(), 'strat-wasi-test-cli-'))
+const target = ['--target', 'wasm32-wasi']
 try {
   const testFile = join(testDir, 'suite.strat')
-  execFileSync('sh', ['-c', `cat > "${testFile}" <<'EOF'
-test "passes on WASI" {
-  assert 1 + 1 == 2
+  writeFileSync(testFile, `use standard.debug
+use standard.console
+
+capability fn read() -> Int64
+type Fixed(value: Int64)
+capability fn Fixed.read(self) -> Int64 implements read { self.value }
+
+test group "fixed" {
+  provide read from Fixed(value: 1) {
+    test "provided" { assert read() == 1 }
+  }
 }
-EOF`])
-  const testOut = execFileSync(process.argv[2], ['test', '--skip-proofs', '--target', 'wasm32-wasi', testFile], { encoding: 'utf8' })
-  assert.match(testOut, /1 passed/)
+test group "setup" can panic {
+  panic("setup failed")
+  test "unreachable" { assert true }
+}
+test group "teardown" can panic {
+  test "member" { assert true }
+  panic("teardown failed")
+}
+test "passing echo" { debug.echo("hello") }
+test "panic" can panic, console.print_error {
+  console.print_error("ordinary")
+  debug.echo("before")
+  debug.echo("after")
+  panic("boom")
+}
+`)
+  const suite = ['--skip-proofs', ...target, testFile]
+  const native = report(['--skip-proofs', '--match', 'passing echo', testFile], 0)
+  assert.equal(native[0].cached, false)
+  const tests = report(suite, 1)
+  const named = name => tests.find(test => test.name === 'app.test "' + name + '"')
+  assert.equal(named('provided').outcome, 'passed')
+  assert.equal(named('unreachable').outcome, 'panicked')
+  assert.match(named('unreachable').message, /^setup failed/)
+  assert.match(named('member').message, /^teardown failed/)
+  assert.equal(named('panic').outcome, 'panicked')
+  assert.equal(named('panic').output, 'ordinary\n')
+  assert.match(named('panic').echoed, /before\n.*after\n$/)
+  assert.match(named('passing echo').echoed, /hello\n$/)
+  assert.equal(named('passing echo').cached, false)
+  const cached = report(suite, 1)
+  assert.equal(cached.find(test => test.name === named('passing echo').name).cached, true)
+  assert.equal(cached.find(test => test.name === named('panic').name).cached, false)
+
+  const binary = join(testDir, 'suite.wasm')
+  execFileSync(process.argv[2], ['test', ...target, '--skip-proofs', '-o', binary, testFile])
+  const prebuilt = report([...target, '--run-binary', binary], 1)
+  const outcomes = records => records.map(({ name, outcome }) => [name, outcome])
+  assert.deepEqual(outcomes(prebuilt), outcomes(tests))
+  const share = report([...target, '--run-binary', binary, '--share', '0/2'], 1)
+  assert.deepEqual(outcomes(share), outcomes(prebuilt.filter((_, index) => index % 2 === 0)))
+
+  writeFileSync(join(testDir, 'strat.toml'), '[package]\nname = "suite"\nstrat = "0.1"\n[test]\ntime_limit = 1\n')
+  writeFileSync(testFile, `use standard.time
+test "slow" can time.sleep { time.sleep(Duration.nanoseconds(3000000000)) }
+test "fast" { assert true }
+`)
+  const limited = report([...target, '--skip-proofs', '-C', testDir], 1)
+  assert.deepEqual(limited.map(test => test.outcome).sort(), ['passed', 'timed_out'])
 } finally {
   rmSync(testDir, { recursive: true })
 }

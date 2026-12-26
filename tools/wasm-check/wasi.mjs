@@ -16,7 +16,7 @@ export function run(bytes, { args = [], input = '', preopens = {}, imports } = {
     const wasi = new WASI({ version: 'preview1', args, env: {}, preopens, stdin, stdout, stderr })
     const host = wasi.getImportObject()
     const memory = () => new DataView(instance.exports.memory.buffer)
-    if (imports) Object.assign(host.wasi_snapshot_preview1, imports(memory))
+    if (imports) Object.assign(host.wasi_snapshot_preview1, imports(memory, host.wasi_snapshot_preview1))
     const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), host)
     const status = wasi.start(instance)
     if (status !== 0) {

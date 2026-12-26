@@ -1,5 +1,4 @@
 use standard.files
-use standard.growth
 use standard.intrinsic
 use standard.system
 use standard.system.calls
@@ -25,16 +24,6 @@ foreign fn wasi_path_open(
 foreign nonblocking fn wasi_fd_seek(
   descriptor: UInt32, offset: Int64, whence: UInt32, position: mut UInt64,
 ) -> UInt32 = "fd_seek" from "wasi_snapshot_preview1"
-  can system.foreign_io
-
-foreign fn wasi_fd_pread(
-  descriptor: UInt32, pieces: Array[UInt32, 2], count: UInt32, offset: UInt64, read_count: mut UInt32,
-) -> UInt32 = "fd_pread" from "wasi_snapshot_preview1"
-  can system.foreign_io
-
-foreign fn wasi_fd_pwrite(
-  descriptor: UInt32, pieces: Array[UInt32, 2], count: UInt32, offset: UInt64, written: mut UInt32,
-) -> UInt32 = "fd_pwrite" from "wasi_snapshot_preview1"
   can system.foreign_io
 
 foreign fn wasi_fd_filestat_set_size(descriptor: UInt32, size: UInt64) -> UInt32
@@ -169,8 +158,7 @@ fn strip_relative_prefix(path: String) -> String {
 
 type ResolvedPath(directory: UInt32, relative: String, score: UInt64)
 
-fn match_preopen(fd: UInt32, preopen: String, path: String) -> Option[ResolvedPath] {
-  let mount = trim_trailing_slashes(preopen)
+fn match_preopen(fd: UInt32, mount: String, path: String) -> Option[ResolvedPath] {
   let path_bytes = path.storage
   let path_length = intrinsic.storage_length(path_bytes)
   if path_length == 0 { return None }
@@ -196,6 +184,36 @@ fn match_preopen(fd: UInt32, preopen: String, path: String) -> Option[ResolvedPa
   Some(ResolvedPath(directory: fd, relative: if rest.is_empty() { "." } else { own rest }, score: mount_length + 1))
 }
 
+type Preopen(descriptor: UInt32, mount: String)
+
+fn list_preopens() -> List[Preopen]
+  can system.foreign_io
+{
+  var mounts: List[Preopen] = []
+  var fd: UInt32 = 3
+  while fd < 4294967295
+    decreases 4294967295 - fd
+  {
+    var info: Array[UInt32, 2] = [0, 0]
+    let status = wasi_fd_prestat_get(fd, mut info)
+    if status != 0 { break }
+    if info[0] == 0 {
+      let name_length: UInt64 = intrinsic.convert(info[1])
+      if name_length > 0 {
+        var buffer: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(name_length)
+        intrinsic.storage_push_copies(mut buffer, count: name_length, value: 0)
+        if wasi_fd_prestat_dir_name(fd, path: mut buffer, length: info[1]) == 0 {
+          let end = intrinsic.find_byte(buffer, byte: 0)
+          let name = calls.text_copied_from(intrinsic.storage_range(buffer, start: 0, stop: end))
+          mut mounts.push(Preopen(descriptor: fd, mount: trim_trailing_slashes(name)))
+        }
+      }
+    }
+    fd += 1
+  }
+  own mounts
+}
+
 fn resolve_path(path: String) -> Result[ResolvedPath, Int32]
   can system.foreign_io
 {
@@ -204,33 +222,16 @@ fn resolve_path(path: String) -> Result[ResolvedPath, Int32]
     return Err(errors.wasi.einval)
   }
   var best: Option[ResolvedPath] = None
-  var fd: UInt32 = 3
-  while fd < 1024
-    decreases 1024 - fd
-  {
-    var info: Array[UInt32, 2] = [0, 0]
-    let status = wasi_fd_prestat_get(fd, mut info)
-    if status != 0 { break }
-    if info[0] == 0 {
-      let name_length: UInt64 = intrinsic.convert(info[1])
-      if name_length > 0 && name_length <= 65536 {
-        var buffer: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(name_length)
-        intrinsic.storage_push_copies(mut buffer, count: name_length, value: 0)
-        if wasi_fd_prestat_dir_name(fd, path: mut buffer, length: info[1]) == 0 {
-          let end = intrinsic.find_byte(buffer, byte: 0)
-          let mount = calls.text_copied_from(intrinsic.storage_range(buffer, start: 0, stop: end))
-          if own match_preopen(fd, mount, path) is Some(candidate) {
-            let better = match best {
-              Some(current) => candidate.score > current.score
-              None => true
-            }
-            if better { best = Some(own candidate) }
-          }
-        }
-      }
-    }
-    fd += 1
+  let slot = intrinsic.StaticMemory[intrinsic.Storage[Preopen]]()
+  var mounts: List[Preopen] = []
+  intrinsic.exchange_storage(mut mounts.storage, slot)
+  if mounts.is_empty() { mounts = list_preopens() }
+  for (descriptor, mount) in mounts {
+    let Some(candidate) = own match_preopen(descriptor, mount, path) else { continue }
+    if best is Some(current) && current.score >= candidate.score { continue }
+    best = Some(own candidate)
   }
+  intrinsic.exchange_storage(mut mounts.storage, slot)
   match own best {
     Some(resolved) => Ok(own resolved)
     None => Err(errors.wasi.enoent)
@@ -288,66 +289,6 @@ internal fn seek(descriptor: Int32, offset: Int64, origin: calls.Origin) -> Resu
   if position > 9223372036854775807 { Err(errors.wasi.einval) } else { Ok(intrinsic.convert(position)) }
 }
 
-internal fn read_at_onto_end(
-  descriptor: Int32, buffer: mut intrinsic.Storage[UInt8], count: UInt64, offset: Int64,
-) -> Result[UInt64, Int32]
-  ensures !(result is Ok(got) && (got > count
-    || intrinsic.storage_length(buffer) != old(intrinsic.storage_length(buffer)) + got))
-  ensures !(result is Err(_) && intrinsic.storage_length(buffer) != old(intrinsic.storage_length(buffer)))
-  ensures forall index in 0..old(intrinsic.storage_length(buffer)) =>
-    intrinsic.storage_model(buffer)[index] == old(intrinsic.storage_model(buffer))[index]
-  can run_forever, system.foreign_io
-{
-  let fd = descriptor_id(descriptor)?
-  if offset < 0 { return Err(errors.wasi.einval) }
-  if count == 0 { return Ok(0) }
-  growth.refuse_excess(count)
-  growth.reserve(mut buffer, additional: count)
-  let length = intrinsic.storage_length(buffer)
-  let address = calls.locate_end(buffer).number
-  if address > 4294967295 || count > 4294967295 { return Err(errors.wasi.einval) }
-  let piece: Array[UInt32, 2] = [intrinsic.convert(address), intrinsic.convert(count)]
-  let file_offset: UInt64 = intrinsic.convert(offset)
-  while true
-    invariant identical(intrinsic.storage_model(buffer), old(intrinsic.storage_model(buffer)))
-    invariant intrinsic.storage_capacity(buffer) >= length + count
-  {
-    var transferred: UInt32 = 0
-    let error = wasi_fd_pread(fd, pieces: piece, count: 1, offset: file_offset, read_count: mut transferred)
-    if error == 0 {
-      let added: UInt64 = intrinsic.convert(transferred)
-      if added > count { return Err(errors.wasi.eio) }
-      intrinsic.storage_lengthen(mut buffer, by: added)
-      return Ok(added)
-    }
-    if error.to_signed_bits() != errors.wasi.eintr { return Err(error.to_signed_bits()) }
-  }
-}
-
-internal fn write_some_at(descriptor: Int32, bytes: intrinsic.Storage[UInt8], offset: Int64) -> Result[UInt64, Int32]
-  ensures !(result is Ok(count) && count > intrinsic.storage_length(bytes))
-  can run_forever, system.foreign_io
-{
-  let fd = descriptor_id(descriptor)?
-  if offset < 0 { return Err(errors.wasi.einval) }
-  let length = intrinsic.storage_length(bytes)
-  if length == 0 { return Ok(0) }
-  let address = intrinsic.storage_address(bytes)
-  if address > 4294967295 || length > 4294967295 { return Err(errors.wasi.einval) }
-  let piece: Array[UInt32, 2] = [intrinsic.convert(address), intrinsic.convert(length)]
-  let file_offset: UInt64 = intrinsic.convert(offset)
-  while true {
-    var transferred: UInt32 = 0
-    let error = wasi_fd_pwrite(fd, pieces: piece, count: 1, offset: file_offset, written: mut transferred)
-    if error == 0 {
-      let count: UInt64 = intrinsic.convert(transferred)
-      if count > length { return Err(errors.wasi.eio) }
-      return Ok(count)
-    }
-    if error.to_signed_bits() != errors.wasi.eintr { return Err(error.to_signed_bits()) }
-  }
-}
-
 internal fn set_length(descriptor: Int32, length: Int64) -> Result[Unit, Int32]
   can system.foreign_io
 {
@@ -376,25 +317,24 @@ fn classify_filetype(code: UInt64) -> files.FileKind {
   }
 }
 
-fn instant_from_nanoseconds(value: UInt64) -> Instant {
-  let clamped = if value > 9223372036854775807 { 9223372036854775807 } else { value }
-  Instant(nanoseconds: intrinsic.convert(clamped))
+fn instant_from_nanoseconds(value: UInt64) -> Result[Instant, Int32] {
+  if value > 9223372036854775807 { return Err(errors.wasi.einval) }
+  Ok(Instant(nanoseconds: intrinsic.convert(value)))
 }
 
-fn metadata_from(words: Array[UInt64, 8]) -> files.Metadata {
+fn metadata_from(words: Array[UInt64, 8]) -> Result[files.Metadata, Int32] {
   let kind = classify_filetype(words[2] & 255)
-  let mode: UInt32 = if kind is Directory { 0o755 } else { 0o644 }
-  files.Metadata(
+  Ok(files.Metadata(
     kind,
     device: words[0],
     inode: words[1],
     length: words[4],
-    permissions: files.Permissions.from_mode(mode),
-    modified: instant_from_nanoseconds(words[6]),
-    accessed: Some(instant_from_nanoseconds(words[5])),
-    changed: instant_from_nanoseconds(words[7]),
+    permissions: files.Permissions.synthetic(kind),
+    modified: instant_from_nanoseconds(words[6])?,
+    accessed: Some(instant_from_nanoseconds(words[5])?),
+    changed: instant_from_nanoseconds(words[7])?,
     created: None,
-  )
+  ))
 }
 
 internal fn describe_descriptor(descriptor: Int32) -> Result[files.Metadata, Int32]
@@ -402,7 +342,7 @@ internal fn describe_descriptor(descriptor: Int32) -> Result[files.Metadata, Int
 {
   var words: Array[UInt64, 8] = intrinsic.array_filled(0)
   check(wasi_fd_filestat_get(descriptor_id(descriptor)?, mut words))?
-  Ok(metadata_from(words))
+  metadata_from(words)
 }
 
 internal fn describe_path(path: String, follows_links: Bool) -> Result[files.Metadata, Int32]
@@ -414,7 +354,7 @@ internal fn describe_path(path: String, follows_links: Bool) -> Result[files.Met
   var words: Array[UInt64, 8] = intrinsic.array_filled(0)
   let flags: UInt32 = if follows_links { symlink_follow } else { 0 }
   check(wasi_path_filestat_get(resolved.directory, flags, path: relative, path_length: length, mut words))?
-  Ok(metadata_from(words))
+  metadata_from(words)
 }
 
 fn read_u32_le(buffer: intrinsic.Storage[UInt8], offset: UInt64) -> UInt64
@@ -460,7 +400,11 @@ internal fn list_entries(directory: files.Path) -> Result[List[files.DirectoryEn
       return Err(error.to_signed_bits())
     }
     let used: UInt64 = intrinsic.convert(used_u32)
-    if used == 0 || used > capacity { break }
+    if used == 0 { break }
+    if used > capacity {
+      let _ = wasi_fd_close(opened)
+      return Err(errors.wasi.eio)
+    }
     var position: UInt64 = 0
     var advanced = false
     while position + 24 <= used
@@ -479,7 +423,11 @@ internal fn list_entries(directory: files.Path) -> Result[List[files.DirectoryEn
       advanced = true
       position = position + 24 + name_length
     }
-    if used < capacity || !advanced { finished = true }
+    if !advanced {
+      let _ = wasi_fd_close(opened)
+      return Err(errors.wasi.eio)
+    }
+    finished = used < capacity
   }
   let _ = wasi_fd_close(opened)
   Ok(own entries)
@@ -560,7 +508,7 @@ internal fn read_link(path: String) -> Result[intrinsic.Storage[UInt8], Int32]
     mut buffer, buffer_length: 4096, used: mut used_u32,
   ))?
   let used: UInt64 = intrinsic.convert(used_u32)
-  if used > capacity { return Err(errors.wasi.eio) }
+  if used >= capacity { return Err(errors.wasi.eio) }
   Ok(copy intrinsic.storage_range(buffer, start: 0, stop: used))
 }
 
