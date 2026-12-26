@@ -1,4 +1,5 @@
 use backend.optimization.edge_tests
+use backend.optimization.join_prices
 use backend.optimization.outcomes
 use backend.optimization.passing
 use backend.optimization.regions
@@ -11,7 +12,6 @@ use backend.ssa.costs
 use backend.ssa.drafts
 use backend.ssa.frequencies
 use backend.ssa.graph
-use backend.ssa.known_values
 use backend.symbol
 use support.tables
 
@@ -81,33 +81,33 @@ fn Detour.count_taken(self, runs: frequencies.Frequencies) -> Float64 {
   })
 }
 
-fn Detour.enter(self, function: ssa.Function, estimation: mut bills.Estimation, join: tables.Id[ssa.Block])
+fn Detour.list_known(self, function: ssa.Function, join: tables.Id[ssa.Block]) -> List[tables.Id[ssa.Node]]
   can panic
 {
-  mut estimation.enter(function, join, self.edges)
-  let Selected(edge, ..) = self.way else { return }
-  let arguments = function.blocks().entries()[edge.source.index].exit.edges[edge.position].arguments
-  for parameter, argument in function.blocks().entries()[join.index].parameters.zip(arguments) {
-    if outcomes.find_outcome(function.nodes(), argument, entering: None) is Some(_) {
-      estimation.evaluation.values[parameter.index] = known_values.Known.Constant
-    }
+  let blocks = function.blocks().entries()
+  let arriving = self.edges.map(fn(edge) { blocks[edge.source.index].exit.edges[edge.position].arguments })
+  let nodes = function.nodes()
+  var known: List[tables.Id[ssa.Node]] = []
+  for position, parameter in blocks[join.index].parameters.enumerate() {
+    let argument = arriving[0][position]
+    let is_fixed = nodes.has(argument) && nodes.at(argument).operator is Constant(..) | VectorConstant(..) | SymbolAddress(..)
+    if is_fixed && arriving.all(fn(arguments) { arguments[position] == argument }) { mut known.push(parameter) }
   }
+  own known
 }
 
-fn DecidedJoin.estimate(self, function: ssa.Function, bill: bills.Bill, estimation: mut bills.Estimation) -> bills.Estimate
+fn DecidedJoin.estimate(self, function: ssa.Function, prices: join_prices.JoinPrices, runs: frequencies.Frequencies) -> bills.Estimate
+  requires self.block.index < prices.block_count()
   can panic
 {
-  let join = self.block
-  let part = mut estimation.describe(function, bill, [join])
-  var total = bills.Estimate(bytes: if self.is_always_passed { 0.0 - part.bytes } else { 0.0 }, saved_steps: 0.0)
+  let whole = prices.price_block(self.block)
+  var total = bills.Estimate(bytes: if self.is_always_passed { 0.0 - whole.bytes } else { 0.0 }, saved_steps: 0.0)
   for detour in self.detours {
-    detour.enter(function, mut estimation, join)
-    let decided: Map[tables.Id[ssa.Block], UInt64] = if detour.way is Decided(position) { [join: position] } else { [:] }
-    let (bytes, ..) = mut estimation.estimate(function, bill, part, decided)
-    total.bytes += bytes + (if detour.way is Selected(condition_count, ..) { costs.cost_of_branches(condition_count).bytes } else { 0.0 })
-    total.saved_steps += detour.count_taken(bill.prices.runs) * (part.steps[0] - estimation.steps[join.index])
+    let copied = prices.price_copy(self.block, taken: detour.way.position_taken(), detour.list_known(function, self.block))
+    let branches = if detour.way is Selected(condition_count, ..) { costs.cost_of_branches(condition_count) } else { costs.nothing }
+    total.bytes += copied.bytes + branches.bytes
+    total.saved_steps += detour.count_taken(runs) * (whole.steps - copied.steps)
   }
-  mut estimation.restore(bill, join)
   total
 }
 
@@ -118,9 +118,9 @@ fn choose_joins(function: ssa.Function, positions_taken: Map[graph.IncomingEdge,
   var candidates: List[DecidedJoin] = []
   for index in 1..blocks.length() { if find_decided_join(function, positions_taken, blocks.key(index)) is Some(join) { mut candidates.push(copy join) } }
   if candidates.is_empty() { return [] }
-  let bill = bills.draw_up(function, frequencies.measure_blocks(function, own_symbol: itself))
-  var estimation = bill.estimate_parts(function)
-  var budget = copy_price.Budget.of(bill.bytes)
+  let runs = frequencies.measure_blocks(function, own_symbol: itself)
+  let prices = join_prices.JoinPrices.of(function, runs)
+  var budget = copy_price.Budget.of(costs.bytes_of(function))
   var chosen: List[DecidedJoin] = []
   var stretches: List[UInt64] = List.filled(0, count: blocks.length())
   var next: UInt64 = 0
@@ -129,8 +129,8 @@ fn choose_joins(function: ssa.Function, positions_taken: Map[graph.IncomingEdge,
     stretches[index] = above
     if candidates.get(next) is Some(join) && join.block.index == index {
       next += 1
-      let (bytes: added, saved_steps) = join.estimate(function, bill, mut estimation)
-      let entries = bill.prices.runs.entries_of_nest(function.flow().loops(), tables.Id(index))
+      let (bytes: added, saved_steps) = join.estimate(function, prices, runs)
+      let entries = runs.entries_of_nest(function.flow().loops(), tables.Id(index))
       let is_worth_copying = added <= 0.0 || (entries > 0.0 && budget.affords(saved_steps / entries, added))
       if !is_worth_copying { continue }
       if above == longest_stretch {
@@ -145,15 +145,21 @@ fn choose_joins(function: ssa.Function, positions_taken: Map[graph.IncomingEdge,
   own chosen
 }
 
+type Passage(join: tables.Id[ssa.Block], taken: Option[UInt64])
+
 fn enter_copies(copies: mut block_copies.BlockCopies, joins: List[DecidedJoin]) {
-  var repeated: Map[tables.Id[ssa.Block], List[regions.Repetition]] = [:]
+  var repeated: Map[Passage, List[regions.Repetition]] = [:]
   for (block: join, detours, ..) in joins {
-    for (region, edges, ..) in detours {
+    for (way, region, edges) in detours {
       var entering = copy edges
       for edge in edges {
-        mut entering.append(repeated.get(edge.source).unwrap_or([]).filter_map(fn(repetition) { repetition.find_edge(edge) }))
+        let exits: List[Option[UInt64]] = [None, Some(edge.position)]
+        for taken in exits {
+          let passed = repeated.get(Passage(join: edge.source, taken)).unwrap_or([])
+          mut entering.append(passed.filter_map(fn(repetition) { repetition.find_edge(edge) }))
+        }
       }
-      mut repeated.get_or_insert(join, default: []).push(regions.repeat(mut copies, region, entering))
+      mut repeated.get_or_insert(Passage(join, taken: way.position_taken()), default: []).push(regions.repeat(mut copies, region, entering))
     }
   }
 }
