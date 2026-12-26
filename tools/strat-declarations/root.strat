@@ -1,0 +1,187 @@
+use backend.c_objects.library_files
+use backend.system
+use compilation
+use core.foreign
+use database
+use strat_declarations.comparison
+use strat_declarations.declarations
+use packages.project
+use pipeline
+use standard.console
+use standard.environment
+use standard.files
+use standard.processes
+use standard.random
+use standard.streams
+use standard.tasks
+use support.format
+use support.path
+use support.platform
+
+let oldest_supported_version: List[UInt64] = [2, 34]
+
+type Headers(system: system.Posix, compiler_flags: List[String], c_library: Option[files.Path])
+
+fn show(directory: files.Path) -> String { format.path(directory) }
+
+fn list_headers(repository: files.Path, x86_64: files.Path, arm64: files.Path) -> List[Headers] {
+  let multiarch = "x86_64-linux-gnu"
+  let of_x86_64 = x86_64.join("include")
+  [
+    Headers(
+      system: system.Posix.Linux(platform.Architecture.X8664),
+      compiler_flags: [
+        "--target=${multiarch}", "-nostdlibinc", "-isystem", show(of_x86_64.join(multiarch)), "-isystem", show(of_x86_64),
+      ],
+      c_library: Some(x86_64.join("lib").join(multiarch).join("libc.so.6")),
+    ),
+    Headers(
+      system: system.Posix.Linux(platform.Architecture.Arm64),
+      compiler_flags: ["--target=aarch64-linux-gnu", "-nostdlibinc", "-isystem", show(arm64.join("include"))],
+      c_library: Some(arm64.join("lib").join("libc.so.6")),
+    ),
+    Headers(
+      system: system.Posix.Macos, compiler_flags: ["--target=arm64-apple-macos13", "-isysroot", show(repository.join("tools").join("macos-sysroot"))], c_library: None,
+    ),
+  ]
+}
+
+fn select(found: declarations.Found, posix: system.Posix) -> comparison.Declarations {
+  comparison.Declarations(
+    functions: found.functions
+      .filter(fn(function) { declarations.is_present(function.library.name, is_macos: posix is Macos) })
+      .map(fn(function) { copy function.declared }),
+    tables: found.tables.map(fn(table) {
+      match posix {
+        Linux(X8664) => copy table.linux_x86_64
+        Linux(Arm64) => copy table.linux_arm64
+        Macos => copy table.macos
+      }
+    }),
+  )
+}
+
+fn compile(text: String, headers: Headers, included: files.Path) -> Result[String, String]
+  can environment.Read, files.Read, files.Write, processes.Run, random.next, run_forever
+{
+  let compiler = environment.variable("STRAT_CC").filter(fn(command) { !command.is_empty() }).unwrap_or("clang")
+  let outcome = files.with_temporary_directory(fn(directory) {
+    let source = directory.join("declarations.cpp")
+    files.write_text(source, text)?
+    let command = processes.Command.new(compiler)
+      .arguments(["-std=c++17", "-w", "-S", "-ferror-limit=0", "-o", "-", "-I", show(included)]).arguments(headers.compiler_flags).arguments([show(source)])
+      .output(processes.Redirect.Capture).error_output(processes.Redirect.Capture)
+    processes.run(command)
+  })
+  match own outcome {
+    Err(error) | Ok(Err(error)) => Err("`${compiler}` did not run: ${format.system_error(error)}")
+    Ok(Ok(output)) => if output.status.is_success() {
+      Ok(String.from_utf8_lossy(output.output))
+    } else { Err(String.from_utf8_lossy(output.error_output)) }
+  }
+}
+
+fn compare_symbols(expected: List[String], actual: List[String]) -> List[String] {
+  if expected.length() != actual.length() { return ["the compiler named ${actual.length()} of ${expected.length()} symbols"] }
+  var problems: List[String] = []
+  for (declared, named) in expected.zip(actual) {
+    if declared != named { mut problems.push("the headers call `${named}` where the library declares `${declared}`") }
+  }
+  problems
+}
+
+fn show_version(version: List[UInt64]) -> String { "GLIBC_${format.join(version.map(fn(number) { "${number}" }), separator: ".")}" }
+
+fn compare_versions(found: declarations.Found, headers: Headers) -> List[String]
+  can files.Read, run_forever
+{
+  let Some(library) = headers.c_library else { return [] }
+  let Linux(architecture) = headers.system else { return [] }
+  let Ok(contents) = files.read(library) else { return ["cannot read ${show(library)}"] }
+  let Ok(Shared((library: read, ..))) = library_files.read(show(library), "libc.so.6", own contents, headers.system) else {
+    return ["${show(library)} is no shared library"]
+  }
+  var problems: List[String] = []
+  for (library: source, declared, ..) in found.functions {
+    if source.name is MacosCLibrary { continue }
+    let version = source.version_on(architecture)
+    let expected = show_version(version)
+    let exported = match read.exports.get(declared.name) {
+      Some((version: Some(name), ..)) => copy name.text
+      _ => "no version"
+    }
+    if exported != expected { mut problems.push("`${declared.name}` is declared with ${expected}, but ${show(library)} exports ${exported}") }
+    if version > oldest_supported_version { mut problems.push("`${declared.name}` needs ${expected}, which the oldest supported system lacks") }
+  }
+  problems
+}
+
+fn compare(found: declarations.Found, headers: Headers, included: files.Path) -> List[String]
+  can environment.Read, files.Read, files.Write, processes.Run, random.next, run_forever
+{
+  let is_macos = headers.system is Macos
+  let selected = select(found, headers.system)
+  var problems = match compile(comparison.render(selected), headers, included) {
+    Ok(assembly) => compare_symbols(selected.functions.map(fn(function) { copy function.name }), comparison.list_symbols(assembly, is_macos))
+    Err(message) => [own message]
+  }
+  mut problems.append(compare_versions(found, headers))
+  problems
+}
+
+fn load_library(directory: files.Path) -> Result[List[project.Package], String]
+  can files.Read, run_forever
+{
+  let discovered = project.discover_project(directory).map_error(fn(error) { "cannot read `${show(directory)}`: ${format.system_error(error)}" })?
+  let Some(described) = own discovered else { return Err("`${show(directory)}` holds no project") }
+  if project.has_errors(described) {
+    return Err(format.join(described.problems.map(fn(problem) { project.show_problem(problem) }), separator: "\n"))
+  }
+  Ok(described.packages.map(fn(package) {
+    (copy package) with (files: package.files.filter(fn(file) { !file.path.ends_with(".tests.strat") }))
+  }))
+}
+
+internal fn find_declarations(packages: own List[project.Package]) -> Result[declarations.Found, String]
+  can panic, run_forever
+{
+  var store = database.Store.open_memory().map_error(fn(error) { copy error.message })?
+  let targets = packages.map(fn(package) { copy package.name })
+  var (definitions, sources, session, ..) = match pipeline.check_program(packages, targets, mut store, prebuilt_packages: []) {
+    Ok(program) => own program
+    Err(Rejected(errors, ..)) => return Err(format.join(errors.diagnostics.map(fn(entry) { copy entry.diagnostic.message }), separator: "\n"))
+    Err(InvalidGrants(problems)) => return Err(format.join(problems.map(fn(problem) { project.show_problem(problem) }), separator: "\n"))
+    Err(Store(error)) => return Err(copy error.message)
+  }
+  let analyzed = compilation.lower_and_check(mut definitions, mut sources, proves: false, run: None, mut store, session)
+    .map_error(fn(error) { copy error.message })?
+  if analyzed.status is Err(reported) {
+    return Err(format.join(reported.map(fn(entry) { copy entry.diagnostic.message }), separator: "\n"))
+  }
+  Ok(declarations.find(definitions, analyzed.evaluations))
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  can console.All, environment.Read, files.Read, files.Write, panic, processes.Run, random.next, run_forever
+{
+  if arguments.length() != 4 {
+    console.print_error("usage: strat-declarations REPOSITORY LINUX_X86_64_PREFIX LINUX_ARM64_PREFIX\n")
+    return ExitCode(2)
+  }
+  let repository = files.Path.new(arguments[1])
+  let found = match load_library(repository.join("standard")).and_then(find_declarations) {
+    Ok(declared) => declared
+    Err(message) => {
+      console.print_error("error: ${message}\n")
+      return ExitCode(2)
+    }
+  }
+  var problems = copy found.problems
+  let included = repository.join("tools").join("strat-declarations")
+  for headers in list_headers(repository, files.Path.new(arguments[2]), arm64: files.Path.new(arguments[3])) {
+    for problem in compare(found, headers, included) { mut problems.push("${system.System.Posix(headers.system).name()}: ${problem}") }
+  }
+  for problem in problems { console.print_line(problem) }
+  console.print_line("${found.functions.length()} functions and ${found.tables.length()} tables are compared, with ${problems.length()} problems")
+  if problems.is_empty() { ExitCode.success } else { ExitCode.failure }
+}
