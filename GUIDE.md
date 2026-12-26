@@ -1723,6 +1723,13 @@ test "generics" {
 Strat infers `Comparable` for records, tuples, and sums from the types of their
 runtime fields (including all variants of a sum).
 
+A type can define its own order with a method `compare(self, other: Self) -> Ordering`,
+as `math.BigInteger` does. The operators `<`, `<=`, `>`, and `>=` would compare
+the fields of such a type, so the compiler rejects them. Write
+`first.compare(second) == Ordering.Less`, and sort with
+`numbers.sort_by(math.BigInteger.compare)`. Generic code such as `ordering.max`
+still compares the fields.
+
 Structural equality compares each field. Structural ordering compares fields
 in declaration order and stops at the first difference. Sums compare variant
 tags in declaration order before comparing fields of the same variant.
