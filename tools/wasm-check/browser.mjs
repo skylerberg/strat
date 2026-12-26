@@ -12,6 +12,8 @@ const directory = mkdtempSync(join(tmpdir(), 'strat-browser-'))
 const file = name => join(directory, name)
 const build = ['build', '--skip-proofs', '--target', 'wasm32-browser', '-C', directory]
 const source = `
+use standard.browser
+use standard.system
 use standard.console
 use standard.environment
 use standard.random
@@ -26,11 +28,22 @@ public fn print(text: String) can console.print { console.print(text) }
 public fn fail() can panic { panic("browser failure") }
 public fn now() -> Int64 can time.now { time.now().unix_nanoseconds() }
 public fn monotonic() -> Int64 can time.monotonic { time.monotonic().total_nanoseconds() }
-public fn draw() -> UInt64 can random.next { random.next() }
+public fn random_word() -> UInt64 can random.next { random.next() }
 public fn zone() -> String can environment.local_zone { environment.local_zone().unwrap_or("") }
 public fn browser() -> Bool can environment.platform { environment.platform().architecture is WebAssembly32 }
 public fn guarded(x: UInt32) -> UInt32 requires x > 0 { x }
-public fn pause() can time.sleep { time.sleep(time.Duration.seconds(1)) }
+public fn pause() can time.sleep { time.sleep(time.Duration.milliseconds(1)) }
+public fn download(url: String, limit: UInt32) -> List[UInt8] can browser.fetch {
+  match browser.fetch(url, limit, timeout_ms: 5000) {
+    Ok(response) => copy response.body
+    Err(_) => []
+  }
+}
+
+foreign nonblocking fn draw(bytes: List[UInt8]) -> UInt32 from "strat_application"
+  can system.foreign_io
+
+public fn paint(bytes: List[UInt8]) -> UInt32 can system.foreign_io { draw(bytes) }
 fn hidden() {}
 `
 
@@ -38,6 +51,7 @@ function select(names) {
   writeFileSync(file('strat.toml'), `[package]
 name = "app"
 strat = "0.1"
+[foreign]
 [browser]
 exports = ${JSON.stringify(names)}
 `)
@@ -62,8 +76,22 @@ try {
   const first = image.invert(new Uint8Array([0, 128, 255]))
   const second = image.invert(new Uint8Array([254]))
   const fallback = await instantiate(await fetch('./fallback.wasm'))
-  const passed = String(first) === '255,127,0' && String(second) === '1'
-    && fallback.identity(7) === 7 && image.browser() && typeof image.draw() === 'bigint'
+  const asyncLibrary = await import('./async.mjs')
+  const source = await WebAssembly.compileStreaming(fetch('./async.wasm'))
+  const application = { draw: bytes => bytes[0] }
+  const left = await asyncLibrary.instantiate(source, application)
+  const right = await asyncLibrary.instantiate(source, application)
+  const timer = left.pause()
+  let blocked = false
+  try { left.identity(0) } catch (error) { blocked = /Reentrant/.test(error.message) }
+  const other = right.download('/data', 3)
+  await timer
+  const received = await other
+  const limited = await left.download('/data', 2)
+  const passed = timer instanceof Promise && blocked && left.identity(5) === 5
+    && String(received) === '1,2,3' && limited.length === 0 && left.paint(received) === 1
+    && String(first) === '255,127,0' && String(second) === '1'
+    && fallback.identity(7) === 7 && image.browser() && typeof image.random_word() === 'bigint'
   await fetch(passed ? '/pass' : '/fail')
 } catch (error) {
   await fetch('/fail?' + encodeURIComponent(error.stack))
@@ -77,6 +105,9 @@ async function chromium() {
     const send = (type, body) => response.writeHead(200, { 'Content-Type': type }).end(body)
     switch (request.url) {
       case '/': return send('text/html', page)
+      case '/data': return send('application/octet-stream', Buffer.from([1, 2, 3]))
+      case '/async.mjs': return send('text/javascript', readFileSync(file('async.mjs')))
+      case '/async.wasm': return send('application/wasm', readFileSync(file('async.wasm')))
       case '/app.mjs': return send('text/javascript', readFileSync(file('app.mjs')))
       case '/app.wasm': return send('application/wasm', readFileSync(file('app.wasm')))
       case '/fallback.wasm': return send('application/octet-stream', readFileSync(file('app.wasm')))
@@ -115,7 +146,7 @@ try {
   assert.deepEqual(Object.keys(api), ['identity'])
   assert.equal(api.identity(1), 1)
   assert.equal(api.identity(2), 2)
-  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'draw', 'zone', 'browser'])
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser'])
   const module = compile()
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
@@ -142,7 +173,7 @@ try {
   assert.equal(app.zone(), Intl.DateTimeFormat().resolvedOptions().timeZone)
   assert.equal(typeof app.now(), 'bigint')
   assert(app.monotonic() >= 0n)
-  assert.equal(typeof app.draw(), 'bigint')
+  assert.equal(typeof app.random_word(), 'bigint')
   const log = console.log
   try {
     console.log = text => {
@@ -167,6 +198,27 @@ try {
     const word: bigint = api.wide(3n)
   `)
   execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022', file('consumer.mts')])
+  select(['identity', 'paint', 'pause', 'download'])
+  execFileSync(compiler, [...build, '-o', file('async.wasm')])
+  const asyncModule = new WebAssembly.Module(readFileSync(file('async.wasm')))
+  const asyncLibrary = await import(pathToFileURL(file('async.mjs')))
+  if (WebAssembly.Suspending && WebAssembly.promising) {
+    await assert.rejects(asyncLibrary.instantiate(asyncModule), /Missing application import/)
+    let copied
+    const drawing = await asyncLibrary.instantiate(asyncModule, { draw(bytes) { copied = bytes; return bytes.length } })
+    assert.equal(drawing.paint(output), 2)
+    copied[0] = 0
+    assert.equal(output[0], 253)
+    const pending = drawing.pause()
+    assert.throws(() => drawing.paint(output), /Reentrant/)
+    await pending
+    assert.equal(drawing.identity(2), 2)
+    const invalid = await asyncLibrary.instantiate(asyncModule, { draw() { return -1 } })
+    assert.throws(() => invalid.paint(output), RangeError)
+    assert.throws(() => invalid.identity(1), /Failed Strat instance/)
+  } else {
+    await assert.rejects(asyncLibrary.instantiate(asyncModule), /JSPI/)
+  }
   await chromium()
   writeFileSync(file('root.tests.strat'), `
 test "failure" can panic { fail() }
@@ -184,7 +236,7 @@ test group "isolation" {
   refuse('guarded', /caller evidence/)
   refuse('missing', /unknown browser export/)
   refuse('hidden', /public monomorphic/)
-  refuse('pause', /app\.pause ->/, 1)
+  refuse('then', /reserved browser export/)
 } finally {
   rmSync(directory, { recursive: true, force: true, maxRetries: 3 })
 }

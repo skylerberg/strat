@@ -1,32 +1,43 @@
 use backend.system.browser
 use specialization.entries
 use standard.files
-use standard.json
 use standard.streams
 use support.format
 
-fn typescript(value: entries.Value) -> String {
-  match value {
-    Scalar(Unit) => "void"
-    Scalar(Bool) => "boolean"
-    Scalar(Int64 | UInt64) => "bigint"
-    Scalar(_) => "number"
-    Text => "string"
-    Bytes => "Uint8Array"
+fn typescript(type: String) -> String {
+  match type {
+    "Unit" => "void"
+    "Bool" => "boolean"
+    "Int64" | "UInt64" => "bigint"
+    "String" => "string"
+    "Bytes" => "Uint8Array"
+    _ => "number"
   }
 }
 
-fn declarations(exports: List[entries.Export]) -> String {
+fn declare(key: String, async: Bool) -> String can panic {
+  let parts = key.split(":")
+  let arguments = parts[2..].enumerate().map(fn((index, type)) { "arg${index}: ${typescript(type)}" })
+  let output = typescript(parts[1])
+  let result = if async { "Promise<${output}>" } else { own output }
+  "  readonly ${parts[0]}: (${format.join(arguments, separator: ", ")}) => ${result}"
+}
+
+fn declarations(exports: List[entries.Export], bindings: browser.Bindings) -> String can panic {
   let methods = exports.map(fn(entry) {
-    let arguments = entry.parameters.enumerate().map(fn((index, type)) { "arg${index}: ${typescript(type)}" })
-    "  readonly ${entry.name}: (${format.join(arguments, separator: ", ")}) => ${typescript(entry.result)}"
+    let key = entry.link_name()
+    declare(key, bindings.suspending.contains(key))
   })
   let source = "Response | ArrayBuffer | WebAssembly.Module"
-  "export declare function instantiate(source: ${source}): Promise<{\n${format.join(methods, separator: "\n")}\n}>\n"
+  let application = if bindings.application.is_empty() { "" } else {
+    let imports = bindings.application.map(fn(key) { declare(key, false) })
+    ", application: {\n${format.join(imports, separator: "\n")}\n}"
+  }
+  "export declare function instantiate(source: ${source}${application}): Promise<{\n${format.join(methods, separator: "\n")}\n}>\n"
 }
 
 let factory: String = """
-export async function instantiate(source) {
+export async function instantiate(source, application) {
   let wasm, result, busy = false
   const host = Object.create(null)
   const view = (address, length) => new Uint8Array(wasm.memory.buffer, Number(address) >>> 0, Number(length))
@@ -57,8 +68,33 @@ let console_host: String = """
 
 """
 
+let callbacks: String = """
+  imports.strat_application = Object.create(null)
+  for (const key of required) {
+    const [name, output, ...parameters] = key.split(':')
+    if (!application || !Object.hasOwn(application, name) || typeof application[name] !== 'function') {
+      throw new TypeError('Missing application import ' + name)
+    }
+    const callback = application[name]
+    imports.strat_application[key] = (...args) => {
+      let index = 0
+      const values = parameters.map(type => {
+        const value = args[index++]
+        if (type === 'Bytes') return view(value, args[index++]).slice()
+        if (type === 'UInt32') return value >>> 0
+        if (type === 'UInt64') return BigInt.asUintN(64, value)
+        return value
+      })
+      const returned = callback(...values)
+      if (output !== 'Unit') return input(output, returned)
+      if (returned !== undefined) throw new TypeError('Expected void from ' + name)
+    }
+  }
+
+"""
+
 let load: String = """
-  const imports = { strat_browser: host }
+
   if (source instanceof WebAssembly.Module) {
     wasm = new WebAssembly.Instance(source, imports).exports
   } else {
@@ -73,9 +109,31 @@ let load: String = """
     if (!wasm) wasm = (await WebAssembly.instantiate(source, imports)).instance.exports
   }
   const api = Object.create(null)
-  for (const [name, parameters, output] of signatures) {
-    const key = [name, output, ...parameters].join(':')
+  for (const [key, suspends] of signatures) {
+    const [name, output, ...parameters] = key.split(':')
     if (typeof wasm[key] !== 'function') throw new TypeError('Missing export ' + name)
+    const call = suspends ? WebAssembly.promising(wasm[key]) : wasm[key]
+    function finish(scalar) {
+      switch (output) {
+        case 'String': return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result)
+        case 'Bytes': return result
+        case 'Bool': return scalar !== 0
+        case 'UInt64': return BigInt.asUintN(64, scalar)
+        case 'UInt32': return scalar >>> 0
+        case 'Int16': return scalar << 16 >> 16
+        case 'Int8': return scalar << 24 >> 24
+        default: return scalar
+      }
+    }
+    function release() {
+      busy = false
+      result = undefined
+    }
+    function failed(error) {
+      wasm = undefined
+      release()
+      throw error
+    }
     api[name] = (...args) => {
       if (!wasm) throw new Error('Failed Strat instance')
       if (busy) throw new Error('Reentrant Strat call')
@@ -104,28 +162,22 @@ let copy_inputs: String = """
             position += value.length
           } else operands.push(value)
         }
-        const scalar = wasm[key](...operands)
-        if (size) wasm.strat_free(address, BigInt(size))
+        const response = call(...operands)
+        function complete(scalar) {
+          if (size) wasm.strat_free(address, BigInt(size))
 
 """
 
 let complete: String = """
-        switch (output) {
-          case 'String': return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result)
-          case 'Bytes': return result
-          case 'Bool': return scalar !== 0
-          case 'UInt64': return BigInt.asUintN(64, scalar)
-          case 'UInt32': return scalar >>> 0
-          case 'Int16': return scalar << 16 >> 16
-          case 'Int8': return scalar << 24 >> 24
-          default: return scalar
+          const value = finish(scalar)
+          release()
+          return value
         }
+        return suspends ? response.then(complete).catch(failed) : complete(response)
       } catch (error) {
-        if (entered) wasm = undefined
+        if (entered) return failed(error)
+        release()
         throw error
-      } finally {
-        busy = false
-        result = undefined
       }
     }
   }
@@ -163,10 +215,11 @@ function input(type, value) {
 
 """
 
-fn loader(exports: List[entries.Export], imports: List[String]) -> String can panic {
+fn loader(exports: List[entries.Export], bindings: browser.Bindings) -> String can panic {
+  let imports = bindings.host
   let signatures = exports.map(fn(entry) {
-    let parameters = json.encode(entry.parameters.map(fn(input) { input.name() })).expect("a list of type names is JSON")
-    "  [\"${entry.name}\", ${parameters}, \"${entry.result.name()}\"]"
+    let key = entry.link_name()
+    "  [\"${key}\", ${bindings.suspending.contains(key)}]"
   })
   var script = "const signatures = [\n${format.join(signatures, separator: ",\n")}\n]\n\n${factory}"
   if imports.contains("result") { mut script.push("  host.result = (address, length) => { result = view(address, length).slice() }\n") }
@@ -175,21 +228,32 @@ fn loader(exports: List[entries.Export], imports: List[String]) -> String can pa
   }
   if imports.contains("write") { mut script.push(console_host) }
   mut script.push(browser.services(imports))
+  mut script.push("  const imports = { strat_browser: host }\n")
+  if !bindings.application.is_empty() {
+    let names = bindings.application.map(fn(key) { "\"${key}\"" })
+    mut script.push("  const required = [${format.join(names, separator: ", ")}]\n")
+    mut script.push(callbacks)
+  }
   mut script.push(load)
   if exports.any(fn(entry) { entry.parameters.any(fn(type) { type is Text | Bytes }) }) {
     mut script.push(copy_inputs)
   } else {
-    mut script.push("        entered = true\n        const scalar = wasm[key](...values)\n")
+    mut script.push("        entered = true\n        const response = call(...values)\n        function complete(scalar) {\n")
   }
-  if imports.contains("write") { mut script.push("        flush()\n") }
+  if imports.contains("write") { mut script.push("          flush()\n") }
   mut script.push(complete)
   own script
 }
 
-internal fn write(path: files.Path, exports: List[entries.Export], imports: List[String]) -> Result[Unit, String]
+internal fn write(path: files.Path, exports: List[entries.Export], bindings: browser.Bindings) -> Result[Unit, String]
   can files.Write, streams.Handles, panic, run_forever
 {
-  for extension, contents in [("mjs", loader(exports, imports)), ("d.mts", declarations(exports))] {
+  var names: Set[String] = []
+  for key in bindings.application {
+    let name = key.split(":")[0]
+    if !mut names.insert_new(copy name) { return Err("conflicting signatures for browser import `${name}`") }
+  }
+  for extension, contents in [("mjs", loader(exports, bindings)), ("d.mts", declarations(exports, bindings))] {
     let file = path.with_extension(extension)
     files.write_text(file, contents).map_error(fn(error) { "cannot write ${format.path(file)}: ${format.system_error(error)}" })?
   }
