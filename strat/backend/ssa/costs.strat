@@ -1,7 +1,12 @@
 use backend.meaning
 use backend.signature
 use backend.ssa
+use backend.ssa.copy_price
+use backend.ssa.members
 use backend.ssa.operators
+use backend.ssa.switch_forms
+use backend.ssa.switches
+use standard.numbers.float_math
 use standard.numbers.integers
 use standard.ordering
 use support.tables
@@ -21,6 +26,8 @@ public fn Cost.plus(self, other: Cost) -> Cost
 public let cycles_of_load: Float64 = 4.0
 
 public let cycles_of_division: Float64 = 20.0
+
+public let cycles_of_miss: Float64 = 20.0
 
 let cycles_of_shifted_quotient: Float64 = 4.0
 
@@ -155,11 +162,142 @@ public fn cost_of(nodes: tables.Table[ssa.Node, ssa.Node], node: tables.Id[ssa.N
   }
 }
 
-public fn cost_of_exit(exit: ssa.Exit) -> Cost
+let bytes_of_table_entry: UInt64 = 4
+
+public let most_table_entries: UInt64 = copy_price.most_bytes_paid / bytes_of_table_entry
+
+fn instructions_beside_comparison(group: members.Group) -> Float64
   cost allocations == 0
 {
+  match group.shape {
+    Run => if group.first == group.last { 0.0 } else { 1.0 }
+    Set(_) => 4.0
+  }
+}
+
+fn total_of(frequencies: List[Float64]) -> Float64
+  cost allocations == 0
+{
+  frequencies.fold(0.0, fn(total, frequency) { total + frequency })
+}
+
+fn list_probabilities(frequencies: List[Float64]) -> List[Float64] {
+  let total = total_of(frequencies)
+  let equal = 1.0 / integers.to_float64(frequencies.length())
+  frequencies.map(fn(frequency) { if total > 0.0 { frequency / total } else { equal } })
+}
+
+fn measure_entropy(probabilities: List[Float64]) -> Float64 {
+  probabilities.fold(0.0, fn(entropy, probability) {
+    if probability > 0.0 { entropy - probability * float_math.logarithm_2(probability) } else { entropy }
+  })
+}
+
+fn Cost.cycles(self) -> Float64
+  cost allocations == 0
+{
+  self.steps + self.wait_cycles
+}
+
+fn cost_of_search(groups: List[switch_forms.PlacedGroup], cases: List[switch_forms.Case], missed: Float64) -> Cost
+  requires switch_forms.are_placed(groups, case_count: cases.length())
+{
+  var frequencies: List[Float64] = List.with_capacity(groups.length() + 1)
+  for (start, group) in groups { mut frequencies.push(total_of(cases[start..start + group.count].map(fn(case) { case.frequency }))) }
+  mut frequencies.push(missed)
+  let comparisons = measure_entropy(list_probabilities(frequencies))
+  let count = integers.to_float64(groups.length())
+  let beside = groups.fold(0.0, fn(total, placed) { total + instructions_beside_comparison(placed.group) })
+  Cost(
+    wait_cycles: comparisons * cycles_of_miss / 2.0, steps: 2.0 * comparisons + beside / count,
+    bytes: (3.0 * count - 1.0 + beside) * bytes_of_instruction,
+  )
+}
+
+fn cost_of_table(greatest: UInt64, cases: List[switch_forms.Case], otherwise: ssa.Edge, missed: Float64) -> Cost {
+  var frequencies: Map[ssa.Edge, Float64] = [:]
+  mut frequencies.insert(copy otherwise, missed)
+  for case in cases {
+    let earlier = frequencies.get(case.edge).unwrap_or(0.0)
+    mut frequencies.insert(copy case.edge, earlier + case.frequency)
+  }
+  var of_targets: List[Float64] = List.with_capacity(frequencies.length())
+  for _, frequency in frequencies { mut of_targets.push(frequency) }
+  let likeliest = list_probabilities(of_targets).fold(0.0, fn(greatest, probability) { ordering.max(greatest, probability) })
+  let jump = instructions(7.0, wait_cycles: (cycles_of_miss + cycles_of_load) * (1.0 - likeliest))
+  let entry_count = integers.to_float64(greatest) + 1.0
+  jump with (bytes: jump.bytes + entry_count * integers.to_float64(bytes_of_table_entry))
+}
+
+public fn choose_form(cases: List[switch_forms.Case], otherwise: ssa.Edge, missed: Float64) -> switch_forms.Form
+  requires cases.length() > 0
+  ensures result is Search(groups) ==> groups.length() > 1 && switch_forms.are_placed(groups, case_count: cases.length())
+  ensures result is Table(_) ==>
+    integers.wrapping_subtract(cases[cases.length() - 1].range.last, cases[0].range.first) < most_table_entries
+{
+  let greatest = integers.wrapping_subtract(cases[cases.length() - 1].range.last, cases[0].range.first)
+  if greatest == 0 { return switch_forms.Form.Equality }
+  let groups = switch_forms.list_groups(cases)
+  if groups.length() == 1 {
+    return match groups[0].group.shape {
+      Run => switch_forms.Form.Bound
+      Set(bits) => switch_forms.Form.Membership(bits)
+    }
+  }
+  if greatest < most_table_entries {
+    let search = cost_of_search(groups, cases, missed)
+    let table = cost_of_table(greatest, cases, otherwise, missed)
+    let runs = total_of(cases.map(fn(case) { case.frequency })) + missed
+    let worth = copy_price.worth_at_site(saved_steps: search.cycles() - table.cycles(), runs, share_of_step: 1.0)
+    if worth > table.bytes - search.bytes { return switch_forms.Form.Table(missed_values: switch_forms.count_missed_values(cases)) }
+  }
+  switch_forms.Form.Search(own groups)
+}
+
+fn list_cases(ranges: List[switches.Range], edges: view List[ssa.Edge], frequencies: List[Float64]) -> List[switch_forms.Case] {
+  var cases: List[switch_forms.Case] = List.with_capacity(ranges.length())
+  for position, range in ranges.enumerate() {
+    if edges.get(position) is Some(edge) { mut cases.push(switch_forms.Case(range, edge, frequency: copy frequencies.get(position).unwrap_or(0.0))) }
+  }
+  own cases
+}
+
+fn cost_of_switch(listed: switches.Cases, edges: List[ssa.Edge], frequencies: List[Float64]) -> Cost {
+  let cases = list_cases(listed.ranges(), edges, frequencies)
+  let missed = copy frequencies.get(cases.length()).unwrap_or(0.0)
+  let (Some(first), Some(last), Some(otherwise)) = (cases.first(), cases.last(), edges.last()) else { return nothing }
+  match choose_form(cases, otherwise, missed) {
+    Equality => instructions(2.0, 0.0)
+    Bound => instructions(3.0, 0.0)
+    Membership(_) => instructions(6.0, 0.0)
+    Table(_) => cost_of_table(greatest: integers.wrapping_subtract(last.range.last, first.range.first), cases, otherwise, missed)
+    Search(groups) => cost_of_search(groups, cases, missed)
+  }
+}
+
+public fn is_searched(exit: ssa.Exit, frequencies: List[Float64]) -> Bool {
+  let Switch(listed) = exit.kind else { return false }
+  let cases = list_cases(listed.ranges(), exit.edges, frequencies)
+  let missed = copy frequencies.get(cases.length()).unwrap_or(0.0)
+  !cases.is_empty() && exit.edges.last() is Some(otherwise) && choose_form(cases, otherwise, missed) is Search(_)
+}
+
+public fn share_equally(exit: ssa.Exit, runs: Float64) -> List[Float64] {
+  let count = exit.edges.length()
+  List.filled(runs / integers.to_float64(count), count)
+}
+
+public fn cost_of_branches(count: UInt64) -> Cost
+  cost allocations == 0
+{
+  instructions(integers.to_float64(count), 0.0)
+}
+
+public fn cost_of_exit(exit: ssa.Exit, frequencies: List[Float64]) -> Cost
+{
   match exit.kind {
-    Branch | Switch(..) => instruction(0.0)
+    Branch => cost_of_branches(1)
+    Switch(cases) => cost_of_switch(cases, exit.edges, frequencies)
     TailCall(callee, ..) => cost_of_call(callee.signature())
     Jump | Return | Unreachable => nothing
   }
@@ -168,6 +306,6 @@ public fn cost_of_exit(exit: ssa.Exit) -> Cost
 public fn bytes_of(function: ssa.Function) -> Float64 {
   var total = nothing
   for position in 0..function.nodes().length() { total = total.plus(cost_of(function.nodes(), function.nodes().key(position))) }
-  for block in function.blocks().entries() { total = total.plus(cost_of_exit(block.exit)) }
+  for block in function.blocks().entries() { total = total.plus(cost_of_exit(block.exit, share_equally(block.exit, runs: 1.0))) }
   total.bytes
 }

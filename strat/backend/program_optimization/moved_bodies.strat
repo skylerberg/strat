@@ -9,18 +9,19 @@ use backend.ssa
 use backend.ssa.frame_size
 use backend.ssa.frequencies
 use backend.symbol
+use schedule
+use standard.tasks
 
 type Movable(callees: Map[symbol.Symbol, List[symbol.Symbol]], names: Set[symbol.Symbol])
 
-fn find_movable(
-  functions: Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand], reentered: reentrancy.ReenteredByStrat,
-) -> Movable
+fn find_movable(functions: Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand]) -> Movable
   can panic
 {
   var movable = Movable(callees: [:], names: [])
-  for caller, (function: body, ..) in functions {
+  for caller, (function: body, references: named, ..) in functions {
+    if !named.targets.any(fn(called) { demands.get(called) is Some(demand) && demand.has_only_call() }) { continue }
     let called_once = direct_calls.list_calls(body).filter(fn(entry) {
-      demands.get(entry.callee) is Some(demand) && demand.has_only_call() && !reentered.may_reenter(entry.callee)
+      demands.get(entry.callee) is Some(demand) && demand.has_only_call()
         && functions.get(entry.callee) is Some((function, ..)) && inlining.can_stand_in_caller(entry.callee, function)
         && body.nodes().has(entry.call) && body.nodes().at(entry.call).operator is Call(callee, ..)
         && direct_calls.takes_the_same(callee.signature(), function.signature())
@@ -36,63 +37,94 @@ fn find_movable(
   own movable
 }
 
-type Standing(name: symbol.Symbol, room: UInt64)
+type Standing(name: symbol.Symbol, room: UInt64, is_copied: Bool)
 
-fn select_moving(
+fn choose_receivers(
   functions: Map[symbol.Symbol, program_optimization.Definition], movable: Movable, reentered: reentrancy.ReenteredByStrat,
-) -> Set[symbol.Symbol]
+) -> Map[symbol.Symbol, symbol.Symbol]
   can run_forever
 {
-  let stand = fn(name: symbol.Symbol, function: ssa.Function) { Standing(name, room: frame_size.find_room(function, may_recur: reentered.may_reenter(name))) }
+  let stand = fn(name: symbol.Symbol, function: ssa.Function) {
+    Standing(
+      name, room: frame_size.find_room(function, may_recur: reentered.may_reenter(name)), is_copied: inlining.can_stand_in_caller(name, function),
+    )
+  }
   var standing: List[Standing] = []
   for name, (function, ..) in functions { if !movable.names.contains(name) { mut standing.push(stand(name, function)) } }
-  var moving: Set[symbol.Symbol] = []
-  while mut standing.try_pop() is Some((name: root, room: initial_room)) {
+  var receivers: Map[symbol.Symbol, symbol.Symbol] = [:]
+  while mut standing.try_pop() is Some((name: receiver, room: initial_room, is_copied)) {
     var room = initial_room
-    var receiving = [root]
-    while mut receiving.try_pop() is Some(caller) {
+    var callers = [receiver]
+    while mut callers.try_pop() is Some(caller) {
       for callee in movable.callees.get(caller).unwrap_or([]) {
-        let Some((function, ..)) = functions.get(callee) else { continue }
-        if frame_size.measure_slots(function) is Some(bytes) && bytes <= room {
+        let Some((function, references: named, ..)) = functions.get(callee) else { continue }
+        let ends_copies = is_copied && named.targets.contains(receiver)
+        if frame_size.measure_slots(function) is Some(bytes) && bytes <= room && !ends_copies {
           room -= bytes
-          mut moving.insert(callee)
-          mut receiving.push(callee)
+          mut receivers.insert(callee, receiver)
+          mut callers.push(callee)
         } else {
           mut standing.push(stand(callee, function))
         }
       }
     }
   }
-  own moving
+  own receivers
 }
+
+type Receiving(name: symbol.Symbol, definition: program_optimization.Definition, bodies: Map[symbol.Symbol, ssa.Function])
+
+fn Receiving.weigh(self) -> UInt64
+  can panic
+{
+  if self.bodies.is_empty() { return 1 }
+  var weight = self.definition.function.nodes().length()
+  for _, body in self.bodies { weight += body.nodes().length() }
+  weight
+}
+
+fn Receiving.splice(own self) -> Result[program_optimization.Definition, malformed.MalformedFunction]
+  can panic, run_forever
+{
+  let (definition, bodies, ..) = own self
+  if bodies.is_empty() { return Ok(own definition) }
+  let (source, function, ..) = own definition
+  let spliced = splicing.splice(own function, splicing.Bodies.OfCallees(own bodies))
+  let whole = malformed.in_function(source, malformed.at_step(malformed.Step.InlineCalls, own spliced))?
+  Ok(program_optimization.Definition.of(own source, own whole))
+}
+
+type Spliced(name: symbol.Symbol, outcome: Result[program_optimization.Definition, malformed.MalformedFunction])
 
 public fn move_bodies(
   functions: own Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand], reentered: reentrancy.ReenteredByStrat,
+  worker_count: UInt64,
 ) -> Result[Map[symbol.Symbol, program_optimization.Definition], malformed.MalformedFunction]
-  can panic, run_forever
+  can panic, run_forever, tasks.Run
 {
-  let movable = find_movable(functions, demands, reentered)
-  let moving = select_moving(functions, movable, reentered)
-  if moving.is_empty() { return Ok(own functions) }
-  var moved: Map[symbol.Symbol, ssa.Function] = Map.with_capacity(moving.length())
+  let receivers = choose_receivers(functions, find_movable(functions, demands), reentered)
   var standing: Map[symbol.Symbol, program_optimization.Definition] = Map.with_capacity(functions.length())
-  for (name, (source, function)) in own functions {
-    if moving.contains(name) {
-      mut moved.insert(name, own function)
+  var moved: Map[symbol.Symbol, Map[symbol.Symbol, ssa.Function]] = [:]
+  for (name, definition) in own functions {
+    if receivers.get(name) is Some(receiver) {
+      mut moved.get_or_insert(receiver, default: [:]).insert(name, (own definition).into_function())
     } else {
-      mut standing.insert(name, program_optimization.Definition(own source, own function))
+      mut standing.insert(name, own definition)
     }
   }
-  let bodies = splicing.Bodies.OfCallees(own moved)
-  var complete: Map[symbol.Symbol, program_optimization.Definition] = Map.with_capacity(standing.length())
-  for (name, (source, function)) in own standing {
-    let receives = movable.callees.get(name).unwrap_or([]).any(fn(callee) { moving.contains(callee) })
-    let whole = if receives {
-      malformed.in_function(source, malformed.at_step(malformed.Step.InlineCalls, splicing.splice(own function, bodies)))?
-    } else {
-      own function
-    }
-    mut complete.insert(name, program_optimization.Definition(own source, function: own whole))
+  var receiving: List[Receiving] = List.with_capacity(standing.length())
+  for (name, definition) in own standing {
+    let bodies = mut moved.take(name).unwrap_or([:])
+    mut receiving.push(Receiving(name, own definition, own bodies))
   }
+  let outcomes = schedule.run_each(
+    own receiving, worker_count, weigh: fn(waiting) { waiting.weigh() },
+    work: fn(waiting) {
+      let name = waiting.name
+      Spliced(name, outcome: (own waiting).splice())
+    },
+  )
+  var complete: Map[symbol.Symbol, program_optimization.Definition] = Map.with_capacity(outcomes.length())
+  for (name, outcome) in own outcomes { mut complete.insert(name, own outcome?) }
   Ok(own complete)
 }
