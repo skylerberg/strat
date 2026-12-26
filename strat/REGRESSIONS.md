@@ -47,7 +47,6 @@ The diagnostic does not name the missing type or value parameter.
 | Missing secondary diagnostic | First error that stops reporting | Stage0 tests |
 |---|---|---|
 | Additional `types.missing_label` diagnostics in record patterns | First unlabeled field (`had_field_error`) | `infer_tests.ml:1574`, `1579` |
-| Second `types.out_of_order` on swapped tuple pattern fields | First out-of-order field (`reported_out_of_order`) | `infer_tests.ml:1595` |
 
 ### Desugaring context in `for`-loop capability errors
 
