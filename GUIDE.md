@@ -1521,9 +1521,15 @@ panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 | `for item in items` | Read-only view per element |
 | `for item in mut items` | In-place `mut` element (cannot change length) |
 | `for item in own items` | Moves elements out of the list |
-| `for item in make_items()` | Moves elements out of a temporary list, with no keyword |
+| `for item in make_items()` | Evaluates the call once and reads each element as in `for item in items` |
+| `for item in own make_items()` | Moves elements out of the returned list |
 | `for index, item in items.enumerate()` | Index and view (tuple type) |
 | `for item in items.reversed()` | Reverse order |
+
+A temporary list lives until the loop exits. A view into its storage cannot
+escape the loop. To consume the result of a method call, bind it to a local
+and use `for item in own items`, or write `for item in own (source.items())`.
+In `own source.items()`, the `own` applies to the receiver.
 
 `List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`,
 `any`, and `all`. A callback passed to `map`/`filter` knows only that its

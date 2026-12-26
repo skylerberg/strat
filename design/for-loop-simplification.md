@@ -1,5 +1,28 @@
 # Simplifying for loops
 
+## Implementation decision
+
+Indexed temporaries now use the same read access as named collections.
+Explicit ownership iteration, cursor iteration and concurrent dispatch
+retain their existing lowering. The following experiments with the released
+compiler ruled out deleting `Pull` in this change.
+
+| Experiment | Result |
+|---|---|
+| Generic list moves | The explicit cursor loop proved the linear time bound without a loop cost clause. |
+| Drop planning | Both nested loops passed with invariants equating the original length to the index plus the remaining count. |
+| Lexer | The loop passed after saving the original model and relating its suffix to the cursor model. |
+| Parser | The prover could not preserve the sum of emitted and remaining syntax sizes for either list or map literals. |
+| Printer | The explicit character loop with a remaining-byte measure lost the linear time proof. |
+| Channel dispatch | The callback accepted by `spawn` cannot use the handler's `Granted` capability or the receiver's `run_forever`. Both attempts produced `capabilities.lambda_uses`. |
+| Concurrent moves | Passing a captured string as an owned argument from the task produced `ownership.not_owned`. Returning a closure borrowing a local produced `ownership.view_escapes`. |
+
+The compiler still needs cursor proofs and task ownership transfer.
+The remaining steps below describe the conditions for revisiting those
+decisions. The deletion checklist is deferred.
+
+## Original proposal
+
 This proposal targets one counted loop representation in MIR. Core would
 retain the distinction between ranges and indexed elements because the
 checker and prover need the element place, its access mode and its lender.
@@ -23,9 +46,9 @@ after its last consumer has a verified replacement.
 
 ### 1. Make temporary collection access predictable
 
-A call that returns a list currently transfers each element to the loop
-body. Binding the result to a local first changes the access mode. Make
-both forms read by default. Preserve single evaluation for calls, projections
+Previously a call that returned a list transferred each element to the loop
+body. Binding the result to a local first changed the access mode. Both
+forms now read by default. Preserve single evaluation for calls, projections
 and adapters. Reject a view that outlives the temporary. Check that an
 explicit move from the element fails for a non-`Plain` value.
 
