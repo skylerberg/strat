@@ -1723,6 +1723,13 @@ test "generics" {
 Strat infers `Comparable` for records, tuples, and sums from the types of their
 runtime fields (including all variants of a sum).
 
+A type can define its own order with a method `compare(self, other: Self) -> Ordering`,
+as `math.BigInteger` does. The operators `<`, `<=`, `>`, and `>=` would compare
+the fields of such a type, so the compiler rejects them. Write
+`first.compare(second) == Ordering.Less`, and sort with
+`numbers.sort_by(math.BigInteger.compare)`. Generic code such as `ordering.max`
+still compares the fields.
+
 Structural equality compares each field. Structural ordering compares fields
 in declaration order and stops at the first difference. Sums compare variant
 tags in declaration order before comparing fields of the same variant.
@@ -1775,6 +1782,24 @@ The bound `simd.Lane` of `standard.simd` holds for the ten fixed-width numeric
 types, `Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, and `Float64`. Each of the
 four numeric bounds implies `simd.Lane`. `sizeof` accepts a type parameter
 with any of the five.
+
+`simd.Vector128[Element]` holds 16 bytes of lanes, so it has
+`16 / sizeof(Element)` of them. An operation applies to each lane, and its
+bound says which elements have it: integers wrap, unsigned integers shift, and
+floats add and multiply. A comparison returns a `simd.Mask128[Element]`, which
+holds a `Bool` for each lane. `bits` returns the mask as an integer with the
+first lane in the lowest bit.
+
+```strat
+use standard.simd
+
+fn find_tag(tags: List[UInt8], offset: UInt64, tag: UInt8) -> UInt64
+  requires offset + 16 <= tags.length()
+  ensures forall i in 0..16 => (((result >> i) & 1) == 1) == (tags[offset + i] == tag)
+{
+  simd.Vector128.load(tags, offset).compare_equal(simd.Vector128.splat(tag)).bits()
+}
+```
 
 The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
 
@@ -2316,6 +2341,11 @@ its arguments' values after the call.
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
 | `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
 | `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
+
+Allocations are counted in the source, for the values of the program: an owned
+text literal that is not empty is one allocation, and a literal that is only
+read is none. The same holds for the reflected name of a type or a member. The
+records that a scheduler keeps for its tasks are not counted.
 
 A weighted invocation count sums an integer expression over calls to a
 callback. The verifier proves the expression nonnegative at each invocation.

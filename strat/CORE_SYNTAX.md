@@ -108,6 +108,7 @@ Type =
   | Primitive(PrimitiveKind) | Integer | Never | Parameter(TypeVariable)
   | Named(AppliedType) | Variants(AppliedType, indices: VariantIndex+)
   | Array(element: Type, length: UInt64) | Storage(Type) | Shared(Type)
+  | Vector(form: Vector128 | Mask128, lane: Type)
   | Tuple(Type*) | View(Type) | Mut(Type) | Function(FunctionType)
 AppliedType(definition: DefinitionId.Type, arguments: Type*)
 FunctionType(parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
