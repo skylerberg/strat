@@ -1,0 +1,120 @@
+use backend.meaning
+use backend.routines
+use backend.runtime
+use backend.runtime.objects
+use backend.runtime.posix.calls
+use backend.runtime.posix.faults
+use backend.runtime.posix.memory
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.symbol
+use backend.system
+use backend.system_library
+use support.tables
+
+internal fn lock(body: mut runtime.Body, system: system.Posix, mutex: tables.Id[ssa.Node]) {
+  calls.require_success(mut body, system, system_library.SystemCall.PthreadMutexLock(mutex), routines.Failure.RefusedLock)
+}
+
+internal fn unlock(body: mut runtime.Body, system: system.Posix, mutex: tables.Id[ssa.Node]) {
+  calls.require_success(mut body, system, system_library.SystemCall.PthreadMutexUnlock(mutex), routines.Failure.RefusedLock)
+}
+
+internal fn destroy_lock(body: mut runtime.Body, system: system.Posix, mutex: tables.Id[ssa.Node]) {
+  calls.require_success(mut body, system, system_library.SystemCall.PthreadMutexDestroy(mutex), routines.Failure.LockedAtRelease)
+}
+
+internal fn find_thread(body: mut runtime.Body, system: system.Posix) -> tables.Id[ssa.Node] {
+  let base = mut body.call(runtime.Target.Machine(symbol.MachineRoutine.ReadThreadPointer), [])
+  match system {
+    Linux(architecture) => {
+      let distance = mut body.builder.word(match architecture {
+        X8664 => UInt64.maximum - runtime.thread_size + 1
+        Arm64 => 16
+      })
+      mut body.builder.element(base, index: distance, stride: 1)
+    }
+    Macos => {
+      let key = load_thread_key(mut body, system)
+      mut body.builder.load(runtime.pointer, mut body.builder.element(base, index: key, stride: 8))
+    }
+  }
+}
+
+internal fn find_present_thread(
+  body: mut runtime.Body, system: system.Posix, leave_without_thread: (fn(mut runtime.Body) modifies captures),
+) -> tables.Id[ssa.Node] {
+  let thread = find_thread(mut body, system)
+  if system is Linux(_) { return thread }
+  let threads = mut body.builder.branch(mut body.is_null(thread))
+  mut body.builder.resume(threads.yes)
+  leave_without_thread(mut body)
+  mut body.builder.resume(threads.no)
+  thread
+}
+
+internal fn require_documented_thread(body: mut runtime.Body, system: system.Posix) {
+  let key = load_thread_key(mut body, system)
+  let documented = calls.call_library(mut body, system, system_library.InfallibleCall.PthreadGetspecific(key))
+  let comparison = meaning.Comparison.OfPointers(is_equal: false)
+  let thread = find_thread(mut body, system)
+  let is_misplaced = mut body.builder.compute(ssa.Operator.Compare(comparison), [thread, documented])
+  mut body.fail_if(is_misplaced, routines.Failure.MisplacedThreadData)
+}
+
+fn load_thread_key(body: mut runtime.Body, system: system.Posix) -> tables.Id[ssa.Node] {
+  let type = if system_library.size_of(system_library.Record.ThreadKey, system) == 4 { runtime.int } else { runtime.word }
+  mut body.builder.load(type, mut body.static_address(routines.StaticObject.ThreadKey))
+}
+
+internal fn lower_thread_adoption(body: mut runtime.Body, system: system.Posix) {
+  let current = find_thread(mut body, system)
+  let is_foreign = if system is Macos {
+    mut body.is_null(current)
+  } else {
+    mut body.is_zero(scalar.Width.Bits64, mut body.load_field(current, objects.thread.state))
+  }
+  let threads = mut body.builder.branch(is_foreign)
+  mut body.builder.resume(threads.no)
+  mut body.builder.return_values([])
+  mut body.builder.resume(threads.yes)
+  let mapping = memory.map_pages(mut body, hint: mut body.null(), bytes: mut body.builder.word(measure_thread_mapping(system)))
+  let thread = if system is Macos { mut body.builder.offset(mapping, faults.signal_stack_size) } else { current }
+  mut body.store_field(thread, objects.thread.mapping, value: mapping)
+  mut body.store_field(thread, objects.thread.state, value: mut body.builder.word(runtime.is_adopted))
+  let key = load_thread_key(mut body, system)
+  calls.require_success(
+    mut body, system, system_library.SystemCall.PthreadSetspecific(key, value: thread), routines.Failure.OutOfThreadData,
+  )
+  let signal_stack = faults.use_signal_stack(mut body, system, base: mapping)
+  mut body.builder.resume(signal_stack.refused)
+  mut body.fail(routines.Failure.RefusedSignalStack)
+  mut body.builder.resume(signal_stack.succeeded)
+  mut body.builder.return_values([])
+}
+
+fn measure_thread_mapping(system: system.Posix) -> UInt64 {
+  if system is Macos { faults.signal_stack_size + runtime.thread_size } else { faults.signal_stack_size }
+}
+
+internal fn lower_thread_destruction(body: mut runtime.Body, system: system.Posix) {
+  let thread = mut body.parameter()
+  let bins = mut body.builder.branch(mut body.has_bit(mut body.load_field(thread, objects.thread.state), runtime.has_bins))
+  mut body.builder.resume(bins.yes)
+  let drainer = mut body.load_static(routines.StaticObject.BinDrainer)
+  mut body.run_code(signature.Convention.Native, drainer, [thread], parameters: [runtime.pointer])
+  let drained = mut body.builder.leave([])
+  mut body.builder.resume(bins.no)
+  let without_bins = mut body.builder.leave([])
+  mut body.join([own drained, own without_bins])
+  mut body.store_field(thread, objects.thread.state, value: mut body.builder.word(0))
+  let mapping = mut body.load_field(thread, objects.thread.mapping)
+  let disabling = faults.disable_signal_stack(mut body, system)
+  mut body.builder.resume(disabling.refused)
+  mut body.builder.return_values([])
+  mut body.builder.resume(disabling.succeeded)
+  let bytes = mut body.builder.word(measure_thread_mapping(system))
+  memory.unmap_pages(mut body, mapping, bytes)
+  mut body.builder.return_values([])
+}
