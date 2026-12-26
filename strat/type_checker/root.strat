@@ -1767,7 +1767,7 @@ fn infer_statement(
 internal fn check_type(site: core.Origin, actual: types.Type, expected: types.Type) -> Result[Unit, Failure] {
   if actual == expected || actual is Never { return Ok(Unit) }
   if actual is Function(supplied) && expected is Function(required)
-    && requirements.permits(required, supplied)
+    && required.multiplicity == supplied.multiplicity && requirements.permits(required, supplied)
   { return Ok(Unit) }
   let origin = match site {
     Written(node) => node
@@ -3311,6 +3311,9 @@ internal fn check_argument(
       return Ok(refinements.step(own input, core.Conversion.ToView, own normalized, mut body))
     }
   }
+  if !(mode is Mut) && requirements.converts_to_once(input.type, target) {
+    return Ok(refinements.step(own input, core.Conversion.ToOnce, own target, mut body))
+  }
   check_type(input.origin, actual, target)?
   Ok(own input)
 }
@@ -3883,6 +3886,44 @@ fn infer_match(
   ))
 }
 
+fn register_captures(
+  scope: Scope, clause: syntax.CaptureClause, bindings: mut locals.Locals,
+) -> Result[Unit, Failure] can panic {
+  let access = match clause.mode {
+    Own => core.CaptureAccess.Owned
+    Modifies => core.CaptureAccess.Modifies
+  }
+  for capture in clause.names {
+    let local = match capture.syntax {
+      CaptureName(name) => {
+        let Some(Local(node_id)) = scope.resolved.find_target(name) else {
+          if access is Modifies {
+            return Err(Failure.Rejected([inference.InferenceDiagnostic.UnmodifiableCapture(
+              origin: name.id, name: copy name.syntax.text, is_captured: false,
+            )]))
+          }
+          return Err(Failure.Rejected([inference.InferenceDiagnostic.InvalidCapture(
+            origin: name.id, name: copy name.syntax.text,
+          )]))
+        }
+        bindings.lookup(node_id)?
+      }
+      CaptureSelf => {
+        let Some(receiver) = scope.receiver else {
+          return Err(Failure.Rejected([inference.InferenceDiagnostic.SelfOutsideMethod(origin: capture.id)]))
+        }
+        receiver.binding.id
+      }
+    }
+    let name = capture.syntax.show()
+    if access is Owned && scope.phase is Proof(..) {
+      return Err(Failure.Rejected([inference.InferenceDiagnostic.InvalidCapture(origin: capture.id, name: copy name)]))
+    }
+    mut bindings.capture(local, access, capture.id)?
+  }
+  Ok(Unit)
+}
+
 fn infer_lambda(
   callees: Callees,
   cache: mut Inputs,
@@ -3895,7 +3936,7 @@ fn infer_lambda(
 ) -> Result[core.Expression, Failure]
   can panic, run_forever, CoreInput
 {
-  let Lambda(parameters, modified_captures, body: block) = lambda
+  let Lambda(parameters, capture_clauses, body: block) = lambda
   let signature: Option[view types.FunctionType] = match expected {
     Some(Function(callback)) => Some(callback)
     _ => None
@@ -3930,25 +3971,6 @@ fn infer_lambda(
     None => None
   }
   mut body.locals.enter(result_type)
-  for modified in modified_captures {
-    let local = match modified.syntax {
-      CaptureName(name) => {
-        let Some(Local(node_id)) = scope.resolved.find_target(name) else {
-          return Err(Failure.Rejected([inference.InferenceDiagnostic.UnmodifiableCapture(
-            origin: name.id, name: copy name.syntax.text, is_captured: false,
-          )]))
-        }
-        body.locals.lookup(node_id)?
-      }
-      CaptureSelf => {
-        let Some(receiver) = scope.receiver else {
-          return Err(Failure.Rejected([inference.InferenceDiagnostic.SelfOutsideMethod(origin: modified.id)]))
-        }
-        receiver.binding.id
-      }
-    }
-    mut body.locals.capture(local, core.CaptureAccess.Modifies, modified.id)?
-  }
   var inputs: List[core.LambdaParameter] = []
   for index, parameter in parameters.enumerate() {
     let passed: Option[view types.ParameterType] = match signature {
@@ -3999,17 +4021,28 @@ fn infer_lambda(
       pattern: own binding, type: types.ParameterType(mode, own type, is_proof: parameter.is_proof),
     ))
   }
+  for clause in capture_clauses { register_captures(scope, clause, mut body.locals)? }
   let storable = result_type is None && signature is Some((result: Parameter(parameter), ..))
     && solutions.bounds.any(fn(constraint) { constraint.parameter == parameter && constraint.bound is Storable })
   let checked = infer_block(callees, mut cache, scope, block, result_type, Tail.Lambda(storable), mut body)?
-  let (raw_captures, returned) = mut body.locals.leave()
-  var captures: List[core.Capture] = []
-  for capture in own raw_captures {
-    let access = match capture.access {
-      Modifies if capture.type is Function(sig) && sig.effects.modifies_captures => core.CaptureAccess.Forward
-      _ => capture.access
+  let (bindings, returned) = mut body.locals.leave()
+  let available = callees.records(cache)
+  var multiplicity = language.Multiplicity.Many
+  var modifies_captures = false
+  var captures: List[core.Capture] = List.with_capacity(bindings.length())
+  for _, capture in own bindings {
+    match capture.access {
+      Read => {}
+      Modifies | Forward | Written => modifies_captures = true
+      Owned => {
+        multiplicity = language.Multiplicity.Once
+        let carriers = type_properties.carriers(fn(id) { available.find_facts(id) }, capture.type)
+        if type_properties.may_invoke_mut(carriers) { modifies_captures = true }
+      }
     }
-    mut captures.push(core.Capture(local: capture.local, type: own capture.type, access, is_proof: capture.is_proof))
+    if capture.access is Modifies && capture.type is Function(sig) && sig.effects.modifies_captures {
+      mut captures.push((own capture) with (access: core.CaptureAccess.Forward))
+    } else { mut captures.push(own capture) }
   }
   let describe = fn(binding: core.CapabilityBinding) { callees.describe_binding(cache, binding) }
   let required = requirements.lambda(
@@ -4023,13 +4056,14 @@ fn infer_lambda(
     }
     None => block_type(checked)
   }
-  var effects = records.effects(modifies_captures: !modified_captures.is_empty())
+  var effects = records.effects(modifies_captures)
   effects.capabilities = own required
   if signature is Some(expected_callback) {
     effects.views = copy expected_callback.effects.views
     effects.modifies = copy expected_callback.effects.modifies
   }
   let callback = types.FunctionType(
+    multiplicity,
     parameters: inputs.map(fn(parameter) { copy parameter.type }),
     own result,
     own effects,
@@ -4056,11 +4090,18 @@ fn indirect_call(
 ) -> Result[core.Expression, Failure]
   can panic, run_forever, CoreInput
 {
+  let callee = if callee.kind is Read(place) && place.value_type() is Function((multiplicity: Once, ..)) {
+    let type = copy place.value_type()
+    core.Expression(node: callee.node, origin: callee.origin, own type, kind: core.ExpressionKind.Move(copy place))
+  } else { own callee }
   let callee_type = refinements.underlying(callees, mut cache, callee.type, origin, mut body)?
   let Function(signature) = callee_type else {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.NotCallable(origin, callee: copy callee.type)]))
   }
-  if signature.effects.modifies_captures && callee.kind is Read(place) && place.root is Local(local, ..) {
+  if signature.multiplicity is Once && scope.phase is Proof(..) {
+    return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(origin, construct: inference.FormulaConstruct.OnceCall)]))
+  }
+  if signature.effects.modifies_captures && callee.kind is Read(place) | Move(place) && place.root is Local(local, ..) {
     body.locals.require_modifying_capture(local, origin)?
   }
   let callee = refinements.convert(callees, mut cache, scope, own callee, callee_type, mut body)?
@@ -4154,6 +4195,7 @@ fn function_value(
     }
   }
   let type = types.Type.Function(types.FunctionType(
+    multiplicity: language.Multiplicity.Many,
     parameters: own inputs,
     result: copy output,
     effects: if receiver is Some(_) { positional_effects(effects) } else { copy effects },
