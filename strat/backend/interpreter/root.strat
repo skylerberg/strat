@@ -1,24 +1,30 @@
 use backend.interpreter.faults
 use backend.interpreter.frames
 use backend.interpreter.objects
+use backend.interpreter.separations
 use backend.interpreter.values
 use backend.meaning
 use backend.scalar
 use backend.signature
 use backend.ssa
+use backend.ssa.exposure
+use backend.ssa.memory as accessed
 use backend.ssa.operators
 use backend.ssa.printing
 use backend.symbol
 use standard.numbers.integers
 use support.tables
 
-public opaque type Program(functions: Map[symbol.Symbol, ssa.Function])
+type Admitted(function: ssa.Function, exposures: exposure.Exposures)
+
+public opaque type Program(functions: Map[symbol.Symbol, Admitted])
 
 public fn Program.empty() -> Program { Program(functions: [:]) }
 
 public fn Program.add(mut self, symbol: symbol.Symbol, function: own ssa.Function)
 {
-  mut self.functions.insert(symbol, own function)
+  let exposures = exposure.Exposures.of(function)
+  mut self.functions.insert(symbol, Admitted(own function, own exposures))
 }
 
 public type Answer =
@@ -97,12 +103,24 @@ fn run_atomic(operator: ssa.AtomicOperator, operands: values.Operands, memory: m
   Ok(values.word(previous))
 }
 
+fn touch(
+  frame: mut frames.Frame, admitted: Admitted, memory: objects.Memory, node: tables.Id[ssa.Node], address: tables.Id[ssa.Node],
+  pointer: objects.Pointer, count: UInt64, is_written: Bool,
+) -> Result[Unit, faults.Fault]
+  can panic
+  requires admitted.function.nodes().knows(address)
+{
+  let area = accessed.Area.Bytes(address: admitted.function.describe_address(address), count)
+  mut frame.touch(admitted.function, admitted.exposures, memory, separations.Touch(node, own area, pointer, count, is_written))
+}
+
 fn run_effect(
-  frame: mut frames.Frame, function: ssa.Function, memory: mut objects.Memory, node: tables.Id[ssa.Node],
+  frame: mut frames.Frame, admitted: Admitted, memory: mut objects.Memory, node: tables.Id[ssa.Node],
 ) -> Result[Effect, faults.Fault]
   can panic
-  requires function.nodes().knows(node)
+  requires admitted.function.nodes().knows(node)
 {
+  let function: view ssa.Function = admitted.function
   let (operator, operands: nodes) = function.node(node)
   if operator is Call(callee, ..) { return Ok(Effect.Requested(request_call(mut frame, function, memory, function.callees().at(callee), nodes)?)) }
   let operands = (mut frame.read_operands(function, memory, node))?
@@ -112,22 +130,29 @@ fn run_effect(
       let source = operands.pointer(0)?
       frame.require_unchanged_source(function, memory, address: nodes[0], source, count)?
       memory.require_unchanged_view(source, count)?
+      (touch(mut frame, admitted, memory, node, address: nodes[0], source, count, is_written: false))?
       let value = values.decode_cell(loaded.scalar(), memory.load(source, count)?)
       Some(if loaded is Viewed && value is Word(pointer) {
         values.Value.Word(pointer with (viewed_since: Some(memory.last_write_of(source, count))))
       } else { value })
     }
     Store(type) => {
+      (touch(mut frame, admitted, memory, node, address: nodes[0], operands.pointer(0)?, count: type.bytes(), is_written: true))?
       mut memory.store(operands.pointer(0)?, operands.cell(1, type)?)?
       None
     }
     Copy => {
       frame.require_unchanged_source(function, memory, address: nodes[1], operands.pointer(1)?, count: operands.bits(2)?)?
       memory.require_unchanged_view(operands.pointer(1)?, count: operands.bits(2)?)?
+      (touch(mut frame, admitted, memory, node, address: nodes[1], operands.pointer(1)?, count: operands.bits(2)?, is_written: false))?
+      (touch(mut frame, admitted, memory, node, address: nodes[0], operands.pointer(0)?, count: operands.bits(2)?, is_written: true))?
       mut memory.move_bytes(target: operands.pointer(0)?, source: operands.pointer(1)?, count: operands.bits(2)?)?
       None
     }
     Exchange(bytes) => {
+      for position: UInt64 in 0..2 {
+        (touch(mut frame, admitted, memory, node, address: nodes[position], operands.pointer(position)?, count: bytes, is_written: true))?
+      }
       mut memory.exchange_bytes(operands.pointer(0)?, operands.pointer(1)?, count: bytes)?
       None
     }
@@ -144,7 +169,10 @@ fn run_effect(
       mut memory.end(frame.slots[slot.index])
       None
     }
-    Atomic(operator: atomic) => Some(run_atomic(atomic, operands, mut memory)?)
+    Atomic(operator: atomic) => {
+      (touch(mut frame, admitted, memory, node, address: nodes[0], operands.pointer(0)?, count: meaning.word.bytes(), is_written: true))?
+      Some(run_atomic(atomic, operands, mut memory)?)
+    }
     Assume(claim) => {
       memory.require_readable(operands.pointer(0)?, count: claim.readable_bytes())?
       None
@@ -190,7 +218,7 @@ fn Execution.enter(
   can panic
 {
   let (callee, signature: described, arguments) = request
-  if callee is Defined(symbol) && program.functions.get(symbol) is Some(function) {
+  if callee is Defined(symbol) && program.functions.get(symbol) is Some((function, ..)) {
     let own_signature = function.signature()
     if own_signature.parameters() != described.parameters() || own_signature.results() != described.results() {
       return Err(faults.Fault.WrongSignature(copy callee))
@@ -208,26 +236,28 @@ fn Execution.enter(
     Returned(results) => {
       if described.outcome() is Diverges { return Err(faults.Fault.ReturnedFromDiverging(copy callee)) }
       let Some(conformed) = conform_all(described.results(), results) else { return Err(faults.Fault.WrongSignature(copy callee)) }
-      Ok(mut self.return_to_caller(program, own conformed))
+      mut self.return_to_caller(program, own conformed)
     }
   }
 }
 
-fn Execution.return_to_caller(mut self, program: Program, results: own List[values.Value]) -> Option[Ending]
+fn Execution.return_to_caller(mut self, program: Program, results: own List[values.Value]) -> Result[Option[Ending], faults.Fault]
   can panic
 {
-  if self.frames.is_empty() { return Some(Ending.Returned(own results)) }
+  if self.frames.is_empty() { return Ok(Some(Ending.Returned(own results))) }
   let caller = mut self.frames[self.frames.length() - 1]
-  let blocks = program.functions[caller.symbol].blocks().entries()
-  mut caller.finish_call(blocks[caller.block.index].effects[caller.position], results)
-  None
+  let (function, exposures) = program.functions[caller.symbol]
+  let node = function.blocks().entries()[caller.block.index].effects[caller.position]
+  if !function.nodes().has(node) { panic("a block holds an effect of another function") }
+  (mut caller.finish_call(function, exposures, self.memory, node, results))?
+  Ok(None)
 }
 
 fn Execution.leave(mut self, program: Program) -> Result[Unit, faults.Fault]
   can panic
 {
   let finished = mut self.frames.pop()
-  let function = program.functions[finished.symbol]
+  let function: view ssa.Function = program.functions[finished.symbol].function
   (own finished).leave(function, mut self.memory)
 }
 
@@ -237,13 +267,17 @@ fn Execution.advance(
   can panic
 {
   let frame = mut self.frames[self.frames.length() - 1]
-  let function = program.functions[frame.symbol]
+  let admitted = program.functions[frame.symbol]
+  let function: view ssa.Function = admitted.function
   if !function.blocks().has(frame.block) { panic("the frame stands in no block of ${printing.print_symbol(frame.symbol)}") }
   let (effects, exit, ..) = function.block(frame.block)
   if frame.position < effects.length() {
     let node = effects[frame.position]
-    match run_effect(mut frame, function, mut self.memory, node)? {
-      Requested(request) => return mut self.enter(program, answer, request)
+    match run_effect(mut frame, admitted, mut self.memory, node)? {
+      Requested(request) => {
+        mut frame.begin_call(self.memory)
+        return mut self.enter(program, answer, request)
+      }
       Finished(value) => mut frame.finish(node, value)
     }
     return Ok(None)
@@ -261,7 +295,7 @@ fn Execution.advance(
         return Err(faults.Fault.WrongSignature(symbol.Referent.Defined(frame.symbol)))
       }
       (mut self.leave(program))?
-      Ok(mut self.return_to_caller(program, own results))
+      mut self.return_to_caller(program, own results)
     }
     TailCall(callee, ..) => {
       let request = request_call(mut frame, function, self.memory, function.callees().at(callee), exit.operands)?
@@ -284,7 +318,7 @@ public fn run(
 {
   var watched = own memory
   let initial_object_count = mut watched.watch()
-  let function = program.functions.get(entry).expect("the program holds no function of this name")
+  let (function, ..) = program.functions.get(entry).expect("the program holds no function of this name")
   let passed = conform_all(function.signature().parameters(), arguments).expect("the arguments do not fit the signature")
   var execution = Execution(frames: [], memory: own watched, calls: [], initial_object_count)
   mut execution.frames.push(frames.Frame.create(entry, function, stated: function.signature(), mut execution.memory, passed))
