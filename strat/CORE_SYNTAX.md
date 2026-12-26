@@ -35,7 +35,7 @@ Definition =
   | Test(Header, TestMembership, capabilities: CapabilitySet, Block)
   | TestGroup(Header, capabilities: CapabilitySet, Block)
   | Capability(Header, CapabilityBody)
-  | CapabilitySet(Header, members: DefinitionId.Capability+)
+  | CapabilitySet(Header, kind: CapabilitySetKind, members: DefinitionId.Capability+)
 
 Header(id: DefinitionId, path: ItemPath, module: ModulePath, file: FileId,
        origin: Origin, visibility: Visibility, testOnly: Bool)
@@ -46,6 +46,9 @@ FunctionKind = Free | Static(DefinitionId.Type) | Method(DefinitionId.Type, Rece
 CapabilityBody = Marker
                | Callable(Generics, Parameter*, result: Type, Effects, Contract,
                           phase: Phase, DefaultProvider)
+               | Sink(Generics, Parameter*, preconditions: Expression*, DefaultSinkProvider)
+CapabilitySetKind = Explicit | Sink
+DefaultSinkProvider = Discard | Builtin(method: DefinitionId.Function)
 DefaultProvider = ExplicitOnly | Stateless(method: DefinitionId.Function)
                 | Constructed(method: DefinitionId.Function,
                               constructor: DefinitionId.Function)
@@ -72,7 +75,10 @@ equals that ID. Membership is a precondition for each lookup a pass makes.
 A method binds only its own parameters and refers to the owner's binders.
 A capability is atomic. It is a marker without an operation or a callable
 with one signature and contract. A capability method implements exactly one
-capability and reads or mutates its receiver. A capability set lists the
+capability and reads or mutates its receiver. A sink is a callable that
+returns `Unit`, has no effects and takes no `mut` parameter, so its body
+stores only its generics, parameters and preconditions. A set of kind `Sink`
+lists only sinks, and a set of kind `Explicit` lists none. A capability set lists the
 atomic capabilities that it expands to. It occurs only as a declaration.
 No other part of Core refers to a set.
 
