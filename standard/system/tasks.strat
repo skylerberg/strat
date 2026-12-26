@@ -11,19 +11,18 @@ type TaskWord =
   | Fiber
   | Group
   | NextReady
-  | Cancellable
   | Thread
   | BlockingDepth
   | TimerPosition
   | State
-  | ParkedSlot
+  | CancellableSlot
   | AwaitedKey
   | NextSibling
   | IncomingSibling
   | NextWaiter
   | IncomingWaiter
 
-let task_word_count: UInt64 = 14
+let task_word_count: UInt64 = 13
 
 fn TaskWord.position(self) -> UInt64
   ensures result < task_word_count
@@ -91,20 +90,18 @@ type SchedulerWord =
   | BlockedThreads
   | FirstReady
   | LastReady
-  | HasReady
   | MonitorStarted
   | MonitorAwake
   | Tick
   | FirstCaller
   | FirstInterrupted
-  | InterruptPending
   | PollerStarted
   | SignalsStarted
   | SignalsHandled
   | SignalsPending
   | MainThreadMutex
 
-let scheduler_word_count: UInt64 = 19
+let scheduler_word_count: UInt64 = 17
 
 fn SchedulerWord.position(self) -> UInt64
   ensures result < scheduler_word_count
@@ -763,9 +760,6 @@ fn join_group(group: GroupAddress)
   if intrinsic.atomic_load(group.at(GroupWord.Cancelled)) != 0 {
     check_lock(lock_interrupter())
     unlink(Chain.Interrupted, group.address)
-    if intrinsic.atomic_load(scheduler_word(SchedulerWord.FirstInterrupted)) == 0 {
-      store(scheduler_word(SchedulerWord.InterruptPending), 0)
-    }
     check_unlock(unlock_interrupter())
   }
   let parent = group.parent()
@@ -805,7 +799,6 @@ fn notify_cancelled(group: GroupAddress)
   interrupt_group(group, wake_parked: true)
   check_lock(lock_interrupter())
   link_first(scheduler_word(SchedulerWord.FirstInterrupted), Chain.Interrupted, group.address)
-  store(scheduler_word(SchedulerWord.InterruptPending), 1)
   check_unlock(unlock_interrupter())
   rouse_monitor()
 }
@@ -877,7 +870,7 @@ fn blocking_begin()
     return
   }
   store(find_caller().at(CallerWord.Since), read_clock())
-  if intrinsic.atomic_load(scheduler_word(SchedulerWord.HasReady)) != 0 {
+  if intrinsic.atomic_load(scheduler_word(SchedulerWord.FirstReady)) != 0 {
     rouse_monitor()
   }
 }
@@ -905,8 +898,8 @@ fn blocking_end()
 fn monitor_idle() -> Bool
   can system.foreign_io
 {
-  intrinsic.atomic_load(scheduler_word(SchedulerWord.HasReady)) == 0
-    && intrinsic.atomic_load(scheduler_word(SchedulerWord.InterruptPending)) == 0
+  intrinsic.atomic_load(scheduler_word(SchedulerWord.FirstReady)) == 0
+    && intrinsic.atomic_load(scheduler_word(SchedulerWord.FirstInterrupted)) == 0
 }
 
 fn count_blocked(tick: UInt64)
@@ -958,7 +951,7 @@ fn monitor()
     store(scheduler_word(SchedulerWord.Tick), previous)
     count_blocked(tick)
     check_unlock(unlock_monitor())
-    if tick % 5 == 0 && intrinsic.atomic_load(scheduler_word(SchedulerWord.InterruptPending)) != 0 {
+    if tick % 5 == 0 && intrinsic.atomic_load(scheduler_word(SchedulerWord.FirstInterrupted)) != 0 {
       retry_interrupts()
     }
     pause_thread(nanoseconds: 1000000)
@@ -1175,7 +1168,6 @@ fn enqueue(task: TaskAddress)
   let incoming = if last.is_absent() { scheduler_word(SchedulerWord.FirstReady) } else { last.at(TaskWord.NextReady) }
   store(incoming, task.address)
   store(last_ready, task.address)
-  store(scheduler_word(SchedulerWord.HasReady), 1)
   supply_worker()
   check_unlock(unlock_pool())
   rouse_monitor()
@@ -1184,10 +1176,10 @@ fn enqueue(task: TaskAddress)
 fn take_task() -> TaskAddress
   can system.foreign_io
 {
-  if intrinsic.atomic_load(scheduler_word(SchedulerWord.HasReady)) == 0 {
+  let first_ready = scheduler_word(SchedulerWord.FirstReady)
+  if intrinsic.atomic_load(first_ready) == 0 {
     return TaskAddress(0)
   }
-  let first_ready = scheduler_word(SchedulerWord.FirstReady)
   check_lock(lock_pool())
   var task = TaskAddress(0)
   if count_active() <= parallelism() {
@@ -1197,7 +1189,6 @@ fn take_task() -> TaskAddress
       store(first_ready, next)
       if next == 0 {
         store(scheduler_word(SchedulerWord.LastReady), 0)
-        store(scheduler_word(SchedulerWord.HasReady), 0)
       }
       supply_worker()
     }
@@ -1549,7 +1540,7 @@ fn end_timer(position: UInt64) -> Bool
   index == 0
 }
 
-fn park_waiter(slot: WaitSlot, task: TaskAddress, key: UInt64)
+fn park_waiter(slot: WaitSlot, task: TaskAddress, key: UInt64, cancellable: Bool)
   can system.foreign_io
 {
   let links = find_links(Chain.Waiters, task.address)
@@ -1561,7 +1552,9 @@ fn park_waiter(slot: WaitSlot, task: TaskAddress, key: UInt64)
   store(incoming, task.address)
   store(last, links.next)
   store(task.at(TaskWord.AwaitedKey), key)
-  store(task.at(TaskWord.ParkedSlot), slot.mark())
+  if cancellable {
+    store(task.at(TaskWord.CancellableSlot), slot.mark())
+  }
 }
 
 fn detach_waiter(slot: WaitSlot, task: TaskAddress)
@@ -1572,7 +1565,7 @@ fn detach_waiter(slot: WaitSlot, task: TaskAddress)
   if intrinsic.atomic_load(links.next) == 0 {
     store(slot.at(WaitSlotWord.LastLink), intrinsic.atomic_load(links.incoming))
   }
-  store(task.at(TaskWord.ParkedSlot), 0)
+  store(task.at(TaskWord.CancellableSlot), 0)
 }
 
 fn detach_waiters(slot: WaitSlot, key: UInt64, single: Bool) -> TaskAddress
@@ -1650,12 +1643,8 @@ fn wait_as(task: TaskAddress, key: UInt64, ticket: UInt64, cancellable: Bool, ti
     begin_timer(position, key, duration)
   }
   let slot = find_wait_slot(key)
-  let cancellation = task.at(TaskWord.Cancellable)
   slot.lock()
-  if cancellable {
-    store(cancellation, slot.mark())
-  }
-  park_waiter(slot, task, key)
+  park_waiter(slot, task, key, cancellable)
   if intrinsic.atomic_load(slot.at(WaitSlotWord.Wakes)) != ticket || (cancellable && is_cancelled()) {
     detach_waiter(slot, task)
     release_lock(slot.lock_address())
@@ -1663,9 +1652,6 @@ fn wait_as(task: TaskAddress, key: UInt64, ticket: UInt64, cancellable: Bool, ti
     store(task.at(TaskWord.State), parking)
     release_lock(slot.lock_address())
     suspend_task()
-  }
-  if cancellable {
-    store(cancellation, 0)
   }
   if timeout is Some(_) && end_timer(position) { timed_out } else { woken }
 }
@@ -1701,7 +1687,8 @@ fn wake_key(key: UInt64, single: Bool)
 fn cancel_wait(task: TaskAddress)
   can system.foreign_io
 {
-  let mark = intrinsic.atomic_load(task.at(TaskWord.Cancellable))
+  let parked_slot = task.at(TaskWord.CancellableSlot)
+  let mark = intrinsic.atomic_load(parked_slot)
   if mark == 0 {
     return
   }
@@ -1710,7 +1697,7 @@ fn cancel_wait(task: TaskAddress)
   }
   let slot = WaitSlot(index: mark - 1)
   slot.lock()
-  let is_parked = intrinsic.atomic_load(task.at(TaskWord.ParkedSlot)) == mark
+  let is_parked = intrinsic.atomic_load(parked_slot) == mark
   if is_parked {
     detach_waiter(slot, task)
   }
