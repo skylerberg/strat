@@ -1,18 +1,9 @@
 #include <errno.h>
 #include <fcntl.h>
-#include <unistd.h>
 
 #include "calls.strat.h"
 
 static int32_t error_of(int64_t result) { return result < 0 ? errno : 0; }
-
-void release_descriptor(int32_t descriptor) { close(descriptor); }
-
-int32_t adopt(int32_t number) { return number; }
-
-int32_t number_of(int32_t descriptor) { return descriptor; }
-
-int32_t close_file(int32_t descriptor) { return error_of(close(descriptor)); }
 
 int32_t open_path(const char *path, int32_t access, int32_t creation, bool appends, int32_t *error) {
   static const int accesses[] = { O_RDONLY, O_WRONLY, O_RDWR };
