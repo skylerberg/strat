@@ -10,9 +10,11 @@ use prover.logic
 use prover.size_change
 use prover.solver
 use prover.verification
+use standard.collections
 use standard.math
 use standard.tasks
 use support.language
+use support.tables
 
 fn expand_definitions(arena: mut logic.Arena, facts: FactList, goal: logic.Term) -> logic.Term
   can panic
@@ -1266,10 +1268,27 @@ type AxiomApplication(axiom: Option[logic.Term], term: logic.Term)
 
 type InstantiatedTerm(term: logic.Term, applied_axioms: List[logic.Term])
 
+type PremiseSource =
+  | Trivial
+  | Assumed(term: logic.Term, source: FactSource)
+  | Derived(term: logic.Term)
+
+type GroundFact(position: UInt64, origin: GroundOrigin)
+
+type GroundOrigin =
+  | Assumed
+  | Derived(premises: List[PremiseSource])
+
+type InstanceIndex(
+  instances: collections.Interner[logic.Instance],
+  applications: Map[AxiomApplication, List[tables.Id[logic.Instance]]],
+  subterms: Map[logic.Term, List[logic.Term]],
+  awaiting: Map[logic.Term, List[tables.Id[logic.Instance]]],
+)
+
 type GroundFacts(
   assumptions: List[logic.Term],
-  is_fact: List[Bool],
-  loaded: Set[logic.Term],
+  loaded: Map[logic.Term, GroundFact],
   frames: List[GroundFrame],
   depths: Map[logic.Term, UInt64],
   enclosing: Set[logic.Term],
@@ -1278,17 +1297,13 @@ type GroundFacts(
   steps: List[LoadStep],
   classes: congruence.Congruence,
   bounds: difference.IntegerBounds,
-  subterms: Map[logic.Term, List[logic.Term]],
-  instances: Map[AxiomApplication, List[logic.Instance]],
-  awaiting: Map[logic.Term, List[logic.Instance]],
-  derivations: Map[logic.Term, List[logic.Term]],
+  instances: InstanceIndex,
 )
 
 fn GroundFacts.create() -> GroundFacts {
   GroundFacts(
     assumptions: [],
-    is_fact: [],
-    loaded: Set.with_capacity(0),
+    loaded: [:],
     frames: [],
     depths: [:],
     enclosing: Set.with_capacity(0),
@@ -1297,10 +1312,7 @@ fn GroundFacts.create() -> GroundFacts {
     steps: [],
     classes: congruence.Congruence.create(),
     bounds: difference.IntegerBounds.create(),
-    subterms: [:],
-    instances: [:],
-    awaiting: [:],
-    derivations: [:],
+    instances: InstanceIndex(instances: collections.Interner.default(), applications: [:], subterms: [:], awaiting: [:]),
   )
 }
 
@@ -1333,7 +1345,7 @@ fn GroundFacts.undo(mut self, step_count: UInt64)
     decreases self.assumptions.length()
   {
     let assumption = mut self.assumptions.pop()
-    if mut self.is_fact.try_pop() == Some(true) {
+    if self.loaded.get(assumption) is Some(fact) && fact.position == self.assumptions.length() {
       mut self.loaded.remove(assumption)
     }
   }
@@ -1384,13 +1396,13 @@ fn GroundFacts.reach(mut self, fact_index: UInt64)
   }
 }
 
-fn GroundFacts.assume_fact(mut self, atom: logic.Term)
+fn GroundFacts.load_fact(mut self, atom: logic.Term, origin: own GroundOrigin)
   ensures self.steps.length() == old(self.steps.length())
   ensures self.scanned == old(self.scanned)
 {
-  if mut self.loaded.insert_new(atom) {
+  if !self.loaded.contains(atom) {
+    mut self.loaded.insert(atom, GroundFact(position: self.assumptions.length(), own origin))
     mut self.assumptions.push(atom)
-    mut self.is_fact.push(true)
   }
 }
 
@@ -1399,75 +1411,83 @@ fn GroundFacts.admits(self, facts: FactList, ground: GroundAtom) -> Bool {
     || (self.enclosing.contains(ground.condition) && !facts.hides(Some(ground.fact_index)))
 }
 
-fn GroundFacts.create_instances(
+fn InstanceIndex.at(self, key: tables.Id[logic.Instance]) -> view logic.Instance
+  can panic
+{
+  self.instances[key.index]
+}
+
+fn InstanceIndex.collect(
   mut self,
   arena: mut logic.Arena,
   application: AxiomApplication,
-) -> List[logic.Instance]
-  modifies self.instances, arena
+  candidates: mut List[tables.Id[logic.Instance]],
+)
+  modifies self.instances, self.applications, arena, candidates
   can panic
 {
-  if self.instances.get(application) is Some(stored) {
-    return copy stored
+  if self.applications.get(application) is Some(stored) {
+    mut candidates.append_items(stored)
+    return
   }
-  let created = match application.axiom {
+  let instances = match application.axiom {
     Some(axiom) => logic.instantiate_application_axiom(mut arena, axiom, application.term)
     None => logic.instantiate_conditional(mut arena, application.term)
   }
-  mut self.instances.insert(application, value: copy created)
-  created
+  var ids: List[tables.Id[logic.Instance]] = List.with_capacity(instances.length())
+  for instance in own instances {
+    mut ids.push(tables.Id(index: mut self.instances.intern(own instance)))
+  }
+  mut candidates.append_items(ids)
+  mut self.applications.insert(application, own ids)
 }
 
-fn GroundFacts.list_instances(
+fn InstanceIndex.candidates(
   mut self,
   arena: mut logic.Arena,
-  facts: FactList,
+  axioms_by_symbol: Map[logic.Symbol, List[logic.Term]],
   instantiated: InstantiatedTerm,
-) -> List[logic.Instance]
-  modifies self.subterms, self.instances, arena
+) -> List[tables.Id[logic.Instance]]
+  modifies self.subterms, self.instances, self.applications, arena
   can panic
 {
   if !self.subterms.contains(instantiated.term) {
     mut self.subterms.insert(instantiated.term, value: logic.list_instantiable_subterms(arena, instantiated.term))
   }
-  let subterms: List[logic.Term] = match self.subterms.get(instantiated.term) {
-    Some(stored) => copy stored
-    None => []
-  }
-  var instances: List[logic.Instance] = []
+  let subterms = self.subterms[instantiated.term]
+  var instances: List[tables.Id[logic.Instance]] = []
   for subterm in subterms {
     match arena.read_term(subterm) {
-      Apply(symbol, ..) => if facts.conjuncts.application_axioms.get(symbol) is Some(axioms) {
+      Apply(symbol, ..) => if axioms_by_symbol.get(symbol) is Some(axioms) {
         for axiom in axioms {
           if !instantiated.applied_axioms.contains(axiom) {
-            mut instances.append(mut self.create_instances(mut arena, AxiomApplication(axiom: Some(axiom), term: subterm)))
+            mut self.collect(mut arena, AxiomApplication(axiom: Some(axiom), term: subterm), mut instances)
           }
         }
       }
-      _ => mut instances.append(mut self.create_instances(mut arena, AxiomApplication(axiom: None, term: subterm)))
+      _ => mut self.collect(mut arena, AxiomApplication(axiom: None, term: subterm), mut instances)
     }
   }
   if self.awaiting.get(logic.canonical_comparison(mut arena, instantiated.term)) is Some(waiting) {
-    for instance in waiting {
+    for id in waiting {
+      let instance = self[id]
       if !(instance.axiom is Some(axiom) && instantiated.applied_axioms.contains(axiom)) {
-        mut instances.push(copy instance)
+        mut instances.push(id)
       }
     }
   }
   instances
 }
 
-fn GroundFacts.await_premise(mut self, arena: mut logic.Arena, premise: logic.Term, instance: logic.Instance)
+fn InstanceIndex.await_premise(mut self, arena: mut logic.Arena, premise: logic.Term, id: tables.Id[logic.Instance])
   modifies self.awaiting, arena
   can panic
 {
   let waiting = mut self.awaiting.get_or_insert(logic.canonical_comparison(mut arena, premise), default: [])
-  if !waiting.contains(instance) {
-    mut waiting.push(copy instance)
+  if !waiting.contains(id) {
+    mut waiting.push(id)
   }
 }
-
-type PremiseSource(terms: List[logic.Term], fact_index: Option[UInt64])
 
 fn GroundFacts.find_premise(
   self,
@@ -1479,18 +1499,39 @@ fn GroundFacts.find_premise(
   can panic
 {
   if logic.is_trivial_bound(arena, premise) {
-    return Some(PremiseSource(terms: [], fact_index: None))
+    return Some(PremiseSource.Trivial)
   }
   for comparison in logic.list_equivalent_comparisons(mut arena, premise) {
     match facts.find_source(arena, under, comparison) {
-      Some(PathCondition) => return Some(PremiseSource(terms: [comparison], fact_index: None))
-      Some(StatedFact(fact_index)) => return Some(PremiseSource(terms: [comparison], fact_index: Some(fact_index)))
-      None => if self.loaded.contains(comparison) && self.derivations.get(comparison) is Some(derivation) {
-        return Some(PremiseSource(terms: copy derivation, fact_index: None))
+      Some(source) => return Some(PremiseSource.Assumed(term: comparison, source))
+      None => if self.loaded.get(comparison) is Some((origin: Derived(_), ..)) {
+        return Some(PremiseSource.Derived(term: comparison))
       }
     }
   }
   None
+}
+
+fn GroundFacts.justify(
+  self,
+  arena: mut logic.Arena,
+  facts: FactList,
+  under: logic.Term,
+  instance: logic.Instance,
+) -> Result[List[PremiseSource], logic.Term]
+  can panic
+{
+  let count = instance.premises.length() + (if instance.axiom is Some(_) { 1 } else { 0 })
+  var premises: List[PremiseSource] = List.with_capacity(count)
+  for premise in instance.premises {
+    let Some(source) = self.find_premise(mut arena, facts, under, premise) else { return Err(premise) }
+    mut premises.push(own source)
+  }
+  if instance.axiom is Some(axiom) {
+    let Some(source) = self.find_premise(mut arena, facts, under, axiom) else { return Err(axiom) }
+    mut premises.push(own source)
+  }
+  Ok(own premises)
 }
 
 fn GroundFacts.derive_instance(
@@ -1498,7 +1539,7 @@ fn GroundFacts.derive_instance(
   arena: mut logic.Arena,
   facts: FactList,
   under: logic.Term,
-  instance: logic.Instance,
+  id: tables.Id[logic.Instance],
 ) -> Bool
   can panic
   requires !self.steps.is_empty()
@@ -1506,34 +1547,28 @@ fn GroundFacts.derive_instance(
   ensures self.steps.length() == old(self.steps.length())
   ensures self.scanned == old(self.scanned)
 {
-  if self.loaded.contains(instance.conclusion) {
+  let instance = self.instances[id]
+  let conclusion = instance.conclusion
+  if self.loaded.contains(conclusion) {
     return false
   }
-  var premises = copy instance.premises
-  if instance.axiom is Some(axiom) {
-    mut premises.push(axiom)
+  let premises = match self.justify(mut arena, facts, under, instance) {
+    Ok(sources) => own sources
+    Err(missing) => {
+      mut self.instances.await_premise(mut arena, missing, id)
+      return false
+    }
   }
-  var derivation: List[logic.Term] = []
-  var fact_indexes: List[UInt64] = []
   for premise in premises
     invariant !self.steps.is_empty()
     invariant self.steps.length() == old(self.steps.length())
     invariant self.scanned == old(self.scanned)
   {
-    let Some(source) = self.find_premise(mut arena, facts, under, premise) else {
-      mut self.await_premise(mut arena, premise, instance)
-      return false
-    }
-    mut derivation.append_items(source.terms)
-    if source.fact_index is Some(fact_index) {
-      mut fact_indexes.push(fact_index)
+    if premise is Assumed(source: StatedFact(fact_index), ..) {
+      mut self.reach(fact_index)
     }
   }
-  if fact_indexes.maximum() is Some(last_fact) {
-    mut self.reach(last_fact)
-  }
-  mut self.derivations.insert(instance.conclusion, value: own derivation)
-  mut self.assume_fact(instance.conclusion)
+  mut self.load_fact(conclusion, GroundOrigin.Derived(own premises))
   true
 }
 
@@ -1553,12 +1588,13 @@ fn GroundFacts.instantiate(mut self, arena: mut logic.Arena, facts: FactList, un
     invariant self.steps.length() == old(self.steps.length())
     invariant self.scanned == old(self.scanned)
   {
-    for instance in mut self.list_instances(mut arena, facts, current)
+    for id in mut self.instances.candidates(mut arena, facts.conjuncts.application_axioms, current)
       invariant !self.steps.is_empty()
       invariant self.steps.length() == old(self.steps.length())
       invariant self.scanned == old(self.scanned)
     {
-      if mut self.derive_instance(mut arena, facts, under, instance) {
+      if mut self.derive_instance(mut arena, facts, under, id) {
+        let instance = self.instances[id]
         var applied_axioms = copy current.applied_axioms
         if instance.axiom is Some(axiom) {
           mut applied_axioms.push(axiom)
@@ -1587,16 +1623,31 @@ fn GroundFacts.list_stated_reasons(
   under: logic.Term,
   reasons: Set[logic.Term],
 ) -> Set[logic.Term]
-  can panic
+  can panic, run_forever
 {
   var stated: Set[logic.Term] = []
+  var expanded: Set[logic.Term] = []
+  var pending: List[view PremiseSource] = []
   for reason in reasons {
-    if !facts.source(arena, under, reason) && self.derivations.get(reason) is Some(derivation) {
-      for source in derivation {
-        mut stated.insert(source)
-      }
+    if !facts.source(arena, under, reason) && self.loaded.get(reason) is Some((origin: Derived(premises), ..)) {
+      if !mut expanded.insert_new(reason) { continue }
+      for premise in premises.reversed() { mut pending.push(premise) }
     } else {
       mut stated.insert(reason)
+      continue
+    }
+    while mut pending.try_pop() is Some(source) {
+      match source {
+        Trivial => {}
+        Assumed(term, ..) => mut stated.insert(term)
+        Derived(term) => {
+          if !mut expanded.insert_new(term) { continue }
+          let Derived(sources) = self.loaded[term].origin else {
+            panic("A derived premise has no derivation")
+          }
+          for premise in sources.reversed() { mut pending.push(premise) }
+        }
+      }
     }
   }
   stated
@@ -1619,7 +1670,7 @@ fn GroundFacts.enter(mut self, arena: mut logic.Arena, facts: FactList, under: l
   {
     if !arena.has_quantifier(condition) && facts.conjuncts.conditions.get(condition) is Some(stated) {
       mut self.reach(stated[0].fact_index)
-      mut self.assume_fact(condition)
+      mut self.load_fact(condition, GroundOrigin.Assumed)
       mut self.instantiate(mut arena, facts, under, condition)
     }
     if facts.conjuncts.ground_positions.get(condition) is Some(positions) {
@@ -1632,7 +1683,7 @@ fn GroundFacts.enter(mut self, arena: mut logic.Arena, facts: FactList, under: l
         let ground = facts.conjuncts.ground_atoms[position]
         mut self.reach(ground.fact_index)
         if self.admits(facts, ground) {
-          mut self.assume_fact(ground.atom)
+          mut self.load_fact(ground.atom, GroundOrigin.Assumed)
           mut self.instantiate(mut arena, facts, under, ground.atom)
         }
       }
@@ -1678,7 +1729,7 @@ fn GroundFacts.load(mut self, arena: mut logic.Arena, facts: FactList, under: lo
     if self.admits(facts, ground) && !self.loaded.contains(ground.atom) {
       mut self.begin_step()
       mut self.reach(ground.fact_index)
-      mut self.assume_fact(ground.atom)
+      mut self.load_fact(ground.atom, GroundOrigin.Assumed)
       mut self.instantiate(mut arena, facts, under, ground.atom)
     }
     self.scanned += 1
@@ -1689,7 +1740,6 @@ fn GroundFacts.load(mut self, arena: mut logic.Arena, facts: FactList, under: lo
       invariant !self.steps.is_empty()
     {
       mut self.assumptions.push(conjunct)
-      mut self.is_fact.push(false)
       mut self.instantiate(mut arena, facts, under, conjunct)
     }
     self.conjuncts = Some(LoadedConjuncts(under, step: self.steps.length() - 1))
