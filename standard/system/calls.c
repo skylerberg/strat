@@ -1,14 +1,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -74,20 +71,6 @@ int32_t move_position(int32_t number, int64_t offset, int32_t origin, int64_t *p
 int32_t change_length(int32_t number, int64_t length) { return error_of(ftruncate(number, length)); }
 
 int32_t flush_file(int32_t number) { return error_of(fsync(number)); }
-
-int64_t read_socket_timeout(int32_t number, bool is_writing) {
-  struct timeval timeout;
-  socklen_t length = sizeof timeout;
-  if (getsockopt(number, SOL_SOCKET, is_writing ? SO_SNDTIMEO : SO_RCVTIMEO, &timeout, &length) != 0) return 0;
-  if (timeout.tv_sec < 0 || timeout.tv_sec > INT64_MAX / INT64_C(1000000000) - 1) return 0;
-  return timeout.tv_sec * INT64_C(1000000000) + timeout.tv_usec * INT64_C(1000);
-}
-
-int32_t poll_descriptor(int32_t number, bool is_writing, int32_t milliseconds, int32_t *ready_count) {
-  struct pollfd request = { .fd = number, .events = is_writing ? POLLOUT : POLLIN };
-  *ready_count = poll(&request, 1, milliseconds);
-  return error_of(*ready_count);
-}
 
 void free_status(struct stat *status) { free(status); }
 
