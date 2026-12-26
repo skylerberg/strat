@@ -9,11 +9,11 @@ use backend.object.definitions as definitions_module
 use backend.program_optimization
 use backend.program_optimization.malformed
 use backend.program_optimization.scheduling
-use backend.routines
 use backend.sites
 use backend.ssa.frame_size
 use backend.ssa.printing
 use backend.symbol
+use backend.system
 use backend.target
 use compilation
 use core
@@ -94,6 +94,8 @@ fn describe_build_error(
       }
       "compiler bug: ${user} the symbol ${printing.print_symbol(target)}, which was not generated"
     }
+    FailedLink(Unavailable(symbol: import, referrer)) =>
+      "`${referrer}` calls `${import.name.text}` of the C library, which the target does not have"
     FailedLink(Duplicate(symbol: duplicated)) => describe_duplicate_symbol(definitions_module.Duplicate(symbol: duplicated))
     FailedLink(MisplacedPointer(symbol: holder, offset)) =>
       "compiler bug: the pointer at byte ${offset} of the symbol ${printing.print_symbol(holder)} is not aligned"
@@ -222,25 +224,27 @@ fn list_distinct(origins: Map[symbol.Symbol, program_closure.Origin], linked: Li
   own distinct
 }
 
-fn describe_failures(definitions: core.Program, failures: List[program_closure.Failure]) -> Option[preparation.Failure]
+fn check_lowering(
+  definitions: core.Program, failures: List[program_closure.Failure],
+) -> Result[Set[identity.DefinitionId], preparation.Failure]
   can panic
 {
   var messages: List[String] = []
+  var unavailable: Set[identity.DefinitionId] = []
   for failure in failures {
     match failure {
       Unevaluated(constant, reason) =>
         mut messages.push("failed to evaluate constant `${definitions.show(constant)}`: ${reason}")
       Unrecorded(definition) =>
-        return Some(preparation.Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
-      Unavailable(function, system) => mut messages.push(
-        "`${definitions.show(function)}` is a function of a library that ${system.name()} does not have; reach it only in an arm of `match intrinsic.target()` for a system that has it",
-      )
+        return Err(preparation.Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
+      Unavailable(function, system: Wasi) => mut unavailable.insert(function)
+      Unavailable(function, system) => mut messages.push("`${definitions.show(function)}` requires a library unavailable on ${system.name()}")
       Refused(function, error) => mut messages.push("compiler bug: the body of `${function}` is invalid: ${json.encode(error).expect("a defect holds only identifiers")}")
     }
   }
-  if messages.is_empty() { return None }
+  if messages.is_empty() { return Ok(own unavailable) }
   mut messages.sort_unique()
-  Some(preparation.Failure.FailedBuild(format.join(messages, separator: "\n")))
+  Err(preparation.Failure.FailedBuild(format.join(messages, separator: "\n")))
 }
 
 type LoweredBuild[Code: Storable](
@@ -251,17 +255,25 @@ type LoweredBuild[Code: Storable](
   unresolved: Unresolved,
 )
 
-fn refuse_unfinished(
+fn refuse_unshippable(
   store: mut database.Store,
+  definitions: core.Program,
   files: locations.SourceMap,
   proof_graph: compilation.ProofGraph,
   facts: List[instance_facts.InstanceFacts],
+  unavailable: Set[identity.DefinitionId],
   started: entries.Entries,
+  system: system.System,
+  build_profile: profile.Profile,
 ) -> Result[Unit, preparation.Failure]
   can panic, run_forever
 {
   let Program(main) = started else { return Ok(Unit) }
-  let refused = refusals.list_refusals(files, proof_graph, facts, main)
+  let has_tasks = runtime_routines.has_tasks(system)
+  if has_tasks && !(build_profile is Release) { return Ok(Unit) }
+  let refused = refusals.list_refusals(definitions, files, proof_graph, facts, main, unavailable, is_refused: fn(unshippable) {
+    if unshippable is Task { !has_tasks } else { build_profile is Release }
+  })
   if refused.is_empty() { return Ok(Unit) }
   var named = core.Program.empty()
   let ways = refused.flat_map(fn(refusal) { refusal.way.map(fn(definition) { definition.stable_key() }) })
@@ -291,8 +303,11 @@ fn lower_loaded[Code: Storable, capability Finding](
   let (functions, origins, fragments: static_data, facts, c_functions, failures) = own program_closure.lower(
     inputs, Some(copy start), target.system, dispatch, worker_count: environment.platform().processor_count, generate,
   )
-  if build_profile is Release { refuse_unfinished(mut store, files, proof_graph, facts, start.entries)? }
-  if own describe_failures(definitions, failures) is Some(failure) { return Err(own failure) }
+  var unavailable = check_lowering(definitions, failures)?
+  if target.system is Wasi {
+    for function in c_functions { mut unavailable.insert(function) }
+  }
+  refuse_unshippable(mut store, definitions, files, proof_graph, facts, unavailable, start.entries, target.system, build_profile)?
   let foreign_code = preparation.compile_foreign(
     mut store, mut files, find_compiler, target, build_profile, remaining_foreign, c_functions, own compiled_foreign,
   )?
@@ -305,7 +320,7 @@ fn lower_loaded[Code: Storable, capability Finding](
   let contradict = fn(duplicate: own definitions_module.Duplicate) { fail(describe_duplicate_symbol(duplicate)) }
   mut defined.define_all(generation.render_runtime(target)).map_error(contradict)?
   for _, fragment in own static_data { mut defined.define(own fragment).map_error(contradict)? }
-  let entry = routines.routine_symbol(runtime_routines.find_start(start.entries))
+  let entry = runtime_routines.find_start(start.entries, target.system)
   let linking = linker.Input(definitions: own defined, entry, own distinct, system: target.system, files: [], frames: [:])
   Ok(LoweredBuild(own functions, own linking, own origins, own directories, own unresolved))
 }
@@ -429,6 +444,7 @@ fn refuse_functions(
   for refusal in refused {
     match refusal {
       Malformed((source, failure)) => mut defects.push(describe_malformed(source.name, failure))
+      Unsupported(source, reason) => mut unlocated.push("error: `${source.name}` cannot be compiled for this target: ${reason}")
       OversizedFrame(source, bytes) => {
         let message = describe_oversized(source.name, bytes)
         mut unlocated.push("error: ${message}")
@@ -510,7 +526,7 @@ public fn build_executable[capability Finding](
   mut unlinked.definitions.define_all(own code)
     .map_error(fn(duplicate) { preparation.Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
   workspace.report_stage(workspace.Stage.Link)
-  build.link_executable(path, target.format, target.facts.code_unit_bytes, own unlinked, directories)
+  build.link_executable(path, target.container, target.facts.code_unit_bytes, own unlinked, directories)
     .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
   Ok(Unit)
 }

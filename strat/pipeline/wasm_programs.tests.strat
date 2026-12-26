@@ -1,0 +1,132 @@
+use backend.system
+use backend.target
+use compilation.foreign_pass
+use database
+use foreign.units
+use packages.project
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.native_programs
+use pipeline.stub_library
+use pipeline.synchronized_memory
+use pipeline.whole_programs
+use program_build
+use program_build.preparation
+use specialization.entries
+use standard.files
+use standard.environment
+use standard.processes
+use standard.streams
+use standard.tasks
+use support.profile
+use support.x86_64_level
+
+fn build(tag: String, library: own project.Package, source: String, build_profile: profile.Profile) -> Result[List[UInt8], preparation.Failure]
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  var store = database.Store.open_memory().expect("a store in memory")
+  let packages = [own library, frontend.make_source_package("app", text: source)]
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let main = copy checked.entries.mains.first().expect("no app.main definition")
+  let target = target.Target.of(system.System.Wasi, x86_64_level.default)
+  let declarations = match foreign_pass.load(mut store, checked.session, mut checked.sources, native_programs.project_root, packages) {
+    Ok(loaded) => own loaded
+    Err(_) => panic("the foreign declarations do not load")
+  }
+  let prepared = match preparation.prepare(
+    mut store, native_programs.retain_build_inputs(own checked), entries.Entries.Program(main), compiled_foreign: units.ForeignCode.Absent,
+    remaining_foreign: declarations,
+  ) {
+    Ok(prepared) => own prepared
+    Err(failure) => panic(native_programs.describe_failure(failure))
+  }
+  let workspace = native_programs.create_test_workspace(tag)
+  let output = program_build.Output(path: workspace.join("program.wasm"), build_profile)
+  let built = program_build.build_executable(mut store, own prepared, native_programs.refuse_to_find, target, output)
+  let written = files.read(output.path)
+  let _ = files.remove_all(workspace)
+  match own built {
+    Ok(_) => Ok((own written).expect("the module is written"))
+    Err(failure) => Err(own failure)
+  }
+}
+
+fn holds(module: List[UInt8], text: String) -> Bool { module.find_sublist(text.bytes()) is Some(_) }
+
+test "a program for WASI is a module that exits through the interface" can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run {
+  for build_profile in [profile.Profile.Development, profile.Profile.Release] {
+    let Ok(module) = build("wasm-exit", stub_library.make_runtime_standard_package(), "fn main() {}\n", build_profile) else { panic("the program is refused") }
+    assert module.starts_with([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    assert holds(module, "_start") && holds(module, "proc_exit") && !holds(module, "fd_write")
+  }
+}
+
+test "a program for WASI that can panic writes its message through the interface" can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run {
+  let Ok(module) = build("wasm-panic", stub_library.make_runtime_standard_package(), "fn main() can panic { panic(\"it fails\") }\n", profile.Profile.Release) else { panic("the program is refused") }
+  assert holds(module, "it fails") && holds(module, "fd_write")
+}
+
+test "a program for WASI compares bytes with its own routine rather than libc" can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run {
+  let source = """
+    fn main() can panic {
+      let left = "abc"
+      let right = "abd"
+      if left == right { panic("equal") }
+    }
+    """
+  let Ok(module) = build("wasm-compare", stub_library.make_runtime_standard_package(), source, profile.Profile.Release) else { panic("the program is refused") }
+  assert module.starts_with([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]) && !holds(module, "memcmp")
+}
+
+test "a program for WASI that calls C code is refused at the function's declaration with the way to it" can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run {
+  let source = "use standard.console\n\nfn main() can console.print_line { console.print_line(\"hello\") }\n"
+  let Err(Refused(reasons)) = build("wasm-foreign", stub_library.make_runtime_standard_package(), source, profile.Profile.Release) else { panic("the program is built") }
+  assert reasons.length() == 1 && reasons[0].starts_with("standard/") && reasons[0].contains("C code") && reasons[0].contains("\n    app.main -> ")
+}
+
+fn make_library_with_tasks() -> project.Package {
+  var library = whole_programs.make_standard_package()
+  mut library.files.push(stub_library.make_standard_file(["system", "tasks"], name: "tasks", text: synchronized_memory.scheduler_of_atomics))
+  own library
+}
+
+test "a program for WASI that starts tasks is refused at each start with the way to it, in each profile" can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run {
+  let source = """
+    use standard.tasks
+
+    fn main() can tasks.Run { work() }
+
+    fn work() can tasks.Run {
+      concurrent { let first = 1 }
+      concurrent for number in 0..3 { let _ = number }
+    }
+    """
+  for build_profile in [profile.Profile.Development, profile.Profile.Release] {
+    let Err(Refused(reasons)) = build("wasm-task", make_library_with_tasks(), source, build_profile) else { panic("the program is built") }
+    assert reasons.length() == 2 && reasons.all(fn(reason) { reason.contains("app.main -> app.work") })
+    assert reasons[0].contains(":6:") && reasons[1].contains(":7:")
+  }
+}
+
+test "a reachable libc call prevents a WASI build before optimization"
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  let library = stub_library.make_standard_with_module("host", """
+    use standard.system
+
+    foreign nonblocking fn getpid() -> Int32 from "libc"
+      can system.foreign_io
+
+    public fn process() -> Int32 can system.foreign_io { getpid() }
+    """)
+  let source = """
+    use standard.host
+    use standard.system
+
+    fn main() can system.foreign_io { let _ = host.process() }
+    """
+  let Err(Refused(reasons)) = build("wasm-libc", own library, source, profile.Profile.Release) else {
+    panic("expected a refusal for the call to getpid")
+  }
+  assert reasons.length() == 1 && reasons[0].contains("app.main -> standard.host.process -> standard.host.getpid")
+}

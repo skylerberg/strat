@@ -1,4 +1,7 @@
 #define ARE_NUMBERS(Type) (__is_integral(Type) || __is_enum(Type))
+template <class Type> constexpr bool is_signed_integer = [] {
+  if constexpr (__is_integral(Type)) return Type(-1) < Type(0); else return false;
+}();
 template <class Type> struct pointee { static constexpr bool is_pointer = false; static constexpr unsigned long bytes = 0; };
 template <class Type> struct pointee<Type *> { static constexpr bool is_pointer = true; static constexpr unsigned long bytes = sizeof(Type); };
 template <> struct pointee<void *> { static constexpr bool is_pointer = true; static constexpr unsigned long bytes = 0; };

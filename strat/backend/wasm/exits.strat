@@ -1,0 +1,283 @@
+use backend.meaning
+use backend.scalar
+use backend.selection.control_flow
+use backend.ssa
+use backend.ssa.operators
+use backend.ssa.uses
+use backend.wasm
+use backend.wasm.drafts
+use backend.wasm.expressions
+use backend.wasm.instructions
+use backend.wasm.integers
+use backend.wasm.nesting
+use backend.wasm.nodes
+use backend.wasm.statements
+use backend.wasm.storage
+use backend.wasm_module
+use standard.core
+use support.tables
+
+let word: instructions.Size = instructions.Size.I64
+
+public type Ways(frames: view nesting.Nesting, source: tables.Id[ssa.Block], depth: UInt64)
+  invariant frames.function().blocks().knows(source) && frames.depth(source) <= depth
+  invariant depth <= frames.depth(source) + core.maximum_length
+
+fn Ways.block_count(self) -> UInt64
+  ensures result == self.frames.function().blocks().length()
+  cost allocations == 0
+{
+  self.frames.block_count()
+}
+
+transparent proof fn Ways.leads(self, target: UInt64, written: ssa.Exit) -> Bool {
+  control_flow.stays_at_source(
+    target, written, self.frames.function().blocks().length(), self.frames.function().blocks().length(),
+    end: self.frames.function().blocks().length() + (self.depth - self.frames.depth(self.source)),
+  )
+}
+
+fn Ways.find_depth(self, target: UInt64) -> UInt64
+  requires self.leads(target, self.frames.function().blocks().at(self.source).exit)
+  ensures result < self.depth
+{
+  let count = self.block_count()
+  if target >= count { return self.depth - 1 - (self.frames.depth(self.source) + (target - count)) }
+  let block: tables.Id[ssa.Block] = tables.Id(target)
+  proof { an_entered_block_is_open(self.frames, self.source, block) }
+  self.depth - 1 - self.frames.base(block)
+}
+
+theorem an_entered_block_is_open(frames: nesting.Nesting, source: tables.Id[ssa.Block], target: tables.Id[ssa.Block])
+  requires frames.function().blocks().knows(source)
+  requires exists i in 0..frames.function().blocks().at(source).exit.edges.length() =>
+    frames.function().blocks().at(source).exit.edges[i].target.index == target.index
+  ensures frames.function().blocks().knows(target) && frames.base(target) < frames.depth(source)
+{
+  let edges = frames.function().blocks().at(source).exit.edges
+  assert forall i in 0..edges.length() => {
+    nesting.the_target_of_an_edge_is_open(frames, source, i)
+    frames.function().blocks().knows(edges[i].target) && frames.base(edges[i].target) < frames.depth(source)
+  }
+}
+
+fn write_position(value: own expressions.Expression, width: scalar.Width, first: UInt64) -> expressions.Expression
+  requires value.type() == wasm.type_of(width)
+  ensures result.type() is I64
+{
+  let wide = if width is Bits64 {
+    own value
+  } else {
+    integers.select_conversion(meaning.Conversion.ZeroExtend(source: width, target: scalar.Width.Bits64), own value)
+  }
+  if first == 0 { return own wide }
+  expressions.compute(instructions.Arithmetic.Sub, word, own wide, expressions.constant(word, bits: first))
+}
+
+fn read_scrutinee(draft: mut drafts.Draft, stored: mut storage.Storage, scrutinee: control_flow.Scrutinee, proof written: ssa.Exit) -> expressions.Expression
+  requires identical(draft.function, stored.function) && control_flow.reads_switched(scrutinee, written)
+  requires operators.has_typed_exit(stored.function.nodes(), stored.function.blocks(), written)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+  ensures result.type() is I64
+{
+  let nothing: UInt64 = 0
+  let (value, width, first) = match scrutinee {
+    Value(value, width) => (value, width, nothing)
+    Offset(position, ..) => (position.value, position.width, position.first)
+  }
+  mut draft.flush_all(mut stored)
+  let read = nodes.take_one(mut draft, mut stored, value, scalar.Scalar.Integer(width))
+  write_position((own read).whole(), width, first)
+}
+
+fn write_relation(relation: control_flow.Relation, value: own expressions.Expression, constant: UInt64) -> expressions.Expression
+  requires value.type() is I64
+  ensures result.type() is I32
+{
+  match relation {
+    Equal => expressions.compare(instructions.Relation.Eq, word, own value, expressions.constant(word, bits: constant))
+    Above => expressions.compare(instructions.Relation.LtU, word, expressions.constant(word, bits: constant), own value)
+  }
+}
+
+fn write_test(draft: mut drafts.Draft, stored: mut storage.Storage, test: control_flow.Test, proof written: ssa.Exit) -> expressions.Expression
+  requires identical(draft.function, stored.function) && control_flow.is_test_of(test, written)
+  requires operators.has_typed_exit(stored.function.nodes(), stored.function.blocks(), written)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+  ensures result.type() is I32
+{
+  match test {
+    Holds(condition) => nodes.take_one(mut draft, mut stored, condition, meaning.truth).whole()
+    Compares(scrutinee, relation, constant) => {
+      let value = read_scrutinee(mut draft, mut stored, scrutinee, written)
+      write_relation(relation, own value, constant)
+    }
+    IsMember(scrutinee, members) => {
+      let position = read_scrutinee(mut draft, mut stored, scrutinee, written)
+      let shifted = expressions.compute(instructions.Arithmetic.ShrU, word, expressions.constant(word, bits: members), own position)
+      storage.narrow(expressions.compute(instructions.Arithmetic.And, word, own shifted, expressions.constant(word, bits: 1)))
+    }
+  }
+}
+
+fn end_draft(draft: own drafts.Draft, ending: own statements.Ending) -> statements.Ending
+  ensures result.reach() == old(ending).reach()
+{
+  let (statements: written, ..) = own draft
+  (own written).end(own ending)
+}
+
+fn list_types(function: ssa.Function, values: List[tables.Id[ssa.Node]]) -> List[scalar.Scalar]
+  requires forall i in 0..values.length() =>
+    function.nodes().knows(values[i]) && operators.result_type_of(function.nodes().at(values[i]).operator) is Some(_)
+  ensures drafts.are_typed(function, values, result)
+{
+  var types: List[scalar.Scalar] = List.with_capacity(values.length())
+  for position in 0..values.length()
+    invariant types.length() == position && forall i in 0..position => operators.has_type(function.nodes(), values[i], types[i])
+  {
+    if operators.result_type_of(function.node(values[position]).operator) is Some(type) { mut types.push(type) }
+  }
+  types
+}
+
+fn place_parameters(stored: mut storage.Storage, parameters: List[tables.Id[ssa.Node]], types: List[wasm_module.ValueType]) -> List[expressions.Local]
+  requires parameters.length() == types.length() && forall i in 0..parameters.length() => storage.gives(stored.function, parameters[i], types[i])
+  ensures identical(stored.function, old(stored).function) && statements.receive(result, types)
+{
+  var locals: List[expressions.Local] = List.with_capacity(parameters.length())
+  for position in 0..parameters.length()
+    invariant locals.length() == position && identical(stored.function, old(stored).function)
+    invariant forall i in 0..position => locals[i].type() == types[i]
+  {
+    mut locals.push(mut stored.place(parameters[position], types[position]))
+  }
+  own locals
+}
+
+fn take_whole(
+  draft: mut drafts.Draft, stored: mut storage.Storage, operands: List[tables.Id[ssa.Node]], types: List[scalar.Scalar],
+) -> List[expressions.Expression]
+  requires identical(draft.function, stored.function) && drafts.are_typed(draft.function, operands, types)
+  ensures identical(draft.function, old(draft).function) && identical(stored.function, old(stored).function)
+  ensures result.length() == types.length() && forall i in 0..result.length() => result[i].type() == wasm.value_type(types[i])
+{
+  var values: List[expressions.Expression] = List.with_capacity(operands.length())
+  let displaced_values = mut draft.take(mut stored, operands, types)
+  for displaced in own displaced_values
+    invariant values.length() == visited.length() && forall i in 0..values.length() => values[i].type() == wasm.value_type(types[i])
+  {
+    mut values.push((own displaced).whole())
+  }
+  own values
+}
+
+transparent proof fn stands_at(ways: Ways, stored: storage.Storage, written: ssa.Exit) -> Bool {
+  identical(ways.frames.function(), stored.function) && identical(written, stored.function.blocks().at(ways.source).exit)
+}
+
+fn write_edge(
+  draft: own drafts.Draft, stored: mut storage.Storage, ways: Ways, target: UInt64, arguments: List[tables.Id[ssa.Node]], proof written: ssa.Exit,
+) -> statements.Ending
+  requires identical(draft.function, stored.function) && stands_at(ways, stored, written) && control_flow.passes(written, target, arguments)
+  requires operators.has_typed_exit(stored.function.nodes(), stored.function.blocks(), written)
+  ensures identical(stored.function, old(stored).function) && result.reach() <= ways.depth
+{
+  var draft = own draft
+  let function = stored.function
+  proof { an_entered_block_is_open(ways.frames, ways.source, tables.Id(target)) }
+  let entered: tables.Id[ssa.Block] = tables.Id(target)
+  let parameters = function.block(entered).parameters
+  let types = list_types(function, arguments)
+  let values = take_whole(mut draft, mut stored, arguments, types)
+  mut draft.flush_all(mut stored)
+  let value_types = storage.list_value_types(types)
+  let locals = place_parameters(mut stored, parameters, value_types)
+  mut draft.write(statements.assign(locals, own values, value_types))
+  end_draft(own draft, statements.jump(ways.depth - 1 - ways.frames.base(entered)))
+}
+
+fn leave_frame(stored: mut storage.Storage, frame_bytes: UInt64) -> statements.Statements
+  requires frame_bytes <= 0xFFFF_FFFF
+  ensures identical(stored.function, old(stored).function) && result.reach() == 0
+{
+  if frame_bytes == 0 { return statements.none() }
+  let base = storage.narrow(expressions.get(mut stored.frame_base()))
+  let size = instructions.Size.I32
+  statements.set_stack_pointer(expressions.compute(instructions.Arithmetic.Add, size, own base, expressions.constant(size, bits: frame_bytes)))
+}
+
+fn list_depths(ways: Ways, entries: List[UInt64], landings: List[UInt64], proof written: ssa.Exit) -> List[UInt64]
+  requires forall i in 0..entries.length() => entries[i] < landings.length()
+  requires identical(written, ways.frames.function().blocks().at(ways.source).exit)
+  requires forall i in 0..landings.length() => ways.leads(landings[i], written)
+  ensures statements.are_below(result, limit: ways.depth)
+{
+  var depths: List[UInt64] = List.with_capacity(entries.length())
+  for position in 0..entries.length()
+    invariant statements.are_below(depths, limit: ways.depth)
+  {
+    mut depths.push(ways.find_depth(landings[entries[position]]))
+  }
+  depths
+}
+
+public fn write_exit(
+  draft: own drafts.Draft, stored: mut storage.Storage, ways: Ways, exit: control_flow.Exit, frame_bytes: UInt64, proof written: ssa.Exit,
+) -> statements.Ending
+  requires identical(draft.function, stored.function) && identical(ways.frames.function(), stored.function) && frame_bytes <= 0xFFFF_FFFF
+  requires identical(written, stored.function.blocks().at(ways.source).exit)
+  requires {
+    let count = stored.function.blocks().length()
+    control_flow.exit_stays_at_source(exit, written, count, count, end: count + (ways.depth - ways.frames.depth(ways.source)))
+  }
+  ensures identical(stored.function, old(stored).function) && result.reach() <= ways.depth
+{
+  var draft = own draft
+  let function = stored.function
+  proof {
+    assert identical(function.block(ways.source).exit, written)
+    assert operators.has_typed_exit(function.nodes(), function.blocks(), written)
+  }
+  match exit {
+    Jump(target, arguments) => write_edge(own draft, mut stored, ways, target, arguments, written)
+    Branch(test, yes, no) => {
+      let condition = write_test(mut draft, mut stored, test, written)
+      mut draft.flush_all(mut stored)
+      let accepted = statements.branch_if(own condition, depth: ways.find_depth(yes))
+      end_draft(own draft, (own accepted).end(statements.jump(ways.find_depth(no))))
+    }
+    Order(value, width, constant, equal, below, above) => {
+      let scrutinee = control_flow.Scrutinee.Value(value, width)
+      let first = write_relation(control_flow.Relation.Equal, read_scrutinee(mut draft, mut stored, scrutinee, written), constant)
+      let second = write_relation(control_flow.Relation.Above, read_scrutinee(mut draft, mut stored, scrutinee, written), constant)
+      let leads_above = statements.branch_if(own second, depth: ways.find_depth(above))
+      let leads_away = statements.branch_if(own first, depth: ways.find_depth(equal)).then(own leads_above)
+      end_draft(own draft, (own leads_away).end(statements.jump(ways.find_depth(below))))
+    }
+    Table(scrutinee, entries, landings) => {
+      let index = storage.narrow(read_scrutinee(mut draft, mut stored, scrutinee, written))
+      let depths = list_depths(ways, entries, landings, written)
+      let ending = if depths.last() is Some(last) {
+        statements.choose(own index, depths, otherwise: last, limit: ways.depth)
+      } else {
+        statements.trap()
+      }
+      end_draft(own draft, own ending)
+    }
+    Return(values) => {
+      let returned = take_whole(mut draft, mut stored, values, function.signature().results())
+      mut draft.flush_all(mut stored)
+      end_draft(own draft, statements.give_back(own returned, leaving: leave_frame(mut stored, frame_bytes)))
+    }
+    TailCall(callee, operands) => {
+      let (callee: target, type, arguments) = nodes.take_call(mut draft, mut stored, function.callees().at(callee), operands)
+      mut draft.flush_all(mut stored)
+      end_draft(own draft, statements.end_in_call(own target, own type, own arguments, leaving: leave_frame(mut stored, frame_bytes)))
+    }
+    Unreachable(_) => {
+      mut draft.flush_all(mut stored)
+      end_draft(own draft, statements.trap())
+    }
+  }
+}

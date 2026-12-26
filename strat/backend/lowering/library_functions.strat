@@ -8,6 +8,7 @@ use backend.lowering.lowered
 use backend.lowering.places
 use backend.meaning
 use backend.numbers
+use backend.object.libraries
 use backend.routines
 use backend.scalar
 use backend.shapes
@@ -37,12 +38,23 @@ fn name_version(numbers: List[UInt64]) -> symbol.LinkName
     .expect("a version holds digits and points")
 }
 
-fn is_present(library: foreign.LibraryName, posix: system.Posix) -> Bool {
+fn is_present(library: foreign.LibraryName, system: system.System) -> Bool {
   match library {
-    CLibrary => true
-    LinuxCLibrary => posix is Linux(_)
-    MacosCLibrary => posix is Macos
+    CLibrary => system is Posix(_)
+    LinuxCLibrary => system is Posix(Linux(_))
+    MacosCLibrary => system is Posix(Macos)
+    WasiInterface => system is Wasi
   }
+}
+
+fn locate_library(library: foreign.Library) -> symbol.Library
+  can panic
+{
+  if library.name is WasiInterface { return symbol.Library.Named(name: copy libraries.wasi_interface, version: None) }
+  symbol.Library.C(symbol.Versions(
+    x86_64: name_version(library.version_on(platform.Architecture.X8664)),
+    arm64: name_version(library.version_on(platform.Architecture.Arm64)),
+  ))
 }
 
 fn describe_value(value: foreign.LibraryValue) -> scalar_functions.Returned.Number
@@ -131,6 +143,42 @@ fn write_part(
   values.write_variant(shapes, mut builder, target, index, components: [values.hold_one(part, shape)])
 }
 
+fn import_function(
+  library: foreign.Library, name: String, parameters: List[scalar_functions.Passed],
+  returned: scalar_functions.Returned.Nothing | scalar_functions.Returned.Number, may_ask_system: Bool,
+) -> signature.Function.Imported
+  can panic
+{
+  let convention = match foreign.variadic_from(library.name, name) {
+    Some(fixed_count) if fixed_count <= parameters.length() => signature.Convention.Variadic(fixed_count)
+    _ => signature.Convention.Foreign
+  }
+  signature.Function.Imported(
+    symbol: symbol.Import(
+      library: locate_library(library),
+      name: symbol.LinkName.create(name).expect("the name of a function holds no zero byte"),
+    ),
+    signature: scalar_functions.describe(convention, parameters, returned, signature.ExternalAccess.Written),
+    may_ask_system,
+  )
+}
+
+internal fn call_release(
+  builder: mut emission.Builder, system: system.System, library: foreign.Library, release: String,
+  handle: tables.Id[ssa.Node], origin: sites.Origin,
+)
+  can panic
+{
+  let parameters = [scalar_functions.Passed.Number(scalar.Scalar.Integer(scalar.Width.Bits32))]
+  let callee = if system is Wasi && library.name is CLibrary && release == "close" {
+    let wasi = foreign.Library(name: foreign.LibraryName.WasiInterface, version: None)
+    import_function(wasi, "fd_close", parameters, scalar_functions.Returned.Number(scalar.Scalar.Integer(scalar.Width.Bits32)), may_ask_system: true)
+  } else {
+    import_function(library, release, parameters, scalar_functions.Returned.Nothing, may_ask_system: true)
+  }
+  let _ = mut builder.call(ssa.Callee.Named(own callee), [handle], Some(origin))
+}
+
 public fn lower(
   shapes: shapes.Shapes,
   callees: callable_table.CallableTable,
@@ -142,8 +190,7 @@ public fn lower(
 ) -> Option[lowered.Lowered]
   can panic, run_forever
 {
-  let Posix(posix) = system
-  if !is_present(library.name, posix) { return None }
+  if !is_present(library.name, system) { return None }
   let (declared: (parameters: received, output, ..), function: declared) = callees.find_function(instance)
   var opened = adapters.open(callees, declared.symbol, declared.callable)
   let origin = copy opened.origin
@@ -155,27 +202,20 @@ public fn lower(
   }
   let (parameters, arguments) = own call
   let returning = foreign.classify_library_result(function.result).expect("a result that the C library cannot return")
-  let returned: scalar_functions.Returned = match returning {
+  let returned: scalar_functions.Returned.Nothing | scalar_functions.Returned.Number = match returning {
     Nothing => scalar_functions.Returned.Nothing
     Returned(value) | Fallible(value) => describe_value(value)
   }
-  let callee = signature.Function.Imported(
-    symbol: symbol.Import(
-      library: symbol.Library.C(symbol.Versions(
-        x86_64: name_version(library.version_on(platform.Architecture.X8664)),
-        arm64: name_version(library.version_on(platform.Architecture.Arm64)),
-      )),
-      name: symbol.LinkName.create(binding.c_name).expect("the name of a function holds no zero byte"),
-    ),
-    signature: scalar_functions.describe(signature.Convention.Foreign, parameters, returned, signature.ExternalAccess.Written),
-    may_ask_system: true,
-  )
+  let callee = import_function(library, binding.c_name, parameters, returned, may_ask_system: binding.form is Blocking)
   let is_blocking = binding.form is Blocking
   if is_blocking { foreign_functions.call_hook(mut opened.builder, routines.Routine.BeginBlocking, origin) }
   let results = mut opened.builder.call(ssa.Callee.Named(own callee), own arguments, Some(origin))
-  let Fallible(value) = returning else {
-    if is_blocking { foreign_functions.call_hook(mut opened.builder, routines.Routine.EndBlocking, origin) }
-    return Some((own opened).finish(declared.callable, own results))
+  let (value, posix) = match returning, system {
+    Fallible(value), Posix(posix) => (value, posix)
+    _, _ => {
+      if is_blocking { foreign_functions.call_hook(mut opened.builder, routines.Routine.EndBlocking, origin) }
+      return Some((own opened).finish(declared.callable, own results))
+    }
   }
   let target = values.begin_storage(shapes, mut opened.builder, output.expect("a function that can fail returns no result"))
   let failed = is_failure(mut opened.builder, value, results[0])

@@ -1,0 +1,210 @@
+use backend.imports
+use backend.meaning
+use backend.object.libraries
+use backend.routines
+use backend.runtime
+use backend.runtime.allocator
+use backend.runtime.objects
+use backend.runtime.services
+use backend.scalar
+use backend.signature.scalar_functions
+use backend.ssa
+use backend.symbol
+use backend.system
+use support.tables
+
+let page_shift: UInt64 = 16
+let page_bytes: UInt64 = 0x1_0000
+let interrupted: UInt64 = 27
+let piece_bytes: UInt64 = 16
+
+let interface: symbol.Library = symbol.Library.Named(name: copy libraries.wasi_interface, version: None)
+
+fn grow(body: mut runtime.Body, pages: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  let start = mut body.call(runtime.Target.Machine(symbol.MachineRoutine.GrowMemory), [pages])
+  mut body.fail_if(mut body.is_null(start), routines.Failure.OutOfMemory)
+  start
+}
+
+fn round_to_pages(body: mut runtime.Body, bytes: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  mut body.round_up(bytes, power_of_two: mut body.builder.word(page_bytes))
+}
+
+fn count_pages(body: mut runtime.Body, bytes: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  mut body.binary(meaning.IntegerBinary.ShiftRight(scalar.Signedness.Unsigned), bytes, mut body.builder.word(page_shift))
+}
+
+fn find_end(body: mut runtime.Body, start: tables.Id[ssa.Node], bytes: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  mut body.builder.element(start, index: bytes, stride: 1)
+}
+
+internal fn take_pages(body: mut runtime.Body, bytes: tables.Id[ssa.Node]) {
+  let free = objects.free_pages
+  let needed = round_to_pages(mut body, bytes)
+  let search = mut body.builder.start_loop([], [])
+  let first = mut body.static_address(routines.StaticObject.FreePages)
+  let head = mut body.builder.start_loop([first], [runtime.pointer])
+  let previous = head.parameters[0]
+  let range = mut body.load_field(previous, free.next)
+  let ends = mut body.builder.branch(mut body.is_null(range))
+  mut body.builder.resume(ends.yes)
+  let grown = grow(mut body, count_pages(mut body, needed))
+  services.unmap_pages(mut body, grown, needed)
+  mut body.builder.repeat(search.loop, [])
+
+  mut body.builder.resume(ends.no)
+  let length = mut body.load_field(range, free.bytes)
+  let sizes = mut body.builder.branch(mut body.is_less(length, needed))
+  mut body.builder.resume(sizes.yes)
+  mut body.builder.repeat(head.loop, [range])
+
+  mut body.builder.resume(sizes.no)
+  let rest = mut body.subtract(length, needed)
+  mut body.store_field(range, free.bytes, value: rest)
+  let is_exact = mut body.is_zero(scalar.Width.Bits64, rest)
+  allocator.when(mut body, is_exact, fn(unlinking) {
+    mut unlinking.store_field(previous, free.next, value: mut unlinking.load_field(range, free.next))
+  })
+  mut body.builder.return_values([find_end(mut body, range, rest)])
+}
+
+internal fn give_back_pages(body: mut runtime.Body, start: tables.Id[ssa.Node], bytes: tables.Id[ssa.Node]) {
+  let free = objects.free_pages
+  let released = round_to_pages(mut body, bytes)
+  let first = mut body.static_address(routines.StaticObject.FreePages)
+  let head = mut body.builder.start_loop([first], [runtime.pointer])
+  let previous = head.parameters[0]
+  let next = mut body.load_field(previous, free.next)
+  let distance = mut body.subtract(mut body.to_word(next), mut body.builder.word(1))
+  let precedes = mut body.is_less(distance, mut body.to_word(start))
+  let positions = mut body.builder.branch(precedes)
+  mut body.builder.resume(positions.yes)
+  mut body.builder.repeat(head.loop, [next])
+
+  mut body.builder.resume(positions.no)
+  mut body.store_field(start, free.next, value: next)
+  mut body.store_field(start, free.bytes, value: released)
+  mut body.store_field(previous, free.next, value: start)
+  merge_with_next(mut body, start)
+  merge_with_next(mut body, previous)
+  mut body.builder.return_values([])
+}
+
+fn merge_with_next(body: mut runtime.Body, range: tables.Id[ssa.Node]) {
+  let free = objects.free_pages
+  let bytes = mut body.load_field(range, free.bytes)
+  let next = mut body.load_field(range, free.next)
+  let is_adjacent = mut body.equals(mut body.to_word(find_end(mut body, range, bytes)), mut body.to_word(next))
+  allocator.when(mut body, is_adjacent, fn(merging) {
+    mut merging.store_field(range, free.bytes, value: mut merging.add(bytes, mut merging.load_field(next, free.bytes)))
+    mut merging.store_field(range, free.next, value: mut merging.load_field(next, free.next))
+  })
+}
+
+internal fn map_chunk(body: mut runtime.Body) -> tables.Id[ssa.Node] {
+  let end = grow(mut body, mut body.builder.word(0))
+  let start = mut body.to_word(end)
+  let chunk = mut body.round_up(start, power_of_two: mut body.builder.word(allocator.chunk_bytes))
+  let before = mut body.subtract(chunk, start)
+  let _ = grow(mut body, count_pages(mut body, mut body.add(before, mut body.builder.word(allocator.chunk_bytes))))
+  let starts_aligned = mut body.is_zero(scalar.Width.Bits64, before)
+  allocator.unless(mut body, starts_aligned, fn(trimming) { services.unmap_pages(mut trimming, end, before) })
+  mut body.to_pointer(chunk)
+}
+
+fn call(body: mut runtime.Body, name: String, parameters: List[imports.Parameter], returned: scalar_functions.Returned, arguments: List[tables.Id[ssa.Node]]) -> List[tables.Id[ssa.Node]]
+  requires !name.bytes().contains(0) && scalar_functions.names_parameter(returned, parameters.length())
+{
+  mut body.call_import(imports.CalledImport(function: imports.declare(name, interface, parameters, returned), arguments: copy arguments))
+}
+
+fn read_arguments(body: mut runtime.Body, name: String, first: tables.Id[ssa.Node], second: tables.Id[ssa.Node])
+  requires !name.bytes().contains(0)
+{
+  let parameters = [copy imports.pointer, copy imports.pointer]
+  let status = mut body.require_result(call(mut body, name, parameters, imports.status, [first, second]))
+  let result = mut body.builder.branch(mut body.is_zero(scalar.Width.Bits32, status))
+  mut body.builder.resume(result.no)
+  exit(mut body, status)
+  mut body.builder.resume(result.yes)
+}
+
+public fn lower_start(reads_arguments: Bool) -> ssa.Function
+  can panic, run_forever
+{
+  let (symbol: name, signature: described) = routines.define_program_function(routines.ProgramFunction.StartWasi)
+  var body = runtime.Body.create(own described, system.System.Wasi)
+  runtime.initialize_seeds(mut body)
+  let (count, vector) = if reads_arguments {
+    load_arguments(mut body)
+  } else {
+    (mut body.builder.word(0), mut body.builder.word(0))
+  }
+  let status = mut body.call(runtime.Target.Program(routines.ProgramFunction.RunProgram), [count, vector])
+  exit(mut body, status)
+  (own body).finish(name).expect("the WASI entry point is well formed")
+}
+
+fn load_arguments(body: mut runtime.Body) -> (tables.Id[ssa.Node], tables.Id[ssa.Node]) {
+  let sizes = mut body.slot(8)
+  read_arguments(mut body, "args_sizes_get", sizes, mut body.builder.offset(sizes, 4))
+  let count = mut body.load_count(sizes, offset: 0)
+  let length = mut body.load_count(sizes, offset: 4)
+  let empty = mut body.builder.branch(mut body.is_zero(scalar.Width.Bits64, count))
+  mut body.builder.resume(empty.yes)
+  let absent = mut body.builder.leave([mut body.builder.word(0)])
+  mut body.builder.resume(empty.no)
+  let vector_bytes = mut body.binary(meaning.IntegerBinary.ShiftLeft, count, mut body.builder.word(3))
+  let bytes = mut body.add(vector_bytes, length)
+  let vector = services.map_pages(mut body, mut body.null(), bytes)
+  let pointers = mut body.builder.element(vector, index: count, stride: 4)
+  read_arguments(mut body, "args_get", pointers, find_end(mut body, vector, vector_bytes))
+  let head = mut body.builder.start_loop([mut body.builder.word(0)], [runtime.word])
+  let index = head.parameters[0]
+  let address = mut body.builder.element(pointers, index, stride: 4)
+  let argument = mut body.load_count(address, offset: 0)
+  mut body.builder.store(mut body.builder.element(vector, index, stride: 8), value: argument)
+  let next = mut body.add(index, mut body.builder.word(1))
+  let more = mut body.builder.branch(mut body.is_less(next, count))
+  mut body.builder.resume(more.yes)
+  mut body.builder.repeat(head.loop, [next])
+  mut body.builder.resume(more.no)
+  let present = mut body.builder.leave([mut body.to_word(vector)])
+  let joined = mut body.builder.join([own absent, own present], [runtime.word])
+  (count, joined[0])
+}
+
+internal fn lower_text_write(body: mut runtime.Body) {
+  let descriptor = mut body.parameter()
+  let text = mut body.passed_text()
+  let piece = mut body.slot(piece_bytes)
+  let written = mut body.builder.offset(piece, 8)
+  let head = mut body.builder.start_loop([text.address, text.length], [runtime.pointer, runtime.word])
+  let remaining = runtime.Text(address: head.parameters[0], length: head.parameters[1])
+  mut body.return_if(mut body.is_zero(scalar.Width.Bits64, remaining.length), [])
+  mut body.builder.store(piece, value: mut body.narrow(mut body.to_word(remaining.address)))
+  mut body.builder.store(mut body.builder.offset(piece, 4), value: mut body.narrow(remaining.length))
+  let one = mut body.builder.constant(runtime.int, bits: 1)
+  let parameters = [copy imports.unsigned32, copy imports.pointer, copy imports.unsigned32, copy imports.pointer]
+  let results = call(mut body, "fd_write", parameters, imports.status, [descriptor, piece, one, written])
+  let error = mut body.require_result(results)
+  let outcomes = mut body.builder.branch(mut body.is_zero(scalar.Width.Bits32, error))
+  mut body.builder.resume(outcomes.no)
+  let expected = mut body.builder.constant(runtime.int, bits: interrupted)
+  let interruptions = mut body.builder.branch(mut body.compare(meaning.IntegerComparison.Equal, scalar.Width.Bits32, error, expected))
+  mut body.builder.resume(interruptions.yes)
+  mut body.builder.repeat(head.loop, [remaining.address, remaining.length])
+  mut body.builder.resume(interruptions.no)
+  mut body.builder.return_values([])
+  mut body.builder.resume(outcomes.yes)
+  let count = mut body.widen(mut body.builder.load(runtime.int, written))
+  mut body.return_if(mut body.is_zero(scalar.Width.Bits64, count), [])
+  mut body.return_if(mut body.is_less(remaining.length, count), [])
+  let later = mut body.builder.element(remaining.address, index: count, stride: 1)
+  mut body.builder.repeat(head.loop, [later, mut body.subtract(remaining.length, count)])
+}
+
+internal fn exit(body: mut runtime.Body, status: tables.Id[ssa.Node]) {
+  let _ = call(mut body, "proc_exit", [copy imports.unsigned32], scalar_functions.Returned.Nothing, [status])
+  mut body.builder.end_unreachable()
+}
