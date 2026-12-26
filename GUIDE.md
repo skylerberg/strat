@@ -536,7 +536,7 @@ test "moving out of places and scrutinees" {
 
 ## 3. Types, Invariants, and Pattern Matching
 
-### Records and tuple types
+### Records and tuples
 
 - **Records** have named fields. Construct a record by labeling every field in
   any order (`Rectangle(width: 30, height: 50)`); field expressions evaluate in
@@ -548,12 +548,9 @@ test "moving out of places and scrutinees" {
 - **Type constants and defaults:** a type can own named constants such as
   `Config.quiet`, or a conventional `default()` constructor (combine with
   `with`, as in `Config.default() with (verbose: true)`).
-- **Tuple types** (`tuple type`) fix field order. They construct like calls
-  (fields in declaration order, with optional matching labels) and destructure
-  positionally (`let low, high = span` or `let (low, high) = span`) or by name
-  when labels or `..` are present. Naming a positional binding after a field at
-  the wrong position (`let end, start = span`) is a compile error. Map entries,
-  `enumerate`, and `zip` yield tuple types.
+- **Tuples** (`(A, B)`) are structural products that bind by position
+  (`let low, high = pair` or `let (low, high) = pair`). Map entries,
+  `enumerate`, and `zip` yield tuples.
 
 ### Type invariants
 
@@ -575,7 +572,7 @@ let Config.quiet: Config = Config(retries: 0, verbose: false)
 
 type UserId(number: UInt64)
 
-tuple type Span(start: UInt64, end: UInt64)
+type Span(start: UInt64, end: UInt64)
   invariant start <= end
 
 type Percent(value: UInt8)
@@ -590,17 +587,19 @@ fn Percent.complement(self) -> Percent {
 }
 
 fn width(span: Span) -> UInt64 {
-  let low, high = span
+  let (start: low, end: high) = span
   high - low
 }
 
-test "records, tuple types, and invariants" {
+test "records, tuples, and invariants" {
   let frame = Rectangle(width: 30, height: 50)
   assert (frame with (width: 60)) == Rectangle(height: 50, width: 60)
   assert (Config.default() with (verbose: true)) == Config(retries: 3, verbose: true)
   assert Config.quiet.retries == 0
   assert UserId(7) == UserId(number: 7)
-  assert width(Span(2, 7)) == 5
+  assert width(Span(start: 2, end: 7)) == 5
+  let low, high = (2, 7)
+  assert high - low == 5
   assert Percent.new(30).map(fn(p) { p.complement().value }) == Some(70)
   assert Percent.new(130).is_none()
 }
@@ -691,7 +690,7 @@ test "sum types and Option" {
 | `400..=499` | Inclusive integer or character range |
 | `301 \| 302` | Either pattern (both branches must bind the same names, with the same types, and with the same modes unless the type is `Plain`) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
-| `(x, y)` / `low, high` | Record fields by name, or tuple type fields by position (`(low: a, ..)` by name) |
+| `(x, y)` / `low, high` | Record fields by name, or tuple elements by position |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
 | `pattern if cond` | Pattern when guard holds |
 
@@ -1523,7 +1522,7 @@ panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 | `for item in own items` | Moves elements out of the list |
 | `for item in make_items()` | Evaluates the call once and reads each element as in `for item in items` |
 | `for item in own make_items()` | Moves elements out of the returned list |
-| `for index, item in items.enumerate()` | Index and view (tuple type) |
+| `for index, item in items.enumerate()` | Index and view tuple |
 | `for item in items.reversed()` | Reverse order |
 
 A temporary list lives until the loop exits. A view into its storage cannot
@@ -1641,7 +1640,7 @@ test "tagged templates" {
   requires proof of membership, and `get` returns `Option[view Value]`.
 - **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
   returns `mut Value`, and `update` mutates an entry through a callback.
-- **Iteration:** `for key, value in map` unpacks `map.Entry` tuple types;
+- **Iteration:** `for key, value in map` unpacks `(Key, Value)` entry tuples;
   `keys()` and `values()` iterate one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
   is expected. `Map` and `Set` do not implement `Comparable`;
