@@ -1,9 +1,11 @@
 use backend.optimization.loops
 use backend.optimization.passing
+use backend.optimization.regions
 use backend.ssa
 use backend.ssa.block_copies
 use backend.ssa.checking
 use backend.ssa.drafts
+use backend.ssa.graph
 use backend.ssa.operators
 use support.tables
 
@@ -15,28 +17,19 @@ fn only_reads(function: ssa.Function, block: ssa.Block) -> Bool {
   })
 }
 
-fn enters_one_block_or_leaves(function: ssa.Function, loop: loops.Loop) -> Bool {
-  let targets = function.blocks().entries().get(loop.header.index).map(fn(block) { block.exit.edges.map(fn(edge) { edge.target }) }).unwrap_or([])
-  let entered = targets.filter(fn(target) { loop.contains(function, target) })
-  entered.length() < targets.length() && !entered.is_empty() && entered.all(fn(target) {
-    entered.first() == Some(target) && !(target.index < function.flow().block_count() && function.flow().loops().heads_loop(target))
-  })
-}
-
-fn find_test_to_repeat(function: ssa.Function, loop: loops.Loop) -> Option[tables.Id[ssa.Block]] {
+fn find_test_to_repeat(function: ssa.Function, loop: loops.Loop) -> Option[regions.Region] {
   let blocks = function.blocks()
-  if loop.back_edges.length() != 1 { return None }
-  let latch = loop.back_edges[0].source
+  let latch = loop.back_edges.first()?.source
   if latch == loop.header || !blocks.has(latch) || !blocks.has(loop.header) { return None }
   let (effects, exit, ..) = blocks.at(loop.header)
   let edge_count = exit.edges.length()
   if edge_count > greatest_repeated_size || effects.length() > greatest_repeated_size - edge_count { return None }
   let only_joins_paths = blocks.at(latch).effects.is_empty() && function.flow().incoming(latch).length() != 1
   if only_joins_paths || !(blocks.at(latch).exit.kind is Jump) { return None }
-  if only_reads(function, blocks.at(loop.header)) && enters_one_block_or_leaves(function, loop) { Some(latch) } else { None }
+  if only_reads(function, blocks.at(loop.header)) { regions.Region.of_test(function, loop) } else { None }
 }
 
-type SettledTest(block: tables.Id[ssa.Block], position: UInt64)
+type RepeatedRegion(region: regions.Region, entering: List[graph.IncomingEdge])
 
 fn compares_the_same(
   function: ssa.Function, first: tables.Id[ssa.Node], entering: passing.Passing, second: tables.Id[ssa.Node], leaving: passing.Passing,
@@ -49,7 +42,7 @@ fn compares_the_same(
     && operands.map(fn(operand) { entering.value_of(operand) }) == other_operands.map(fn(operand) { leaving.value_of(operand) })
 }
 
-fn find_settled_test(function: ssa.Function, loop: loops.Loop) -> Option[SettledTest] {
+fn find_settled_test(function: ssa.Function, loop: loops.Loop) -> Option[RepeatedRegion] {
   let blocks = function.blocks()
   let position = loop.find_test(function, loop.header)?.leaving_position()
   if !blocks.has(loop.header) { return None }
@@ -58,7 +51,7 @@ fn find_settled_test(function: ssa.Function, loop: loops.Loop) -> Option[Settled
   if outer == loop.header || !blocks.has(outer) || !function.flow().loops().heads_loop(outer) { return None }
   let (parameters: outer_parameters, effects, exit: outer_exit) = blocks.at(outer)
   if !(outer_exit.kind is Branch) || effects.length() > greatest_repeated_size { return None }
-  if function.flow().loops().encloses(outer, outer_exit.edges.get(position)?.target) { return None }
+  let region = regions.Region.of_join(function, join: outer, taken: Some(position))?
   let (repeated, settled) = (copy exit.operands.first()?, copy outer_exit.operands.first()?)
   if !function.nodes().has(settled) || function.nodes().at(settled).operands.any(fn(operand) {
     !outer_parameters.contains(operand) && function.nodes().has(operand) && loops.stands_in(function, outer, function.definition(operand))
@@ -71,40 +64,20 @@ fn find_settled_test(function: ssa.Function, loop: loops.Loop) -> Option[Settled
     let leaving = passing.Passing(parameters: outer_parameters, arguments: received)
     if !compares_the_same(function, repeated, entering, settled, leaving) { return None }
   }
-  Some(SettledTest(block: outer, position))
-}
-
-type RepeatedTest(header: tables.Id[ssa.Block], latch: tables.Id[ssa.Block], settled: Option[SettledTest])
-
-fn lead_past(copies: mut block_copies.BlockCopies, header: tables.Id[ssa.Block], settled: SettledTest) {
-  let (block: outer, position) = settled
-  if !copies.draft.blocks().has(outer) { return }
-  let Some(leaving) = copy copies.draft.blocks().at(outer).exit.edges.get(position) else { return }
-  let passed = mut copies.copy_block(outer)
-  if copies.draft.blocks().has(passed) {
-    (mut copies.draft.edit_block(passed)).exit = ssa.Exit(kind: ssa.ExitKind.Jump, operands: [], edges: [own leaving])
-  }
-  if !copies.draft.blocks().has(header) { return }
-  let entered = mut copies.draft.edit_block(header)
-  if mut entered.exit.edges.get_mut(position) is Some(edge) { edge.target = passed }
+  Some(RepeatedRegion(own region, entering: [graph.IncomingEdge(source: loop.header, position)]))
 }
 
 public fn test_loops_at_their_end(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect] {
-  var repeated: List[RepeatedTest] = []
+  var tests: List[RepeatedRegion] = []
+  var settled: List[RepeatedRegion] = []
   for loop in loops.list_loops(function) {
-    if find_test_to_repeat(function, loop) is Some(latch) {
-      mut repeated.push(RepeatedTest(header: loop.header, latch, settled: find_settled_test(function, loop)))
-    }
+    let Some(region) = find_test_to_repeat(function, loop) else { continue }
+    mut tests.push(RepeatedRegion(region: copy region, entering: copy loop.back_edges))
+    if find_settled_test(function, loop) is Some(test) { mut settled.push(copy test) }
   }
-  if repeated.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
+  if tests.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var copies = block_copies.BlockCopies.of((own function).edit())
-  for (header, latch, ..) in repeated {
-    if !copies.draft.blocks().has(header) { continue }
-    let test = mut copies.copy_block(header)
-    if !copies.draft.blocks().has(latch) { continue }
-    let left = mut copies.draft.edit_block(latch)
-    for edge in mut left.exit.edges { edge.target = test }
-  }
-  for (header, settled, ..) in repeated { if settled is Some(test) { lead_past(mut copies, header, test) } }
+  mut tests.append(own settled)
+  for (region, entering) in tests { let _ = regions.repeat(mut copies, region, entering) }
   (own copies).finish()
 }

@@ -3,16 +3,14 @@ use core.types
 use mir.mir
 use mir.task_accesses
 use support.language
+use type_properties
 use type_properties.program_types
-
-public fn enter_viewed(held: mir.Place) -> mir.Place {
-  held.project([mir.Projection.DerefView])
-}
 
 public fn find_viewed_place(value: mir.Rvalue) -> Option[mir.Place] {
   match value {
     ToView(Use(place, ..) | Borrow(place, ..)) => Some(copy place)
-    Operand(Use(place, ..) | Borrow(place, mode: Read, ..)) => Some(enter_viewed(place))
+    Operand(Use(place, operand_type, ..) | Borrow(place, operand_type, mode: Read, ..)) =>
+      Some(if operand_type is View(_) { place.project([mir.Projection.DerefView]) } else { copy place })
     _ => None
   }
 }
@@ -48,47 +46,152 @@ internal fn find_defined_local(instruction: mir.Instruction) -> Option[UInt64] {
   }
 }
 
-type Definitions(defined: Set[UInt64], redefined: Set[UInt64], from_places: Set[UInt64], captured: Set[UInt64])
+type Origin = Protected | PartOf(local: UInt64) | HeldWords
 
-fn Definitions.define(mut self, local: UInt64) {
+type Reached(type: types.Type, origin: Origin, is_assignable: Bool, is_in_header: Bool)
+
+fn is_header_view(program: core.Program, type: types.Type) -> Bool { type is View(viewed) && program_types.is_header(program, viewed) }
+
+fn Reached.of_local(info: mir.LocalInfo, local: UInt64) -> Reached {
+  Reached(
+    type: copy info.local_type, origin: if info.owns_value() { Origin.Protected } else { Origin.PartOf(local) },
+    is_assignable: info.is_assignable(), is_in_header: false,
+  )
+}
+
+fn Reached.enter_header(own self, program: core.Program) -> Reached {
+  if !is_header_view(program, self.type) { return own self }
+  let viewed = copy types.strip_view(self.type)
+  (own self) with (type: own viewed, is_in_header: true)
+}
+
+fn behind_pointer(program: core.Program, type: own types.Type, is_assignable: Bool) -> Reached {
+  let origin = if is_header_view(program, type) { Origin.HeldWords } else { Origin.Protected }
+  Reached(own type, own origin, is_assignable, is_in_header: false)
+}
+
+fn Reached.select(own self, program: core.Program, variant: Option[types.VariantIndex], index: UInt64) -> Reached
+  can panic, run_forever
+{
+  let holder = own self.enter_header(program)
+  let type = program_types.find_field_type(program, holder.type, variant, index)
+  if is_header_view(program, type) { (own holder) with (own type, origin: Origin.HeldWords) } else { (own holder) with (own type) }
+}
+
+fn Reached.project(own self, program: core.Program, projection: mir.Projection) -> Reached
+  can panic, run_forever
+{
+  match projection {
+    Field(field) => own self.select(program, variant: None, field.index)
+    TupleElement(index) => own self.select(program, variant: None, index)
+    VariantField(variant, field) => own self.select(program, Some(variant), field.index)
+    DerefMut => {
+      let target = copy types.strip_mut(self.type)
+      behind_pointer(program, own target, is_assignable: !self.is_in_header)
+    }
+    DerefView => if self.type is View(viewed) && !program_types.is_header(program, viewed) {
+      behind_pointer(program, copy viewed, is_assignable: false)
+    } else { own self.enter_header(program) }
+    Element(..) => {
+      let sequence = own self.enter_header(program)
+      let element = program_types.find_element_type(program, sequence.type)
+      behind_pointer(program, own element, is_assignable: sequence.is_assignable && !sequence.is_in_header)
+    }
+    Range(..) => (own self) with (origin: Origin.HeldWords, is_assignable: false)
+  }
+}
+
+fn reach(program: core.Program, locals: List[mir.LocalInfo], place: mir.Place) -> Reached
+  can panic, run_forever
+{
+  let Local(local) = place.root else {
+    return Reached(type: copy types.Type.Never, origin: Origin.Protected, is_assignable: false, is_in_header: false)
+  }
+  var reached = Reached.of_local(locals[local], local)
+  for projection in place.projections { reached = own reached.project(program, projection) }
+  own reached.enter_header(program)
+}
+
+type Definitions(
+  defined: Set[UInt64], redefined: Set[UInt64], from_places: Set[UInt64], captured: Set[UInt64], origins: Map[UInt64, List[Origin]],
+  parts_of_variables: Set[UInt64],
+)
+
+fn Definitions.define(mut self, local: UInt64, origin: own Origin) {
   if !(mut self.defined.insert_new(local)) { mut self.redefined.insert(local) }
+  mut self.origins.get_or_insert(local, default: []).push(own origin)
 }
 
-fn Definitions.lend(mut self, operand: mir.Operand) {
-  if operand is Borrow(place, mode: Mut, ..) && place.whole_local() is Some(local) { mut self.define(local) }
+fn find_origin(program: core.Program, locals: List[mir.LocalInfo], local: UInt64, value: mir.Rvalue) -> Origin
+  can panic, run_forever
+{
+  let Some(source) = find_read_place(value) else { return Origin.HeldWords }
+  let Operand(operand) | ToView(operand) = value else { return Origin.HeldWords }
+  let held = types.strip_view(mir.extract_operand_type(operand))
+  let viewed = types.strip_view(locals[local].local_type)
+  if type_properties.is_plain(fn(id) { Some(program.types.get(id)?.facts) }, type_properties.Bounds.none(), held) { return Origin.HeldWords }
+  if program_types.have_same_words(program, held, viewed) { reach(program, locals, source).origin } else { Origin.HeldWords }
 }
 
-fn Definitions.lend_inputs(mut self, instruction: mir.Instruction) {
+fn Definitions.lend(mut self, locals: List[mir.LocalInfo], place: mir.Place)
+  can panic
+{
+  if place.whole_local() is Some(local) && locals[local].local_type is View(_) { mut self.define(local, Origin.HeldWords) }
+}
+
+fn Definitions.lend_operand(mut self, locals: List[mir.LocalInfo], operand: mir.Operand)
+  can panic
+{
+  if operand is Borrow(place, mode: Mut, ..) { mut self.lend(locals, place) }
+}
+
+fn Definitions.lend_inputs(mut self, locals: List[mir.LocalInfo], instruction: mir.Instruction)
+  can panic
+{
   match instruction {
-    Assign(value, ..) => value.visit_inputs(visit_operand: fn(operand, _) modifies self { mut self.lend(operand) }, visit_capture: fn(_) {})
-    Call(call, ..) => for argument in call.arguments { mut self.lend(argument.value) }
-    Bind(source, mode: Mut, ..) => if source.whole_local() is Some(local) { mut self.define(local) }
-    ProvideStart(provided, ..) => for provider in provided { mut self.lend(provider.value) }
-    SinkStart(providers, ..) => for provider in providers { mut self.lend(provider.value) }
+    Assign(value, ..) => value.visit_inputs(
+      visit_operand: fn(operand, _) modifies self { mut self.lend_operand(locals, operand) }, visit_capture: fn(_) {},
+    )
+    Call(call, ..) => for argument in call.arguments { mut self.lend_operand(locals, argument.value) }
+    Bind(source, mode: Mut, ..) => mut self.lend(locals, source)
+    ProvideStart(provided, ..) => for provider in provided { mut self.lend_operand(locals, provider.value) }
+    SinkStart(providers, ..) => for provider in providers { mut self.lend_operand(locals, provider.value) }
     Bind(..) | Assert(..) | Echo(_) | ProvideEnd | SinkEnd(_) | RunTest(_) => {}
   }
 }
 
-fn Definitions.visit(mut self, instruction: mir.Instruction) {
-  mut self.lend_inputs(instruction)
+fn Definitions.visit(mut self, program: core.Program, locals: List[mir.LocalInfo], instruction: mir.Instruction)
+  can panic, run_forever
+{
+  mut self.lend_inputs(locals, instruction)
   if find_named_place(instruction) is Some((local, _)) { mut self.from_places.insert(local) }
   match instruction {
-    Assign(target, ..) => if target.whole_local() is Some(local) { mut self.define(local) }
-    Call(destination: Some(target), ..) => if target.whole_local() is Some(local) { mut self.define(local) }
-    Bind(local, ..) => mut self.define(local)
+    Assign(target, value, ..) => if target.root is Local(local) {
+      let is_whole_view = target.projections.is_empty() && is_header_view(program, locals[local].local_type)
+      mut self.define(local, if is_whole_view { find_origin(program, locals, local, value) } else { Origin.HeldWords })
+    }
+    Call(destination: Some(target), ..) => if target.root is Local(local) { mut self.define(local, Origin.HeldWords) }
+    Bind(local, source, mode, ..) => {
+      let (origin, is_assignable, is_in_header, ..) = own reach(program, locals, source)
+      if mode is Read && is_in_header && is_assignable { mut self.parts_of_variables.insert(local) }
+      mut self.define(local, own origin)
+    }
     _ => {}
   }
 }
 
-fn list_definitions(body: mir.Body[mir.Executable]) -> Definitions {
-  var definitions = Definitions(defined: [], redefined: [], from_places: [], captured: [])
-  for local in body.parameters { mut definitions.define(local) }
+fn list_definitions(program: core.Program, body: mir.Body[mir.Executable]) -> Definitions
+  can panic, run_forever
+{
+  var definitions = Definitions(
+    defined: Set.from_elements(copy body.parameters), redefined: [], from_places: [], captured: [], origins: [:], parts_of_variables: [],
+  )
   for block in body.blocks {
     for statement in block.statements {
       match statement.kind {
-        Run(instruction) => mut definitions.visit(instruction)
+        Run(instruction) => mut definitions.visit(program, body.locals, instruction)
         Added(Close(target, captures, ..)) => {
-          if target.whole_local() is Some(local) { mut definitions.define(local) }
+          if target.whole_local() is Some(local) { mut definitions.define(local, Origin.HeldWords) }
           for capture in captures {
             if capture.place.whole_local() is Some(local) { mut definitions.captured.insert(local) }
           }
@@ -97,26 +200,62 @@ fn list_definitions(body: mir.Body[mir.Executable]) -> Definitions {
       }
     }
     match block.terminator {
-      For(head) => mut definitions.define(head.part)
-      Cancel(returned: Some(sent), ..) => mut definitions.define(sent.local)
+      For(head) => mut definitions.define(head.part, Origin.HeldWords)
+      Cancel(returned: Some(sent), ..) => mut definitions.define(sent.local, Origin.HeldWords)
       _ => {}
     }
   }
   own definitions
 }
 
-fn name_viewed_places(program: core.Program, body: mut mir.Body[mir.Executable], tasks: List[task_accesses.TaskAccesses])
-  modifies body.locals
-  can panic
+fn is_shared_view(info: mir.LocalInfo) -> Bool { info.kind is Captured(form: Address, ..) && info.local_type is View(_) }
+
+fn is_across_tasks(tasks: List[task_accesses.TaskAccesses], local: UInt64) -> Bool {
+  tasks.any(fn(task) { task.inside.contains(local) && task.outside.contains(local) })
+}
+
+fn Definitions.list_holding_words(self, body: mir.Body[mir.Executable], tasks: List[task_accesses.TaskAccesses]) -> Set[UInt64]
+  can run_forever
 {
-  let definitions = list_definitions(body)
-  for local in definitions.from_places {
-    if !definitions.redefined.contains(local) && !definitions.captured.contains(local)
-      && body.locals[local].local_type is View(viewed) && !program_types.is_header(program, viewed)
-      && !tasks.any(fn(task) { task.inside.contains(local) && task.outside.contains(local) })
-    {
-      body.locals[local].holding = mir.Holding.ViewedPlace
+  var parts: Map[UInt64, List[UInt64]] = [:]
+  var pending = body.parameters.filter(fn(parameter) { self.origins.contains(parameter) })
+  for local, info in body.locals.enumerate() {
+    let is_shared = self.captured.contains(local) || is_across_tasks(tasks, local)
+    if is_shared_view(info) || (is_shared && info.local_type is View(_)) { mut pending.push(local) }
+  }
+  for local, origins in self.origins {
+    for origin in origins {
+      match origin {
+        Protected => {}
+        PartOf(whole) => mut parts.get_or_insert(whole, default: []).push(local)
+        HeldWords => mut pending.push(local)
+      }
     }
+  }
+  var holding: Set[UInt64] = []
+  while mut pending.try_pop() is Some(local) {
+    if mut holding.insert_new(local) && parts.get(local) is Some(within) { mut pending.append_items(within) }
+  }
+  own holding
+}
+
+fn hold_views(program: core.Program, body: mut mir.Body[mir.Executable], tasks: List[task_accesses.TaskAccesses])
+  modifies body.locals
+  can panic, run_forever
+{
+  let definitions = list_definitions(program, body)
+  let holding_words = definitions.list_holding_words(body, tasks)
+  for local in definitions.origins.keys() {
+    let is_part_of_variable = definitions.parts_of_variables.contains(local)
+    if !is_part_of_variable && !(body.locals[local].local_type is View(_)) { continue }
+    let is_redefined = definitions.redefined.contains(local)
+    let views_place = if is_part_of_variable || is_header_view(program, body.locals[local].local_type) {
+      !holding_words.contains(local)
+    } else { definitions.from_places.contains(local) && !is_redefined }
+    let is_shared = definitions.captured.contains(local) || is_across_tasks(tasks, local)
+    if views_place && !is_shared {
+      body.locals[local].holding = mir.Holding.Viewed(is_redefined)
+    } else if is_part_of_variable { body.locals[local].holding = mir.Holding.Value }
   }
 }
 
@@ -137,94 +276,31 @@ fn point_across_tasks(body: mut mir.Body[mir.Executable], tasks: List[task_acces
   }
 }
 
-type Reached(type: types.Type, is_assignable: Bool, is_in_header: Bool)
-
-fn Reached.enter_header(self, program: core.Program) -> Reached {
-  match self.type {
-    View(viewed) if program_types.is_header(program, viewed) =>
-      Reached(type: copy viewed, is_assignable: self.is_assignable, is_in_header: true)
-    _ => copy self
-  }
-}
-
-fn Reached.select(self, program: core.Program, variant: Option[types.VariantIndex], index: UInt64) -> Reached
-  can panic, run_forever
-{
-  let type = program_types.find_field_type(program, self.type, variant, index)
-  Reached(own type, is_assignable: self.is_assignable, is_in_header: self.is_in_header)
-}
-
-fn lies_in_assignable_header(program: core.Program, body: mir.Body[mir.Executable], place: mir.Place) -> Bool
-  can panic, run_forever
-{
-  let Local(local) = place.root else { return false }
-  let info = body.locals[local]
-  var reached = Reached(type: copy info.local_type, is_assignable: info.is_assignable(), is_in_header: false)
-  for projection in place.projections {
-    let entered = reached.enter_header(program)
-    reached = match projection {
-      Field(field) => entered.select(program, variant: None, field.index)
-      TupleElement(index) => entered.select(program, variant: None, index)
-      VariantField(variant, field) => entered.select(program, Some(variant), field.index)
-      DerefMut => Reached(type: copy types.strip_mut(reached.type), is_assignable: !reached.is_in_header, is_in_header: false)
-      DerefView => match reached.type {
-        View(viewed) if !program_types.is_header(program, viewed) =>
-          Reached(type: copy viewed, is_assignable: false, is_in_header: false)
-        _ => own entered
-      }
-      Element(..) => Reached(
-        type: program_types.find_element_type(program, entered.type),
-        is_assignable: entered.is_assignable && !entered.is_in_header, is_in_header: false,
-      )
-      Range(..) => return false
-    }
-  }
-  let entered = reached.enter_header(program)
-  entered.is_in_header && entered.is_assignable
-}
-
-fn list_names_of_assignable_headers(program: core.Program, body: mir.Body[mir.Executable]) -> Set[UInt64]
-  can panic, run_forever
-{
-  var names: Set[UInt64] = []
-  for block in body.blocks {
-    for statement in block.statements {
-      if statement.kind is Run(Bind(local, source, mode: Read, ..)) && lies_in_assignable_header(program, body, source) {
-        mut names.insert(local)
-      }
-    }
-  }
-  own names
-}
-
-fn copy_named(locals: List[mir.LocalInfo], names: Set[UInt64], instruction: mir.Instruction) -> Option[mir.Instruction]
+fn assign_named(locals: List[mir.LocalInfo], instruction: mir.Instruction) -> Option[mir.Instruction]
   can panic
 {
-  let Bind(local, source, origin, ..) = instruction else { return None }
-  if !names.contains(local) { return None }
+  let Bind(local, source, mode: Read, origin) = instruction else { return None }
+  if !(locals[local].holding is Value | Viewed(_)) { return None }
   let value = mir.Operand.Borrow(place: copy source, operand_type: copy locals[local].local_type, mode: language.Mode.Read, origin)
   Some(mir.Instruction.Assign(target: mir.Place.local(local), value: mir.Rvalue.Operand(own value), is_initialization: true))
 }
 
 internal fn hold_locals(program: core.Program, body: mut mir.Body[mir.Executable])
   modifies body.locals
-  can panic
+  can panic, run_forever
 {
   let tasks = task_accesses.list_task_accesses(body)
-  name_viewed_places(program, mut body, tasks)
+  hold_views(program, mut body, tasks)
   point_across_tasks(mut body, tasks)
 }
 
-internal fn copy_assignable_headers(program: core.Program, body: mut mir.Body[mir.Executable])
-  modifies body.locals, body.blocks
-  can panic, run_forever
+internal fn assign_parts_of_variables(body: mut mir.Body[mir.Executable])
+  modifies body.blocks
+  can panic
 {
-  let names = list_names_of_assignable_headers(program, body)
-  if names.is_empty() { return }
-  for local in names { body.locals[local].holding = mir.Holding.Value }
   for block in 0..body.blocks.length() {
     for step in 0..body.blocks[block].statements.length() {
-      if body.blocks[block].statements[step].kind is Run(instruction) && copy_named(body.locals, names, instruction) is Some(assignment) {
+      if body.blocks[block].statements[step].kind is Run(instruction) && assign_named(body.locals, instruction) is Some(assignment) {
         body.blocks[block].statements[step].kind = mir.StatementKind.Run(copy assignment)
       }
     }
