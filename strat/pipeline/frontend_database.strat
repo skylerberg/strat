@@ -10,13 +10,10 @@ use pipeline
 use pipeline.declaration_database
 use pipeline.frontend
 use standard.binary
-use standard.environment
-use standard.files
 use standard.graph
 use standard.hex
 use standard.numbers.integers
 use standard.ordering
-use standard.tasks
 use support.diagnostic
 use support.format
 use support.grant
@@ -114,90 +111,37 @@ fn encode_grants(package_graph: visibility.PackageGraph, dependency: manifest.De
   own encoder.finish()
 }
 
-type DiskReadJob(
-  disk_path: files.Path,
-  key: String,
-  stamp: project.FileStamp,
-  file_id: Option[identity.FileId],
-)
-
-type DiskReadOutcome(
-  key: String,
-  stamp: project.FileStamp,
-  source_hash: List[UInt8],
-  file_id: Option[identity.FileId],
-  bytes: Option[List[UInt8]],
-)
-
-fn read_and_hash_job(job: own DiskReadJob) -> Result[DiskReadOutcome, String]
-  can files.Read
-{
-  let (disk_path, key, stamp, file_id) = own job
-  let bytes = files.read(disk_path).map_error(fn(error) {
-    "could not read `${format.path(disk_path)}`: ${format.system_error(error)}"
-  })?
-  let source_hash = workspace.sha256_bytes(bytes)
-  let retained = if file_id is Some(_) { Some(own bytes) } else { None }
-  Ok(DiskReadOutcome(own key, stamp, own source_hash, file_id, bytes: own retained))
-}
-
-fn read_changed_disk_files(
-  jobs: own List[DiskReadJob],
-  worker_count: UInt64,
-) -> Result[List[DiskReadOutcome], String]
-  can files.Read, run_forever, tasks.Run
-{
-  let total = jobs.length()
-  if total == 0 { return Ok([]) }
-  let workers = ordering.max(ordering.min(worker_count, total), 1)
-  if workers <= 1 {
-    var outcomes: List[DiskReadOutcome] = List.with_capacity(total)
-    for job in own jobs {
-      mut outcomes.push(read_and_hash_job(own job)?)
-    }
-    return Ok(own outcomes)
-  }
-  let ready: tasks.Channel[DiskReadJob] = tasks.Channel.new(capacity: total)
-  let completed: tasks.Channel[Result[DiskReadOutcome, String]] = tasks.Channel.new(capacity: total)
-  var outcomes: List[DiskReadOutcome] = List.with_capacity(total)
-  var failure: Option[String] = None
-  concurrent {
-    concurrent for _ in 0..workers {
-      while ready.receive() is Some(job) {
-        let _ = completed.send(read_and_hash_job(own job))
-      }
-    }
-    {
-      for job in own jobs { let _ = ready.send(own job) }
-      ready.close()
-      for _ in 0..total {
-        match completed.receive() {
-          None => break
-          Some(Ok(outcome)) => if failure is None { mut outcomes.push(own outcome) }
-          Some(Err(message)) => if failure is None { failure = Some(own message) }
-        }
-      }
-    }
-  }
-  if own failure is Some(message) { return Err(own message) }
-  Ok(own outcomes)
-}
-
-fn hash_content(
-  content: project.FileContent,
-  cached_hashes: Map[String, List[UInt8]],
-) -> List[UInt8] {
+fn hash_content(content: project.FileContent) -> List[UInt8] {
   match content {
     Bytes(bytes) => workspace.sha256_bytes(bytes)
-    OnDisk(path: disk_path, ..) => copy cached_hashes.get(format.path(disk_path)).unwrap_or([])
+    Hashed(hash, ..) => copy hash
+    OnDisk(..) => []
   }
 }
 
-fn compute_package_source_hash(
-  files: List[ProjectFileEntry],
-  package: project.Package,
-  cached_hashes: Map[String, List[UInt8]],
-) -> List[UInt8] {
+fn decode_package_file(
+  store: mut database.Store,
+  package_file: project.PackageFile,
+  file_id: identity.FileId,
+) -> Result[source.Source, kv.Error]
+  can panic, run_forever
+{
+  match package_file.content {
+    Bytes(bytes) => Ok(source.Source.decode(package_file.path, bytes))
+    Hashed(..) => {
+      let rows = mut store.read_file_sources([file_id])?
+      for row in own rows {
+        if row.file_id == file_id {
+          return Ok(source.Source.create(package_file.path, text: own row.source))
+        }
+      }
+      Err(database.corrupt("Missing stored source for ${package_file.path}"))
+    }
+    OnDisk(..) => Err(database.corrupt("Unloaded on-disk source file ${package_file.path}"))
+  }
+}
+
+fn compute_package_source_hash(files: List[ProjectFileEntry], package: project.Package) -> List[UInt8] {
   var encoder = binary.Encoder.new()
   mut encoder.variable_uint64(files.length())
   for file in files {
@@ -208,18 +152,12 @@ fn compute_package_source_hash(
   mut encoder.variable_uint64(package.c_files.length())
   for file in package.c_files {
     binary.write_text(file.path.strip_prefix(directory_prefix).unwrap_or(file.path), sink: mut encoder)
-    workspace.write_length_prefixed_bytes(mut encoder, hash_content(file.content, cached_hashes))
+    workspace.write_length_prefixed_bytes(mut encoder, hash_content(file.content))
   }
   workspace.sha256_bytes(own encoder.finish())
 }
 
 type PackageFiles(entries: List[ProjectFileEntry], source_hash: List[UInt8])
-
-type CollectedSources(
-  package_files: Map[path.Package, PackageFiles],
-  package_sources: List[database.PackageSource],
-  loaded_sources: Map[identity.FileId, List[UInt8]],
-)
 
 fn list_source_dependencies(package_graph: visibility.PackageGraph, package: project.Package) -> List[database.SourceDependency] {
   var dependencies: List[database.SourceDependency] = package.dependencies.map(fn(dependency) {
@@ -232,109 +170,21 @@ fn list_source_dependencies(package_graph: visibility.PackageGraph, package: pro
 }
 
 fn collect_package_sources(
-  store: mut database.Store,
   package_graph: visibility.PackageGraph,
   all_packages: List[project.Package],
   ordered_indices: List[UInt64],
   targets: List[path.Package],
   prebuilt_packages: Set[path.Package],
   paths: mut Map[identity.FileId, String],
-) -> Result[CollectedSources, pipeline.Failure]
-  can environment.Read, files.Read, panic, run_forever, tasks.Run
+) -> (Map[path.Package, PackageFiles], List[database.PackageSource])
 {
-  var disk_paths: List[String] = []
-  var seen_disk_paths: Set[String] = []
-  for index in ordered_indices {
-    let package = all_packages[index]
-    if prebuilt_packages.contains(package.name) && !targets.contains(package.name) { continue }
-    for package_file in package.files {
-      if package_file.content is OnDisk(path: disk_path, ..) {
-        let key = format.path(disk_path)
-        if mut seen_disk_paths.insert_new(copy key) { mut disk_paths.push(own key) }
-      }
-    }
-    for file in package.c_files {
-      if file.content is OnDisk(path: disk_path, ..) {
-        let key = format.path(disk_path)
-        if mut seen_disk_paths.insert_new(copy key) { mut disk_paths.push(own key) }
-      }
-    }
-  }
-  let stored_stats = mut store.read_file_stats(disk_paths).map_error(fn(error) { pipeline.Failure.Store(own error) })?
-  var cached_hashes: Map[String, List[UInt8]] = Map.with_capacity(disk_paths.length())
-  var jobs: List[DiskReadJob] = []
-  var queued_paths: Set[String] = []
-  for index in ordered_indices {
-    let package = all_packages[index]
-    if prebuilt_packages.contains(package.name) && !targets.contains(package.name) { continue }
-    for package_file in package.files {
-      if package_file.content is OnDisk(path: disk_path, stamp) {
-        let key = format.path(disk_path)
-        match stored_stats.get(key) {
-          Some(stored) if stored.size == stamp.size && stored.modified_nanoseconds == stamp.modified_nanoseconds => {
-            mut cached_hashes.insert(own key, value: copy stored.source_hash)
-          }
-          _ => if mut queued_paths.insert_new(copy key) {
-            mut jobs.push(DiskReadJob(
-              disk_path: copy disk_path,
-              own key,
-              stamp,
-              file_id: Some(identity.make_file_id(package_file.file)),
-            ))
-          }
-        }
-      }
-    }
-    for file in package.c_files {
-      if file.content is OnDisk(path: disk_path, stamp) {
-        let key = format.path(disk_path)
-        match stored_stats.get(key) {
-          Some(stored) if stored.size == stamp.size && stored.modified_nanoseconds == stamp.modified_nanoseconds => {
-            mut cached_hashes.insert(own key, value: copy stored.source_hash)
-          }
-          _ => if mut queued_paths.insert_new(copy key) {
-            mut jobs.push(DiskReadJob(
-              disk_path: copy disk_path,
-              own key,
-              stamp,
-              file_id: None,
-            ))
-          }
-        }
-      }
-    }
-  }
-  var loaded_sources: Map[identity.FileId, List[UInt8]] = [:]
-  if !jobs.is_empty() {
-    let worker_count = environment.platform().processor_count
-    let outcomes = read_changed_disk_files(own jobs, worker_count).map_error(fn(message) {
-      pipeline.Failure.CannotRead(own message)
-    })?
-    var updated_stats: Map[String, database.DiskFileStat] = Map.with_capacity(outcomes.length())
-    for outcome in own outcomes {
-      let (key, stamp, source_hash, file_id, bytes) = own outcome
-      mut updated_stats.insert(
-        copy key,
-        value: database.DiskFileStat(
-          size: stamp.size,
-          modified_nanoseconds: stamp.modified_nanoseconds,
-          source_hash: copy source_hash,
-        ),
-      )
-      mut cached_hashes.insert(own key, value: own source_hash)
-      if file_id is Some(id) && own bytes is Some(file_bytes) {
-        mut loaded_sources.insert(id, value: own file_bytes)
-      }
-    }
-    mut store.write_file_stats(updated_stats).map_error(fn(error) { pipeline.Failure.Store(own error) })?
-  }
   var package_sources: List[database.PackageSource] = List.with_capacity(ordered_indices.length())
   var package_files: Map[path.Package, PackageFiles] = Map.with_capacity(ordered_indices.length())
   for index in ordered_indices {
-    let package = all_packages[index]
+    let Some(package) = all_packages.get(index) else { continue }
     if prebuilt_packages.contains(package.name) && !targets.contains(package.name) { continue }
-    let entries = collect_project_file_entries(package, cached_hashes, mut paths)
-    let source_hash = compute_package_source_hash(entries, package, cached_hashes)
+    let entries = collect_project_file_entries(package, mut paths)
+    let source_hash = compute_package_source_hash(entries, package)
     mut package_sources.push(database.PackageSource(
       name: package.name.to_string(),
       source_hash: copy source_hash,
@@ -342,14 +192,10 @@ fn collect_package_sources(
     ))
     mut package_files.insert(copy package.name, value: PackageFiles(own entries, own source_hash))
   }
-  Ok(CollectedSources(own package_files, own package_sources, own loaded_sources))
+  (own package_files, own package_sources)
 }
 
-fn collect_project_file_entries(
-  package: project.Package,
-  cached_hashes: Map[String, List[UInt8]],
-  paths: mut Map[identity.FileId, String],
-) -> List[ProjectFileEntry] {
+fn collect_project_file_entries(package: project.Package, paths: mut Map[identity.FileId, String]) -> List[ProjectFileEntry] {
   var entries: List[ProjectFileEntry] = List.with_capacity(package.files.length())
   for package_file in package.files {
     let file_id = identity.make_file_id(package_file.file)
@@ -359,7 +205,7 @@ fn collect_project_file_entries(
         file_id,
         canonical_path: "${package_file.file.to_string()}",
         module: "${package_file.file.module_path.to_string()}",
-        source_hash: hash_content(package_file.content, cached_hashes),
+        source_hash: hash_content(package_file.content),
       ),
     )
   }
@@ -538,15 +384,15 @@ fn build_package_file_inputs(
 }
 
 fn recover_pending_files(
+  store: mut database.Store,
   invalid: List[database.PendingDefinition],
   packages: List[project.Package],
   package_graph: visibility.PackageGraph,
   symbols: mut resolve.SymbolTable,
   files: mut parsed.Files,
   declarations: mut names.DeclarationTable,
-  loaded_sources: mut Map[identity.FileId, List[UInt8]],
-) -> Result[List[identity.DefinitionId], pipeline.Failure]
-  can files.Read, panic
+) -> Result[List[identity.DefinitionId], kv.Error]
+  can panic, run_forever
 {
   var missing: Set[identity.FileId] = []
   for item in invalid {
@@ -558,8 +404,8 @@ fn recover_pending_files(
       for file in package.files {
         let file_id = identity.make_file_id(file.file)
         if !missing.contains(file_id) { continue }
-        let file_source = decode_package_file(file, file_id, mut loaded_sources)?
-        let input = reparse(file.file, own file_source).map_error(fn(error) { pipeline.Failure.Store(own error) })?
+        let file_source = decode_package_file(mut store, file, file_id)?
+        let input = reparse(file.file, own file_source)?
         for entry in resolve.list_entries(input.syntax_file) {
           mut symbols.insert_entry(file.file.module_path, entry.name, copy entry)
         }
@@ -571,13 +417,13 @@ fn recover_pending_files(
   var pending: List[identity.DefinitionId] = List.with_capacity(invalid.length())
   for item in invalid {
     let Some(declaration) = declarations.declarations.get(item.key.stable_key()) else {
-      return Err(pipeline.Failure.Store(database.corrupt("Missing pending declaration for ${item.key.stable_key().to_string()}")))
+      return Err(database.corrupt("Missing pending declaration for ${item.key.stable_key().to_string()}"))
     }
     if declaration.header.id != item.key {
-      return Err(pipeline.Failure.Store(database.corrupt("Wrong kind for pending declaration ${item.key.stable_key().to_string()}")))
+      return Err(database.corrupt("Wrong kind for pending declaration ${item.key.stable_key().to_string()}"))
     }
     if declaration.header.file != item.file {
-      return Err(pipeline.Failure.Store(database.corrupt("Wrong file for pending declaration ${item.key.stable_key().to_string()}")))
+      return Err(database.corrupt("Wrong file for pending declaration ${item.key.stable_key().to_string()}"))
     }
     mut pending.push(declaration.header.id)
   }
@@ -635,34 +481,13 @@ type ParsedPackage(
   unchanged: Set[identity.FileId],
 )
 
-fn decode_package_file(
-  package_file: project.PackageFile,
-  file_id: identity.FileId,
-  loaded_sources: mut Map[identity.FileId, List[UInt8]],
-) -> Result[source.Source, pipeline.Failure]
-  can files.Read
-{
-  if mut loaded_sources.take(file_id) is Some(bytes) {
-    return Ok(source.Source.decode_owned(package_file.path, own bytes))
-  }
-  match package_file.content {
-    Bytes(bytes) => Ok(source.Source.decode(package_file.path, bytes))
-    OnDisk(path: disk_path, ..) => {
-      let bytes = files.read(disk_path).map_error(fn(error) {
-        pipeline.Failure.CannotRead("could not read `${format.path(disk_path)}`: ${format.system_error(error)}")
-      })?
-      Ok(source.Source.decode_owned(package_file.path, own bytes))
-    }
-  }
-}
-
 internal fn prepare_and_sync_frontend(
   all_packages: List[project.Package],
   target_packages: List[path.Package],
   store: mut database.Store,
   prebuilt_packages: Set[path.Package],
 ) -> Result[Prepared, pipeline.Failure]
-  can environment.Read, files.Read, panic, run_forever, tasks.Run
+  can panic, run_forever
 {
   let package_graph = frontend.make_package_graph(all_packages)
   let checked_packages = graph.Graph.from_successors(package_graph.dependencies_by_package).reachable(target_packages)
@@ -714,9 +539,9 @@ internal fn prepare_and_sync_frontend(
   var stored_files_count: UInt64 = 0
 
   workspace.report_stage(workspace.Stage.HashSources)
-  var (package_files, package_sources, loaded_sources) = own collect_package_sources(
-    mut store, package_graph, all_packages, ordered_indices, target_packages, prebuilt_packages, mut file_table.sources.paths,
-  )?
+  let package_files, package_sources = collect_package_sources(
+    package_graph, all_packages, ordered_indices, target_packages, prebuilt_packages, mut file_table.sources.paths,
+  )
   workspace.report_stage(workspace.Stage.SyncPackages)
   let synced = mut store.sync_packages(package_sources).map_error(fn(error) { pipeline.Failure.Store(own error) })?
   let synced_ids = synced.map(fn(package) { package.package_id })
@@ -769,14 +594,14 @@ internal fn prepare_and_sync_frontend(
     Err(error) => return Err(pipeline.Failure.Store(own error))
   }
   for index in ordered_indices {
-    let package = all_packages[index]
+    let Some(package) = all_packages.get(index) else { continue }
     for package_file in package.files {
       if !warm { mut symbol_table.add_module(copy package_file.file.module_path) }
     }
   }
   var parsed_packages: List[ParsedPackage] = []
   for index in ordered_indices {
-    let package = all_packages[index]
+    let Some(package) = all_packages.get(index) else { continue }
     let package_id = database.package_id(package.name.to_string())
     mut session.package_ids.insert(copy package.name, value: package_id)
     mut session.active_package_ids.push(package_id)
@@ -806,7 +631,8 @@ internal fn prepare_and_sync_frontend(
       if unchanged.contains(file_id) {
         continue
       }
-      let file_source = decode_package_file(package_file, file_id, mut loaded_sources)?
+      let file_source = decode_package_file(mut store, package_file, file_id)
+        .map_error(fn(error) { pipeline.Failure.Store(own error) })?
       workspace.report_step(
         workspace.Stage.Parse,
         completed: parsed_files_count,
@@ -932,8 +758,8 @@ internal fn prepare_and_sync_frontend(
       Err(error) => return Err(pipeline.Failure.Store(own error))
     }
     pending = recover_pending_files(
-      keys, all_packages, package_graph, mut symbol_table, mut file_table, mut declaration_table, mut loaded_sources,
-    )?
+      mut store, keys, all_packages, package_graph, mut symbol_table, mut file_table, mut declaration_table,
+    ).map_error(fn(error) { pipeline.Failure.Store(own error) })?
   }
   workspace.report_stage(workspace.Stage.CheckPackageGrants)
   let invalid = find_invalid_grants(mut store, package_graph, all_packages, synced_packages)

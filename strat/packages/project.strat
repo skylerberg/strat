@@ -1,3 +1,5 @@
+use schedule
+use standard.cryptography
 use standard.environment
 use standard.ordering
 use standard.tasks
@@ -14,6 +16,7 @@ public type FileStamp(size: UInt64, modified_nanoseconds: Int64)
 
 public type FileContent =
   | Bytes(bytes: List[UInt8])
+  | Hashed(path: files.Path, hash: List[UInt8])
   | OnDisk(path: files.Path, stamp: FileStamp)
 
 public fn FileContent.read_bytes(self) -> Result[List[UInt8], SystemError]
@@ -21,26 +24,11 @@ public fn FileContent.read_bytes(self) -> Result[List[UInt8], SystemError]
 {
   match self {
     Bytes(bytes) => Ok(copy bytes)
-    OnDisk(path, ..) => files.read(path)
+    Hashed(path, ..) | OnDisk(path, ..) => files.read(path)
   }
 }
 
-public fn FileContent.into_bytes(own self) -> Result[List[UInt8], SystemError]
-  can files.Read
-{
-  match own self {
-    Bytes(bytes) => Ok(own bytes)
-    OnDisk(path, ..) => files.read(path)
-  }
-}
-
-type InputContent =
-  | Manifest(bytes: List[UInt8])
-  | DiskFile(path: files.Path, stamp: FileStamp)
-
-type InputFile(path: String, content: InputContent)
-
-type DirectoryInputs(directory: String, inputs: List[InputFile])
+type InputFile(path: String, content: FileContent)
 
 public type CFile(path: String, directory: String, content: FileContent)
 
@@ -314,7 +302,7 @@ fn lay_out_inputs(inputs: own List[InputFile]) -> Layout {
   var problems: List[Problem] = []
   var directories: Map[String, Option[String]] = Map.with_capacity(8)
   for input in inputs {
-    if input.content is Manifest(bytes) && files.Path.new(input.path).file_name() == Some(manifest_file()) {
+    if input.content is Bytes(bytes) && files.Path.new(input.path).file_name() == Some(manifest_file()) {
       mut directories.insert(find_parent(input.path).unwrap_or(""), value: String.from_utf8(copy bytes).ok())
     }
   }
@@ -443,13 +431,12 @@ fn lay_out_inputs(inputs: own List[InputFile]) -> Layout {
   var misnamed_modules: List[MisnamedModule] = []
   for input in own inputs {
     let (path: input_path, content) = own input
-    let DiskFile(path: disk_path, stamp) = own content else { continue }
-    let file_content = FileContent.OnDisk(path: own disk_path, stamp)
+    if files.Path.new(input_path).file_name() == Some(manifest_file()) { continue }
     if is_c_file(input_path) {
       if locate_in_package(input_path, is_package: fn(candidate) { directories.contains(candidate) }) is Some(located)
         && packages_by_directory.contains(located.directory)
       {
-        mut c_files.push(CFile(path: own input_path, directory: own located.directory, content: own file_content))
+        mut c_files.push(CFile(path: own input_path, directory: own located.directory, content: own content))
       }
       continue
     }
@@ -467,7 +454,7 @@ fn lay_out_inputs(inputs: own List[InputFile]) -> Layout {
               file: source_path(
                 package.name, directories: own located.modules, own located.stem,
               ),
-              content: own file_content,
+              content: own content,
             )
             match find_misnamed_module(source) {
               Some(misnamed) => mut misnamed_modules.push(own misnamed)
@@ -919,7 +906,7 @@ fn scan_directory(
         let full_path = root.join(relative_path)
         if entry.name == manifest_file() {
           let bytes = files.read(full_path)?
-          mut inputs.push(InputFile(path: own relative_path, content: InputContent.Manifest(own bytes)))
+          mut inputs.push(InputFile(path: own relative_path, content: FileContent.Bytes(own bytes)))
         } else {
           let metadata = files.metadata(full_path)?
           let stamp = FileStamp(
@@ -928,7 +915,7 @@ fn scan_directory(
           )
           mut inputs.push(InputFile(
             path: own relative_path,
-            content: InputContent.DiskFile(path: own full_path, stamp),
+            content: FileContent.OnDisk(path: own full_path, stamp),
           ))
         }
       }
@@ -947,62 +934,33 @@ fn collect_input_files(
   is_input: fn(String) -> Bool,
   links: mut List[String],
 ) -> Result[List[InputFile], SystemError]
-  can environment.Read, files.Read, run_forever, tasks.Run
+  can environment.Read, files.Read, panic, run_forever, tasks.Run
 {
   let workers = ordering.min(ordering.max(environment.platform().processor_count, 1), 64)
   var inputs: List[InputFile] = []
-  if workers <= 1 {
-    var pending: List[String] = [copy ""]
-    while mut pending.try_pop() is Some(relative_directory) {
-      var scan = scan_directory(root, relative_directory, is_package_directory, is_input)?
-      mut inputs.append(own scan.inputs)
-      mut links.append(own scan.links)
-      mut scan.subdirectories.reverse()
-      mut pending.append(own scan.subdirectories)
-    }
-    mut inputs.sort_by_stable(fn(left, right) { ordering.compare(left.path, right.path) })
-    return Ok(own inputs)
-  }
-  let queue_capacity = 2 * workers
-  let ready: tasks.Channel[String] = tasks.Channel.new(capacity: queue_capacity)
-  let completed: tasks.Channel[Result[DirectoryScan, SystemError]] = tasks.Channel.new(capacity: queue_capacity)
   var failure: Option[SystemError] = None
-  concurrent {
-    concurrent for _ in 0..workers {
-      while ready.receive() is Some(relative_directory) {
-        let _ = completed.send(scan_directory(root, relative_directory, is_package_directory, is_input))
-      }
-    }
-    {
-      var pending: List[String] = [copy ""]
-      var in_flight: UInt64 = 0
-      while true {
-        while failure is None && in_flight < queue_capacity && mut pending.try_pop() is Some(relative_directory) {
-          if ready.send(own relative_directory) is Ok(_) {
-            in_flight += 1
+  schedule.run_closure(
+    roots: [copy ""],
+    worker_count: workers,
+    start: fn(_) { Unit },
+    work: fn(_, relative_directory) {
+      scan_directory(root, relative_directory, is_package_directory, is_input)
+    },
+    absorb: fn(outcomes) modifies inputs, links, failure {
+      var next: List[String] = []
+      for outcome in own outcomes {
+        match own outcome {
+          Ok(scan) => if failure is None {
+            mut inputs.append(own scan.inputs)
+            mut links.append(own scan.links)
+            mut next.append(own scan.subdirectories)
           }
-        }
-        if in_flight == 0 { break }
-        match completed.receive() {
-          None => break
-          Some(outcome) => {
-            in_flight -= 1
-            match own outcome {
-              Ok(scan) => if failure is None {
-                mut inputs.append(own scan.inputs)
-                mut links.append(own scan.links)
-                var subdirectories = own scan.subdirectories
-                mut subdirectories.reverse()
-                mut pending.append(own subdirectories)
-              }
-              Err(error) => if failure is None { failure = Some(error) }
-            }
-          }
+          Err(error) => if failure is None { failure = Some(error) }
         }
       }
-      ready.close()
-    }
-  }
+      own next
+    },
+  )
   if failure is Some(error) { return Err(error) }
   mut inputs.sort_by_stable(fn(left, right) { ordering.compare(left.path, right.path) })
   mut links.sort()
@@ -1010,7 +968,7 @@ fn collect_input_files(
 }
 
 internal fn load_project(root: files.Path, is_input: fn(String) -> Bool) -> Result[Project, SystemError]
-  can environment.Read, files.Read, run_forever, tasks.Run
+  can environment.Read, files.Read, panic, run_forever, tasks.Run
 {
   let resolved_root = files.resolve(root)?
   var links: List[String] = []
@@ -1102,7 +1060,7 @@ public fn load_single_file(file_path: files.Path) -> Result[Project, SystemError
 }
 
 public fn discover_project(directory: files.Path) -> Result[Option[Project], SystemError]
-  can environment.Read, files.Read, run_forever, tasks.Run
+  can environment.Read, files.Read, panic, run_forever, tasks.Run
 {
   match find_project_root(directory)? {
     None => Ok(None)
@@ -1111,4 +1069,105 @@ public fn discover_project(directory: files.Path) -> Result[Option[Project], Sys
       Ok(Some(own project))
     }
   }
+}
+
+public type DiskFileHash(path: String, stamp: FileStamp, hash: List[UInt8])
+
+type DiskReadJob(
+  package_index: UInt64,
+  file_index: UInt64,
+  is_c_file: Bool,
+  disk_path: files.Path,
+  key: String,
+  stamp: FileStamp,
+)
+
+type DiskReadResult(
+  package_index: UInt64,
+  file_index: UInt64,
+  is_c_file: Bool,
+  key: String,
+  stamp: FileStamp,
+  hash: List[UInt8],
+  content: FileContent,
+)
+
+fn read_disk_job(job: own DiskReadJob) -> Result[DiskReadResult, String]
+  can files.Read
+{
+  let (package_index, file_index, is_c_file, disk_path, key, stamp) = own job
+  let bytes = files.read(disk_path).map_error(fn(error) {
+    "could not read `${format.path(disk_path)}`: ${format.system_error(error)}"
+  })?
+  let digest = cryptography.sha256(bytes)
+  let hash = copy digest[..]
+  let content = if is_c_file {
+    FileContent.Hashed(path: own disk_path, hash: copy hash)
+  } else {
+    FileContent.Bytes(own bytes)
+  }
+  Ok(DiskReadResult(package_index, file_index, is_c_file, own key, stamp, own hash, own content))
+}
+
+public fn resolve_disk_files(
+  packages: mut List[Package],
+  find_cached: fn(String, Option[path.FilePath], FileStamp) -> Option[List[UInt8]],
+) -> Result[List[DiskFileHash], String]
+  can environment.Read, files.Read, panic, run_forever, tasks.Run
+{
+  var jobs: List[DiskReadJob] = []
+  for package_index in 0..packages.length() {
+    for file_index in 0..packages[package_index].files.length() {
+      if packages[package_index].files[file_index].content is OnDisk(path: disk_path, stamp) {
+        let key = format.path(disk_path)
+        match find_cached(key, Some(packages[package_index].files[file_index].file), stamp) {
+          Some(hash) => {
+            packages[package_index].files[file_index].content = FileContent.Hashed(path: copy disk_path, hash: own hash)
+          }
+          None => mut jobs.push(DiskReadJob(
+            package_index, file_index, is_c_file: false, disk_path: copy disk_path, own key, stamp,
+          ))
+        }
+      }
+    }
+    for file_index in 0..packages[package_index].c_files.length() {
+      if packages[package_index].c_files[file_index].content is OnDisk(path: disk_path, stamp) {
+        let key = format.path(disk_path)
+        match find_cached(key, None, stamp) {
+          Some(hash) => {
+            packages[package_index].c_files[file_index].content = FileContent.Hashed(path: copy disk_path, hash: own hash)
+          }
+          None => mut jobs.push(DiskReadJob(
+            package_index, file_index, is_c_file: true, disk_path: copy disk_path, own key, stamp,
+          ))
+        }
+      }
+    }
+  }
+  if jobs.is_empty() { return Ok([]) }
+  let workers = ordering.min(ordering.max(environment.platform().processor_count, 1), 64)
+  let outcomes = schedule.run_each(
+    own jobs,
+    worker_count: workers,
+    weigh: fn(job) { ordering.min(job.stamp.size, 1_000_000) + 1 },
+    work: fn(job) { read_disk_job(own job) },
+  )
+  var loaded: List[DiskFileHash] = List.with_capacity(outcomes.length())
+  for outcome in own outcomes {
+    let (package_index, file_index, is_c_file, key, stamp, hash, content) = own outcome?
+    if is_c_file {
+      packages[package_index].c_files[file_index].content = own content
+    } else {
+      packages[package_index].files[file_index].content = own content
+    }
+    mut loaded.push(DiskFileHash(path: own key, stamp, own hash))
+  }
+  Ok(own loaded)
+}
+
+public fn load_all_files(packages: mut List[Package]) -> Result[Unit, String]
+  can environment.Read, files.Read, panic, run_forever, tasks.Run
+{
+  let _ = resolve_disk_files(mut packages, find_cached: fn(_, _, _) { None })?
+  Ok(Unit)
 }

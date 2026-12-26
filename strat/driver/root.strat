@@ -649,10 +649,58 @@ fn report_check_failure(failure: own CheckFailure, is_colored: Bool, is_json: Bo
   }
 }
 
+fn load_changed_sources(
+  store: mut database.Store,
+  packages: mut List[project.Package],
+) -> Result[Unit, CheckFailure]
+  can environment.Read, files.Read, panic, run_forever, tasks.Run
+{
+  var requests: List[(String, Option[identity.FileId])] = []
+  for package in packages {
+    for file in package.files {
+      if file.content is OnDisk(path: disk_path, ..) {
+        mut requests.push((format.path(disk_path), Some(identity.make_file_id(file.file))))
+      }
+    }
+    for file in package.c_files {
+      if file.content is OnDisk(path: disk_path, ..) {
+        mut requests.push((format.path(disk_path), None))
+      }
+    }
+  }
+  let stored = mut store.read_file_stats(requests).map_error(fn(error) { CheckFailure.Store(own error) })?
+  let loaded = project.resolve_disk_files(
+    mut packages,
+    find_cached: fn(key, _, stamp) {
+      match stored.get(key) {
+        Some(cached) if cached.size == stamp.size && cached.modified_nanoseconds == stamp.modified_nanoseconds =>
+          Some(copy cached.source_hash)
+        _ => None
+      }
+    },
+  ).map_error(fn(message) { CheckFailure.CannotRun(own message) })?
+  if !loaded.is_empty() {
+    var updated: Map[String, database.DiskFileStat] = Map.with_capacity(loaded.length())
+    for entry in own loaded {
+      let (path: key, stamp, hash) = own entry
+      mut updated.insert(
+        own key,
+        value: database.DiskFileStat(
+          size: stamp.size,
+          modified_nanoseconds: stamp.modified_nanoseconds,
+          source_hash: own hash,
+        ),
+      )
+    }
+    mut store.write_file_stats(updated).map_error(fn(error) { CheckFailure.Store(own error) })?
+  }
+  Ok(Unit)
+}
+
 fn run_checked_stages(
   store: mut database.Store,
   project_root: files.Path,
-  all_packages: List[project.Package],
+  all_packages: mut List[project.Package],
   target_packages: List[path.Package],
   skip_proofs: Bool,
   proof_share: Option[Share],
@@ -663,6 +711,8 @@ fn run_checked_stages(
 ) -> Result[(CheckedProgram, foreign_pass.Declarations, workspace.DatabaseSession), CheckFailure]
   can time.Clock, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
+  workspace.report_stage(workspace.Stage.HashSources)
+  load_changed_sources(mut store, mut all_packages)?
   let prebuilt_packages: Set[path.Package] = if uses_prebuilt_standard { [copy path.standard_package()] } else { [] }
   var file_table, session, entry_points, core_definitions = match pipeline.check_program(
     all_packages,
@@ -674,14 +724,12 @@ fn run_checked_stages(
       (own program.sources, own program.session, own program.entries, own program.definitions)
     Err(Rejected(errors, ..)) => return Err(CheckFailure.Rejected(own errors))
     Err(InvalidGrants(problems)) => return Err(CheckFailure.InvalidGrants(own problems))
-    Err(CannotRead(message)) => return Err(CheckFailure.CannotRun(own message))
     Err(Store(error)) => return Err(CheckFailure.Store(own error))
   }
   workspace.report_stage(workspace.Stage.LoadForeign)
   let foreign_declarations = match foreign_pass.load(mut store, session, mut file_table, project_root, all_packages) {
     Ok(loaded) => own loaded
     Err(Rejected(reported)) => return Err(CheckFailure.Rejected(workspace.render_errors(file_table, own reported)))
-    Err(CannotRead(message)) => return Err(CheckFailure.CannotRun(own message))
     Err(Store(error)) => return Err(CheckFailure.Store(own error))
   }
   let analyzed = match compilation.lower_and_check(
@@ -767,8 +815,8 @@ type CheckedTarget(
   program_name: Option[String],
 )
 
-fn CheckedTarget.name_program(self, entry: EntryPoint) -> String {
-  match self.program_name {
+fn name_program(program_name: Option[String], entry: EntryPoint) -> String {
+  match program_name {
     Some(name) => copy name
     None => "${entry.package.to_string()}"
   }
@@ -872,7 +920,7 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
 fn run_checked_target(
   options: CliOptions,
   command: CheckedCommand,
-  target: CheckedTarget,
+  target: own CheckedTarget,
   is_colored: Bool,
 ) -> CommandOutcome
   can time.Clock, console.All, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run, system.foreign_io
@@ -897,7 +945,7 @@ fn run_checked_target(
   execute_checked_command(
     options,
     command,
-    target,
+    own target,
     is_colored,
     mut store,
   )
@@ -917,7 +965,6 @@ fn compile_foreign_code(
   match foreign_pass.compile(mut store, mut file_table, c_compiler, build_profile, declarations, earlier: []) {
     Ok(units) => Ok(own units)
     Err(Store(error)) => Err(CheckFailure.Store(own error))
-    Err(CannotRead(message)) => Err(CheckFailure.CannotRun(own message))
     Err(Rejected(reported)) => Err(CheckFailure.Rejected(workspace.render_errors(file_table, own reported)))
   }
 }
@@ -931,16 +978,20 @@ fn retain_build_inputs(program: own CheckedProgram) -> preparation.Checked {
 fn execute_checked_command(
   options: CliOptions,
   command: CheckedCommand,
-  target: CheckedTarget,
+  target: own CheckedTarget,
   is_colored: Bool,
   store: mut database.Store,
 ) -> CommandOutcome
   can time.Clock, console.All, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run, system.foreign_io
 {
-  let project_root = target.project_root
-  let working_directory = target.working_directory
+  let project_root = copy target.project_root
+  let working_directory = copy target.working_directory
   let x86_64 = target.x86_64
-  let all_packages = target.all_packages
+  let time_limit_ms = target.time_limit_ms
+  let uses_prebuilt_standard = target.standard_archive is Some(_)
+  let program_name = copy target.program_name
+  let initial_target_packages = copy target.target_packages
+  var all_packages = own target.all_packages
   let selected_paths = match command {
     TestCommand(written_paths, ..) => match resolve_selected_paths(working_directory, written_paths) {
       Ok(resolved) => own resolved
@@ -950,7 +1001,7 @@ fn execute_checked_command(
   }
   let target_packages = narrow_target_packages_for_paths(
     all_packages,
-    target.target_packages,
+    initial_target_packages,
     project_root: shown_path.resolve_real_path(project_root),
     selected_paths: selected_paths,
   )
@@ -969,21 +1020,21 @@ fn execute_checked_command(
   let choose_entries: fn(pipeline.EntryPoints) -> Option[entries.Entries] = fn(declared) {
     match command {
       CheckCommand(..) => None
-      TestCommand(..) => Some(entries.Entries.Tests(tests: copy declared.tests, time_limit: target.time_limit_ms))
+      TestCommand(..) => Some(entries.Entries.Tests(tests: copy declared.tests, time_limit: time_limit_ms))
       _ => if declared.mains.length() == 1 { Some(entries.Entries.Program(declared.mains[0])) } else { None }
     }
   }
   let checked_stages = run_checked_stages(
     mut store,
-    target.project_root,
-    all_packages,
+    project_root,
+    mut all_packages,
     target_packages,
     skip_proofs: options.skip_proofs,
     proof_share: proof_share,
     needs_reliance: !(command is CheckCommand(..)),
     needs_prover_roots: !options.skip_proofs || export_package_path is Some(_),
     choose_entries,
-    uses_prebuilt_standard: target.standard_archive is Some(_),
+    uses_prebuilt_standard,
   )
   var program, foreign_declarations, session = match own checked_stages {
     Ok(checked) => own checked
@@ -1034,7 +1085,7 @@ fn execute_checked_command(
       }
       let output_path = match output {
         Some(written) => shown_path.place_path(working_directory, written)
-        None => working_directory.join(target.name_program(entry))
+        None => working_directory.join(name_program(program_name, entry))
       }
       let built = codegen_pass.build_main(
         project_root,
@@ -1153,7 +1204,7 @@ fn execute_checked_command(
         Ok(directory) => own directory
         Err(message) => return report_cannot_run(message)
       }
-      let installed_name = codegen_pass.name_installed_program(target.name_program(entry), binary_name)
+      let installed_name = codegen_pass.name_installed_program(name_program(program_name, entry), binary_name)
       let outcome = codegen_pass.run_install_command(
         project_root,
         foreign_declarations,
