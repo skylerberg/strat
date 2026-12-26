@@ -2344,7 +2344,8 @@ its arguments' values after the call.
 
 Allocations are counted in the source, for the values of the program: an owned
 text literal that is not empty is one allocation, and a literal that is only
-read is none. The records that a scheduler keeps for its tasks are not counted.
+read is none. The same holds for the reflected name of a type or a member. The
+records that a scheduler keeps for its tasks are not counted.
 
 A weighted invocation count sums an integer expression over calls to a
 callback. The verifier proves the expression nonnegative at each invocation.
