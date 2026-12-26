@@ -120,8 +120,11 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 ### Variables, constants, and naming
 
 - `let` binds an immutable variable; `var` binds a mutable variable.
-- Values, functions, fields, and modules use `lower_snake_case`; types,
-  variants, bounds, and capabilities use `UpperCamelCase`.
+- Values, functions, fields, and modules use lowercase identifiers
+  (`[a-z][a-z0-9_]*`). Use `lower_snake_case` by convention. Consecutive
+  and trailing underscores are valid, as in `user__name` and `match_`.
+- Types, variants, bounds, and capabilities use `UpperCamelCase`
+  (`[A-Z][a-zA-Z0-9]*`).
 - A local binding shadows an earlier binding of the same name until the
   end of its scope. In `let x = f(x)`, the argument refers to the previous
   `x`. Each parameter list, pattern, or set of concurrent branches must
@@ -1471,7 +1474,7 @@ Public signatures cannot mention private or internal types.
 ### Packages, capability grants, and projects
 
 A package manifest (`strat.toml`) declares the package name (one or more
-`lower_snake_case` parts joined by `.`, such as `app` or `acme.geometry`),
+lowercase identifiers joined by `.`, such as `app` or `acme.geometry`),
 language version, and dependency capability grants:
 
 ```toml
