@@ -11,13 +11,6 @@ A fix makes stage1 satisfy the claim, adds a stage1 unit test, and removes the e
 
 ## Pass architecture and missing infrastructure
 
-### Unknown manifest capability grants
-
-`resolve.resolve_grant` in `strat/type_checker/resolve/grants.strat` collects unresolvable bare grant names (such as granting `Ledger` instead of `store.ledger.Ledger`) into `Grant.unknown`, and `project_diagnostics.Problem.UngrantedCapability` already defines the diagnostic.
-`strat/pipeline/frontend_database.strat` never emits `Grant.unknown`, so only `capabilities.not_granted` appears at the call site.
-
-- `stage0/test/capabilities_tests.ml:304`
-
 ### Core-IR invariant linter
 
 Stage1 has no pass equivalent to stage0's `Core_lint` to check core-IR invariants (operand and expression type agreement, declared locals, and call argument/parameter agreement).
@@ -27,8 +20,8 @@ Malformed core forms produced by lowering therefore reach later passes unchecked
 
 ### Unstructured compiler bug reports
 
-Stage1 reports internal compiler bugs with `Panic.crash`.
-`Panic.crash` carries a message and stack trace, but it omits the compiler stage, an innermost-first context stack (such as `"while lowering example.Point"`), and a catchable representation for in-process tests.
+Stage1 reports internal compiler bugs with `panic`.
+`panic` carries a message and stack trace, but it omits the compiler stage, an innermost-first context stack (such as `"while lowering example.Point"`), and a catchable representation for in-process tests.
 
 - `stage0/test/compiler_bug_tests.ml:7`, `13`, `25`, `35`, `46`; `stage0/test/codegen/failure_tests.ml:113`
 

@@ -348,13 +348,3 @@ claim in its owning pass as the corresponding operation lands.
 - Slicing an array yields a list of its element type. Reject nonsequences.
 - Canonicalize each capability once. An unconditional requirement subsumes
   a conditional requirement for the same capability.
-
-## Retired capability declarations
-
-A `capability` block, an `impl capability` block and `test provide` remain
-in the source until the migration to atomic capabilities. The frontend
-declares each operation of a block as an atomic capability and the block as a
-capability set. It declares each method of an `impl` block as a capability
-method. `Implementation` retains the header of an `impl` block.
-`TestProvider` retains a `test provide` declaration. The migration removes
-both kinds.
