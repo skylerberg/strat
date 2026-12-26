@@ -14,13 +14,16 @@ It makes no promise about elapsed time on a particular machine.
 
 ## Allowances
 
-Full requests receive 64,000,000 units. Reduced requests receive 200,000.
-The [paired calibration run](https://github.com/skylerberg/strat/actions/runs/52005746803)
-compared 35,092 requests. The most expensive completed proof consumed
-56,322,520 units. The candidate retained every definitive answer and
-proved two additional compiler obligations. Ten reduced refutation requests
-exhausted where the baseline returned incomplete. Both outcomes permit fallback.
-Review the distribution of work again when the cost model changes.
+Full requests receive 6,000,000 units. Reduced requests receive 200,000.
+The target for an expensive native attempt is about two seconds. Elapsed
+time depends on the operation mix and the machine. Fallback can take additional
+time. Keep the allowance independent of the clock to preserve reproducibility.
+
+Calibrate on both successful and exhausted queries. Include the list-sort
+cost rejection with a string field and the variable-bit split in the focused
+sample. Both exhaust a full request. A smaller allowance can shift proofs to
+Z3. Compare definitive results before and after fallback, and check the
+queries that neither solver decides.
 
 ## Contracts
 
