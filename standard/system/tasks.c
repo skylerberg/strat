@@ -5,7 +5,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,8 +23,6 @@ void strat_runtime_install_hooks(const void *hooks);
 enum { EVENTS = 64, TIMER_EVENT = 1, SIGNAL_EVENT = 2, READABLE = 1, WRITABLE = 2 };
 
 static uint64_t *pending_signals;
-static pthread_once_t caller_once = PTHREAD_ONCE_INIT;
-static pthread_key_t caller_key;
 static sigset_t signal_set;
 static struct event {
   uint64_t key, readiness;
@@ -34,50 +31,6 @@ static int signal_reader = -1, signal_writer = -1, poller = -1;
 #ifndef __APPLE__
 static int timer = -1;
 #endif
-
-static pthread_mutex_t start_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-void lock_start(void) {
-  if (pthread_mutex_lock(&start_mutex) != 0) abort();
-}
-
-void unlock_start(void) {
-  if (pthread_mutex_unlock(&start_mutex) != 0) abort();
-}
-
-static pthread_cond_t conditions[] = { PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER };
-
-void signal_condition(uint64_t condition) {
-  if (pthread_cond_signal(&conditions[condition]) != 0) abort();
-}
-
-void broadcast_condition(uint64_t condition) {
-  if (pthread_cond_broadcast(&conditions[condition]) != 0) abort();
-}
-
-void await_condition(uint64_t condition, uint64_t mutex) {
-  if (pthread_cond_wait(&conditions[condition], (pthread_mutex_t *)(uintptr_t)mutex) != 0) abort();
-}
-
-static void create_caller_key(void) {
-  if (pthread_key_create(&caller_key, NULL) != 0) abort();
-}
-
-uint64_t find_caller_words(uint64_t count) {
-  if (pthread_once(&caller_once, create_caller_key) != 0) abort();
-  uint64_t *words = pthread_getspecific(caller_key);
-  if (words == NULL) {
-    words = calloc(count, sizeof *words);
-    if (words == NULL || pthread_setspecific(caller_key, words) != 0) abort();
-  }
-  return (uint64_t)(uintptr_t)words;
-}
-
-uint64_t allocate_words(uint64_t count) { return (uint64_t)(uintptr_t)calloc(count, sizeof(uint64_t)); }
-
-void release_words(uint64_t words) { free((void *)(uintptr_t)words); }
-
-uint64_t current_thread(void) { return (uint64_t)(uintptr_t)pthread_self(); }
 
 void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, strat_callback_nothing end,
                    strat_callback_uint64_bool_nothing finish_root) {
@@ -133,34 +86,12 @@ bool start_monitor(void) { return start_thread(&monitor_body); }
 
 bool start_poller(void) { return start_thread(&poller_body); }
 
-void interrupt_thread(uint64_t thread) { pthread_kill((pthread_t)(uintptr_t)thread, SIGURG); }
-
 static void ignore_interrupt(int number) { (void)number; }
 
 bool handle_interrupts(void) {
   struct sigaction action = { .sa_handler = ignore_interrupt };
   sigemptyset(&action.sa_mask);
   return sigaction(SIGURG, &action, NULL) == 0;
-}
-
-void pause_thread(int64_t nanoseconds) {
-  if (nanoseconds <= 0) return;
-  struct timespec duration = {
-    .tv_sec = nanoseconds / INT64_C(1000000000),
-    .tv_nsec = nanoseconds % INT64_C(1000000000),
-  };
-  nanosleep(&duration, NULL);
-}
-
-void yield_thread(void) { sched_yield(); }
-
-uint64_t count_usable_processors(void) {
-#ifdef __linux__
-  cpu_set_t usable;
-  if (sched_getaffinity(0, sizeof usable, &usable) == 0) return (uint64_t)CPU_COUNT(&usable);
-#endif
-  long online = sysconf(_SC_NPROCESSORS_ONLN);
-  return online > 0 ? (uint64_t)online : 1;
 }
 
 #ifdef __APPLE__
