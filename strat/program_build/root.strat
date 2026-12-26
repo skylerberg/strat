@@ -27,6 +27,7 @@ use foreign.units
 use kv
 use packages.manifest
 use mir.signature as callable
+use program_build.browser
 use program_build.preparation
 use program_closure
 use program_closure.implementations as implementations_module
@@ -140,7 +141,7 @@ fn link_foreign(
     .map_error(fn(error) { "cannot find the working directory: ${format.system_error(error)}" })?
   var (shared, archives) = own (shared_libraries.find(c_compiler, system, libraries, working_directory)?)
   var defined: Set[symbol.Symbol] = []
-  for function, origin in origins { if origin.provenance is Runtime(..) { mut defined.insert(function) } }
+  for (function, origin) in origins { if origin.provenance is Runtime(..) { mut defined.insert(function) } }
   var undefined = resolution.list_undefined(objects, defined, shared)
   if !undefined.is_empty() {
     mut archives.append(shared_libraries.find_archives(c_compiler, system)?)
@@ -177,7 +178,7 @@ fn collect_sites(files: locations.SourceMap, origins: Map[symbol.Symbol, program
   var names: List[String] = []
   var file_indices: Map[path.FilePath, UInt64] = [:]
   var tables: Map[symbol.Symbol, SiteTable] = Map.with_capacity(origins.length())
-  for function, origin in origins {
+  for (function, origin) in origins {
     let Written(definition, nodes) = origin.provenance else { continue }
     let (file_path, file_source, ..) = files.read_file_of(definition)
     if !file_indices.contains_key(file_path) {
@@ -220,7 +221,7 @@ fn SiteTables.trace(
 fn list_distinct(origins: Map[symbol.Symbol, program_closure.Origin], linked: List[object.Fragment]) -> Set[symbol.Symbol] {
   var distinct: Set[symbol.Symbol] = []
   for fragment in linked { mut distinct.insert(fragment.symbol) }
-  for function, origin in origins { if origin.provenance is Wrapper(..) { mut distinct.insert(function) } }
+  for (function, origin) in origins { if origin.provenance is Wrapper(..) { mut distinct.insert(function) } }
   own distinct
 }
 
@@ -237,7 +238,7 @@ fn check_lowering(
         mut messages.push("failed to evaluate constant `${definitions.show(constant)}`: ${reason}")
       Unrecorded(definition) =>
         return Err(preparation.Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
-      Unavailable(function, system: Wasi) => mut unavailable.insert(function)
+      Unavailable(function, system: Wasm(_)) => mut unavailable.insert(function)
       Unavailable(function, system) => mut messages.push("`${definitions.show(function)}` requires a library unavailable on ${system.name()}")
       Refused(function, error) => mut messages.push("compiler bug: the body of `${function}` is invalid: ${json.encode(error).expect("a defect holds only identifiers")}")
     }
@@ -268,11 +269,11 @@ fn refuse_unshippable(
 ) -> Result[Unit, preparation.Failure]
   can panic, run_forever
 {
-  let Program(main) = started else { return Ok(Unit) }
+  if started is Tests(..) && !(system is Wasm(Browser)) { return Ok(Unit) }
   let has_tasks = runtime_routines.has_tasks(system)
-  if has_tasks && !(build_profile is Release) { return Ok(Unit) }
-  let refused = refusals.list_refusals(definitions, files, proof_graph, facts, main, unavailable, is_refused: fn(unshippable) {
-    if unshippable is Task { !has_tasks } else { build_profile is Release }
+  if has_tasks && unavailable.is_empty() && !(build_profile is Release) && !(system is Wasm(Browser)) { return Ok(Unit) }
+  let refused = refusals.list_refusals(definitions, files, proof_graph, facts, started.list_definitions(), unavailable, browser: system is Wasm(Browser), is_refused: fn(unshippable) {
+    if unshippable is Task { !has_tasks } else { build_profile is Release && !(started is Tests(..)) }
   })
   if refused.is_empty() { return Ok(Unit) }
   var named = core.Program.empty()
@@ -297,14 +298,14 @@ fn lower_loaded[Code: Storable, capability Finding](
   let definitions = inputs.definitions
   let start = program_closure.Start(entries: own started, code_unit_bytes: target.facts.code_unit_bytes)
   let dispatch = match build_profile, start.entries {
-    Release, Program(main) => implementations_module.find_dispatch(definitions, inputs.reached, main)
+    Release, Program(_) | Reactor(_) => implementations_module.find_dispatch(definitions, inputs.reached, start.entries.list_definitions())
     _, _ => callable.Dispatch.empty()
   }
   let (functions, origins, fragments: static_data, facts, c_functions, failures) = own program_closure.lower(
     inputs, Some(copy start), target.system, dispatch, worker_count: environment.platform().processor_count, generate,
   )
   var unavailable = check_lowering(definitions, failures)?
-  if target.system is Wasi {
+  if target.system is Wasm(_) {
     for function in c_functions { mut unavailable.insert(function) }
   }
   refuse_unshippable(mut store, definitions, files, proof_graph, facts, unavailable, start.entries, target.system, build_profile)?
@@ -319,7 +320,7 @@ fn lower_loaded[Code: Storable, capability Finding](
   var defined = own linked
   let contradict = fn(duplicate: own definitions_module.Duplicate) { fail(describe_duplicate_symbol(duplicate)) }
   mut defined.define_all(generation.render_runtime(target)).map_error(contradict)?
-  for _, fragment in own static_data { mut defined.define(own fragment).map_error(contradict)? }
+  for (_, fragment) in own static_data { mut defined.define(own fragment).map_error(contradict)? }
   let entry = runtime_routines.find_start(start.entries, target.system)
   let linking = linker.Input(definitions: own defined, entry, own distinct, system: target.system, files: [], frames: [:])
   Ok(LoweredBuild(own functions, own linking, own origins, own directories, own unresolved))
@@ -369,8 +370,7 @@ fn store_compiled(
   var fragments: List[object.Fragment] = List.with_capacity(functions.length())
   var writes: List[database.MachineCode] = []
   var unchanged: List[List[UInt8]] = []
-  for symbol, code_entry in own functions {
-    let (owner, compiled) = own code_entry
+  for (symbol, (owner, compiled)) in own functions {
     match own compiled {
       Unchanged => {
         let code = mut remaining.take(StoredKey(owner, function: symbol))
@@ -480,6 +480,14 @@ public fn build_executable[capability Finding](
   let worker_count = environment.platform().processor_count
   let (path, build_profile) = output
   let (program: loaded, files: known_files, proof_graph) = own prepared
+  let uses_tasks = target.system is Wasm(Browser) && loaded.entries.list_definitions().any(fn(root) {
+    callable.signature(loaded.inputs.definitions, root).uses.may_include_tasks()
+  })
+  let exports = runtime_routines.list_exports(loaded.entries, target.system, uses_tasks)
+  let reactor = if loaded.entries is Reactor(functions) { copy functions } else { [] }
+  if !reactor.is_empty() && path.extension() != Some("wasm") {
+    return Err(preparation.Failure.FailedBuild("browser output requires a .wasm extension"))
+  }
   var files = own known_files
   let (code, linking, origins, directories, unresolved) = match build_profile {
     Release => {
@@ -487,7 +495,9 @@ public fn build_executable[capability Finding](
       let (functions, linking, origins, directories, unresolved) = own lower_loaded(
         mut store, own loaded, mut files, find_compiler, proof_graph, target, build_profile, generate: define_function,
       )?
-      let program = program_optimization.LiveProgram.of(own functions, linking.definitions, roots: [linking.entry])
+      var roots = [linking.entry]
+      for exported in exports.values() { mut roots.push(exported) }
+      let program = program_optimization.LiveProgram.of(own functions, linking.definitions, roots)
       let known = program.index_statics(linking.definitions)
       workspace.report_stage(workspace.Stage.Optimize)
       let optimized = generation.optimize_program(own program, known, target.facts, worker_count)
@@ -526,7 +536,13 @@ public fn build_executable[capability Finding](
   mut unlinked.definitions.define_all(own code)
     .map_error(fn(duplicate) { preparation.Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
   workspace.report_stage(workspace.Stage.Link)
-  build.link_executable(path, target.container, target.facts.code_unit_bytes, own unlinked, directories)
+  let imports = build.link_executable(
+    path, target.container, target.facts.code_unit_bytes, own unlinked, directories, own exports,
+    include_names: !(target.system is Wasm(Browser) && build_profile is Release),
+  )
     .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
+  if !reactor.is_empty() {
+    browser.write(path, reactor, imports).map_error(fn(message) { preparation.Failure.FailedBuild(own message) })?
+  }
   Ok(Unit)
 }

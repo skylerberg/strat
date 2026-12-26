@@ -556,8 +556,8 @@ test "moving out of places and scrutinees" {
   `Config.quiet`, or a conventional `default()` constructor (combine with
   `with`, as in `Config.default() with (verbose: true)`).
 - **Tuples** group values by position. A pair such as `(2, true)` has
-  type `(Int64, Bool)`. Both `let number, flag = pair` and
-  `let (number, flag) = pair` bind the components in order. Use `_` to
+  type `(Int64, Bool)`. Tuple patterns require parentheses.
+  `let (number, flag) = pair` binds the components in order. Use `_` to
   discard a component. A parenthesized pattern on a record selects fields
   by name.
 
@@ -1172,6 +1172,18 @@ it needs with `can`, and each caller must have them too, up to `main`. A call of
 an operation is an ordinary call: `time.now()`. `main` receives real runtime
 implementations for its declared capabilities.
 
+Functions and function types can declare several `can` clauses. Each `unless`
+applies only to the preceding capability. For example, the following clauses
+mean `can random.next, panic unless bound > 0`. The caller always needs
+`random.next` and can omit `panic` when it proves `bound > 0`.
+
+```text
+can random.next
+can panic unless bound > 0
+```
+
+Tests and test groups can also split their capability lists across `can` clauses.
+
 A *capability set* such as `files.Read` abbreviates a list of capabilities. It
 is transparent: `can files.Read` and `can` with every member of the set mean the
 same. Declare a set for brevity, or only the operations that a function
@@ -1540,7 +1552,7 @@ panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 | `for item in own items` | Moves elements out of the list |
 | `for item in make_items()` | Evaluates the call once and reads each element as in `for item in items` |
 | `for item in own make_items()` | Moves elements out of the returned list |
-| `for index, item in items.enumerate()` | Tuple of index and view |
+| `for (index, item) in items.enumerate()` | Tuple of index and view |
 | `for item in items.reversed()` | Reverse order |
 
 A temporary list lives until the loop exits. A view into its storage cannot
@@ -1659,7 +1671,7 @@ test "tagged templates" {
 - **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
   returns `mut Value`, and `update` mutates an entry through a callback.
 - **Iteration** over a `Map` or `SortedMap` yields `(Key, Value)` pairs.
-  `for key, value in map` borrows the entries. `for key, value in own map`
+  `for (key, value) in map` borrows the entries. `for (key, value) in own map`
   consumes them. The first binding always receives the key, even if
   named `value`. Use `keys()` or `values()` to iterate one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
@@ -2055,10 +2067,11 @@ test "a lambda reads one field while the call mutates another" {
 - **`[capability Granted]`** declares a capability parameter among the generic
   parameters. `can Granted` in a callback's type instantiates it with the
   callback's effects, and every `Granted` in the same signature refers to the
-  same set. A capability parameter occurs in the type of a callback. It shadows
-  a definition of the same name in the signature and the body. Because `run_forever`
-  is a capability, higher-order functions get *polymorphic termination*
-  automatically.
+  same set. Each callback type can name at most one capability parameter
+  across all its `can` clauses. A capability parameter must occur in a callback
+  type. It shadows a definition of the same name in the signature and the
+  body. Because `run_forever` is a capability, higher-order functions get
+  *polymorphic termination* automatically.
 - **Callback contracts:** a function-typed parameter can declare `requires` and
   `ensures`, and the enclosing function's `ensures` can reference a callback's
   postcondition relation via `callback.ensures(input, output)` (use a direct
