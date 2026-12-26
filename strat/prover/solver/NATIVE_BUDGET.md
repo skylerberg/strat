@@ -49,11 +49,13 @@ different strategies, reordered inputs or different solver backends.
 
 ### One global meter
 
-[Budget](native/budget.strat) owns the remaining allowance and optional
-observations. `spend` accepts an operation name for attribution and the number
-of units to deduct. The operation name has no effect on the price. Shared
-congruence traversals accept a fallible visitor so proof simplification can
-use the same algorithm independently of native work limits.
+The [work.spend capability](../work.strat) charges a named operation before it
+runs. The operation name only identifies the charge in a report. At the
+request boundary, the ordinary solver provides [Budget](native/budget.strat).
+It holds one remaining count and deducts work in constant time. A measured
+request provides a profile that delegates to the same deduction and records
+the result. Shared congruence traversals use the same capability. Outside
+native search, proof simplification provides unlimited work.
 
 If the charge exceeds the remaining count, fail before doing the work.
 Otherwise subtract the charge. An exact fit succeeds. A completed proof needs
@@ -62,13 +64,13 @@ Every potentially unbounded computation must encounter positive charges on
 each cycle or consume a finite, prepaid batch.
 
 `spend_sum` and `spend_product` compute the batch size with checked arithmetic
-and delegate to `spend`. Only `spend` compares the charge with the remaining
+and delegate to `spend`. Only `Budget.deduct` compares the charge with the remaining
 count and deducts it. A batch size that exceeds `UInt64` exceeds every
 allowance. Return `Exhausted` before mutation.
 Split estimates into smaller charges where the cost depends on intermediate
 results. Never wrap, saturate or manufacture a sentinel.
 
-Construct the meter once at the request boundary. Search policy has no access to the count through the spending interface.
+Search policy cannot read the count through the spending interface.
 Derive consumed work at the reporting boundary from the initial and remaining
 counts. Report a denied charge separately from work actually consumed.
 
@@ -147,7 +149,10 @@ a fresh examination before saturation.
 Set `STRAT_SOLVER_DETAILS` to a file path to collect one tab-separated row
 per native request. `STRAT_SOLVER_STATS` retains its existing aggregate format.
 In differential mode the selected answer is Z3's. In native-fast mode it is
-the final answer after any fallback. Normal runs retain no event trace.
+the final answer after any fallback. The solver supplies observations and
+trace events as functions. The ordinary provider ignores both. A profile
+constructs observations and only constructs logical events when tracing is
+enabled in a test.
 
 The first seven fields are the digest of the ordered query rendering, query
 kind, budget class, native outcome, selected outcome, native microseconds and
