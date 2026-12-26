@@ -2731,6 +2731,19 @@ the one at its own root:
 foreign = ["acme.sqlite"]
 ```
 
+A name that ends in `.framework` names a framework of the macOS SDK:
+
+```toml
+[foreign]
+"objc/message.h" = ["objc", "AppKit.framework"]
+```
+
+A build for Linux skips frameworks, so one manifest serves both systems. The C
+code must then leave out the calls, for example with `#ifdef __APPLE__`. If a
+call remains, the build fails and names the frameworks that it skipped. A
+library that only Linux has fails a build for macOS. A companion is a C file.
+It can call Objective-C through `objc_msgSend`.
+
 Approval trusts the whole package. Its C can reach the system without
 declaring `system.foreign_io`, so a grant such as `"acme.sqlite" = []` does not confine
 it, and a false `ensures` in it can make a false proof anywhere in the project.
