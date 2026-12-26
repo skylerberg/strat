@@ -31,7 +31,8 @@ strat = "0.1"
 exports = ["invert"]
 ```
 
-Each name denotes a public function in the root module. The JavaScript name
+A plain name denotes a public function in the root module. A qualified
+name selects a static function or method on a type in `[browser].types`. The JavaScript name
 is the Strat name. The browser build requires a nonempty list. Reject
 duplicates, missing or private definitions, reserved runtime names and
 unsupported signatures at build time. Reserve `main` for commands and `then` because the loader
@@ -70,8 +71,8 @@ an in-bounds index. Reject entry points with caller proof obligations.
 Authors can expose a Strat wrapper that checks the index and calls the
 original function on the branch where the proof holds.
 
-Accept monomorphic free functions with supported input and result types.
-Reject generic or capability parameters, refinements, mutable parameters,
+Accept monomorphic exports with supported input and result types.
+Reject generic or capability parameters, mutable non-handle parameters,
 escaping views, callbacks and conditional effects that require caller
 evidence. Resolve ordinary declared capabilities at each root under the
 existing grant and provider rules. Reject any unsatisfied requirement.
@@ -92,6 +93,37 @@ arrays in phase 3. Defer floats until the boundary specifies the treatment
 of nonfinite values and rounding. Applications can encode records and sums
 with existing Strat libraries. A new general serialization format needs
 evidence that explicit encoding is inadequate.
+
+### Persistent handles
+
+The [counter example](../README.md#persistent-browser-state) uses a public
+opaque type. The compiler checks `Storable` against each type's inferred
+properties. Method receivers precede explicit parameters in the adapter.
+The raw export name includes the receiver, handle types and passing modes,
+so an old loader cannot move a value into a method that now borrows it.
+
+The runtime boxes each owned result. The loader stores its address in a
+private per-instance `WeakMap` and returns a frozen object with a shared
+prototype for its type. The map entry identifies the owner even for
+zero-sized values, which have no allocation. A handle retains a numeric
+offset across memory growth. It holds no view of linear memory.
+
+Before entering Wasm the wrapper checks the receiver, all arguments
+and every pair of potentially conflicting accesses. Validation failure
+preserves every owner. After staging any copied inputs the wrapper marks
+all moves together. The callee takes the contents through the existing
+box operations. The wrapper publishes a fresh handle for each returned
+owner, even if the allocator reuses an address.
+
+The compiler roots a private drop adapter for each listed type. It runs
+structural destruction and releases the box exactly once. A handle alone
+does not require exposing the allocator to JavaScript. Development
+builds with handles expose `strat_live_blocks` on the raw module to test
+allocation balance. The public JS API omits the counter.
+
+All handles share the existing invocation guard through Promise
+settlement. Overlapping entries and garbage-collector-driven destruction
+are outside this interface.
 
 ### Ownership and memory growth
 

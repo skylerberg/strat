@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 
 const source = `
 use standard.time
+use standard.files
 use standard.console
 
 public opaque type App(count: Int32, label: String)
@@ -45,10 +46,12 @@ public fn token(value: Token) {}
 public type Promise()
 public fn promise() -> Promise { Promise() }
 
+public fn identity(x: UInt32) -> UInt32 { x }
 type Private()
 public type Generic[T](value: T)
 public type Borrowed(text: view String)
 public type Nested(borrow: Borrowed)
+public opaque type Reader(file: files.FileReader)
 `
 
 const names = ['App.new', 'App.increment', 'App.render', 'App.close', 'App.merge', 'App.announce',
@@ -72,10 +75,10 @@ exports = ${JSON.stringify(exports)}
     execFileSync(compiler, [...build, ...options, '-o', file(name + '.wasm')], { stdio: ['ignore', 'pipe', 'inherit'] })
     return new WebAssembly.Module(readFileSync(file(name + '.wasm')))
   }
-  function refuse(handles, exports, reason) {
+  function refuse(handles, exports, reason, status = 2) {
     select(handles, exports)
     const result = spawnSync(compiler, build, { encoding: 'utf8' })
-    assert.equal(result.status, 2, result.stdout + result.stderr)
+    assert.equal(result.status, status, result.stdout + result.stderr)
     assert.match(result.stderr + result.stdout, reason)
   }
   writeFileSync(file('root.strat'), source)
@@ -165,9 +168,9 @@ exports = ${JSON.stringify(exports)}
   }
   assert.equal(count(), baseline)
   writeFileSync(file('consumer.mts'), `
-    import type { App, Marker, Token, instantiate } from './handles.mjs'
+    import type { App, Promise, Token, instantiate } from './handles.mjs'
     type Distinct<T extends false> = T
-    type Brands = Distinct<Token extends Marker ? true : false>
+    type Brands = Distinct<Token extends Promise ? true : false>
     export function run(api: Awaited<ReturnType<typeof instantiate>>) {
       using app: App = api.App.new(2, 'using')
       app.increment(1)
@@ -201,4 +204,49 @@ exports = ${JSON.stringify(exports)}
   refuse(['App'], ['App.absent'], /unknown browser export/)
   refuse(['App'], ['App.dispose'], /reserved browser export/)
   refuse(['App'], ['App.guarded'], /preconditions/)
+  refuse(['Reader'], ['identity'], /close.*C library/, 1)
+  await checkEdits(file, select, compile, refuse)
+}
+
+async function checkEdits(file, select, compile, refuse) {
+  select(['Document'], ['Document.new', 'Document.read'])
+  const initial = `
+public opaque type Document(value: UInt32)
+public fn Document.new(value: UInt32) -> Document { Document(value) }
+public fn Document.read(own self) -> UInt32 { self.value }
+`
+  writeFileSync(file('root.strat'), initial)
+  const first = compile('initial', '--dev')
+  const consuming = await import(pathToFileURL(file('initial.mjs')))
+  const original = await consuming.instantiate(first)
+  const before = original.Document.new(41)
+  assert.equal(before.read(), 41)
+  assert.throws(() => before.read(), /Disposed/)
+
+  const changed = initial.replace('own self', 'mut self')
+  writeFileSync(file('root.strat'), changed)
+  const second = compile('updated', '--dev')
+  await assert.rejects(consuming.instantiate(second), /Missing export/)
+  const borrowing = await import(pathToFileURL(file('updated.mjs')))
+  const updated = await borrowing.instantiate(second)
+  const after = updated.Document.new(42)
+  assert.equal(after.read(), 42)
+  assert.equal(after.read(), 42)
+  after.dispose()
+
+  const expanded = changed.replace('type Document(value:', 'type Document(title: String, value:')
+    .replace('Document(value) }', 'Document(title: "chapter", value) }')
+  writeFileSync(file('root.strat'), expanded)
+  const third = compile('expanded', '--dev')
+  const rebuilt = await borrowing.instantiate(third)
+  const document = rebuilt.Document.new(43)
+  assert.equal(document.read(), 43)
+  document.dispose()
+  writeFileSync(file('root.strat'), 'public opaque type Document(title: view String)\npublic fn identity(x: UInt32) -> UInt32 { x }')
+  refuse(['Document'], ['identity'], /Storable/)
+  select(['Document'], ['Document.new', 'Document.read'])
+  const final = initial.replace('own self', 'self')
+  writeFileSync(file('root.strat'), final)
+  const fourth = compile('shared', '--dev')
+  await assert.rejects(borrowing.instantiate(fourth), /Missing export/)
 }
