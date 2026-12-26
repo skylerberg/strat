@@ -109,10 +109,10 @@ capability fn Selection.list_capability_methods(mut self, owner: identity.Defini
   }
 }
 
-fn infer(
-  prepared: mut frontend_database.Prepared,
-  resolutions: mut resolve.ResolutionTable,
-) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], kv.Error]
+fn load_core_inputs(
+  prepared: frontend_database.Prepared,
+  resolutions: resolve.ResolutionTable,
+) -> Result[type_checker.Inputs, kv.Error]
   can kv.Read, panic, run_forever
 {
   var inputs = type_checker.Inputs.empty()
@@ -124,39 +124,41 @@ fn infer(
       if mut inputs.load(key) is Err(_) { break }
     }
   }
-  if failure is Some(error) { return Err(copy error) }
-  match mut resolutions.bind_inputs(
-    prepared.pending, prepared.declaration_table, prepared.package_graph, inputs.program, inputs.selected,
-  ) {
-    Err(MissingInput(key)) => return Err(database.corrupt("Missing selected input ${key.to_string()}"))
-    Err(Rejected(errors)) => {
-      mut prepared.declaration_table.name_inputs(inputs.program)
-      return Ok(Err(own errors))
-    }
-    Ok(_) => {}
-  }
+  if own failure is Some(error) { return Err(own error) }
+  Ok(own inputs)
+}
+
+fn check_types(
+  prepared: frontend_database.Prepared,
+  resolutions: mut resolve.ResolutionTable,
+  inputs: mut type_checker.Inputs,
+) -> Result[type_checker.CheckedBatch, kv.Error]
+  can kv.Read, panic, run_forever
+{
+  var failure: Option[kv.Error] = None
   let checked = provide type_checker.CoreInput from Selection(failure: mut failure) {
     type_checker.check_batch(
-      prepared.pending, prepared.declaration_table, prepared.file_table, mut resolutions, mut inputs,
+      prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs,
     )
   }
-  if failure is Some(error) { return Err(copy error) }
-  var selections = own checked.selections
-  let program: Result[core.Program, List[type_checker.CheckFailure]] = match own checked.program {
-    Ok(program) => {
-      let granted = provide type_checker.CoreInput from Selection(failure: mut failure) {
-        grants.check(program, mut inputs, prepared.package_grants, prepared.pending, mut selections)
-      }
-      match own granted {
-        Ok(_) => Ok(own program)
-        Err(errors) => Err(own errors)
-      }
-    }
-    Err(errors) => Err(own errors)
+  if own failure is Some(error) { return Err(own error) }
+  Ok(own checked)
+}
+
+fn check_grants(
+  program: core.Program,
+  prepared: frontend_database.Prepared,
+  inputs: mut type_checker.Inputs,
+  selections: mut Map[identity.DefinitionId, type_checker.Selections],
+) -> Result[Result[Unit, List[type_checker.CheckFailure]], kv.Error]
+  can kv.Read, panic, run_forever
+{
+  var failure: Option[kv.Error] = None
+  let granted = provide type_checker.CoreInput from Selection(failure: mut failure) {
+    grants.check(program, mut inputs, prepared.package_grants, prepared.pending, mut selections)
   }
   if own failure is Some(error) { return Err(own error) }
-  if program is Err(_) { mut prepared.declaration_table.name_inputs(inputs.program) }
-  Ok(Ok(type_checker.CheckedBatch(own program, own selections)))
+  Ok(own granted)
 }
 
 fn signature_hash(definition: core.Definition, encoded: List[UInt8]) -> List[UInt8] {
@@ -222,22 +224,53 @@ internal fn check_pending[capability Granted](
 {
   if resolve.resolve_into(
     mut resolutions, prepared.symbol_table, prepared.package_graph, prepared.file_table, prepared.declaration_table,
-    prepared.pending, fn(activity, completed, total) {
-      report_progress(workspace.Progress.Step(activity: copy activity, completed, total, stored: None))
+    prepared.pending, fn(completed, total) {
+      report_progress(workspace.Progress.Step(stage: workspace.Stage.ResolveNames, completed, total, stored: None))
     },
   ) is Err(errors) { return Err(resolution_errors(prepared, errors)) }
-  report_progress(workspace.Progress.Step(
-    activity: "checking definitions", completed: 0, total: prepared.pending.length(), stored: None,
-  ))
-  let checked = mut store.infer(fn() modifies resolutions, prepared { infer(mut prepared, mut resolutions) })
-  let (program, selections) = match own checked {
+  report_progress(workspace.Progress.Activity(stage: workspace.Stage.LoadCore))
+  var inputs = match mut store.infer(fn() { load_core_inputs(prepared, resolutions) }) {
+    Ok(loaded) => own loaded
     Err(error) => return Err(pipeline.Failure.Store(own error))
-    Ok(Err(errors)) => return Err(resolution_errors(prepared, errors))
-    Ok(Ok(batch)) => own batch
   }
-  match own program {
-    Err(errors) => Err(check_errors(prepared, errors))
-    Ok(definitions) => Ok(CheckedPending(program: own definitions, own selections))
+  match mut resolutions.bind_inputs(
+    prepared.pending, prepared.declaration_table, prepared.package_graph, inputs.program, inputs.selected,
+  ) {
+    Err(MissingInput(key)) => return Err(pipeline.Failure.Store(database.corrupt("Missing selected input ${key.to_string()}")))
+    Err(Rejected(errors)) => {
+      mut prepared.declaration_table.name_inputs(inputs.program)
+      return Err(resolution_errors(prepared, errors))
+    }
+    Ok(_) => {}
+  }
+  let total = prepared.pending.length()
+  report_progress(workspace.Progress.Step(stage: workspace.Stage.Typecheck, completed: 0, total, stored: None))
+  let checked = match mut store.infer(fn() modifies resolutions, inputs { check_types(prepared, mut resolutions, mut inputs) }) {
+    Ok(batch) => own batch
+    Err(error) => return Err(pipeline.Failure.Store(own error))
+  }
+  report_progress(workspace.Progress.Step(stage: workspace.Stage.Typecheck, completed: total, total, stored: None))
+  var selections = own checked.selections
+  let program = match own checked.program {
+    Ok(program) => own program
+    Err(errors) => {
+      mut prepared.declaration_table.name_inputs(inputs.program)
+      return Err(check_errors(prepared, errors))
+    }
+  }
+  report_progress(workspace.Progress.Activity(stage: workspace.Stage.CheckGrants))
+  let granted = match mut store.infer(fn() modifies inputs, selections {
+    check_grants(program, prepared, mut inputs, mut selections)
+  }) {
+    Ok(outcome) => own outcome
+    Err(error) => return Err(pipeline.Failure.Store(own error))
+  }
+  match own granted {
+    Ok(_) => Ok(CheckedPending(own program, own selections))
+    Err(errors) => {
+      mut prepared.declaration_table.name_inputs(inputs.program)
+      Err(check_errors(prepared, errors))
+    }
   }
 }
 
@@ -257,14 +290,10 @@ public fn analyze[capability Granted](
   var definitions = core.Program.empty()
   if !prepared.pending.is_empty() {
     let checked = check_pending(mut store, mut prepared, mut resolutions, report_progress)?
-    report_progress(workspace.Progress.Step(
-      activity: "checking definitions", completed: prepared.pending.length(), total: prepared.pending.length(), stored: None,
-    ))
-    report_progress(workspace.Progress.Activity(text: "storing Core"))
+    report_progress(workspace.Progress.Activity(stage: workspace.Stage.StoreCore))
     publish(mut store, prepared, checked).map_error(fn(error) { pipeline.Failure.Store(own error) })?
     definitions = own checked.program
   }
-  report_progress(workspace.Progress.StageEnded)
   Ok(Analysis(
     symbol_table: own prepared.symbol_table, package_graph: own prepared.package_graph,
     file_table: own prepared.file_table, declaration_table: own prepared.declaration_table,
