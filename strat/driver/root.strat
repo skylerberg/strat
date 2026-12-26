@@ -26,6 +26,7 @@ use standard.arguments
 use standard.console
 use standard.environment
 use standard.files
+use standard.graph
 use standard.numbers.integers
 use standard.ordering
 use standard.processes
@@ -500,7 +501,7 @@ fn is_test_selected(
 }
 
 fn narrow_target_packages_for_paths(
-  all_packages: List[project.Package],
+  all_packages: List[project.ScannedPackage],
   target_packages: List[path.Package],
   project_root: files.Path,
   selected_paths: List[files.Path],
@@ -510,12 +511,12 @@ fn narrow_target_packages_for_paths(
   }
   var package_directories: Map[path.Package, files.Path] = Map.with_capacity(all_packages.length())
   for package in all_packages {
-    let directory = if package.directory.is_empty() {
+    let directory = if package.manifest.directory.is_empty() {
       project_root.normalized()
     } else {
-      shown_path.place_path(project_root, package.directory).normalized()
+      shown_path.place_path(project_root, package.manifest.directory).normalized()
     }
-    mut package_directories.insert(copy package.name, value: own directory)
+    mut package_directories.insert(copy package.manifest.package.name, value: own directory)
   }
   var narrowed: List[path.Package] = []
   for package_name in target_packages {
@@ -573,7 +574,7 @@ fn locate_package_directory(command: CheckedCommand, working_directory: files.Pa
 fn find_test_program_file(
   command: CheckedCommand,
   working_directory: files.Path,
-  enclosing: Option[project.Project],
+  enclosing: Option[project.ScannedProject],
 ) -> Option[String]
   can files.Read
 {
@@ -591,11 +592,11 @@ fn find_test_program_file(
   if is_in_project { None } else { Some(copy written) }
 }
 
-fn load_program_file(working_directory: files.Path, written: String) -> Result[project.Project, String]
+fn load_program_file(working_directory: files.Path, written: String) -> Result[project.ScannedProject, String]
   can files.Read
 {
   let file_path = resolve_present_path(working_directory, written)?
-  project.load_single_file(file_path).map_error(fn(error) {
+  project.scan_single_file(file_path).map_error(fn(error) {
     "could not read ${shown_path.show_path(working_directory, file_path)}: ${format.system_error(error)}"
   })
 }
@@ -607,14 +608,14 @@ fn name_program_file(written: String) -> String {
 }
 
 fn list_target_package_names(
-  loaded: project.Project,
+  loaded: project.ScannedProject,
   root: files.Path,
   package_directory: files.Path,
 ) -> List[path.Package]
   can run_forever
 {
   let requested_directory = compute_relative_directory(root, requested: package_directory)
-  project.list_target_packages(loaded, requested_directory).map(fn(manifest_entry) {
+  project.list_target_manifests(loaded.member_packages, requested_directory).map(fn(manifest_entry) {
     copy manifest_entry.package.name
   })
 }
@@ -649,39 +650,66 @@ fn report_check_failure(failure: own CheckFailure, is_colored: Bool, is_json: Bo
   }
 }
 
-fn load_changed_sources(
+fn find_active_packages(
+  packages: List[project.ScannedPackage],
+  target_packages: List[path.Package],
+  prebuilt_packages: Set[path.Package],
+) -> Set[path.Package] {
+  var dependencies = graph.Graph[path.Package].new()
+  let standard = path.standard_package()
+  let has_standard = packages.any(fn(package) { package.manifest.package.name == standard })
+  for package in packages {
+    let name = package.manifest.package.name
+    if has_standard && name != standard {
+      mut dependencies.add_edge(name, standard)
+    }
+    for dependency in package.manifest.package.dependencies {
+      mut dependencies.add_edge(name, dependency.package())
+    }
+  }
+  var active: Set[path.Package] = []
+  for name in dependencies.reachable(target_packages) {
+    if !prebuilt_packages.contains(name) || target_packages.contains(name) {
+      mut active.insert(own name)
+    }
+  }
+  own active
+}
+
+fn load_active_packages(
   store: mut database.Store,
-  packages: mut List[project.Package],
-) -> Result[Unit, CheckFailure]
+  packages: own List[project.ScannedPackage],
+  target_packages: List[path.Package],
+  prebuilt_packages: Set[path.Package],
+) -> Result[List[project.Package], CheckFailure]
   can environment.Read, files.Read, panic, run_forever, tasks.Run
 {
+  let active = find_active_packages(packages, target_packages, prebuilt_packages)
   var requests: List[(String, Option[identity.FileId])] = []
   for package in packages {
+    if !active.contains(package.manifest.package.name) { continue }
     for file in package.files {
-      if file.content is OnDisk(path: disk_path, ..) {
-        mut requests.push((format.path(disk_path), Some(identity.make_file_id(file.file))))
-      }
+      mut requests.push((format.path(file.disk.path), Some(identity.make_file_id(file.file))))
     }
     for file in package.c_files {
-      if file.content is OnDisk(path: disk_path, ..) {
-        mut requests.push((format.path(disk_path), None))
-      }
+      mut requests.push((format.path(file.disk.path), None))
     }
   }
   let stored = mut store.read_file_stats(requests).map_error(fn(error) { CheckFailure.Store(own error) })?
-  let loaded = project.resolve_disk_files(
-    mut packages,
-    find_cached: fn(key, _, stamp) {
+  let (loaded_packages, loaded_hashes) = own project.load_scanned_packages(
+    own packages,
+    is_active: fn(name) { active.contains(name) },
+    find_cached: fn(key, stamp) {
       match stored.get(key) {
         Some(cached) if cached.size == stamp.size && cached.modified_nanoseconds == stamp.modified_nanoseconds =>
           Some(copy cached.source_hash)
         _ => None
       }
     },
-  ).map_error(fn(message) { CheckFailure.CannotRun(own message) })?
-  if !loaded.is_empty() {
-    var updated: Map[String, database.DiskFileStat] = Map.with_capacity(loaded.length())
-    for entry in own loaded {
+  ).map_error(fn(error) { CheckFailure.CannotRun("could not read source files: ${format.system_error(error)}") })?
+  if !loaded_hashes.is_empty() {
+    var updated: Map[String, database.DiskFileStat] = Map.with_capacity(loaded_hashes.length())
+    for entry in own loaded_hashes {
       let (path: key, stamp, hash) = own entry
       mut updated.insert(
         own key,
@@ -694,13 +722,13 @@ fn load_changed_sources(
     }
     mut store.write_file_stats(updated).map_error(fn(error) { CheckFailure.Store(own error) })?
   }
-  Ok(Unit)
+  Ok(own loaded_packages)
 }
 
 fn run_checked_stages(
   store: mut database.Store,
   project_root: files.Path,
-  all_packages: mut List[project.Package],
+  scanned_packages: own List[project.ScannedPackage],
   target_packages: List[path.Package],
   skip_proofs: Bool,
   proof_share: Option[Share],
@@ -711,9 +739,9 @@ fn run_checked_stages(
 ) -> Result[(CheckedProgram, foreign_pass.Declarations, workspace.DatabaseSession), CheckFailure]
   can time.Clock, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
-  workspace.report_stage(workspace.Stage.HashSources)
-  load_changed_sources(mut store, mut all_packages)?
   let prebuilt_packages: Set[path.Package] = if uses_prebuilt_standard { [copy path.standard_package()] } else { [] }
+  workspace.report_stage(workspace.Stage.HashSources)
+  let all_packages = load_active_packages(mut store, own scanned_packages, target_packages, prebuilt_packages)?
   var file_table, session, entry_points, core_definitions = match pipeline.check_program(
     all_packages,
     target_packages,
@@ -809,7 +837,7 @@ type CheckedTarget(
   workspace_root: files.Path,
   x86_64: x86_64_level.Level,
   time_limit_ms: UInt32,
-  all_packages: List[project.Package],
+  all_packages: List[project.ScannedPackage],
   target_packages: List[path.Package],
   standard_archive: Option[files.Path],
   program_name: Option[String],
@@ -863,10 +891,10 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
     Ok(directory) => own directory
     Err(message) => return report_cannot_run(message)
   }
-  let enclosing: Option[project.Project] = if written_program_file is Some(_) {
+  let enclosing: Option[project.ScannedProject] = if written_program_file is Some(_) {
     None
   } else {
-    match project.discover_project(package_directory) {
+    match project.scan_project(package_directory) {
       Ok(discovered) => own discovered
       Err(error) => return report_cannot_run("could not load project: ${format.system_error(error)}")
     }
@@ -888,14 +916,14 @@ fn run_once(options: CliOptions, is_colored: Bool) -> CommandOutcome
   }
   let project_root = copy loaded_project.root
   diagnostics_module.print_problems(loaded_project.problems)
-  if project.has_errors(loaded_project) {
+  if project.has_problem_errors(loaded_project.problems) {
     return CommandOutcome.Exit(ExitCode.failure)
   }
   let target_packages = list_target_package_names(loaded_project, project_root, package_directory: target_directory)
   let workspace_root = own loaded_project.workspace_root
   let x86_64 = loaded_project.x86_64_level
   let time_limit_ms = loaded_project.time_limit_ms
-  let complete = match standard_sources.add_prebuilt_standard_package(own loaded_project.packages) {
+  let complete = match standard_sources.add_prebuilt_scanned_standard_package(own loaded_project.packages) {
     Ok(added) => own added
     Err(message) => return report_cannot_run(message)
   }
@@ -934,7 +962,7 @@ fn run_checked_target(
     code_database.Target(
       project_root: copy target.project_root,
       workspace_root: copy target.workspace_root,
-      package_names: target.all_packages.map(fn(package) { copy package.name }),
+      package_names: target.all_packages.map(fn(package) { copy package.manifest.package.name }),
       standard_archive: copy target.standard_archive,
     ),
   )
@@ -1027,7 +1055,7 @@ fn execute_checked_command(
   let checked_stages = run_checked_stages(
     mut store,
     project_root,
-    mut all_packages,
+    own all_packages,
     target_packages,
     skip_proofs: options.skip_proofs,
     proof_share: proof_share,
