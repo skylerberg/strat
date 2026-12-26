@@ -2728,10 +2728,11 @@ fn lower_while(
   lambdas: mut List[mir.LambdaBody[mir.Written]],
   node: core.Statement,
   body: core.Block,
-)
+) -> Option[mir.Worker]
   can panic, run_forever
 {
   let origin = node.origin
+  var worker: Option[mir.Worker] = None
   let scope_id = mut emitter.scopes.make_scope(emitter_module.ScopeFrame.Bindings)
   let parent = mut emitter.cfg.enter_region()
   let header = emitter.cfg.region.id
@@ -2739,7 +2740,22 @@ fn lower_while(
   let failing = mut emitter.cfg.allocate_block()
   let after = mut emitter.cfg.allocate_block()
   mut emitter.scopes.push_scope(scope_id)
+  var advanced: Option[(mir.Place, mir.Operand)] = None
   let condition_origin = match node.kind {
+    For(iteration: Cursor(next), ..) => {
+      let Call(call) = next.kind else { unreachable }
+      let Some((lowered, output)) = lower_call(typing, mut emitter, mut lambdas, call, next.type, next.origin, None) else {
+        panic("a cursor advance has no receiver")
+      }
+      let receiver = copy lowered.arguments[0].value
+      let Some(Use(place, ..)) = emit_call(mut emitter, own lowered, output) else { panic("a cursor advance has no result") }
+      let variant = types.VariantIndex(well_known.Variant.OptionSome.index())
+      let choice = mir.Choice(subject: copy place, cases: [variant: inside], rest: Some(failing))
+      mut emitter.cfg.close_current(mir.Terminator.Switch(own choice), next.origin)
+      let field = mir.Projection.VariantField(variant, field: types.FieldIndex(well_known.Field.OptionSomeValue.index()))
+      advanced = Some((project_place(own place, field), own receiver))
+      next.origin
+    }
     While(condition, ..) => {
       branch_expression(typing, mut emitter, mut lambdas, condition, yes: inside, no: failing, origin)
       condition.origin
@@ -2751,30 +2767,32 @@ fn lower_while(
     }
   }
   mut emitter.scopes.pop_scope()
-  let reaches_inside = emitter.cfg.is_block_reached(inside)
-  let reaches_failing = emitter.cfg.is_block_reached(failing)
-  if reaches_inside || reaches_failing {
-    mut emitter.flow.enter_loop(
-      depth: emitter.scopes.depth(),
-      break_target: after,
-      continue_terminator: mir.Terminator.Goto(target: header.entry),
-    )
-    if reaches_inside {
-      mut emitter.cfg.start_block(inside)
-      mut emitter.enter_guarded_block(scope_id, condition_origin)
-      let _ = lower_block(typing, mut emitter, mut lambdas, body, None)
-      record_block_value(mut emitter.cfg, body)
-      mut emitter.cfg.record_point(mir.ProgramPoint.LoopEnd(node: node.node.index))
-      mut emitter.exit_scope(condition_origin)
-      if emitter.cfg.reaches() {
-        mut emitter.cfg.close_current(mir.Terminator.Goto(target: header.entry), origin)
+  if emitter.cfg.is_block_reached(failing) {
+    mut emitter.cfg.start_block(failing)
+    mut emitter.end_scope(scope_id, condition_origin)
+    mut emitter.cfg.close_current(mir.Terminator.Goto(target: after), origin)
+  }
+  if emitter.cfg.is_block_reached(inside) {
+    mut emitter.cfg.start_block(inside)
+    let repeat = mir.Terminator.Goto(target: header.entry)
+    if own advanced is Some((payload, receiver)) && node.kind is For(..) {
+      let depth = emitter.scopes.depth()
+      mut emitter.scopes.push_scope(scope_id)
+      let held = typing.find_scrutinee_type(emitter.cfg.infos, payload, node.kind.pattern.type)
+      let value = mir.Operand.Use(place: own payload, operand_type: copy held, consumption: mir.Consumption.MayMove, origin)
+      let part = mut emitter.allocate_temporary(held, origin)
+      mut emitter.cfg.initialize(part, mir.Rvalue.Operand(own value), origin)
+      if node.kind.mode is Sequential {
+        let Borrow(place, operand_type, ..) = receiver else { panic("a cursor receiver is not borrowed") }
+        let _ = mut emitter.start_loan(read_place(place, operand_type, origin), mode: language.Mode.Read, duration: mir.LoanDuration.LoopBody, origin)
       }
-    }
-    mut emitter.flow.exit_loop()
-    if reaches_failing {
-      mut emitter.cfg.start_block(failing)
-      mut emitter.end_scope(scope_id, condition_origin)
-      mut emitter.cfg.close_current(mir.Terminator.Goto(target: after), origin)
+      let (_, submitted) = lower_iteration(typing, mut emitter, mut lambdas, node, node.kind, part, scope_id, depth, after, own repeat)
+      worker = own submitted
+    } else {
+      mut emitter.flow.enter_loop(depth: emitter.scopes.depth(), break_target: after, continue_terminator: copy repeat)
+      mut emitter.enter_guarded_block(scope_id, condition_origin)
+      finish_iteration(typing, mut emitter, mut lambdas, body, node.node.index, condition_origin, own repeat)
+      mut emitter.flow.exit_loop()
     }
   }
   emitter.cfg.region = own parent
@@ -2782,6 +2800,7 @@ fn lower_while(
   if emitter.cfg.is_block_reached(after) {
     mut emitter.cfg.start_block(after)
   }
+  own worker
 }
 
 fn lower_statement(
@@ -2889,10 +2908,10 @@ fn lower_statement(
         let _ = emit_call(mut emitter, own call, definition.result)
       }
     }
-    For(pattern, iteration, body, mode, ..) =>
-      lower_statement_for(typing, mut emitter, mut lambdas, node.node.index, origin, pattern, iteration, body, mode)
-    While(body, ..) | ForFields(body, ..) | ForVariants(body, ..) =>
-      lower_while(typing, mut emitter, mut lambdas, node, body)
+    For as loop => lower_statement_for(typing, mut emitter, mut lambdas, node, loop)
+    While(body, ..) | ForFields(body, ..) | ForVariants(body, ..) => {
+      let _ = lower_while(typing, mut emitter, mut lambdas, node, body)
+    }
     Concurrent(branches) => {
       let join = mut emitter.cfg.allocate_block()
       var graph_branches: List[mir.RegionId] = []
@@ -2905,7 +2924,7 @@ fn lower_statement(
         lower_statement(typing, mut emitter, mut lambdas, branch)
         mut emitter.flow.exit_task()
         if emitter.cfg.reaches() {
-          mut emitter.cfg.close_current(mir.Terminator.BranchEnd(branch: id), origin)
+          mut emitter.cfg.close_current(mir.Terminator.TaskEnd(mir.Task.Branch(branch: id)), origin)
         } else {
           has_diverging_branch = true
         }
@@ -2915,7 +2934,7 @@ fn lower_statement(
       mut emitter.cfg.close_current(
         mir.Terminator.Fork(
           fork: node.node.index,
-          branches: own graph_branches,
+          tasks: mir.Tasks.Branches(own graph_branches),
           join: if has_diverging_branch { None } else { Some(join) },
           resumption: own resumption,
         ),
@@ -2994,14 +3013,14 @@ fn lower_range_bounds(
   stop: core.Expression,
   is_inclusive: Bool,
   origin: core.Origin,
-) -> Option[mir.Iteration]
+) -> Option[mir.LoopRange]
   can panic, run_forever
 {
   let low = lower_expression(typing, mut emitter, mut lambdas, start, None)?
   let held_start = mut emitter.hold_operand(own low, origin)
   let high = lower_expression(typing, mut emitter, mut lambdas, stop, None)?
   let held_stop = mut emitter.hold_operand(own high, origin)
-  Some(mir.Iteration.Range(start: own held_start, stop: own held_stop, is_inclusive))
+  Some(mir.LoopRange(start: own held_start, stop: own held_stop, is_inclusive))
 }
 
 fn lower_elements_bounds(
@@ -3010,7 +3029,7 @@ fn lower_elements_bounds(
   lambdas: mut List[mir.LambdaBody[mir.Written]],
   elements: core.Iteration.Elements,
   origin: core.Origin,
-) -> Option[mir.Iteration]
+) -> Option[mir.LoopRange]
   can panic, run_forever
 {
   let stop = lower_expression(typing, mut emitter, mut lambdas, elements.count, None)?
@@ -3019,154 +3038,141 @@ fn lower_elements_bounds(
     value: mir.Constant.Integer(value: math.BigInteger.zero()),
     operand_type: copy elements.count.type,
   )
-  Some(mir.Iteration.Range(start: own start, stop: own held_stop, is_inclusive: false))
+  Some(mir.LoopRange(start: own start, stop: own held_stop, is_inclusive: false))
 }
 
-fn cursor_receiver(cursor: core.Iteration.Cursor) -> view core.Place
-  can panic
-{
-  let Call(call) = cursor.next.kind else { unreachable }
-  let BorrowMut(place) = call.arguments[0].kind else { unreachable }
-  place
-}
-
-fn lower_statement_for(
-  typing: typing_module.Typing,
-  emitter: mut emitter_module.Emitter,
-  lambdas: mut List[mir.LambdaBody[mir.Written]],
-  node_id: UInt64,
-  origin: core.Origin,
-  pattern: core.Pattern,
-  iteration_kind: core.Iteration,
-  body: core.Block,
-  mode: language.LoopMode,
+fn finish_iteration(
+  typing: typing_module.Typing, emitter: mut emitter_module.Emitter, lambdas: mut List[mir.LambdaBody[mir.Written]],
+  body: core.Block, node: UInt64, origin: core.Origin, repeat: own mir.Terminator,
 )
   can panic, run_forever
 {
-  let lowered_iteration = match iteration_kind {
+  let _ = lower_block(typing, mut emitter, mut lambdas, body, None)
+  record_block_value(mut emitter.cfg, body)
+  mut emitter.cfg.record_point(mir.ProgramPoint.LoopEnd(node))
+  mut emitter.exit_scope(origin)
+  if emitter.cfg.reaches() { mut emitter.cfg.close_current(own repeat, origin) }
+}
+
+fn lower_iteration(
+  typing: typing_module.Typing, emitter: mut emitter_module.Emitter, lambdas: mut List[mir.LambdaBody[mir.Written]],
+  node: core.Statement, loop: core.StatementKind.For, produced: UInt64, scope: UInt64, depth: UInt64,
+  after: UInt64, repeat: own mir.Terminator,
+) -> (Option[mir.LoopElements], Option[mir.Worker])
+  can panic, run_forever
+{
+  let origin = node.origin
+  let (pattern, iteration, mode, ..) = loop
+  let submission = if mode is Concurrent {
+    let accepted = mut emitter.cfg.allocate_block()
+    let rejected = mut emitter.cfg.allocate_block()
+    let parent = mut emitter.cfg.enter_region()
+    let parameter_type = copy emitter.cfg.infos[produced].local_type
+    let parameter = mut emitter.cfg.allocate_temporary(parameter_type, origin)
+    Some((own parent, parameter, accepted, rejected))
+  } else { None }
+  let (part, end, body_depth) = match submission {
+    Some((_, parameter, _, _)) => (parameter, mir.Terminator.TaskEnd(mir.Task.Iteration(node.node.index)), emitter.scopes.depth())
+    None => (produced, copy repeat, depth)
+  }
+  mut emitter.flow.enter_loop(depth: body_depth, break_target: after, continue_terminator: copy end)
+  let body_scope = if mode is Concurrent {
+    mut emitter.flow.enter_task(mir.Task.Iteration(loop_node: node.node.index), scope_depth: body_depth)
+    mut emitter.scopes.enter_scope()
+  } else { scope }
+  var selected: Option[mir.LoopElements] = None
+  let matched = match iteration {
+    Range(..) => Some(mir.Place.local(part))
+    Elements as elements => {
+      mut emitter.scopes.add_source(elements.position.id, part)
+      match lower_loop_element(typing, mut emitter, mut lambdas, elements, pattern.type) {
+        Some((place, source)) => {
+          selected = Some(own source)
+          Some(own place)
+        }
+        None => None
+      }
+    }
+    Cursor(..) => {
+      if mode is Concurrent { mut emitter.scopes.add_temporary(part) }
+      let (place, _) = restate_place(typing, mut emitter, mir.Place.local(part), expected: pattern.type, origin)
+      Some(own place)
+    }
+  }
+  if matched is Some(place) {
+    match_patterns(
+      typing, mut emitter, [copy pattern], [scrutinee_of_pattern(place, pattern)], decisions.Refutation.Irrefutable, origin,
+      binding: if iteration is Range(..) { PatternBinding.OwningParts } else { PatternBinding.AsWritten },
+      target_scope: Some(body_scope),
+    )
+  }
+  finish_iteration(typing, mut emitter, mut lambdas, loop.body, node.node.index, origin, own end)
+  mut emitter.flow.exit_loop()
+  let Some((parent, parameter, accepted, rejected)) = own submission else { return (own selected, None) }
+  mut emitter.flow.exit_task()
+  let worker = mir.Worker(
+    body: emitter.cfg.region.id, parameter, locals_end: emitter.cfg.infos.length(), elements: own selected,
+  )
+  emitter.cfg.region = own parent
+  let argument = emitter_module.make_use(produced, emitter.cfg.infos[produced].local_type, origin)
+  mut emitter.cfg.close_current(mir.Terminator.Submit(own argument, worker: worker.body, accepted, rejected), origin)
+  mut emitter.cfg.start_block(rejected)
+  mut emitter.end_scope(scope, origin)
+  mut emitter.cfg.close_current(mir.Terminator.Goto(target: after), origin)
+  mut emitter.cfg.start_block(accepted)
+  mut emitter.exit_scope(origin)
+  mut emitter.cfg.close_current(own repeat, origin)
+  (None, Some(own worker))
+}
+
+fn lower_statement_for(
+  typing: typing_module.Typing, emitter: mut emitter_module.Emitter, lambdas: mut List[mir.LambdaBody[mir.Written]],
+  node: core.Statement, loop: core.StatementKind.For,
+)
+  can panic, run_forever
+{
+  let origin = node.origin
+  let bounds = match loop.iteration {
     Range(start, stop, inclusive: is_inclusive) =>
       lower_range_bounds(typing, mut emitter, mut lambdas, start, stop, is_inclusive, origin)
     Elements as elements => lower_elements_bounds(typing, mut emitter, mut lambdas, elements, origin)
-    Cursor as cursor => {
-      let next = cursor.next
-      let Call(call) = next.kind else { unreachable }
-      let Direct(target, substitution) = call.callee else { unreachable }
-      let receiver = cursor_receiver(cursor)
-      let Some(written) = lower_place(typing, mut emitter, mut lambdas, receiver, None) else { return }
-      let (place, _) = dereference(own written, receiver.value_type())
-      let callee = mir.Callee.receiving_all(
-        target: mir.Target.Function(callee: target, instantiation: copy substitution),
-        uses: copy call.capabilities,
-      )
-      Some(mir.Iteration.Pull(cursor: own place, next: own callee, next_origin: next.origin))
-    }
+    Cursor(..) => None
   }
-  let Some(iteration) = own lowered_iteration else { return }
-  let Some(head_block) = emitter.cfg.region.current else { return }
-  let head_index = head_block.index
-  let part_type = match iteration_kind {
-    Elements(count, ..) => copy count.type
-    Range(..) => copy pattern.type
-    Cursor(..) => typing.find_pulled_type(iteration, expected: pattern.type)
-  }
-  let part = mut emitter.cfg.allocate_temporary(part_type, origin)
-  let after = mut emitter.cfg.allocate_block()
-  let parent = mut emitter.cfg.enter_region()
-  let inside = emitter.cfg.region.id
-  var iterated_elements: Option[mir.LoopElements] = None
-
-  mut emitter.flow.enter_loop(
-    depth: emitter.scopes.depth(),
-    break_target: after,
-    continue_terminator: mir.Terminator.IterationEnd(loop_block: head_index),
-  )
-  if mode is Concurrent {
-    mut emitter.flow.enter_task(mir.Task.Iteration(loop_node: node_id), scope_depth: emitter.scopes.depth())
-  }
-  let body_scope = mut emitter.scopes.enter_scope()
-  match iteration_kind {
-    Range(..) => match_patterns(
-      typing,
-      mut emitter,
-      [copy pattern],
-      [scrutinee_of_pattern(mir.Place.local(part), pattern)],
-      decisions.Refutation.Irrefutable,
-      origin,
-      binding: PatternBinding.OwningParts,
-      target_scope: Some(body_scope),
+  if !emitter.cfg.reaches() { return }
+  let outer = if loop.mode is Concurrent { Some(mut emitter.cfg.enter_region()) } else { None }
+  let worker = if own bounds is Some(range) {
+    let Some(head) = emitter.cfg.region.current else { panic("a counted loop has no header") }
+    let head_index = head.index
+    let part = mut emitter.cfg.allocate_temporary(mir.extract_operand_type(range.start), origin)
+    let after = mut emitter.cfg.allocate_block()
+    let parent = mut emitter.cfg.enter_region()
+    let inside = emitter.cfg.region.id
+    let depth = emitter.scopes.depth()
+    let scope = mut emitter.scopes.enter_scope()
+    let (elements, submitted) = lower_iteration(
+      typing, mut emitter, mut lambdas, node, loop, part, scope, depth, after, mir.Terminator.IterationEnd(loop_block: head_index),
     )
-    Elements as elements => {
-      mut emitter.scopes.add_source(elements.position.id, part)
-      if lower_loop_element(typing, mut emitter, mut lambdas, elements, pattern.type) is Some((element_place, loop_elements)) {
-        iterated_elements = Some(own loop_elements)
-        match_patterns(
-          typing,
-          mut emitter,
-          [copy pattern],
-          [scrutinee_of_pattern(element_place, pattern)],
-          decisions.Refutation.Irrefutable,
-          origin,
-          binding: PatternBinding.AsWritten,
-          target_scope: Some(body_scope),
-        )
-      }
-    }
-    Cursor as cursor => {
-      mut emitter.scopes.add_temporary(part)
-      if iteration is Pull(cursor: cursor_place, ..) {
-        let _ = mut emitter.start_loan(read_place(cursor_place, types.strip_wrappers(cursor_receiver(cursor).value_type()), origin),
-          mode: language.Mode.Read,
-          duration: mir.LoanDuration.LoopBody,
-          origin,
-        )
-      }
-      let (matched, _) = restate_place(typing, mut emitter, mir.Place.local(part), expected: pattern.type, origin)
-      match_patterns(
-        typing,
-        mut emitter,
-        [copy pattern],
-        [scrutinee_of_pattern(matched, pattern)],
-        decisions.Refutation.Irrefutable,
-        origin,
-        binding: PatternBinding.AsWritten,
-        target_scope: Some(body_scope),
-      )
-    }
+    emitter.cfg.region = own parent
+    mut emitter.cfg.close_current(mir.Terminator.For(mir.LoopHead(
+      bounds: own range, part, elements: own elements, body: inside, after, node: node.node.index,
+    )), origin)
+    mut emitter.cfg.start_block(after)
+    own submitted
+  } else {
+    lower_while(typing, mut emitter, mut lambdas, node, loop.body)
   }
-  let _ = lower_block(typing, mut emitter, mut lambdas, body, None)
-  record_block_value(mut emitter.cfg, body)
-  mut emitter.cfg.record_point(mir.ProgramPoint.LoopEnd(node: node_id))
-  mut emitter.exit_scope(origin)
-  if mode is Concurrent {
-    mut emitter.flow.exit_task()
+  if own outer is Some(parent) {
+    let Some(work) = own worker else { panic("a concurrent loop has no worker") }
+    let producer = emitter.cfg.region.id
+    let after = mut emitter.cfg.allocate_block()
+    mut emitter.cfg.close_current(mir.Terminator.Goto(target: after), origin)
+    emitter.cfg.region = own parent
+    let resumption = mut emitter.finish_group(node.node.index, next_block: after, origin)
+    mut emitter.cfg.close_current(mir.Terminator.Fork(
+      fork: node.node.index, tasks: mir.Tasks.Producer(region: producer, worker: own work), join: Some(after), own resumption,
+    ), origin)
+    mut emitter.cfg.start_block(after)
   }
-  mut emitter.flow.exit_loop()
-  if emitter.cfg.reaches() {
-    mut emitter.cfg.close_current(mir.Terminator.IterationEnd(loop_block: head_index), origin)
-  }
-  emitter.cfg.region = own parent
-  let schedule = match mode {
-    Concurrent => {
-      let locals_end = emitter.cfg.infos.length()
-      let resumption = mut emitter.finish_group(node_id, next_block: after, origin)
-      mir.Schedule.Concurrent(locals_end, own resumption)
-    }
-    Sequential => mir.Schedule.Sequential
-  }
-  mut emitter.cfg.close_current(
-    mir.Terminator.For(
-      head: mir.LoopHead(
-        iteration: own iteration,
-        part,
-        elements: own iterated_elements,
-        body: inside,
-        after,
-        loop: mir.LoopInfo(node: node_id, own schedule, origin),
-      ),
-    ),
-    origin,
-  )
-  mut emitter.cfg.start_block(after)
 }
 
 fn lower_quantifier_decision(
@@ -3295,12 +3301,12 @@ fn lower_quantifier_loop(
   mut emitter.cfg.close_current(
     mir.Terminator.For(
       head: mir.LoopHead(
-        iteration: own iteration,
+        bounds: own iteration,
         part,
         elements: own iterated_elements,
         body: inside,
         after,
-        loop: mir.LoopInfo(node: node.node.index, schedule: mir.Schedule.Sequential, origin),
+        node: node.node.index,
       ),
     ),
     origin,

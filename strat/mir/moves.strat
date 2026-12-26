@@ -190,23 +190,16 @@ fn collect_terminator_uses(basic: mir.BasicBlock[mir.Written]) -> List[Request] 
       }
     }
     For(head) => {
-      match head.iteration {
-        Range(start, stop, ..) => {
-          collect_operand_uses(mut uses_out, start, UsePosition.Read)
-          collect_operand_uses(mut uses_out, stop, UsePosition.Read)
-        }
-        Pull(cursor, next_origin, ..) => mut uses_out.push(Request(
-          argument: None, place: copy cursor, origin: next_origin, kind: Demand.Lend,
-        ))
-      }
-      collect_resumption_uses(mut uses_out, origin, head.resumption())
+      collect_operand_uses(mut uses_out, head.bounds.start, UsePosition.Read)
+      collect_operand_uses(mut uses_out, head.bounds.stop, UsePosition.Read)
     }
+    Submit(argument, ..) => collect_operand_uses(mut uses_out, argument, UsePosition.Owned)
     Fork(resumption, ..) => collect_resumption_uses(mut uses_out, origin, resumption)
     Return(Some(operand)) => collect_operand_uses(mut uses_out, operand, UsePosition.Owned)
     Cancel(returned: Some(cancel_return), ..) =>
       collect_operand_uses(mut uses_out, cancel_return.value, UsePosition.Owned)
     Goto(_) | While(..)
-    | BranchEnd(..)
+    | TaskEnd(..)
     | IterationEnd(_)
     | Return(None)
     | Cancel(returned: None, ..)
@@ -352,14 +345,10 @@ fn map_held_on_entry(body: mir.Body[mir.Written]) -> Map[UInt64, List[UInt64]] {
   var held_on_entry: Map[UInt64, List[UInt64]] = [:]
   for block in body.blocks {
     match block.terminator {
-      For(head) => {
-        match head.iteration {
-          Pull(..) => mut held_on_entry.get_or_insert(head.body.entry, default: []).push(head.part)
-          Range(..) => {}
-        }
-        add_returned_on_exits(mut held_on_entry, head.resumption())
+      Fork(tasks, resumption, ..) => {
+        if tasks is Producer(worker, ..) { mut held_on_entry.get_or_insert(worker.body.entry, default: []).push(worker.parameter) }
+        add_returned_on_exits(mut held_on_entry, resumption)
       }
-      Fork(resumption, ..) => add_returned_on_exits(mut held_on_entry, resumption)
       _ => {}
     }
   }
@@ -916,15 +905,6 @@ fn ExposedReads.record_instruction(mut self, block: UInt64, effects: Instruction
   if effects.write is Some(local) { mut self.write(block, local) }
 }
 
-fn ExposedReads.record_iteration(mut self, sources: List[List[UInt64]], head: mir.LoopHead)
-  can panic, run_forever
-{
-  mut self.write(head.body.entry, head.part)
-  if head.iteration is Pull(cursor, ..) && cursor.root is Local(local) {
-    for source in expand_sources(sources, [local]) { record_block(mut self.readers[source], head.body.entry) }
-  }
-}
-
 fn list_instructions(analysis: Analysis, body: mir.Body[mir.Written], sources: List[List[UInt64]]) -> List[List[InstructionEffects]]
   requires analysis.block_count() == body.blocks.length()
   ensures result.length() == body.blocks.length()
@@ -945,16 +925,18 @@ fn list_instructions(analysis: Analysis, body: mir.Body[mir.Written], sources: L
   instructions
 }
 
-fn list_exposed_reads(body: mir.Body[mir.Written], sources: List[List[UInt64]], instructions: List[List[InstructionEffects]]) -> ExposedReads
+fn list_exposed_reads(body: mir.Body[mir.Written], instructions: List[List[InstructionEffects]]) -> ExposedReads
   can panic, run_forever
 {
   var exposed = ExposedReads.over(body.locals.length())
-  var iterations: Map[UInt64, view mir.LoopHead] = [:]
   for basic in body.blocks {
-    if basic.terminator is For(head) { mut iterations.insert(head.body.entry, head) }
+    match basic.terminator {
+      For(head) => mut exposed.write(head.body.entry, head.part)
+      Fork(tasks: Producer(worker, ..), ..) => mut exposed.write(worker.body.entry, worker.parameter)
+      _ => {}
+    }
   }
   for block, listed in instructions.enumerate() {
-    if iterations.get(block) is Some(head) { mut exposed.record_iteration(sources, head) }
     for effects in listed { mut exposed.record_instruction(block, effects) }
   }
   exposed
@@ -1026,7 +1008,7 @@ public fn compute_liveness(analysis: Analysis, body: mir.Body[mir.Written], succ
 {
   let sources = borrow_sources(body)
   let instructions = list_instructions(analysis, body, sources)
-  let exit_flips = list_exit_flips(list_exposed_reads(body, sources, instructions), successors.reversed())
+  let exit_flips = list_exit_flips(list_exposed_reads(body, instructions), successors.reversed())
   let local_count = body.locals.length()
   var previous_exit = collections.BitSet.new(local_count)
   var live = collections.BitSet.new(local_count)
@@ -1087,29 +1069,24 @@ fn list_reads_beside(body: mir.Body[mir.Written], instructions: List[List[Instru
   let local_count = body.locals.length()
   let regions = body.region_tree()
   for basic in body.blocks {
-    match basic.terminator {
-      Fork(branches, ..) => {
-        let members = branches.map(fn(branch) { regions.list_blocks(branch) })
-        let reads = members.map(fn(blocks) { list_block_reads(instructions, blocks, local_count) })
-        var earlier = collections.BitSet.new(local_count)
-        for blocks, branch_reads in members.zip(reads) {
-          mut beside.add(blocks, copy earlier)
-          mut earlier.union_with(branch_reads)
-        }
-        var later = collections.BitSet.new(local_count)
-        for offset in 0..members.length() {
-          let branch = members.length() - 1 - offset
-          mut beside.add(members[branch], copy later)
-          mut later.union_with(reads[branch])
-        }
-      }
-      For(head) if head.loop.schedule is Concurrent(locals_end: limit, ..) => {
-        let blocks = regions.list_blocks(head.body)
-        var reads = list_block_reads(instructions, blocks, local_count)
-        for local in head.part..limit { reads[local] = false }
-        mut beside.add(blocks, own reads)
-      }
-      _ => {}
+    let Fork(tasks, ..) = basic.terminator else { continue }
+    let members = regions.parallel_blocks(tasks)
+    let reads = members.map(fn(blocks) { list_block_reads(instructions, blocks, local_count) })
+    if tasks is Producer(worker, ..) {
+      var shared = copy reads[1]
+      for local in worker.parameter..worker.locals_end { shared[local] = false }
+      mut beside.add(members[1], own shared)
+    }
+    var earlier = collections.BitSet.new(local_count)
+    for blocks, branch_reads in members.zip(reads) {
+      mut beside.add(blocks, copy earlier)
+      mut earlier.union_with(branch_reads)
+    }
+    var later = collections.BitSet.new(local_count)
+    for offset in 0..members.length() {
+      let branch = members.length() - 1 - offset
+      mut beside.add(members[branch], copy later)
+      mut later.union_with(reads[branch])
     }
   }
   own beside

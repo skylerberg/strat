@@ -1,5 +1,24 @@
 # Lower cursor iteration to ordinary MIR control flow
 
+## Implementation
+
+Core retains the source iteration for verification. A cursor lowers to
+a `While` with a call and an option switch. A counted producer uses the
+same `For` as a sequential loop. The [MIR](../strat/mir/mir.strat) adds
+one terminator, `Submit`, with separate acceptance and rejection edges.
+`Fork` owns the join and numbered exits for both fixed branches and
+producers. `TaskEnd` replaces `BranchEnd` for all outlined bodies.
+
+The [ownership rules](../strat/OWNERSHIP.md) describe the transfer.
+Map, set, heap and UTF-8 cursor advances now declare `views in self`
+so ordinary calls preserve views carried by their contents. The
+[backend](../strat/backend/lowering/tasks.strat) selects the task
+argument representation from its shape. Integer arguments travel in
+the scheduler word. Other arguments use the existing payload transport.
+
+The following design records the original constraints and acceptance
+criteria for this replacement.
+
 ## Starting point
 
 Indexed temporaries now use the same read access as named collections.
@@ -306,7 +325,7 @@ an iteration strategy, run a loop or inspect the source collection.
 **Shared helpers.** Remove `calls.pull` from [calls.strat](../strat/backend/lowering/calls.strat)
 and implicit call discovery from [mentions.strat](../strat/backend/lowering/mentions.strat).
 Delete `Pulled`, `select_pulled` and the option-specific `locate_element`
-from [iterations.strat](../strat/backend/lowering/iterations.strat).
+from `iterations.strat`.
 With one remaining range consumer, move range setup into counted lowering
 and remove the module if it has no independent responsibility. Preserve
 [expansion](../strat/backend/expansion/root.strat) payload transport and
