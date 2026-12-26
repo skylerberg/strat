@@ -877,15 +877,18 @@ callers as long as its signature holds.
 - `requires P`: precondition proven at every call site.
 - `ensures Q`: postcondition proven at every return; `result` names the return
   value, and `old(expr)` names an expression's entry value.
-- A `modifies` clause lists every place the function may change through its
-  `mut` parameters, including `mut self` and proof fields. Without a clause,
-  the function may change any part of every `mut` parameter.
-  For example, `modifies self, buffer[..]` permits changes to the whole
+- A function or function type can list the places it may change through
+  `mut` parameters in one or more `modifies` clauses. These places include
+  `mut self` and proof fields. Without a list of modified places, the
+  function may change any part of every `mut` parameter.
+  The clauses `modifies self` and `modifies buffer[..]` mean the same as
+  `modifies self, buffer[..]`. Both forms permit changes to the whole
   receiver and the elements of `buffer`. The length of `buffer` and every
   other parameter stay unchanged. A field path such as `self.count` permits
   changes only to that field and its contents. The function may still read
   unlisted places. Callers can keep views of those places live across the
-  call and rely on their entry values in proofs.
+  call and rely on their entry values in proofs. The compiler rejects
+  duplicate or overlapping places even when they appear in separate clauses.
 
 State what callers need in `ensures` rather than mirroring the body.
 
@@ -2013,10 +2016,12 @@ test "cent amounts support addition and structural ordering" {
   or a view it carries. A view into the capture's own storage cannot escape.
   List owned bindings before `modifies`.
 - Other captures are **read-only** unless the lambda lists them in `modifies`, as in
-  `fn(item) modifies total { total += item }`. The function type records this
-  effect with `modifies captures`. Calling an alias has the same effect. Concurrent calls must have
-  compatible accesses to their captures. Invoking a callback can modify its
-  environment while leaving the callback binding unchanged. A lambda cannot
+  `fn(item) modifies total { total += item }`. A lambda can split its list
+  of modified captures across several `modifies` clauses. The function type
+  records this effect with `modifies captures`. Calling an alias has the same
+  effect. Concurrent calls must have compatible accesses to their captures.
+  Invoking a callback can modify its environment while leaving the callback
+  binding unchanged. A lambda cannot
   write a place while another capture holds a live view of it, including a
   view carried by another function. A lambda parameter may be `mut`
   when the expected function type allows it.
