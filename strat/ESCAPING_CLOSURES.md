@@ -31,6 +31,32 @@ The arithmetic examples use modular addition from
 return one and two. A second counter created at zero still starts at
 zero. Moving the first counter preserves its current value.
 
+## Implementation status
+
+The compiler supports owned one-shot and repeatable environments,
+including [nested jobs](../integration-tests/codegen/escaping/nested_owner.strat)
+and [independent counters](../integration-tests/codegen/escaping/parallel_counters.strat).
+The [guide](../GUIDE.md) describes the rules for callers.
+
+The backend transfers the fields of a heap one-shot environment into
+invocation locals and frees the block at entry. Existing drop paths
+then release the remaining fields on exit. A repeatable call borrows
+the fields in place. The [callback benchmark](../tools/closure_benchmark.strat)
+exercises mapping, filtering and stable sorting. Both multiplicities
+use three words. A borrowed lambda temporary without owned fields
+requires no destruction. A read-only callback parameter can be captured
+by value in a fully borrowed environment while retaining its loans.
+
+The prover charges a symbolic block size for the payload, as it does
+for an indirect variant. This supports allocation counts and detection
+of a nonzero byte cost. A target-specific numeric byte equality needs
+additional layout facts.
+
+A [returned callback can update a cell](../integration-tests/codegen/escaping/returned_update.strat).
+Storing a callback in the cell or sending one as a channel message
+remains unavailable. The [opaque relay](../integration-tests/ownership/once/types.unsatisfied_bound-opaque_job.strat)
+illustrates the outstanding storage obligation.
+
 ## Decisions
 
 1. Keep `fn`, `fn once`, `own` and `modifies`. A function signature
@@ -141,8 +167,7 @@ Apply the same properties to named functions after coercion and to
 aggregate fields. A named declaration can supply a fresh value at
 each use. Preserve ordinary read arguments and repeated invocation.
 
-This is a source and ABI break for repeatable functions. Keep today's
-properties through the one-shot release. Before the repeatable release,
+This is a source and ABI break for repeatable functions. Before release,
 inventory implicit copies, explicit copies, generic bounds, record
 updates, collection operations and conversions across the compiler,
 standard library and tools. Classify each use as a borrow, a transfer
@@ -368,7 +393,7 @@ simplification and regression coverage independently.
 
 Preserve current acceptance while collecting placement constraints.
 Exercise nested environments, callback results, external stores, loop
-reuse and task joins. Fix the [generic ownership defects](../integration-tests/known-defects/ownership/generics/)
+reuse and task joins. Fix the [generic ownership regressions](../integration-tests/ownership/generics/)
 for callback stores through generic mutable arguments, converting
 callees and parallel invocation. Move each reproducer into the active
 suite with its fix. Confirm that the prover can consume placement
@@ -381,9 +406,9 @@ values. Keep the repeatable ABI unchanged. Replace exactly two
 rejections under the decision that independent owned environments can
 outlive their creating slot.
 
-- [Returning an owned environment](../integration-tests/ownership/once/ownership.view_escapes-return_environment.strat)
+- [Returning an owned environment](../integration-tests/codegen/escaping/return_environment.strat)
   becomes a run test that receives the captured string after return.
-- [Retaining an iteration](../integration-tests/ownership/once/ownership.conflicting_loan-retained_iteration.strat)
+- [Retaining an iteration](../integration-tests/codegen/escaping/retained_iteration.strat)
   becomes a run test invoking two jobs in reverse order and checking
   distinct values.
 
