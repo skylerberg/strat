@@ -8,7 +8,7 @@ import pull_request_description
 SECTION = "types and signatures"
 HEADING = "## Public types and signatures"
 LISTED_CHANGE_LIMIT = 50
-TABLE_HEADINGS = {"type": "Type", "signature": "Signature"}
+TABLE_HEADINGS = {"type": "Type", "signature": "Signature", "capability": "Capability"}
 
 
 @dataclass(frozen=True)
@@ -30,8 +30,8 @@ def parse_change(line: str) -> Change:
     return Change(action, kind, name)
 
 
-def count(number: int, noun: str) -> str:
-    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+def count(number: int, singular: str, plural: str) -> str:
+    return f"{number} {singular if number == 1 else plural}"
 
 
 def summarize_changes(changes: list[Change]) -> str:
@@ -44,11 +44,16 @@ def summarize_changes(changes: list[Change]) -> str:
         if rows:
             lines += ["", f"| {table_heading} | Change |", "|---|---|", *rows]
     if len(changes) > len(listed):
-        types = count(sum(change.kind == "type" for change in changes), "public type")
-        signatures = count(sum(change.kind == "signature" for change in changes), "public signature")
+        types = count(sum(change.kind == "type" for change in changes), "public type", "public types")
+        signatures = count(
+            sum(change.kind == "signature" for change in changes), "public signature", "public signatures"
+        )
+        capabilities = count(
+            sum(change.kind == "capability" for change in changes), "public capability", "public capabilities"
+        )
         lines += [
             "",
-            f"This pull request adds, changes, moves, or removes {types} and {signatures}. "
+            f"This pull request adds, changes, moves, or removes {types}, {signatures}, and {capabilities}. "
             f"The tables list the first {len(listed)}.",
         ]
     return "\n".join(lines)

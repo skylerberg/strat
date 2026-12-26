@@ -136,7 +136,7 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `integration-tests/incremental/` | Tests that a check after an edit reports what a check from an empty database reports |
 | `smoketest/` | A program that CI tests and runs with each compiler that it builds |
 | `tools/kv/` | The fuzzer and benchmark of the stores in `strat/kv_stores` |
-| `tools/strat-diff/` | Lists the public types and signatures that differ between two revisions |
+| `tools/strat-diff/` | Lists the public types, signatures and capabilities that differ between two revisions |
 | `tools/strat-doc/` | Generates documentation for a project |
 | `tools/strat-doctest/` | Writes each Strat block of Markdown documents as a package for `strat test` |
 | `tools/strat-format/` | Formats Strat source |
