@@ -101,6 +101,21 @@ public fn nested() -> Bool can tasks.Run, time.Clock, run_forever {
   value == 13 && result == Some(7)
 }
 
+public fn cancel_first() -> Bool can tasks.Run, browser.fetch, panic {
+  concurrent {
+    return true
+    {
+      concurrent {
+        let values = invert([1, 2])
+        let other = invert([3])
+      }
+      if values != [254, 253] || other != [252] { panic("missing nested results") }
+      if !(browser.fetch("/cancelled", limit: 1, timeout_ms: 5000) is Err(Cancelled)) { panic("expected cancellation") }
+    }
+  }
+  false
+}
+
 public fn blocked() can tasks.Run, run_forever {
   let queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
   let _ = queue.receive()
@@ -184,7 +199,8 @@ try {
   const limited = await left.download('/data', 2)
   const parallel = await left.parallel()
   const nested = await right.nested()
-  const passed = parallel && nested && timer instanceof Promise && blocked && left.identity(5) === 5
+  const cancelled = await right.cancel_first()
+  const passed = cancelled && parallel && nested && timer instanceof Promise && blocked && left.identity(5) === 5
     && String(received) === '1,2,3' && limited.length === 0 && left.paint(received) === 1
     && String(first) === '255,127,0' && String(second) === '1'
     && fallback.identity(7) === 7 && image.browser() && typeof image.random_word() === 'bigint'
@@ -294,7 +310,7 @@ try {
     const bytes: Uint8Array = api.invert(new Uint8Array())
     const word: bigint = api.wide(3n)
   `)
-  select(['identity', 'paint', 'pause', 'download', 'parallel', 'nested', 'rendezvous', 'blocked', 'crash'])
+  select(['identity', 'paint', 'pause', 'download', 'parallel', 'nested', 'rendezvous', 'blocked', 'crash', 'cancel_first'])
   execFileSync(compiler, [...build, '-o', file('async.wasm')])
   writeFileSync(file('application.mts'), `
     import { instantiate } from './async.mjs'
@@ -319,6 +335,7 @@ try {
     assert.equal(drawing.identity(2), 2)
     assert.equal(await drawing.rendezvous(17), 17)
     assert.equal(await drawing.nested(), true)
+    assert.equal(await drawing.cancel_first(), true)
     await assert.rejects(drawing.blocked(), /deadlock/)
     assert.throws(() => drawing.identity(1), /Failed Strat instance/)
     const crashing = await asyncLibrary.instantiate(asyncModule, { draw() { return 0 } })
@@ -333,6 +350,9 @@ try {
   await chromium()
   checkStack()
   writeFileSync(file('root.tests.strat'), `
+use standard.core
+
+test "seed" can panic { if core.Hasher.new().finish() != 5 { panic("unexpected seed") } }
 test "failure" can panic { fail() }
 test group "isolation" {
   test "first" { assert identity(1) == 1 }
@@ -341,10 +361,10 @@ test group "isolation" {
 `)
   const tests = ['test', '--target', 'wasm32-browser']
   execFileSync(compiler, [...tests, '-C', directory, '-o', file('tests.wasm')])
-  const run = spawnSync(compiler, [...tests, '--run-binary', file('tests.wasm')], { encoding: 'utf8' })
+  const run = spawnSync(compiler, [...tests, '--run-binary', file('tests.wasm')], { encoding: 'utf8', env: { ...process.env, STRAT_SEED: '1,2,3' } })
   assert.equal(run.status, 1, run.stdout + run.stderr)
   assert.match(run.stdout + run.stderr, /browser failure/)
-  assert.match(run.stdout + run.stderr, /1 failed, 2 passed/)
+  assert.match(run.stdout + run.stderr, /1 failed, 3 passed/)
   refuse('guarded', /caller evidence/)
   refuse('missing', /unknown browser export/)
   refuse('hidden', /public monomorphic/)
