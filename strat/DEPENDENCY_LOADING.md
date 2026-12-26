@@ -170,7 +170,7 @@ rules. The database supplies the complete definition for a key or establishes
 its absence. Pending declarations shadow their stored versions.
 
 `Store.infer` opens the snapshot. Its callback can read the database and use
-`Panic` and `RunForever`, and its type grants neither writes nor another
+`panic` and `run_forever`, and its type grants neither writes nor another
 snapshot. An empty batch opens no snapshot.
 
 No scheduler, retries or per-definition allowance. A chain of member
@@ -329,24 +329,24 @@ and that the callback satisfies its effect and contract requirements.
 
 Capability assignability is set inclusion. Infer the least set satisfying
 all constraints on each fresh capability parameter. When two callbacks
-share `uses generic Granted` and require `Panic` and `Clock` respectively,
+share `can Granted` and require `panic` and `time.now` respectively,
 infer both capabilities for `Granted`. A pure callback adds no requirements.
 
 Subtract capabilities explicitly allowed by each callback type before
 combining its requirements with those of other callbacks. For example,
-if a callback allows `RunForever` and `generic Granted`, a callback
-requiring only `RunForever` contributes nothing to `Granted`. Check
+if a callback allows `run_forever` and `Granted`, a callback
+requiring only `run_forever` contributes nothing to `Granted`. Check
 the instantiated callee's requirements at the call site. A [returned
 function](../integration-tests/capabilities/capability_params/returned_only_capability_parameter_not_required_at_call_site.strat)
 can require additional capabilities when invoked.
 
 Each callback type may contain at most one inferred capability parameter
-in its own `uses` clause. Reject a declaration that asks the compiler to
+in its own `can` clause. Reject a declaration that asks the compiler to
 infer both `A` and `B` from one callback. Either could account for
-`Panic`, so there need not be a least pair of sets.
+`panic`, so there need not be a least pair of sets.
 
 Different callbacks may share a parameter or each have their own.
-The enclosing function can combine those parameters in its `uses`
+The enclosing function can combine those parameters in its `can`
 clause, as [heap operations](../standard/collections.strat) do with
 `Compare` and `Swap`.
 
