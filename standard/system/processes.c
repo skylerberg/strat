@@ -4,12 +4,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 static char **split_texts(strat_uint8_list texts) {
@@ -115,15 +113,4 @@ int32_t spawn_program(strat_uint8_list arguments, strat_uint8_list variables, st
   *output = ours[1];
   *error_output = ours[2];
   return error;
-}
-
-void await_output(int32_t output, int32_t error_output) {
-  struct pollfd requests[] = { { .fd = output, .events = POLLIN }, { .fd = error_output, .events = POLLIN } };
-  poll(requests, 2, -1);
-}
-
-void end_program(int32_t process) {
-  if (waitpid(process, NULL, WNOHANG) != 0) return;
-  kill(process, SIGKILL);
-  while (waitpid(process, NULL, 0) < 0 && errno == EINTR) {}
 }

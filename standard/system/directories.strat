@@ -3,54 +3,125 @@ use standard.files
 use standard.intrinsic
 use standard.system
 use standard.system.calls
-use standard.system.errors
 use standard.system.handles
+use standard.system.memory
+use standard.system.statuses
+use standard.system.tasks
 
-foreign type Stream: "DIR" from "dirent.h"
-  released by "closedir"
+type Dirent(d_type: system.Field, d_name: system.Field)
 
-foreign fn open_directory(path: c_string.CString, error: mut Int32) -> Option[Stream]
+let dirent: system.BySystem[Dirent] = system.BySystem.by_kernel(
+  linux: Dirent(d_type: system.Field(offset: 18, bytes: 1), d_name: system.Field(offset: 19, bytes: 256)),
+  macos: Dirent(d_type: system.Field(offset: 20, bytes: 1), d_name: system.Field(offset: 21, bytes: 1024)),
+)
+
+type EntryNumbers(dt_unknown: UInt8, dt_reg: UInt8, dt_dir: UInt8, dt_lnk: UInt8)
+
+let entry_numbers: system.BySystem[EntryNumbers] = system.BySystem.everywhere(
+  EntryNumbers(dt_unknown: 0, dt_reg: 8, dt_dir: 4, dt_lnk: 10),
+)
+
+foreign fn opendir(path: c_string.CString) -> Result[system.Address, Int32] from "libc"
   can system.foreign_io
 
-foreign fn read_entry(
-  stream: mut Stream,
-  name: mut intrinsic.Storage[UInt8],
-  kind: mut Int32,
-  error: mut Int32,
-) -> Bool
+foreign nonblocking fn readdir(stream: system.Address) -> Result[system.Address, Int32] from "libc"
   can system.foreign_io
 
-let name_capacity: UInt64 = 1024
+foreign fn closedir(stream: system.Address) -> Result[Int32, Int32] from "libc"
+  can system.foreign_io
+
+foreign nonblocking fn copy_byte(target: mut UInt8, source: system.Address, length: UInt64) -> system.Address
+  = "memcpy" from "libc@2.14"
+  requires length <= 1
+  can system.foreign_io
+
+foreign nonblocking fn locate_error_on_linux() -> system.Address = "__errno_location" from "glibc"
+  can system.foreign_io
+
+foreign nonblocking fn locate_error_on_macos() -> system.Address = "__error" from "libSystem"
+  can system.foreign_io
+
+foreign nonblocking fn memset(target: system.Address, byte: Int32, length: UInt64) -> system.Address from "libc"
+  can system.foreign_io
 
 internal fn entries(directory: files.Path) -> Result[List[files.DirectoryEntry], SystemError]
   can run_forever, system.foreign_io
 {
-  let Some(path) = c_string.CString.from_text(directory.text) else {
-    return Err(handles.file_error(errors.invalid))
-  }
-  var stream = handles.with_file_error(open_stream(path))?
-  var listed: List[files.DirectoryEntry] = []
+  let stream = handles.with_file_error(open_stream(directory))?
+  let listed = list_entries(stream, directory)
+  let _ = closedir(stream)
+  handles.with_file_error(own listed)
+}
+
+fn open_stream(directory: files.Path) -> Result[system.Address, Int32]
+  can run_forever, system.foreign_io
+{
+  let path = calls.name_path(directory.text)?
   while true {
-    var name: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(name_capacity)
-    var kind: Int32 = 0
-    var error: Int32 = 0
-    if read_entry(mut stream, mut name, mut kind, mut error) {
-      mut listed.push(files.DirectoryEntry(name: String.from_bytes(own name), kind: handles.kind_from(kind)))
-    } else if !calls.can_retry(error) {
-      handles.with_file_error(calls.done(error))?
-      return Ok(own listed)
+    match opendir(path) {
+      Ok(stream) => return Ok(stream)
+      Err(error) => if !calls.can_retry(error) { return Err(error) }
     }
   }
 }
 
-fn open_stream(path: c_string.CString) -> Result[Stream, Int32]
+fn list_entries(stream: system.Address, directory: files.Path) -> Result[List[files.DirectoryEntry], Int32]
   can run_forever, system.foreign_io
 {
+  var listed: List[files.DirectoryEntry] = []
   while true {
-    var error: Int32 = 0
-    let stream = open_directory(path, mut error)
-    if !calls.can_retry(error) {
-      return calls.owned(own stream, error)
+    match read_entry(stream) {
+      Ok(Some(entry)) => {
+        let name = String.from_bytes(memory.copy_text(entry.advance(by: dirent.here().d_name.offset)))
+        if name == "." || name == ".." { continue }
+        let kind = classify(entry, directory.join(name))
+        mut listed.push(files.DirectoryEntry(own name, kind))
+      }
+      Ok(None) => return Ok(own listed)
+      Err(error) => if !calls.can_retry(error) { return Err(error) }
     }
+  }
+}
+
+fn clear_error()
+  can system.foreign_io
+{
+  let error = match intrinsic.target() {
+    LinuxX8664 | LinuxArm64 => locate_error_on_linux()
+    Macos => locate_error_on_macos()
+  }
+  let _ = memset(error, byte: 0, length: 4)
+}
+
+fn read_entry(stream: system.Address) -> Result[Option[system.Address], Int32]
+  can system.foreign_io
+{
+  tasks.blocking_begin()
+  clear_error()
+  let entry = readdir(stream)
+  tasks.blocking_end()
+  match entry {
+    Ok(address) => Ok(Some(address))
+    Err(0) => Ok(None)
+    Err(error) => Err(error)
+  }
+}
+
+fn classify(entry: system.Address, path: files.Path) -> files.FileKind
+  can run_forever, system.foreign_io
+{
+  var type_number: UInt8 = 0
+  let _ = copy_byte(mut type_number, source: entry.advance(by: dirent.here().d_type.offset), length: 1)
+  let numbers = entry_numbers.here()
+  if type_number == numbers.dt_reg {
+    files.FileKind.File
+  } else if type_number == numbers.dt_dir {
+    files.FileKind.Directory
+  } else if type_number == numbers.dt_lnk {
+    files.FileKind.SymbolicLink
+  } else if type_number == numbers.dt_unknown && statuses.describe_path(path.text, follows_links: false) is Ok(described) {
+    described.kind
+  } else {
+    files.FileKind.Other
   }
 }

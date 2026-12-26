@@ -31,9 +31,11 @@ Run the script again to upgrade. `strat install` installs a program into the
 same `bin` directory, which `STRAT_HOME` also moves.
 
 The compiler generates and links machine code itself. It compiles the C of
-foreign functions, which the standard library has too, with a C compiler,
-`clang` or `cc` on `PATH` or the one that `STRAT_CC` names. It proves programs
-with Z3 5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
+foreign functions with a C compiler, `clang` or `cc` on `PATH` or the one that
+`STRAT_CC` names. The standard library still has C behind printing, files, and
+tasks, so a program that uses them needs a C compiler, and so does `strat test`.
+A program that only computes does not. The compiler proves programs with Z3
+5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
 
 ## Building the compiler
 
