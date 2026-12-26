@@ -3,7 +3,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WASI } from 'node:wasi'
 
-const pass = { i32: number => Number(BigInt.asIntN(32, number)), i64: number => BigInt.asIntN(64, number) }
+const cell = new DataView(new ArrayBuffer(8))
+const pass = {
+  i32: number => Number(BigInt.asIntN(32, number)),
+  i64: number => BigInt.asIntN(64, number),
+  f32: bits => { cell.setUint32(0, Number(bits)); return cell.getFloat32(0) },
+  f64: bits => { cell.setBigUint64(0, bits); return cell.getFloat64(0) },
+}
+const bitsOf = {
+  f32: number => { cell.setFloat32(0, number); return BigInt(cell.getUint32(0)) },
+  f64: number => { cell.setFloat64(0, number); return cell.getBigUint64(0) },
+}
+const showAs = type => type in bitsOf ? number => Number.isNaN(number) ? 'nan' : bitsOf[type](number) : show
 const show = result => typeof result === 'bigint' ? BigInt.asUintN(64, result) : BigInt(result >>> 0)
 const parse = written => written.split(',').map(BigInt)
 
@@ -44,15 +55,17 @@ for (const line of readFileSync(0, 'utf8').trim().split('\n')) {
     }
     continue
   }
-  const types = written.split(',')
+  const [parameters, returned] = written.split(':')
+  const types = parameters.split(',')
   if (cases.length === 0) throw new Error(`${name} has no case`)
   functions += 1
-  for (const [input, expected] of cases.map(one => one.split('='))) {
+  for (const [input, stated] of cases.map(one => one.split('='))) {
+    const expected = returned in bitsOf ? String(showAs(returned)(pass[returned](BigInt(stated)))) : stated
     let actual
     try {
       const results = exports[exported](...parse(input).map((number, position) => pass[types[position]](number)))
-      actual = (Array.isArray(results) ? results : [results]).map(show).join(',')
-    } catch (error) { actual = error.message }
+      actual = (Array.isArray(results) ? results : [results]).map(showAs(returned)).join(',')
+    } catch (error) { actual = error instanceof WebAssembly.RuntimeError && stated === 'trap' ? 'trap' : error.message }
     count += 1
     if (actual !== expected) {
       wrong += 1
