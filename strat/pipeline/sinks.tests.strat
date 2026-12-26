@@ -1,0 +1,182 @@
+use backend.callables
+use backend.object
+use backend.ssa
+use database
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.whole_programs
+use program_closure
+use specialization
+
+let declarations: String = """
+  sink capability fn emit(amount: UInt64)
+
+  type Counter(count: UInt64)
+
+  capability fn Counter.emit(mut self, amount: UInt64) implements emit { self.count = amount }
+
+  type Silent()
+
+  capability fn Silent.emit(self, amount: UInt64) implements emit {}
+
+  fn work(amount: UInt64) -> UInt64 {
+    emit(amount)
+    amount
+  }
+  """
+
+fn lower_main(main: String, imports: String) -> program_closure.LoweredProgram[ssa.Function]
+  can panic, run_forever
+{
+  var store = database.Store.open_memory().expect("a store in memory")
+  var checked = codegen_database.check_and_lower_for_codegen(
+    mut store, [whole_programs.make_standard_package(), frontend.make_source_package("app", text: "${imports}\n${declarations}\n${main}")],
+  )
+  whole_programs.reach_function(mut store, mut checked, "main", seed: 1, worker_count: 2).lower_as_main()
+}
+
+fn find_work(lowered: program_closure.LoweredProgram[ssa.Function]) -> ssa.Function
+  can panic
+{
+  let work = callables.instance_symbol(specialization.root(whole_programs.name_function("work")))
+  copy lowered.functions[work]
+}
+
+fn count_slots(lowered: program_closure.LoweredProgram[ssa.Function]) -> UInt64
+  can panic
+{
+  var count: UInt64 = 0
+  for fragment in lowered.fragments.values() { if fragment.name == "sink slot" { count += 1 } }
+  count
+}
+
+fn count_calls(function: ssa.Function) -> UInt64 {
+  function.nodes().entries().count_where(fn(node) { node.operator is Call(..) })
+}
+
+test "a sink that main leaves unprovided costs its caller no call and no slot" can panic, run_forever {
+  let lowered = lower_main("fn main() { let _ = work(1) }", imports: "")
+  assert count_calls(find_work(lowered)) == 0
+  assert count_slots(lowered) == 0
+}
+
+test "a sink with one provider type is called without an indirect call" can panic, run_forever {
+  let lowered = lower_main("fn main() { provide emit from Silent() { let _ = work(1) } }", imports: "")
+  assert count_calls(find_work(lowered)) == 1
+  assert !whole_programs.calls_address(find_work(lowered))
+  assert count_slots(lowered) == 1
+}
+
+test "a sink with two provider types is called through its slot" can panic, run_forever {
+  let lowered = lower_main("""
+    fn main() {
+      if work(0) == 0 {
+        provide emit from Silent() { let _ = work(1) }
+      } else {
+        provide emit from Counter(count: 0) { let _ = work(2) }
+      }
+    }
+    """, imports: "")
+  assert whole_programs.calls_address(find_work(lowered))
+  assert count_slots(lowered) == 1
+}
+
+fn has_locked_entry(lowered: program_closure.LoweredProgram[ssa.Function]) -> Bool {
+  for origin in lowered.origins.values() { if origin.name.ends_with("emit under a lock") { return true } }
+  false
+}
+
+test "a sink that changes its provider is locked only in a program with tasks" can panic, run_forever {
+  let body = "provide emit from Counter(count: 0) { let _ = work(1) }"
+  assert !has_locked_entry(lower_main("fn main() { ${body} }", imports: ""))
+  assert has_locked_entry(lower_main("fn main() can panic, run_forever { provide tasks.Run from tasks.Eager.create() { ${body} } }", imports: "use standard.tasks"))
+}
+
+test "a sink that reads its provider is not locked in a program with tasks" can panic, run_forever {
+  assert !has_locked_entry(lower_main(
+    "fn main() can panic, run_forever { provide tasks.Run from tasks.Eager.create() { provide emit from Silent() { let _ = work(1) } } }",
+    imports: "use standard.tasks",
+  ))
+}
+
+let consuming: String = """
+  type Large(first: UInt64, second: UInt64, third: UInt64, items: List[UInt64])
+
+  type Pair(left: Large, right: Large)
+
+  type Change = Nothing | One(items: List[UInt64]) | Two(left: Large, right: List[UInt64])
+
+  sink capability fn send_list(items: own List[UInt64])
+  sink capability fn send_large(value: own Large, name: String, items: own List[UInt64])
+  sink capability fn send_change(change: own Change)
+  sink capability Consume = send_list, send_large, send_change
+
+  fn make(seed: UInt64) -> Large { Large(first: seed, second: seed, third: seed, items: [seed, seed]) }
+
+  fn send_all(seed: UInt64) -> UInt64 {
+    let items = [seed, seed]
+    let large = make(seed)
+    let pair = Pair(left: make(seed), right: make(seed))
+    var change = if seed == 1 { Change.Nothing } else { Change.Two(left: make(seed), right: [seed]) }
+    send_list(own items)
+    send_list([seed])
+    send_large(own large, name: "whole", items: [seed])
+    send_large(own pair.left, name: "part", items: own pair.right.items)
+    send_large(make(seed), name: "fresh", items: [])
+    send_change(own change)
+    change = Change.One([seed])
+    if seed == 2 { send_change(own change) }
+    let shared = make(seed)
+    send_large(copy shared, name: "copy", items: copy shared.items)
+    shared.items.length()
+  }
+
+  type Dropping()
+
+  capability fn Dropping.send_list(self, items: own List[UInt64]) implements send_list {}
+  capability fn Dropping.send_large(self, value: own Large, name: String, items: own List[UInt64]) implements send_large {}
+  capability fn Dropping.send_change(self, change: own Change) implements send_change {}
+
+  type Keeping(list: List[UInt64], large: Large, change: Change)
+
+  capability fn Keeping.send_list(mut self, items: own List[UInt64]) implements send_list { self.list = own items }
+  capability fn Keeping.send_large(mut self, value: own Large, name: String, items: own List[UInt64]) implements send_large {
+    self.large = own value
+    self.list = own items
+  }
+  capability fn Keeping.send_change(mut self, change: own Change) implements send_change { self.change = own change }
+  """
+
+fn expect_dropped_once(main: String, imports: String)
+  can panic, run_forever
+{
+  let lowered = lower_main(main, imports: "${imports}\n${consuming}")
+  let entry = callables.instance_symbol(specialization.root(whole_programs.name_function("main")))
+  let linked = whole_programs.link_program(lowered, entry)
+  whole_programs.expect_behavior(linked.observe("as written", []), whole_programs.end_with(whole_programs.Ending.Returned(words: [])))
+}
+
+test "a sink's consumed arguments are dropped once without a provider" can panic, run_forever {
+  expect_dropped_once("fn main() { for seed: UInt64 in 1..4 { let _ = send_all(seed) } }", imports: "")
+}
+
+test "a sink's consumed arguments are dropped once before, under and after a provider" can panic, run_forever {
+  expect_dropped_once("""
+    fn main() {
+      for seed: UInt64 in 1..4 { let _ = send_all(seed) }
+      provide Consume from Dropping() { for seed: UInt64 in 1..4 { let _ = send_all(seed) } }
+      for seed: UInt64 in 1..4 { let _ = send_all(seed) }
+    }
+    """, imports: "")
+}
+
+test "a provider that keeps its consumed arguments drops them once" can panic, run_forever {
+  expect_dropped_once("""
+    fn main() {
+      provide Consume from Keeping(list: [], large: make(0), change: Change.Nothing) {
+        for seed: UInt64 in 1..4 { let _ = send_all(seed) }
+      }
+      let _ = send_all(2)
+    }
+    """, imports: "")
+}

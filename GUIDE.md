@@ -1013,7 +1013,7 @@ test "termination" {
 Without `invariant power >= 1`, `while power <= limit` fails termination
 checking because `power` could be `0`.
 
-### Testing, `todo`, and `echo`
+### Testing, `todo`, and `debug.echo`
 
 - `test "name" { ... }` defines a test in a production file or test file. `strat check`
   type-checks and proves tests like ordinary functions; tests calling panicking
@@ -1053,11 +1053,12 @@ checking because `power` could be `0`.
   and `strat build --dev` build the program, which stops at the `todo` only
   when it uses the constant. `strat build` rejects any program whose `main`
   reaches a `todo` (including inside a `proof` or `theorem`).
-- **`echo expression`** prints a value of any type with its source location
-  (attached to test output or stderr) and returns the value unchanged. Wrap
-  `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
-  `strat build` rejects reachable `echo` expressions, including one that the
-  evaluation of a reachable constant runs.
+- **`debug.echo(text)`** of `standard.debug` prints a text with the source
+  location of the call. It is a [sink](#sinks), so any function can call it.
+  `debug.show(value)` gives the text of a value of any type:
+  `debug.echo(debug.show(point))`. A test's report holds its echoes, and any
+  other program writes them to standard error, a release build included. `main`
+  can provide `debug.echo` to send them elsewhere.
 
 ## 5. Error Handling and Capabilities
 
@@ -1201,12 +1202,12 @@ operation's clause.
 | `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
-| `log.record`, `log.enabled` | Structured logging | `log.DiscardLog` |
+| `main_thread.Hold` | Keeping a task on the main thread ([Chapter 9](#the-main-thread)) | `tasks.SeededTasks` |
 | `panic` | Crashing the process | None (uncatchable) |
 | `run_forever` | Unproven termination | None |
 
 The set `time.Clock` joins `time.Read` and `time.sleep`. The sets `console.All`,
-`files.All`, `network.All`, `processes.All` and `log.All` hold every capability
+`files.All`, `network.All` and `processes.All` hold every capability
 of their module.
 
 `simulation.World` deterministically simulates files, networking, processes,
@@ -1340,6 +1341,89 @@ test "custom and narrowing capability" {
   assert (provide Inventory from mut room { provide take from ReadOnly() { restock_report("apple") } }) == "left: 1"
 }
 ```
+
+### Sinks
+
+A *sink capability* is a write-only operation that any function can call, for
+output that never affects a result, such as progress or tracing.
+`sink capability fn` declares one, and `sink capability Name = first, second`
+declares a set of sinks. A caller lists no sink in `can` and needs no grant for
+one. Without a provider, a call does nothing, except that `debug.echo` has a
+default implementation.
+
+A sink returns `Unit`. It takes no `mut` parameter and no function with
+effects, and `requires` is the only clause it can have. The method that
+implements it cannot use `panic` or `run_forever`, not even under a condition.
+
+Only `main` provides a sink, directly in its body: not in a lambda, a
+concurrent task, a helper, or a test. The `provide` block takes ownership of the
+implementation, which cannot hold a mutable borrow. No code can therefore
+observe whether a sink has a provider or what it received. `main` supplies the
+other capabilities that the implementation uses.
+
+```strat
+use standard.console
+
+sink capability fn advance(activity: String, completed: UInt64, total: UInt64)
+sink capability fn finish_stage()
+sink capability Progress = advance, finish_stage
+
+fn sum(numbers: List[Int64]) -> Int64
+  can panic
+{
+  var total: Int64 = 0
+  for index in 0..numbers.length() {
+    advance("adding", completed: index, total: numbers.length())
+    total += numbers[index]
+  }
+  finish_stage()
+  total
+}
+
+type Printed(is_quiet: Bool)
+
+capability fn Printed.advance(self, activity: String, completed: UInt64, total: UInt64)
+  implements advance
+  can console.print_error
+{
+  if !self.is_quiet { console.print_error("${activity} ${completed}/${total}") }
+}
+
+capability fn Printed.finish_stage(self)
+  implements finish_stage
+  can console.print_error
+{
+  if !self.is_quiet { console.print_error("done") }
+}
+
+fn main()
+  can console.Write, panic
+{
+  provide Progress from Printed(is_quiet: false) {
+    console.print_line("${sum([1, 2, 3])}")
+  }
+}
+
+test "a sink without a provider does nothing" can panic {
+  assert sum([1, 2, 3]) == 6
+}
+```
+
+The program is checked for a provider whose methods can emit to that provider
+again, which would not return (`prover.sink_cycle`). In a program with
+concurrent tasks, a lock guards each implementation with a `mut self` method.
+The tasks that call it must run under the scheduler in scope at its `provide`.
+The order of the calls of concurrent tasks is unspecified.
+
+Pass cheap values to a sink and let the implementation format them. Where
+building a value is expensive, take a function such as `build: fn() -> Record`,
+which no one calls without a provider. A constant is evaluated without
+providers.
+
+`standard.log` writes structured records to the sink `log.record`.
+`log.information("started", fields: [])` needs no capability, and the program
+writes records only if `main` provides the sink:
+`provide log.record from log.ConsoleLog(minimum: log.Level.Information, format: log.Format.Json) { ... }`.
 
 ## 6. Packages, Modules, and Collections
 
@@ -1679,13 +1763,18 @@ format themselves through ordinary methods.
 | Bound | Operations | How a type satisfies the bound |
 |---|---|---|
 | `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp`, `hash`, proof-only `encoding`, map keys and set elements | Structural equality, ordering, and hashing |
-| `Decomposable` | Inspect a value with `reflect` | Each runtime field, or the base of a refinement, is decomposable |
-| `Constructible` | Initialize fields or a base with `construct` | Each field, or the base, is constructible and construction can check the invariants |
+| `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
+| `Constructible` | Initialize fields, elements or a base with `construct` | Each field, each element, or the base, is constructible and construction can check the invariants |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
 `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`,
 `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
+
+The bound `simd.Lane` of `standard.simd` holds for the ten fixed-width numeric
+types, `Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, and `Float64`. Each of the
+four numeric bounds implies `simd.Lane`. `sizeof` accepts a type parameter
+with any of the five.
 
 The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
 
@@ -1729,12 +1818,12 @@ test "a refinement is reflected through its base" {
 A `reflect` over a type parameter that covers every shape without `_` needs the
 `Refinement` arm. A numeric bound such as `SignedInteger` excludes refinements.
 
-A type parameter without a bound can also be a tuple, an array, or a type that
-`reflect` has no arm for, such as a function, so its `reflect` needs `_`.
+A type parameter without a bound can also be a type that `reflect` has no arm
+for, such as a function, so its `reflect` needs `_`.
 `Tuple(elements)` iterates the elements as `Record(fields)` iterates fields.
-In `Array(elements)`, `elements.Type` is the element type, and
-`elements.get(value)` views the array as a list. `Decomposable` excludes tuples
-and arrays.
+In `Array(elements)`, `elements.Type` is the element type,
+`elements.length()` is the length, and `elements.get(value)` views the array as a
+list.
 
 ```strat
 fn count_numbers[Value](value: Value) -> UInt64
@@ -1759,10 +1848,45 @@ test "a tuple and an array are reflected" can panic {
 }
 ```
 
+`construct` initializes a tuple or an array in a loop over its elements. The
+initializer runs once for each element, in order. An array's `element.index` is
+its position.
+
+```strat
+fn parse_all[Value: Constructible](words: List[String]) -> Option[Value]
+  views nothing
+{
+  reflect Value {
+    Array(elements) => construct Value {
+      for element in elements { element = parse_word(words.get(element.index)?)? }
+    }
+    _ => None
+  }
+}
+
+fn parse_word[Value: Constructible](word: String) -> Option[Value]
+  views nothing
+{
+  reflect Value {
+    Int64 => Int64.parse(word).ok()
+    _ => None
+  }
+}
+
+test "an array is constructed from its elements" {
+  let point: Option[Array[Int64, 2]] = parse_all(["3", "-4"])
+  let short: Option[Array[Int64, 2]] = parse_all(["3"])
+  assert point is Some(values) && values[0] == 3 && values[1] == -4
+  assert short is None
+}
+```
+
 Codecs write a refinement as its base and check its invariant when they read it.
 Binary, JSON, and TOML codecs use reflection. They visit record fields in
 declaration order. A binary sum tag is a variant index. A tree format uses
-the variant name. JSON and TOML readers interpret a missing `Option` field
+the variant name. A binary array has no count, because its type fixes the
+length. A tree format writes a tuple or an array as a list, and rejects a list of
+another length. JSON and TOML readers interpret a missing `Option` field
 as `None`. Construction rejects proof fields and specification-only
 invariants. A failed runtime invariant yields a decoding error.
 
@@ -2007,6 +2131,59 @@ test "concurrent reads and channels" can panic, run_forever {
   assert (provide tasks.Run from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
 }
 ```
+
+### The main thread
+
+A task can continue on another thread after each suspension. Some libraries
+require the thread that started `main`: windows and events on macOS, and SDL or
+GLFW, which use them. `main_thread.hold` runs its work on that thread and keeps
+it there, also after the work sleeps, receives, or joins a `concurrent` block:
+
+```strat
+use standard.main_thread
+use standard.tasks
+
+fn draw_until_closed(events: tasks.Channel[String]) -> List[String]
+  can main_thread.Hold, tasks.Run, run_forever
+{
+  main_thread.hold(fn() {
+    var drawn: List[String] = []
+    while events.receive() is Some(event) {
+      if event == "close" { break }
+      mut drawn.push(own event)
+    }
+    drawn
+  })
+}
+
+test "a window draws each event until it closes" can panic, run_forever {
+  let events: tasks.Channel[String] = tasks.Channel.new(capacity: 3)
+  let drawn = provide (tasks.Run, main_thread.Hold) from tasks.SeededTasks.new(1) {
+    for event in ["key", "mouse", "close"] {
+      let _ = events.send(copy event)
+    }
+    draw_until_closed(events)
+  }
+  assert drawn == ["key", "mouse"]
+}
+```
+
+- No other task runs on the main thread during a hold. Branches of a
+  `concurrent` block inside it run on other threads, so they must not call
+  functions that need the main thread. The compiler does not check this.
+- A hold takes no thread from the other tasks: as many of them run at once as
+  without it, and the holder runs beside them.
+- A task can ask at any time. It waits until the task that runs on the main
+  thread suspends, and until another holder is done.
+- A branch that calls `main_thread.hold` while its parent holds the main thread
+  deadlocks, because the parent waits for the branch; return the result from the
+  branch, and let the parent call the function that needs the thread.
+  `tasks.SeededTasks` reports this deadlock.
+- Poll for events, as with `nextEventMatchingMask` or `SDL_PollEvent`. A loop
+  inside C, such as `NSApplication run`, returns to Strat only in callbacks,
+  which cannot use tasks.
+- An OpenGL context is current for one thread, on every system. Make it current
+  and draw within one hold.
 
 ## 10. Proof Engineering and Cost Bounds
 
@@ -2565,6 +2742,19 @@ the one at its own root:
 foreign = ["acme.sqlite"]
 ```
 
+A name that ends in `.framework` names a framework of the macOS SDK:
+
+```toml
+[foreign]
+"objc/message.h" = ["objc", "AppKit.framework"]
+```
+
+A build for Linux skips frameworks, so one manifest serves both systems. The C
+code must then leave out the calls, for example with `#ifdef __APPLE__`. If a
+call remains, the build fails and names the frameworks that it skipped. A
+library that only Linux has fails a build for macOS. A companion is a C file.
+It can call Objective-C through `objc_msgSend`.
+
 Approval trusts the whole package. Its C can reach the system without
 declaring `system.foreign_io`, so a grant such as `"acme.sqlite" = []` does not confine
 it, and a false `ensures` in it can make a false proof anywhere in the project.
@@ -2606,7 +2796,7 @@ tests that reach its module again.
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
 | `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev] [--target TARGET] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat build [-o PATH] [--dev] [--target TARGET] [FILE]` | Release build; rejects reachable `todo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file
@@ -2614,12 +2804,15 @@ tests that reach its module again.
   For `strat test`, a `.strat` file inside the current project selects that
   file's tests instead.
 - **Common flags and exit codes:** every command accepts `-C DIRECTORY`, and
-  every command except `new` accepts `--json` and `--skip-proofs`. Exit codes
-  are `0` (ok), `1` (code error), and `2` (invocation/tool error).
+  every command except `new` accepts `--json`, `--verbose` (`-v`), and
+  `--skip-proofs`. `--verbose` shows detailed compiler steps and, for `test`,
+  lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
+  (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
-  `linux-arm64`, or `macos-arm64`. The C compiler must be `clang`, and
-  `STRAT_CFLAGS` must name the target's headers and libraries, with `-isysroot`
-  for macOS or `--sysroot` for Linux.
+  `linux-arm64`, or `macos-arm64`. For foreign code, which the standard
+  library has too, the C compiler must be `clang`, and `STRAT_CFLAGS` must
+  name the target's headers and libraries, with `-isysroot` for macOS or
+  `--sysroot` for Linux.
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
   override the C compiler, the flags of foreign code, and the Z3 path. Builds
   keep frame pointers and the names of functions; set the x86-64 CPU level under

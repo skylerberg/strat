@@ -7,7 +7,6 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
-#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -19,29 +18,11 @@
 #include <sys/timerfd.h>
 #endif
 
-uint64_t strat_runtime_fiber_owner(void);
-void strat_runtime_fiber_adopt(uint64_t fiber, uint64_t owner);
-int32_t strat_runtime_fiber_resume(uint64_t fiber);
-void strat_runtime_fiber_suspend(void);
 void strat_runtime_enter_thread(void);
-int32_t strat_runtime_is_testing(void);
-uint64_t strat_runtime_fiber_adopt_root(uint64_t owner);
 void strat_runtime_install_hooks(const void *hooks);
 
-enum { WAIT_SLOTS = 1024, EVENTS = 64, TIMER_EVENT = 1, SIGNAL_EVENT = 2, READABLE = 1, WRITABLE = 2 };
+enum { EVENTS = 64, TIMER_EVENT = 1, SIGNAL_EVENT = 2, READABLE = 1, WRITABLE = 2 };
 
-struct group {
-  pthread_mutex_t lock;
-  uint64_t words[];
-};
-
-struct wait_slot {
-  pthread_mutex_t lock;
-  uint64_t prepared;
-};
-
-static pthread_mutex_t wait_slots_mutex = PTHREAD_MUTEX_INITIALIZER;
-static struct wait_slot wait_slots[WAIT_SLOTS];
 static uint64_t *pending_signals;
 static pthread_once_t caller_once = PTHREAD_ONCE_INIT;
 static pthread_key_t caller_key;
@@ -65,31 +46,27 @@ static int timer = -1;
 
 LOCK(pool)
 LOCK(monitor)
+LOCK(main_thread)
 LOCK(interrupter)
 LOCK(timers)
 LOCK(poller)
 LOCK(signals)
+LOCK(preparation)
 CONDITION(pool)
 CONDITION(monitor)
+CONDITION(main_thread)
+
+static uint64_t held_task;
+
+void change_held_task(uint64_t task) { __atomic_store_n(&held_task, task, __ATOMIC_SEQ_CST); }
+
+bool is_held_task(uint64_t task) { return __atomic_load_n(&held_task, __ATOMIC_SEQ_CST) == task; }
+
+void rouse_held_task(uint64_t task) {
+  if (is_held_task(task) && !(lock_main_thread() && signal_main_thread() && unlock_main_thread())) abort();
+}
 
 bool broadcast_pool(void) { return pthread_cond_broadcast(&pool_condition) == 0; }
-
-static void prepare_wait_slot(struct wait_slot *slot) {
-  if (pthread_mutex_lock(&wait_slots_mutex) != 0) abort();
-  if (!slot->prepared) {
-    if (pthread_mutex_init(&slot->lock, NULL) != 0) abort();
-    __atomic_store_n(&slot->prepared, 1, __ATOMIC_RELEASE);
-  }
-  if (pthread_mutex_unlock(&wait_slots_mutex) != 0) abort();
-}
-
-bool lock_wait_slot(uint64_t index) {
-  struct wait_slot *slot = &wait_slots[index % WAIT_SLOTS];
-  if (!__atomic_load_n(&slot->prepared, __ATOMIC_ACQUIRE)) prepare_wait_slot(slot);
-  return pthread_mutex_lock(&slot->lock) == 0;
-}
-
-bool unlock_wait_slot(uint64_t index) { return pthread_mutex_unlock(&wait_slots[index % WAIT_SLOTS].lock) == 0; }
 
 static void create_caller_key(void) {
   if (pthread_key_create(&caller_key, NULL) != 0) abort();
@@ -105,43 +82,11 @@ uint64_t find_caller_words(uint64_t count) {
   return (uint64_t)(uintptr_t)words;
 }
 
-static struct group *find_group(uint64_t words) {
-  return (struct group *)(uintptr_t)(words - offsetof(struct group, words));
-}
-
-bool lock_group(uint64_t group) { return pthread_mutex_lock(&find_group(group)->lock) == 0; }
-
-bool unlock_group(uint64_t group) { return pthread_mutex_unlock(&find_group(group)->lock) == 0; }
-
-uint64_t allocate_group(uint64_t word_count) {
-  struct group *group = calloc(1, sizeof *group + word_count * sizeof *group->words);
-  if (group == NULL) return 0;
-  if (pthread_mutex_init(&group->lock, NULL) == 0) return (uint64_t)(uintptr_t)group->words;
-  free(group);
-  return 0;
-}
-
-void release_group(uint64_t address) {
-  struct group *group = find_group(address);
-  pthread_mutex_destroy(&group->lock);
-  free(group);
-}
-
 uint64_t allocate_words(uint64_t count) { return (uint64_t)(uintptr_t)calloc(count, sizeof(uint64_t)); }
 
 void release_words(uint64_t words) { free((void *)(uintptr_t)words); }
 
 uint64_t current_thread(void) { return (uint64_t)(uintptr_t)pthread_self(); }
-
-uint64_t find_fiber_owner(void) { return strat_runtime_fiber_owner(); }
-
-void adopt_fiber(uint64_t fiber, uint64_t owner) { strat_runtime_fiber_adopt(fiber, owner); }
-
-uint64_t adopt_running_fiber(uint64_t owner) { return strat_runtime_fiber_adopt_root(owner); }
-
-bool resume_fiber(uint64_t fiber) { return strat_runtime_fiber_resume(fiber) != 0; }
-
-void suspend_task(void) { strat_runtime_fiber_suspend(); }
 
 void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, strat_callback_nothing end,
                    strat_callback_uint64_bool_nothing finish_root) {
@@ -151,8 +96,6 @@ void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, 
   } hooks = { finish, begin, end, finish_root };
   strat_runtime_install_hooks(&hooks);
 }
-
-bool is_testing(void) { return strat_runtime_is_testing() != 0; }
 
 static strat_callback_nothing worker_body, monitor_body, poller_body;
 static strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 waiter;
@@ -176,6 +119,12 @@ int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, u
                                uint64_t limit) {
   return waiter.call(waiter.context, descriptor, key, writing, ticket, has_limit, limit);
 }
+
+static strat_callback_uint64_nothing holder;
+
+void install_holder(strat_callback_uint64_nothing hold) { holder = hold; }
+
+void call_holder(uint64_t task) { holder.call(holder.context, task); }
 
 static void *run_thread(void *argument) {
   const strat_callback_nothing *body = argument;
