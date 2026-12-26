@@ -8,6 +8,7 @@ use backend.lowering.bodies
 use backend.lowering.entries
 use backend.lowering.foreign_functions
 use backend.lowering.generated
+use backend.lowering.library_functions
 use backend.lowering.lowered
 use backend.lowering.mentions
 use backend.lowering.statics
@@ -20,6 +21,7 @@ use backend.system
 use compilation
 use core
 use core.constant_value
+use core.foreign
 use core.identity
 use core.types
 use evaluator
@@ -45,6 +47,7 @@ public type Failure =
   | Unevaluated(constant: identity.DefinitionId, reason: String)
   | Unrecorded(definition: identity.DefinitionId)
   | Refused(function: String, error: emission.Defect)
+  | Unavailable(function: identity.DefinitionId, system: system.System)
 
 public type Provenance =
   | Written(definition: identity.DefinitionId, nodes: List[source.NodeId])
@@ -287,7 +290,7 @@ fn Draft.lower_generated(
   Ok(Unit)
 }
 
-public type Start(entries: entry_points.Entries, system: system.System, code_unit_bytes: UInt64)
+public type Start(entries: entry_points.Entries, code_unit_bytes: UInt64)
 
 fn Draft.add_entries(
   mut self, shapes: shapes.Shapes, callees: callable_table.CallableTable, started: entry_points.Entries,
@@ -333,6 +336,7 @@ type Input(
   definitions: view core.Program,
   recorded_ownership: view Map[identity.DefinitionId, List[UInt8]],
   unfinished_constants: view Set[identity.DefinitionId],
+  target: types.VariantIndex,
   evaluate: fn(identity.DefinitionId) -> Option[ConstantOutcome],
 )
 
@@ -399,7 +403,7 @@ fn Reached.reach_body(mut self, worker: mut Worker, input: Input, instance: own 
 {
   let definitions = input.definitions
   let graph = checked_graphs.check_instance(
-    definitions, input.recorded_ownership, input.unfinished_constants, instance,
+    definitions, input.recorded_ownership, input.unfinished_constants, input.target, instance,
   ).map_error(fn(unrecorded) { Failure.Unrecorded(unrecorded.definition) })?
   let Some(checked) = own graph else { return Ok(Unit) }
   let references = callee.list_body_references(definitions, instance.arguments, checked.graph())
@@ -576,6 +580,7 @@ fn reach_program(input: Input, roots: List[specialization.Instance], worker_coun
 }
 
 type Lowering(
+  system: system.System,
   shapes: shapes.Shapes,
   callees: view callable_table.CallableTable,
   dispatch: view callable.Dispatch,
@@ -583,17 +588,21 @@ type Lowering(
   evaluate: fn(identity.DefinitionId) -> Option[ConstantOutcome],
 )
 
-fn Draft.lower_body(mut self, lowering: Lowering, body: own Body)
+fn Draft.lower_body(mut self, lowering: Lowering, body: own Body) -> Result[Unit, Failure]
   can panic, run_forever
 {
-  let (shapes, callees, dispatch, sinks, evaluate) = lowering
+  let (system, shapes, callees, dispatch, sinks, evaluate) = lowering
   let definitions = shapes.definitions
   match own body {
     Foreign(instance) => {
       let declared = if instance.definition is Function(_) { definitions.functions.get(instance.definition) } else { None }
       let Some(function) = declared else { panic("a foreign function has no declaration") }
       let Foreign(binding) = function.kind else { panic("a foreign function has a body") }
-      let lowered = foreign_functions.lower_foreign(shapes, callees, instance, function, binding)
+      let lowered = match foreign.read_source(binding.header).expect("a foreign function names no source") {
+        Library(library) => library_functions.lower(shapes, callees, instance, function, binding, library, system)
+          .ok_or(Failure.Unavailable(function: instance.definition, system: copy system))?
+        Companion | Header(_) => foreign_functions.lower_foreign(shapes, callees, instance, function, binding)
+      }
       mut self.add_lowered(Provenance.Wrapper(definition: instance.definition), definitions.show(instance.definition), own lowered)
     }
     Checked(instance, graph, shapes: graph_shapes) => {
@@ -609,6 +618,7 @@ fn Draft.lower_body(mut self, lowering: Lowering, body: own Body)
       }
     }
   }
+  Ok(Unit)
 }
 
 fn Body.weigh(self) -> UInt64 {
@@ -674,6 +684,15 @@ fn LoweredProgram[Code: Storable].absorb(
   own requested
 }
 
+fn find_target(system: system.System) -> types.VariantIndex {
+  let variant = match system {
+    Posix(Linux(X8664)) => well_known.Variant.TargetLinuxX8664
+    Posix(Linux(Arm64)) => well_known.Variant.TargetLinuxArm64
+    Posix(Macos) => well_known.Variant.TargetMacos
+  }
+  types.VariantIndex(variant.index())
+}
+
 fn list_unfinished_constants(
   definitions: core.Program, evaluate: fn(identity.DefinitionId) -> Option[ConstantOutcome],
 ) -> Set[identity.DefinitionId] {
@@ -685,6 +704,7 @@ fn list_unfinished_constants(
 public fn lower[Code: Storable](
   inputs: compilation.RunInputs,
   start: Option[Start],
+  system: system.System,
   dispatch: callable.Dispatch,
   worker_count: UInt64,
   generate: (fn(own LoweredFunction) -> Code can panic, run_forever),
@@ -695,7 +715,7 @@ public fn lower[Code: Storable](
   let evaluate = fn(constant: identity.DefinitionId) { describe_outcome(inputs, constant) }
   let unfinished_constants = list_unfinished_constants(definitions, evaluate)
   let input = Input(
-    definitions, recorded_ownership: inputs.recorded_ownership, unfinished_constants, evaluate,
+    definitions, recorded_ownership: inputs.recorded_ownership, unfinished_constants, target: find_target(system), evaluate,
   )
   let (shapes: known, callees, bodies: reached_bodies, facts, failures) = own reach_program(input, inputs.roots, worker_count)
   let shapes = shapes.Shapes(definitions, known)
@@ -703,7 +723,7 @@ public fn lower[Code: Storable](
     Some((entries: Program(main), ..)) => implementations.find_sinks(definitions, main)
     _ => callable.SinkTable.empty()
   }
-  let lowering = Lowering(shapes, callees, dispatch, sinks, evaluate)
+  let lowering = Lowering(system: copy system, shapes, callees, dispatch, sinks, evaluate)
   var tables = method_tables_module.MethodTables.empty()
   var program = LoweredProgram[Code](functions: [:], origins: [:], fragments: [:], own facts, own failures)
   var items: List[Item] = []
@@ -711,12 +731,12 @@ public fn lower[Code: Storable](
     var draft = Draft.empty()
     mut draft.add_entries(shapes, callees, program_start.entries)
     mut items.append(mut program.absorb(mut tables, (own draft).finish(Ok(Unit), generate)))
-    for routine in runtime_routines.list_routines(program_start) { mut items.push(Item.Runtime(own routine)) }
+    for routine in runtime_routines.list_routines(program_start, system) { mut items.push(Item.Runtime(own routine)) }
   }
   let lowered_bodies = schedule.run_each(own reached_bodies, worker_count, weigh: fn(body) { body.weigh() }, work: fn(body) {
     var draft = Draft.empty()
-    mut draft.lower_body(lowering, own body)
-    (own draft).finish(Ok(Unit), generate)
+    let outcome = mut draft.lower_body(lowering, own body)
+    (own draft).finish(own outcome, generate)
   })
   for lowered in own lowered_bodies { mut items.append(mut program.absorb(mut tables, own lowered)) }
   schedule.run_closure(

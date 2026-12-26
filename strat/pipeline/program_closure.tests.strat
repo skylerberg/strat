@@ -1,5 +1,6 @@
 use backend.callables
 use backend.symbol
+use backend.system
 use compilation
 use core.identity
 use core.types
@@ -15,9 +16,10 @@ use specialization.entries
 use standard.tasks
 use support.language
 use support.path
+use support.platform
 use support.testing
 
-type Closed(definitions: List[String], functions: Set[symbol.Symbol])
+type Closed(definitions: List[String], functions: Set[symbol.Symbol], is_complete: Bool)
 
 fn app_key(name: String) -> identity.StableKey {
   let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
@@ -28,13 +30,15 @@ fn request_app(name: String) -> specialization.Instance {
   specialization.root(identity.DefinitionId.Function(app_key(name)))
 }
 
+let native_target: system.System = system.System.Posix(system.Posix.Linux(platform.Architecture.X8664))
+
 fn close_app(text: String, root: specialization.Instance) -> Closed
   can panic, run_forever
 {
-  close_stored([stub_library.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text)], root)
+  close_stored([stub_library.make_minimal_runnable_standard_package(), frontend.make_source_package("app", text)], root, native_target)
 }
 
-fn close_stored(packages: List[project.Package], root: specialization.Instance) -> Closed
+fn close_stored(packages: List[project.Package], root: specialization.Instance, target: system.System) -> Closed
   can panic, run_forever
 {
   var store = frontend_database.open_memory_store()
@@ -44,12 +48,15 @@ fn close_stored(packages: List[project.Package], root: specialization.Instance) 
   let definitions = inputs.definitions
   let lowered = provide tasks.Run from tasks.SeededTasks.new(1) {
     program_closure.lower(
-      (copy inputs) with (roots: [copy root]), start: None, callable.Dispatch.empty(), worker_count: 1, generate: fn(_) { Unit },
+      (copy inputs) with (roots: [copy root]), start: None, target, callable.Dispatch.empty(), worker_count: 1, generate: fn(_) { Unit },
     )
   }
   var reached = lowered.facts.map(fn(facts) { definitions.show(facts.definition) })
   mut reached.sort()
-  Closed(definitions: own reached, functions: Set.from_elements(lowered.functions.map(fn(entry) { copy entry.key })))
+  Closed(
+    definitions: own reached, functions: Set.from_elements(lowered.functions.map(fn(entry) { copy entry.key })),
+    is_complete: lowered.failures.is_empty(),
+  )
 }
 
 test "a function is lowered with the functions that it reaches" can panic, run_forever {
@@ -57,6 +64,103 @@ test "a function is lowered with the functions that it reaches" can panic, run_f
   testing.expect_strings(
     "reached definitions", expected: ["app.first", "app.second"], actual: close_app(text, request_app("second")).definitions,
   )
+}
+
+let choosing_library: String = """
+  use standard.intrinsic
+  use standard.system
+
+  fn count_for_linux() -> UInt8 { 1 }
+
+  fn count_for_arm64() -> UInt8 { 2 }
+
+  fn count_for_macos() -> UInt8 { 3 }
+
+  public fn choose() -> UInt8
+    can system.foreign_io
+  {
+    let count = fn() {
+      match intrinsic.target() {
+        LinuxX8664 => count_for_linux()
+        LinuxArm64 => count_for_arm64()
+        Macos => count_for_macos()
+      }
+    }
+    count()
+  }
+
+  """
+
+test "a match of the target reaches the arm for the system of the build alone" can panic, run_forever {
+  let app = frontend.make_source_package("app", """
+    use standard.choices
+    use standard.system
+
+    fn run() -> UInt8 can system.foreign_io { choices.choose() }
+    """)
+  let packages = [stub_library.make_standard_with_module("choices", choosing_library), own app]
+  let systems = [
+    (system.Posix.Linux(platform.Architecture.X8664), "count_for_linux"),
+    (system.Posix.Linux(platform.Architecture.Arm64), "count_for_arm64"),
+    (system.Posix.Macos, "count_for_macos"),
+  ]
+  for (posix, reached) in systems {
+    let closed = close_stored(packages, request_app("run"), system.System.Posix(posix))
+    let counts = closed.definitions.filter(fn(name) { name.contains("count_for") })
+    assert counts == ["standard.choices.${reached}"]
+  }
+}
+
+let deferring_library: String = """
+  use standard.intrinsic
+  use standard.system
+
+  foreign nonblocking fn count_for_linux() -> Int32 from "glibc"
+    can system.foreign_io
+
+  foreign nonblocking fn count_for_macos() -> Int32 from "libSystem"
+    can system.foreign_io
+
+  foreign nonblocking fn count_in_c() -> Int32
+    can system.foreign_io
+
+  fn mask(count: Int32, limit: Int32) -> Int32 { count & limit }
+
+  fn call(count: (fn() -> Int32 can system.foreign_io)) -> Int32
+    can system.foreign_io
+  {
+    count()
+  }
+
+  public fn choose() -> Int32
+    can system.foreign_io
+  {
+    match intrinsic.target() {
+      Macos => call(fn() {
+        let _ = count_in_c()
+        call(fn() { count_for_macos() })
+      })
+      LinuxX8664 | LinuxArm64 => {
+        let limit = call(fn() { count_for_linux() })
+        call(fn() { call(fn() { mask(count_for_linux(), limit) }) })
+      }
+    }
+  }
+
+  """
+
+test "a lambda in an arm for another system is not reached" can panic, run_forever {
+  let app = frontend.make_source_package("app", """
+    use standard.choices
+    use standard.system
+
+    fn run() -> Int32 can system.foreign_io { choices.choose() }
+    """)
+  let packages = [stub_library.make_standard_with_module("choices", deferring_library), own app]
+  let on_linux = close_stored(packages, request_app("run"), native_target)
+  assert on_linux.is_complete && on_linux.definitions.contains("standard.choices.mask")
+  let on_macos = close_stored(packages, request_app("run"), system.System.Posix(system.Posix.Macos))
+  assert on_macos.is_complete && !on_macos.definitions.contains("standard.choices.mask")
 }
 
 test "the callees of a function that is compiled already are not loaded" can panic, run_forever {
@@ -191,7 +295,7 @@ test "a foreign function whose condition the caller proves is generated without 
     fn quarter() -> UInt64 { halve(4) }
     """
   let app = frontend.make_source_package("app", text: source) with (foreign: Some([]))
-  let closed = close_stored([stub_library.make_minimal_runnable_standard_package(), own app], request_app("quarter"))
+  let closed = close_stored([stub_library.make_minimal_runnable_standard_package(), own app], request_app("quarter"), native_target)
   assert closed.functions.has_same_elements(Set.from_elements(
     [request_app("quarter"), request_without_panic("halve")].map(callables.instance_symbol),
   ))
@@ -232,6 +336,6 @@ test "a stored caller specializes both subjects of an encoder" can panic, run_fo
     }
 
     """)
-  let closed = close_stored([frontend_database.encoder_standard(), own app], request_app("run"))
+  let closed = close_stored([frontend_database.encoder_standard(), own app], request_app("run"), native_target)
   assert closed.definitions.filter(fn(name) { name == "standard.binary.write_record" }).length() == 2
 }
