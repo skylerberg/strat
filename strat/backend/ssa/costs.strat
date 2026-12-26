@@ -1,6 +1,7 @@
 use backend.meaning
 use backend.signature
 use backend.ssa
+use backend.ssa.callees
 use backend.ssa.copy_price
 use backend.ssa.members
 use backend.ssa.operators
@@ -159,8 +160,8 @@ fn cost_of_exchange(count: UInt64) -> Cost
   Cost(wait_cycles: 0.0, steps: 2.0 * moved.steps, bytes: 2.0 * moved.bytes)
 }
 
-public fn cost_of(nodes: tables.Table[ssa.Node, ssa.Node], node: tables.Id[ssa.Node]) -> Cost
-  requires nodes.knows(node)
+public fn cost_of(callees: callees.Callees, nodes: tables.Table[ssa.Node, ssa.Node], node: tables.Id[ssa.Node]) -> Cost
+  requires nodes.knows(node) && (nodes.at(node).operator is Call(callee, ..) ==> callees.knows(callee))
   cost allocations == 0
 {
   let (operator, operands) = nodes.at(node)
@@ -178,7 +179,7 @@ public fn cost_of(nodes: tables.Table[ssa.Node, ssa.Node], node: tables.Id[ssa.N
     Exchange(bytes) => cost_of_exchange(bytes)
     Atomic(_) => instructions(2.0, 1.0)
     Allocate(_) | Free(_) => instructions(2.0, 0.0)
-    Call(callee, ..) => cost_of_running(callee)
+    Call(callee, ..) => cost_of_running(callees.at(callee))
   }
 }
 
@@ -213,10 +214,28 @@ fn measure_entropy(probabilities: List[Float64]) -> Float64 {
   })
 }
 
-fn Cost.cycles(self) -> Float64
+fn count_gaps_beside(groups: List[switch_forms.PlacedGroup], position: UInt64) -> UInt64
+  requires position < groups.length()
   cost allocations == 0
 {
-  self.steps + self.wait_cycles
+  let (first, last, ..) = groups[position].group
+  let begins_behind_gap = if position == 0 { first > 0 } else { integers.wrapping_subtract(first, groups[position - 1].group.last) != 1 }
+  let ends_before_gap = position + 1 == groups.length() || integers.wrapping_subtract(groups[position + 1].group.first, last) != 1
+  (if begins_behind_gap { 1 } else { 0 }) + (if ends_before_gap { 1 } else { 0 })
+}
+
+fn steps_to_leave_gaps(groups: List[switch_forms.PlacedGroup], position: UInt64) -> Float64
+  requires position < groups.length()
+  cost allocations == 0
+{
+  let group = groups[position].group
+  match group.shape {
+    Run => if group.first == group.last { 0.0 } else {
+      let gaps = count_gaps_beside(groups, position)
+      if gaps == 0 { 0.0 } else { cost_of_limits(gaps).steps }
+    }
+    Set(_) => 1.0 + instructions_beside_comparison(group)
+  }
 }
 
 fn cost_of_search(groups: List[switch_forms.PlacedGroup], cases: List[switch_forms.Case], missed: Float64) -> Cost
@@ -225,31 +244,23 @@ fn cost_of_search(groups: List[switch_forms.PlacedGroup], cases: List[switch_for
   var frequencies: List[Float64] = List.with_capacity(groups.length() + 1)
   for (start, group) in groups { mut frequencies.push(total_of(cases[start..start + group.count].map(fn(case) { case.frequency }))) }
   mut frequencies.push(missed)
-  let comparisons = measure_entropy(list_probabilities(frequencies))
+  let probabilities = list_probabilities(frequencies)
+  var steps = 2.0 * measure_entropy(probabilities)
+  for position in 0..groups.length() { steps += copy probabilities.get(position).unwrap_or(0.0) * steps_to_leave_gaps(groups, position) }
   let count = integers.to_float64(groups.length())
   let beside = groups.fold(0.0, fn(total, placed) { total + instructions_beside_comparison(placed.group) })
-  Cost(
-    wait_cycles: comparisons * cycles_of_miss / 2.0, steps: 2.0 * comparisons + beside / count,
-    bytes: (3.0 * count - 1.0 + beside) * bytes_of_instruction,
-  )
+  Cost(wait_cycles: 0.0, steps, bytes: (3.0 * count - 1.0 + beside) * bytes_of_instruction)
 }
 
-fn cost_of_table(greatest: UInt64, cases: List[switch_forms.Case], otherwise: ssa.Edge, missed: Float64) -> Cost {
-  var frequencies: Map[ssa.Edge, Float64] = [:]
-  mut frequencies.insert(copy otherwise, missed)
-  for case in cases {
-    let earlier = frequencies.get(case.edge).unwrap_or(0.0)
-    mut frequencies.insert(copy case.edge, earlier + case.frequency)
-  }
-  var of_targets: List[Float64] = List.with_capacity(frequencies.length())
-  for _, frequency in frequencies { mut of_targets.push(frequency) }
-  let likeliest = list_probabilities(of_targets).fold(0.0, fn(greatest, probability) { ordering.max(greatest, probability) })
-  let jump = instructions(7.0, wait_cycles: (cycles_of_miss + cycles_of_load) * (1.0 - likeliest))
+fn cost_of_table(greatest: UInt64) -> Cost
+  cost allocations == 0
+{
+  let jump = instructions(7.0, wait_cycles: 0.0)
   let entry_count = integers.to_float64(greatest) + 1.0
   jump with (bytes: jump.bytes + entry_count * integers.to_float64(bytes_of_table_entry))
 }
 
-public fn choose_form(cases: List[switch_forms.Case], otherwise: ssa.Edge, missed: Float64) -> switch_forms.Form
+public fn choose_form(cases: List[switch_forms.Case], missed: Float64) -> switch_forms.Form
   requires cases.length() > 0
   ensures result is Search(groups) ==> groups.length() > 1 && switch_forms.are_placed(groups, case_count: cases.length())
   ensures result is Table(_) ==>
@@ -266,10 +277,11 @@ public fn choose_form(cases: List[switch_forms.Case], otherwise: ssa.Edge, misse
   }
   if greatest < most_table_entries {
     let search = cost_of_search(groups, cases, missed)
-    let table = cost_of_table(greatest, cases, otherwise, missed)
+    let table = cost_of_table(greatest)
     let runs = total_of(cases.map(fn(case) { case.frequency })) + missed
-    let worth = copy_price.worth_at_site(saved_steps: search.cycles() - table.cycles(), runs, share_of_step: 1.0)
-    if worth > table.bytes - search.bytes { return switch_forms.Form.Table(missed_values: switch_forms.count_missed_values(cases)) }
+    let saved_steps = search.steps - table.steps
+    let worth = copy_price.worth_at_site(saved_steps, runs, share_of_step: 1.0)
+    if saved_steps > 0.0 && worth > table.bytes - search.bytes { return switch_forms.Form.Table(missed_values: switch_forms.count_missed_values(cases)) }
   }
   switch_forms.Form.Search(own groups)
 }
@@ -282,24 +294,36 @@ fn list_cases(ranges: List[switches.Range], edges: view List[ssa.Edge], frequenc
   own cases
 }
 
-fn cost_of_switch(listed: switches.Cases, edges: List[ssa.Edge], frequencies: List[Float64]) -> Cost {
+public fn cost_of_switch(listed: switches.Cases, edges: List[ssa.Edge], frequencies: List[Float64]) -> Cost {
   let cases = list_cases(listed.ranges(), edges, frequencies)
   let missed = copy frequencies.get(cases.length()).unwrap_or(0.0)
-  let (Some(first), Some(last), Some(otherwise)) = (cases.first(), cases.last(), edges.last()) else { return nothing }
-  match choose_form(cases, otherwise, missed) {
+  let (Some(first), Some(last)) = (cases.first(), cases.last()) else { return nothing }
+  match choose_form(cases, missed) {
     Equality => instructions(2.0, 0.0)
     Bound => instructions(3.0, 0.0)
     Membership(_) => instructions(6.0, 0.0)
-    Table(_) => cost_of_table(greatest: integers.wrapping_subtract(last.range.last, first.range.first), cases, otherwise, missed)
+    Table(_) => cost_of_table(greatest: integers.wrapping_subtract(last.range.last, first.range.first))
     Search(groups) => cost_of_search(groups, cases, missed)
   }
 }
 
-public fn is_searched(exit: ssa.Exit, frequencies: List[Float64]) -> Bool {
-  let Switch(listed) = exit.kind else { return false }
+public fn steps_of_membership(ranges: List[switches.Range], edge: view ssa.Edge) -> Float64 {
+  let groups = switch_forms.list_groups(ranges.map(fn(range) { switch_forms.Case(range, edge, frequency: 0.0) }))
+  groups.fold(0.0, fn(steps, placed) { steps + 1.0 + instructions_beside_comparison(placed.group) })
+}
+
+public fn cost_when_searched(exit: ssa.Exit, frequencies: List[Float64]) -> Option[Cost] {
+  let Switch(listed) = exit.kind else { return None }
   let cases = list_cases(listed.ranges(), exit.edges, frequencies)
   let missed = copy frequencies.get(cases.length()).unwrap_or(0.0)
-  !cases.is_empty() && exit.edges.last() is Some(otherwise) && choose_form(cases, otherwise, missed) is Search(_)
+  if cases.is_empty() { return None }
+  if choose_form(cases, missed) is Search(groups) { Some(cost_of_search(groups, cases, missed)) } else { None }
+}
+
+public fn cost_of_limits(count: UInt64) -> Cost
+  cost allocations == 0
+{
+  instructions(1.0 + integers.to_float64(count), 0.0)
 }
 
 public fn share_equally(exit: ssa.Exit, runs: Float64) -> List[Float64] {
@@ -313,19 +337,23 @@ public fn cost_of_branches(count: UInt64) -> Cost
   instructions(integers.to_float64(count), 0.0)
 }
 
-public fn cost_of_exit(exit: ssa.Exit, frequencies: List[Float64]) -> Cost
+public fn cost_of_exit(callees: callees.Callees, exit: ssa.Exit, frequencies: List[Float64]) -> Cost
+  requires exit.kind is TailCall(callee, ..) ==> callees.knows(callee)
 {
   match exit.kind {
     Branch => cost_of_branches(1)
     Switch(cases) => cost_of_switch(cases, exit.edges, frequencies)
-    TailCall(callee, ..) => cost_of_running(callee)
+    TailCall(callee, ..) => cost_of_running(callees.at(callee))
     Jump | Return | Unreachable => nothing
   }
 }
 
 public fn bytes_of(function: ssa.Function) -> Float64 {
   var total = nothing
-  for position in 0..function.nodes().length() { total = total.plus(cost_of(function.nodes(), function.nodes().key(position))) }
-  for block in function.blocks().entries() { total = total.plus(cost_of_exit(block.exit, share_equally(block.exit, runs: 1.0))) }
+  for position in 0..function.nodes().length() { total = total.plus(cost_of(function.callees(), function.nodes(), function.nodes().key(position))) }
+  for position in 0..function.blocks().length() {
+    let exit = function.block(function.blocks().key(position)).exit
+    total = total.plus(cost_of_exit(function.callees(), exit, share_equally(exit, runs: 1.0)))
+  }
   total.bytes
 }
