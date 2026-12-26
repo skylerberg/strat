@@ -15,6 +15,8 @@ costs. The compiler proves all three.
 :::::: tour-stage
 ::::: {.file .file-verified file="feed.strat" status="Proven"}
 ```strat
+use standard.console
+
 fn newest_first(feed: mut List[String])
   ensures feed.length() == old(feed.length())
   cost time O(feed.length())
@@ -24,9 +26,9 @@ fn newest_first(feed: mut List[String])
 }
 
 fn show_newest(feed: List[String])
-  uses Console, Panic
+  can console.print_line, panic
 {
-  Console.print_line(feed[0])
+  console.print_line(feed[0])
 }
 ```
 :::::
@@ -44,7 +46,7 @@ fn show_newest(feed: List[String])
 Time complexity and allocations are part of the signature. An accidental quadratic loop or hidden allocation is a compile error.
 :::
 
-::: {.tour-note code="uses Console, Panic"}
+::: {.tour-note code="can console.print_line, panic"}
 ### Declared capabilities
 
 Printing, or even crashing on an empty feed, must be declared. `newest_first` declares neither, so it can do neither.
@@ -450,10 +452,12 @@ strat = "0.1"
 
 :::: {.file .file-verified file="hello/root.strat" status="Generated"}
 ```strat
+use standard.console
+
 fn main(arguments: List[String]) -> ExitCode
-  uses Console
+  can console.print_line
 {
-  Console.print_line("Hello, world!")
+  console.print_line("Hello, world!")
   ExitCode.success
 }
 ```
