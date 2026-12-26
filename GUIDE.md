@@ -16,12 +16,12 @@ Four rules define the language:
 - **No mutable aliasing.** Values have a single owner and are freed when their
   owner goes out of scope, with no garbage collector and no lifetime
   annotations. Functions mutate only `mut` parameters.
-- **Effects are capabilities.** Functions declare effects with `uses` (a
-  function with no `uses` clause is pure). Tests substitute in-memory fakes with
+- **Effects are capabilities.** Functions declare effects with `can` (a
+  function with no `can` clause is pure). Tests substitute in-memory fakes with
   `provide`, making test runs deterministic and cacheable.
 - **Fallible operations are proof obligations.** Arithmetic overflow, division
   by zero, out-of-bounds indexing, and invalid shifts must be ruled out by
-  contracts/control flow or handled explicitly. Crashing requires `uses Panic`.
+  contracts/control flow or handled explicitly. Crashing requires `can panic`.
 
 Strat has no comments; intent lives in compiler-checked names, contracts,
 invariants, theorems, and tests.
@@ -74,10 +74,12 @@ strat = "0.1"
 ```
 
 ```strat
+use standard.console
+
 fn main(arguments: List[String]) -> ExitCode
-  uses Console
+  can console.print_line
 {
-  Console.print_line("Hello, world!")
+  console.print_line("Hello, world!")
   ExitCode.success
 }
 ```
@@ -85,8 +87,8 @@ fn main(arguments: List[String]) -> ExitCode
 - `fn main` takes either no parameters or a `List[String]` of command-line
   arguments (starting with the program name), and returns `Unit` (exit status
   `0`) or an `ExitCode`.
-- `uses Console` declares the I/O capability; without it, `strat check` rejects
-  `Console.print_line`.
+- `can console.print_line` declares the I/O capability; without it, `strat check`
+  rejects the call.
 - The final expression of a block is its return value. Strat has no semicolons:
   line breaks end statements except inside `(...)` or `[...]`, or when the next
   line continues an expression (such as `+`, `&&`, `.`, or `else`).
@@ -101,8 +103,10 @@ checks, builds, and runs the file directly, and `check`, `build`, `test`, and
 ### Diagnostics
 
 ```text
-root.strat:3:3: error[capabilities.not_available]: This call uses `Console`, which is not available here. Declare it with `uses Console`, or `provide` an implementation.
-  |   Console.print_line("Hello, world!")
+error[capabilities.not_available]: this call uses `console.print_line`, which is not available here; add `can console.print_line`, or `provide` an implementation
+ --> root.strat:5:3
+  |
+5 |   console.print_line("Hello, world!")
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 1 error
@@ -176,7 +180,7 @@ type. An empty collection requires an expected type, as in
 
 **Integer types never convert implicitly.** Use `standard.numbers.integers`
 for conversions. `from_integer` requires a proof that the value fits or the
-`Panic` capability. `try_from_integer` returns a `Result`. The operator
+`panic` capability. `try_from_integer` returns a `Result`. The operator
 `value fits Target` tests whether a numeric value is in range of a fixed-width
 integer type, and `sizeof(T)` gives the byte size of `T` as a `UInt64`. The
 module also provides `to_float64`, `to_float32`, and `try_from_float64`.
@@ -232,7 +236,7 @@ fn add_clamped(left: UInt8, right: UInt8) -> UInt8 {
 }
 
 fn add_or_panic(left: UInt8, right: UInt8) -> UInt8
-  uses Panic unless left + right <= UInt8.maximum
+  can panic unless left + right <= UInt8.maximum
 {
   left + right
 }
@@ -248,8 +252,8 @@ test "overflow handling" {
 - **State what an overflow means; never clamp it away to satisfy the prover.**
   Use `requires` when the caller must guarantee the bound. Use `checked_*` or
   an `if` guard when the failure is part of the result. Use
-  `uses Panic unless <bound>` when a crash is the right outcome: callers that
-  prove the bound need no `Panic`. Plain `uses Panic` propagates to every
+  `can panic unless <bound>` when a crash is the right outcome: callers that
+  prove the bound need no `panic`. Plain `can panic` propagates to every
   caller and disables the proofs of that function's failing operations.
 - **Use `saturating_*` and `wrapping_*` only when the clamped or modular value
   is the intended result**, as in `add_clamped`, or as the specification of a
@@ -265,7 +269,7 @@ test "overflow handling" {
 - An assignment evaluates the indices of its target, then its value, and then
   selects the element that it writes. `place += value` reads `place` before it
   evaluates `value`.
-- Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
+- Clauses (`can`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - Definition order in a file does not matter. Functions cannot be overloaded.
 - `if` is an expression (both branches must share a type when used as a value;
@@ -948,8 +952,8 @@ test "loop invariants" {
 
 ### Termination
 
-**Every function terminates unless it declares `uses RunForever`.** Functions
-using `RunForever` cannot declare a `time` cost and cannot be called in
+**Every function terminates unless it declares `can run_forever`.** Functions
+using `run_forever` cannot declare a `time` cost and cannot be called in
 specifications.
 
 Loops must decrease a measure on every iteration, and recursion is checked by
@@ -964,7 +968,7 @@ independently, even in mutual recursion:
 | `while` loop starting with `<`, `<=`, `>`, `>=` | Distance between the two sides |
 | Recursive function without `decreases` | Structural sizes of parameters/parts (fields, elements, map values, shorter slices) and fixed-width integer parameters |
 | Explicit `decreases m, n` | Non-negative integers or inductive values, compared lexicographically (replaces inferred measures) |
-| Generic `decreases m unless RunForever in E` | `m` when `E` excludes `RunForever`; requires `E` (or `RunForever`) |
+| `decreases m unless run_forever in E` | `m` when `E` excludes `run_forever`; requires `E` (or `run_forever`) |
 
 ```strat
 fn gcd(first: UInt64, second: UInt64) -> UInt64
@@ -1013,17 +1017,22 @@ checking because `power` could be `0`.
 
 - `test "name" { ... }` defines a test in a production file or test file. `strat check`
   type-checks and proves tests like ordinary functions; tests calling panicking
-  or diverging code declare `uses Panic` / `uses RunForever`.
+  or diverging code declare `can panic` / `can run_forever`.
 - A companion such as `json.tests.strat` can use private declarations in
   `json.strat`. It declares its own imports. Production code cannot see its
   declarations. The companion cannot add members or implementations to
   production types. An unpaired `.tests.strat` file defines a test-only
-  module. A `test provide` applies to tests in its module.
+  module.
+- `test group "name" { ... }` runs setup around its member tests. Its block can
+  call functions, `provide` fakes and pass a function that contains tests. A
+  member can use the variables and the capabilities that enclose it. Each member
+  runs the setup again in its own process, so the members share no state. The
+  group declares the capabilities of its setup in its own `can` clause.
 - `assert condition` fails the test when false (only valid in tests and proofs);
   subsequent lines in the test may rely on the asserted fact.
-- **Deterministic caching:** A test whose `uses` names at most `Panic` and
-  `RunForever` receives no real OS capabilities and is cached until code it
-  reaches changes. A test naming any other capability (`test "..." uses Clock`)
+- **Deterministic caching:** A test whose `can` names at most `panic` and
+  `run_forever` receives no real OS capabilities and is cached until code it
+  reaches changes. A test naming any other capability (`test "..." can time.now`)
   is *external*: it receives the real capability and is never cached.
   `strat test` runs every test with the same hash seed. `STRAT_SEED` sets
   another seed, as three comma-separated numbers below 2^61 - 1, and a result
@@ -1089,48 +1098,48 @@ errors explicitly with `map_error`, or convert `Option` to `Result` with
 `option.ok_or(error)`. Key combinators: `map`, `map_error`, `and_then`,
 `unwrap_or`, `ok`, `is_ok`, `is_err`.
 
-### Unrecoverable errors with `Panic`
+### Unrecoverable errors with `panic`
 
 `unreachable` is a proof obligation: the facts on its path must prove it cannot
 execute.
 
-`Panic` is a capability: code can crash only if its signature declares
-`uses Panic`. Panics cannot be caught (catching could expose broken invariants)
+`panic` is a capability: code can crash only if its signature declares
+`can panic`. Panics cannot be caught (catching could expose broken invariants)
 and exit with status 101 plus a stack trace.
 
 - `option.expect(message)` / `result.expect(message)` declare
-  `uses Panic unless self is Some(_)` / `Ok(_)`: callers that prove presence
-  need no `Panic`. Standard checked operations (`List.remove_at`,
+  `can panic unless self is Some(_)` / `Ok(_)`: callers that prove presence
+  need no `panic`. Standard checked operations (`List.remove_at`,
   `Duration.seconds`) use the same pattern.
-- `Panic.crash(message)` diverges, so subsequent code may rely on the guarded
+- `panic(message)` diverges, so subsequent code may rely on the guarded
   condition being false.
-- In a function with `uses Panic`, overflow, division by zero, out-of-range
+- In a function with `can panic`, overflow, division by zero, out-of-range
   shifts, out-of-bounds indexing or slicing, and missing map keys panic at
   runtime instead of requiring a proof. Loop iteration and specification
   expressions remain proven.
-- A function without `uses Panic` is proved free of these failures, so every
-  build omits its checks. A caller without `Panic` that proves the bound of
-  `uses Panic unless <bound>` runs the callee without its checks as well.
+- A function without `can panic` is proved free of these failures, so every
+  build omits its checks. A caller without `panic` that proves the bound of
+  `can panic unless <bound>` runs the callee without its checks as well.
   `--skip-proofs` assumes that each proof holds: if one does not, the program's
   behavior is undefined.
 
 ```strat
 fn largest(items: List[Int64]) -> Int64
-  uses Panic
+  can panic
 {
   items.maximum().expect("the list holds at least one item")
 }
 
 fn average(total: UInt64, count: UInt64) -> UInt64
-  uses Panic
+  can panic
 {
   if count == 0 {
-    Panic.crash("average requires at least one sample")
+    panic("average requires at least one sample")
   }
   total / count
 }
 
-test "Panic helpers" uses Panic {
+test "panic helpers" can panic {
   assert largest([10, 30, 20]) == 30
   assert average(20, count: 4) == 5
 }
@@ -1138,20 +1147,33 @@ test "Panic helpers" uses Panic {
 
 ### Capabilities and `provide`
 
-Every effect is a capability declared in `uses` and propagated up to `main`.
-`main` receives real runtime implementations for its declared capabilities;
-tests supply fakes via `provide Clock from clock { body }`. List each
-capability before `from`. A group such as `FileRead, FileWrite from mut disk`
-evaluates the implementation once and borrows it once. Separate groups with
-commas. Only the selected implementations determine the required access and
-the capabilities the enclosing scope must supply through their `uses` clauses.
-Implementing `Tasks` on the same type does not grant a method access to `Tasks`.
+A capability names one operation, such as `time.now`, or is a marker without
+an operation, such as `run_forever`. A function declares the capabilities that
+it needs with `can`, and each caller must have them too, up to `main`. A call of
+an operation is an ordinary call: `time.now()`. `main` receives real runtime
+implementations for its declared capabilities.
 
-An operation can declare `uses` as well. The caller of the operation supplies
+A *capability set* such as `files.Read` abbreviates a list of capabilities. It
+is transparent: `can files.Read` and `can` with every member of the set mean the
+same. Declare a set for brevity, or only the operations that a function
+performs. Only `panic` and `run_forever` are in scope everywhere. Import the
+module of any other capability, as for a function.
+
+Tests supply fakes via `provide time.Clock from clock { body }`. A set or a
+parenthesized list, such as `(files.All, streams.Handles) from mut disk`,
+evaluates the implementation once and borrows it once. Separate the
+implementations with commas. An inner `provide` of one operation leaves the
+others of an outer set in place. Only the selected operations determine the
+required access and the capabilities the enclosing scope must supply through the
+`can` clauses of their methods. Implementing `tasks.Run` on the same type does
+not grant a method access to `tasks.Run`.
+
+An operation can declare `can` as well. The caller of the operation supplies
 that capability. The scope of the `provide` supplies a capability that the
-`impl` declares, also where the operation declares it too. An implementation
-with a `mut self` method cannot provide an operation that uses a capability of
-its caller, because that capability could reach the implementation again.
+implementing method declares, also where the operation declares it too. An
+implementation with a `mut self` method cannot provide an operation that uses a
+capability of its caller, because that capability could reach the implementation
+again.
 
 A `provide` block holds each implementation for the entire block. A named
 implementation is borrowed for reading, `mut` borrows it exclusively, and
@@ -1170,18 +1192,22 @@ operation's clause.
 
 | Capability | Purpose | Test fake |
 |---|---|---|
-| `Console` | Standard input, output, error | `console.CapturedConsole` |
-| `FileRead`, `FileWrite` | Reading, writing, listing files | `files.MemoryFiles` |
-| `Handles` | Using open OS handles | `files.MemoryFiles` (for files) |
-| `NetworkClient`, `NetworkServer` | Outgoing/incoming network | `simulation.World` |
-| `Clock` | Wall/monotonic time, sleeping | `time.FixedClock`, `time.ManualClock` |
-| `Random` | OS randomness | `random.SeededRandom` |
-| `Environment` | Env vars, cwd, platform | `environment.FixedEnvironment` |
-| `Processes`, `Signals` | Subprocesses, OS signals | `simulation.World` |
-| `Tasks` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
-| `Log` | Structured logging | `log.DiscardLog` |
-| `Panic` | Crashing the process | None (uncatchable) |
-| `RunForever` | Unproven termination | None |
+| `console.Write`, `console.Read`, `console.terminal` | Standard output and error, input, terminal | `console.CapturedConsole` |
+| `files.Read`, `files.Write` | Reading and listing, writing files | `files.MemoryFiles` |
+| `streams.Handles` | Using open OS handles | `files.MemoryFiles` (for files) |
+| `network.Client`, `network.Server` | Outgoing/incoming network | `simulation.World` |
+| `time.Read`, `time.sleep` | Wall/monotonic time, sleeping | `time.FixedClock`, `time.ManualClock` |
+| `random.next` | OS randomness | `random.SeededRandom` |
+| `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
+| `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
+| `tasks.Run` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
+| `log.record`, `log.enabled` | Structured logging | `log.DiscardLog` |
+| `panic` | Crashing the process | None (uncatchable) |
+| `run_forever` | Unproven termination | None |
+
+The set `time.Clock` joins `time.Read` and `time.sleep`. The sets `console.All`,
+`files.All`, `network.All`, `processes.All` and `log.All` hold every capability
+of their module.
 
 `simulation.World` deterministically simulates files, networking, processes,
 and clocks from a seed. Standard input in tests is empty unless a
@@ -1193,48 +1219,49 @@ use standard.files
 use standard.time
 
 fn archive(name: String) -> Result[UInt64, SystemError]
-  uses FileRead, FileWrite, Console
+  can files.read_text, files.write_text, console.print_line
 {
-  let text = FileRead.read_text(files.Path.new(name))?
-  FileWrite.write_text(files.Path.new("${name}.bak"), contents: text)?
-  Console.print_line("archived ${name}")
+  let text = files.read_text(files.Path.new(name))?
+  files.write_text(files.Path.new("${name}.bak"), contents: text)?
+  console.print_line("archived ${name}")
   Ok(text.length())
 }
 
 fn stamp(message: String) -> String
-  uses Clock
+  can time.now
 {
-  "${Clock.now().unix_seconds()} ${message}"
+  "${time.now().unix_seconds()} ${message}"
 }
 
 test "providing fakes" {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
   var screen = console.CapturedConsole.new(input: [])
-  let size = provide FileRead, FileWrite from mut disk, Console from mut screen {
+  let size = provide files.All from mut disk, console.All from mut screen {
     archive("notes.txt")
   }
   assert size == Ok(5)
   assert disk.text(files.Path.new("notes.txt.bak")) == Some("hello")
   assert screen.captured_output() == "archived notes.txt\n"
   let clock = time.FixedClock(time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000))
-  assert (provide Clock from clock { stamp("started") }) == "1700000000 started"
+  assert (provide time.Clock from clock { stamp("started") }) == "1700000000 started"
 }
 ```
 
 ### Handles
 
 A *handle* represents an OS resource (such as `FileReader` from
-`FileRead.open`) and requires `Handles` to operate on. Handles are not
+`files.open_read`) and requires `streams.Handles` to operate on. Handles are not
 `Copyable` and are closed automatically on every exit path (closing never
 fails):
 
 ```strat
 use standard.files
+use standard.streams
 
 fn count_lines(name: String) -> Result[UInt64, SystemError]
-  uses FileRead, Handles, Panic, RunForever
+  can files.open_read, streams.Handles, panic, run_forever
 {
-  var reader = FileRead.open(files.Path.new(name))?
+  var reader = files.open_read(files.Path.new(name))?
   var count: UInt64 = 0
   while mut reader.read_line()? is Some(_) {
     count += 1
@@ -1242,9 +1269,9 @@ fn count_lines(name: String) -> Result[UInt64, SystemError]
   Ok(count)
 }
 
-test "file handle" uses Panic, RunForever {
+test "file handle" can panic, run_forever {
   var disk = files.MemoryFiles.new().with_text(files.Path.new("a.txt"), contents: "one\ntwo\n")
-  let counted = provide FileRead, Handles from mut disk {
+  let counted = provide (files.Read, streams.Handles) from mut disk {
     count_lines("a.txt")
   }
   assert counted == Ok(2)
@@ -1253,58 +1280,64 @@ test "file handle" uses Panic, RunForever {
 
 ### Custom and narrowing capabilities
 
-Declare each `impl capability` in the module that defines the implementing
-type. A type can implement each standard or user-defined capability once.
-To implement a capability for a type from another module, define a local
-wrapper type and implement the capability for the wrapper.
+`capability fn` declares an operation without a body, and
+`capability Name = first, second` declares a set. A set can name other sets.
 
-Capability declarations omit bodies
-and `self`; implementations add `self` or `mut self`. Inside an implementation
-that declares `uses Cap`, calling `Cap.method(...)` delegates to the next outer
-provider (narrowing, like `files.FilesWithin`). Capability methods return once
-and cannot retain views. `main` receives runtime implementations of standard
+`capability fn Type.method(self) implements operation` defines the method of a
+type that implements an operation. Its parameters after `self` or `mut self`,
+its result and its contract must satisfy those of the operation. Its own `can`
+clause lists what the scope of the `provide` must supply. Declare the method in
+the module that defines the type. A type can implement each capability once. To
+implement a capability for a type from another module, define a local wrapper
+type. A type provides a set when it implements every operation of the set.
+
+A method that declares the operation that it implements delegates to the next
+outer provider (narrowing, like `files.FilesWithin`). Capability methods return
+once and cannot retain views. `main` receives runtime implementations of standard
 capabilities only. A custom capability is provided in `main` or in a test.
 
 ```strat
-capability Inventory {
-  fn count(item: String) -> UInt64
-  fn take(item: String) -> Bool
-}
+capability fn count(item: String) -> UInt64
+capability fn take(item: String) -> Bool
+capability Inventory = count, take
 
 type StockRoom(counts: Map[String, UInt64])
 
-impl capability Inventory for StockRoom {
-  fn count(self, item: String) -> UInt64 { self.counts.get(item).unwrap_or(0) }
+capability fn StockRoom.count(self, item: String) -> UInt64
+  implements count
+{
+  self.counts.get(item).unwrap_or(0)
+}
 
-  fn take(mut self, item: String) -> Bool {
-    if self.counts.get(item) is Some(count) && count > 0 {
-      self.counts[copy item] = count - 1
-      true
-    } else {
-      false
-    }
+capability fn StockRoom.take(mut self, item: String) -> Bool
+  implements take
+{
+  if self.counts.get(item) is Some(count) && count > 0 {
+    self.counts[copy item] = count - 1
+    true
+  } else {
+    false
   }
 }
 
 type ReadOnly()
 
-impl capability Inventory for ReadOnly
-  uses Inventory
+capability fn ReadOnly.take(self, item: String) -> Bool
+  implements take
 {
-  fn count(self, item: String) -> UInt64 { Inventory.count(item) }
-  fn take(self, item: String) -> Bool { false }
+  false
 }
 
 fn restock_report(item: String) -> String
-  uses Inventory
+  can Inventory
 {
-  if Inventory.take(item) { "took ${item}" } else { "left: ${Inventory.count(item)}" }
+  if take(item) { "took ${item}" } else { "left: ${count(item)}" }
 }
 
 test "custom and narrowing capability" {
   var room = StockRoom(counts: ["apple": 2])
   assert (provide Inventory from mut room { restock_report("apple") }) == "took apple"
-  assert (provide Inventory from mut room { provide Inventory from ReadOnly() { restock_report("apple") } }) == "left: 1"
+  assert (provide Inventory from mut room { provide take from ReadOnly() { restock_report("apple") } }) == "left: 1"
 }
 ```
 
@@ -1356,10 +1389,10 @@ name = "app"
 strat = "0.1"
 
 [dependencies]
-geometry = ["Console"]
+geometry = ["console.Write"]
 
 [test-dependencies]
-geometry = ["FileRead"]
+geometry = ["files.Read"]
 fixtures = []
 ```
 
@@ -1367,8 +1400,11 @@ fixtures = []
   otherwise it is a library. `standard` is implicitly available to every
   package. Quote dotted package names in dependency tables
   (`"acme.geometry" = []`).
-- **Capability grants:** each dependency entry lists the exact capabilities it
-  may use (`geometry = []` restricts `geometry` to pure code). Calling a
+- **Capability grants:** each dependency entry lists the capabilities it may use
+  (`geometry = []` restricts `geometry` to pure code). A grant names a capability
+  or a set through its module, as `"console.Write"` or `"files.read_text"`, and
+  `"panic"` or `"run_forever"` alone. A capability of another package begins with
+  the package's name. Calling a
   dependency function that requires an ungranted capability is a compile error.
 - **Test dependencies:** `[test-dependencies]` grants extra packages or
   capabilities to `test` blocks and `.tests.strat` files only (unioned with
@@ -1391,7 +1427,7 @@ fixtures = []
 `List[Element]` is a growable heap sequence. Empty literals require a type
 annotation (`var names: List[String] = []`). Indexing (`numbers[1]`) and slices
 (`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) are proven in bounds, or
-panic out of bounds in code that declares `uses Panic`; `get` returns `Option`.
+panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 
 | Loop form | Behavior |
 |---|---|
@@ -1526,7 +1562,7 @@ test "tagged templates" {
 use standard.collections
 
 fn count_words(text: String) -> Map[String, UInt64]
-  uses Panic
+  can panic
 {
   var counts: Map[String, UInt64] = [:]
   for word in text.split_whitespace() {
@@ -1544,7 +1580,7 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   groups
 }
 
-test "maps, sets, and deque" uses Panic {
+test "maps, sets, and deque" can panic {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
   var seen: Set[Int64] = [1, 2]
@@ -1702,7 +1738,7 @@ and arrays.
 
 ```strat
 fn count_numbers[Value](value: Value) -> UInt64
-  uses Panic
+  can panic
 {
   reflect Value {
     Int64 => 1
@@ -1716,7 +1752,7 @@ fn count_numbers[Value](value: Value) -> UInt64
   }
 }
 
-test "a tuple and an array are reflected" uses Panic {
+test "a tuple and an array are reflected" can panic {
   let row: Array[Int64, 3] = [4, 5, 6]
   assert count_numbers((1, "two", 3)) == 2
   assert count_numbers((row, 7)) == 4
@@ -1739,7 +1775,7 @@ type Account(owner: String, balance: Int64)
 type Cents(amount: Int64)
 
 fn Cents.add(self, other: Cents) -> Cents
-  uses Panic unless Int64.minimum <= self.amount + other.amount && self.amount + other.amount <= Int64.maximum
+  can panic unless Int64.minimum <= self.amount + other.amount && self.amount + other.amount <= Int64.maximum
 {
   Cents(self.amount + other.amount)
 }
@@ -1791,7 +1827,7 @@ test "cent amounts support addition and structural ordering" {
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
 - Clauses on function types go inside parentheses; a function type with no
-  `uses` accepts only pure terminating functions. Named functions pass as
+  `can` accepts only pure terminating functions. Named functions pass as
   values wherever their signature fits.
 - A function type may name its parameters, as in `fn(index: UInt64) -> Bool`.
   Its clauses refer to parameters by name, and the names are not part of the
@@ -1800,9 +1836,9 @@ test "cent amounts support addition and structural ordering" {
 | Function type | Accepts |
 |---|---|
 | `fn(Int64) -> Int64` | Pure, terminating function |
-| `(fn(String) uses Console)` | Function using `Console` |
-| `(fn(String) uses RunForever)` | Potentially diverging function |
-| `(fn(Item) uses generic Granted)` | Callback with polymorphic capabilities |
+| `(fn(String) can console.Write)` | Function that can write to the console |
+| `(fn(String) can run_forever)` | Potentially diverging function |
+| `(fn(Item) can Granted)` | Callback with polymorphic capabilities |
 | `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
@@ -1823,10 +1859,11 @@ test "a lambda reads one field while the call mutates another" {
 
 ### Capability parameters and callback contracts
 
-- **`uses generic Granted`** declares a capability parameter instantiated from
-  the passed callback's effects (every `generic Granted` in the same signature
-  refers to the same set). A capability parameter shadows module types and
-  capabilities of the same name in capability positions. Because `RunForever`
+- **`[capability Granted]`** declares a capability parameter among the generic
+  parameters. `can Granted` in a callback's type instantiates it with the
+  callback's effects, and every `Granted` in the same signature refers to the
+  same set. A capability parameter occurs in the type of a callback. It shadows
+  a definition of the same name in the signature and the body. Because `run_forever`
   is a capability, higher-order functions get *polymorphic termination*
   automatically.
 - **Callback contracts:** a function-typed parameter can declare `requires` and
@@ -1835,14 +1872,14 @@ test "a lambda reads one field while the call mutates another" {
   call `callback(input)` in specifications only when `callback` is pure).
   Lambdas have no explicit contract clauses; their body is their contract.
 - **Conditional capabilities** survive an inferred binding. If `half` declares
-  `uses Panic unless x > 0`, then `let halve = half` lets you call `halve(5)`
-  without `Panic`. A callback parameter or function result can state the same
-  guarantee as `(fn(x: Int64) -> Int64 uses Panic unless x > 0)`. The supplied
-  function must exclude `Panic` whenever the declared guard holds under the
-  callback's preconditions. A callback that omits `Panic` must exclude it on
-  every permitted input. For example, `values.map(half)` needs no `Panic`
+  `can panic unless x > 0`, then `let halve = half` lets you call `halve(5)`
+  without `panic`. A callback parameter or function result can state the same
+  guarantee as `(fn(x: Int64) -> Int64 can panic unless x > 0)`. The supplied
+  function must exclude `panic` whenever the declared guard holds under the
+  callback's preconditions. A callback that omits `panic` must exclude it on
+  every permitted input. For example, `values.map(half)` needs no `panic`
   when the caller proves that every element is positive. Widening the type
-  to `(fn(Int64) -> Int64 uses Panic)` drops the guarantee.
+  to `(fn(Int64) -> Int64 can panic)` drops the guarantee.
 - **Returning and storing functions:** a function value carries the dependencies
   of its captures. You can store it, pass it as `own`, or return it as long as
   the captured bindings remain live. Moving or copying the function preserves
@@ -1853,24 +1890,24 @@ test "a lambda reads one field while the call mutates another" {
 ```strat
 use standard.console
 
-fn visit_all[Item](items: List[Item], visit: (fn(Item) uses generic Granted))
-  uses generic Granted
+fn visit_all[Item, capability Granted](items: List[Item], visit: (fn(Item) can Granted))
+  can Granted
 {
   for item in items { visit(item) }
 }
 
-fn pick(
+fn pick[capability Granted](
   items: List[UInt8],
-  choose: (fn(count: UInt64) -> UInt64 uses generic Granted requires count > 0 ensures result < count),
+  choose: (fn(count: UInt64) -> UInt64 can Granted requires count > 0 ensures result < count),
 ) -> UInt8
-  uses generic Granted
+  can Granted
   requires items.length() > 0
 {
   items[choose(items.length())]
 }
 
-fn mapped(value: Option[Int64], transform: (fn(Int64) -> Int64 uses generic Granted)) -> Option[Int64]
-  uses generic Granted
+fn mapped[capability Granted](value: Option[Int64], transform: (fn(Int64) -> Int64 can Granted)) -> Option[Int64]
+  can Granted
   ensures match value {
     Some(inner) => result is Some(output) && transform.ensures(inner, output)
     None => result is None
@@ -1884,8 +1921,8 @@ fn mapped(value: Option[Int64], transform: (fn(Int64) -> Int64 uses generic Gran
 
 test "lambdas, capability parameters, and callback contracts" {
   var screen = console.CapturedConsole.new(input: [])
-  provide Console from mut screen {
-    visit_all(["a", "b"], visit: fn(name) { Console.print_line(name) })
+  provide console.Write from mut screen {
+    visit_all(["a", "b"], visit: fn(name) { console.print_line(name) })
   }
   assert screen.captured_output() == "a\nb\n"
   assert pick([1, 2, 3], choose: fn(count) { count - 1 }) == 3
@@ -1897,8 +1934,8 @@ test "lambdas, capability parameters, and callback contracts" {
 
 `concurrent { ... }` runs each statement in the block as a task and joins at
 block exit, leaving any `let` bindings in scope afterward; `concurrent for`
-runs each iteration as a task. Both require the `Tasks` capability (declared
-with `uses Tasks` or supplied via `provide`, as with `tasks.SeededTasks` in
+runs each iteration as a task. Both require the set `tasks.Run` (declared
+with `can tasks.Run` or supplied via `provide`, as with `tasks.SeededTasks` in
 tests) and enforce the ownership rules of [Chapter 2](#2-ownership-and-views)
 to prevent data races.
 
@@ -1906,21 +1943,22 @@ Branches may use the enclosing function's capabilities and may exit early
 (`?`, `return`, `break`), which cancels all sibling tasks and waits for them to
 finish before leaving. Blocking capability calls in a cancelled task return
 immediately (`Err(SystemError.Cancelled)`, `None`, or `Unit`);
-`Tasks.cancelled()` checks cancellation directly.
+`tasks.is_cancelled()` checks cancellation directly, and `tasks.suspend()` lets
+other tasks run.
 
 - **`tasks.SeededTasks.new(seed)`** schedules tasks deterministically in tests
   (panicking on deadlock and looping without a measure, so tests providing it
-  declare `uses Panic, RunForever`).
+  declare `can panic, run_forever`).
 - **`standard.tasks` primitives:** `Channel` (message passing; `send`/`receive`
-  use `RunForever`), `Cell` (synchronized value; terminates), `Shared` (value
+  use `run_forever`), `Cell` (synchronized value; terminates), `Shared` (value
   that every copy views and none changes; copying it takes constant time), `Counter`
   (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
   (resource reuse).
-- **Shared mutable capabilities:** where `Tasks` is in scope, or may be through
+- **Shared mutable capabilities:** where `tasks.Run` is in scope, or may be through
   a capability parameter, a provider with a `mut self` method serializes its
   calls with a lock. Its operations must take no effectful callback, alone or
   inside another value, which prevents deadlock. If only the body of `provide`
-  provides `Tasks`, the provider is rejected. A read-only provider needs no
+  provides `tasks.Run`, the provider is rejected. A read-only provider needs no
   lock.
 
 ```strat
@@ -1928,17 +1966,17 @@ use standard.files
 use standard.tasks
 
 fn same_contents(first: String, second: String) -> Result[Bool, SystemError]
-  uses Tasks, FileRead
+  can tasks.Run, files.read_text
 {
   concurrent {
-    let one = FileRead.read_text(files.Path.new(first))?
-    let two = FileRead.read_text(files.Path.new(second))?
+    let one = files.read_text(files.Path.new(first))?
+    let two = files.read_text(files.Path.new(second))?
   }
   Ok(one == two)
 }
 
 fn produce_and_consume() -> List[Int64]
-  uses Tasks, RunForever
+  can tasks.Run, run_forever
 {
   let channel: tasks.Channel[Int64] = tasks.Channel.new(capacity: 0)
   concurrent {
@@ -1961,12 +1999,12 @@ fn produce_and_consume() -> List[Int64]
   received
 }
 
-test "concurrent reads and channels" uses Panic, RunForever {
+test "concurrent reads and channels" can panic, run_forever {
   var disk = files.MemoryFiles.new()
     .with_text(files.Path.new("a"), contents: "abc")
     .with_text(files.Path.new("b"), contents: "de")
-  assert (provide FileRead from mut disk, Tasks from tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
-  assert (provide Tasks from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
+  assert (provide files.Read from mut disk, tasks.Run from tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
+  assert (provide tasks.Run from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
 }
 ```
 
@@ -2416,7 +2454,7 @@ C converts each number that it gives to a `Bool`: every number but zero is
 `true`.
 
 Callers prove `requires`. The compiler trusts `ensures`, `modifies`, `cost`,
-and `uses`, so a wrong clause can make a false proof. C must not keep a
+and `can`, so a wrong clause can make a false proof. C must not keep a
 pointer that it receives after it returns, except a function that captures
 nothing.
 
@@ -2474,7 +2512,7 @@ foreign type FileStatus: "struct stat"
   released by "free_status"
 
 foreign fn read_status(descriptor: Int32, error: mut Int32) -> Option[FileStatus]
-  uses capabilities.System
+  can system.foreign_io
 
 foreign nonblocking fn read_size(status: FileStatus) -> Int64
 ```
@@ -2505,12 +2543,12 @@ number to a `mut` parameter.
 ### Effects, manifests, and tests
 
 A foreign function that reaches outside its arguments declares
-`uses capabilities.System`, after `use standard.capabilities`. Nothing can
-fake `System`, so wrap it in a capability that tests can provide, and
-implement that capability in `main`. A foreign function without `System`
+`can system.foreign_io`, after `use standard.system`. Nothing can
+fake `system.foreign_io`, so wrap it in a capability that tests can provide, and
+implement that capability in `main`. A foreign function without `system.foreign_io`
 claims that its result depends on its arguments alone. C receives no other
-capability, so a foreign function uses only `System`, `Panic`, and
-`RunForever`.
+capability, so a foreign function uses only `system.foreign_io`, `panic`, and
+`run_forever`.
 
 A package that contains foreign code lists the headers that it uses, each
 with the libraries to link. The project approves each such package except
@@ -2528,7 +2566,7 @@ foreign = ["acme.sqlite"]
 ```
 
 Approval trusts the whole package. Its C can reach the system without
-declaring `System`, so a grant such as `"acme.sqlite" = []` does not confine
+declaring `system.foreign_io`, so a grant such as `"acme.sqlite" = []` does not confine
 it, and a false `ensures` in it can make a false proof anywhere in the project.
 
 A manifest names no directory, because a library's location differs between
