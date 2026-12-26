@@ -62,7 +62,7 @@ programming language theory topics.
    "What the X does" in place of a noun is the commonest form of this
    failure. When a sentence needs one, find the term it stands for.
 
-2. **Keep Strat's own terms.** `view`, `own`, `mut`, `uses`,
+2. **Keep Strat's own terms.** `view`, `own`, `mut`, `can`,
    `provide`, capability, and cursor mean what GUIDE.md
    defines. Do not coin more terms. If a new concept needs a name,
    define the name once, where the concept is introduced.
@@ -139,7 +139,7 @@ the tools.
   first occurrence of a source text, and `expect_start_at_occurrence`
   checks a later occurrence. Do not assert diagnostic message wording in
   compiler-pass tests; assert `diagnostic.Code`. A test that calls these
-  checks declares `uses Panic`.
+  checks declares `can panic`.
 - **A dependency or a grant that only tests need is in
   `[test-dependencies]`.** A grant in `[dependencies]` covers the
   package's code as well as its tests, so a grant there that only a test
@@ -370,15 +370,15 @@ State the failure instead:
 
 - `requires`, when the caller must guarantee the bound.
 - `checked_*` or an `if` guard, when the failure is part of the result.
-- `uses Panic unless <bound>`, when a crash is the right outcome. Callers that
-  prove the bound need no `Panic`.
+- `can panic unless <bound>`, when a crash is the right outcome. Callers that
+  prove the bound need no `panic`.
 
 Saturating or wrapping arithmetic is right only where the specification that
 the code implements defines it, such as a hash function or a checksum.
 
 A loop to a fixpoint runs until nothing changes, not for a guessed number of
 rounds. When the checker cannot prove that it terminates, declare
-`RunForever`.
+`run_forever`.
 
 ## Compiler layering
 
