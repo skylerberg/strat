@@ -5,6 +5,7 @@ use backend.linker.resolution
 use backend.object
 use backend.object.definitions
 use backend.object.libraries
+use backend.sites
 use backend.symbol
 use backend.system
 use backend.wasm_module
@@ -27,7 +28,7 @@ type Numbering(
   entries: collections.Interner[UInt64],
 )
 
-type Numbered = Import(position: UInt64) | Function(position: UInt64) | Entry(position: UInt64) | Data(fragment: UInt64)
+type Numbered = Import(position: UInt64) | Function(position: UInt64) | Entry(position: UInt64) | Trace(fragment: UInt64) | Data(fragment: UInt64)
 
 fn find_imported_type(fragment: object.Fragment, offset: UInt64) -> Option[view wasm_module.FunctionType] {
   let WasmCode(function) = fragment.section else { return None }
@@ -47,6 +48,7 @@ fn Numbering.number(mut self, graph: resolution.Graph, index: UInt64, position: 
     Fragment(pointed) => {
       if !(graph.fragments[pointed].section is WasmCode(_)) { return Ok(Numbered.Data(pointed)) }
       if field is WasmFunctionIndex { return Ok(Numbered.Function(mut self.functions.intern(pointed))) }
+      if field is WasmTraceToken { return Ok(Numbered.Trace(pointed)) }
       Ok(Numbered.Entry(mut self.entries.intern(pointed)))
     }
   }
@@ -104,7 +106,45 @@ fn lay_out_data(graph: resolution.Graph, retained: List[UInt64]) -> DataLayout
   own laid
 }
 
-type Writer(graph: resolution.Graph, numbering: Numbering, data: DataLayout)
+type TraceTable(table_fragment: Option[UInt64], row_codes: List[UInt64])
+
+fn hold_trace_table(bytes: own List[UInt8]) -> object.Fragment {
+  object.Fragment(
+    symbol: sites.trace_table_symbol(), name: "trace_table", section: object.Section.ReadOnlyData, alignment: 4,
+    own bytes, references: [], lines: None,
+  )
+}
+
+fn build_trace_table(
+  graph: mut resolution.Graph, retained: List[UInt64], files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]],
+) -> Result[TraceTable, linker.LinkError]
+  can panic
+{
+  let table_symbol = sites.trace_table_symbol()
+  let table_fragment = graph.fragments.find_index(fn(fragment) { fragment.symbol == table_symbol })
+  var row_codes: List[UInt64] = List.filled(0, count: graph.fragments.length())
+  let Some(table_index) = table_fragment else { return Ok(TraceTable(table_fragment: None, own row_codes)) }
+  var traces = sites.Traces.create(own files)
+  var rows: List[sites.Row] = []
+  var next_code: UInt64 = 1
+  for index in retained {
+    if !(graph.fragments[index].section is WasmCode(_)) { continue }
+    let Some(traced) = frames.get(graph.fragments[index].symbol) else { continue }
+    if traced.is_empty() { continue }
+    let trace_offset = mut traces.add(traced, code_unit: 1)
+    row_codes[index] = next_code
+    mut rows.push(sites.Row(code: next_code, coverage: sites.Coverage.Traced(trace: trace_offset)))
+    var greatest: UInt64 = 0
+    for frame in traced { if frame.return_offset > greatest { greatest = frame.return_offset } }
+    next_code += greatest + 1
+  }
+  mut rows.push(sites.Row(code: next_code, coverage: sites.Coverage.Outside))
+  let Some(bytes) = traces.render_table(address: 0, rows) else { return Err(linker.LinkError.UnlocatedTraces) }
+  graph.fragments[table_index] = hold_trace_table(own bytes)
+  Ok(TraceTable(table_fragment: Some(table_index), own row_codes))
+}
+
+type Writer(graph: resolution.Graph, numbering: Numbering, data: DataLayout, traces: TraceTable)
 
 fn Writer.find_function(self, position: UInt64) -> tables.Id[wasm_module.Function]
   can panic
@@ -125,6 +165,11 @@ fn Writer.write_fragment(mut self, index: UInt64) -> Result[List[UInt8], linker.
       Import(number) => number
       Function(number) => self.find_function(number).index
       Entry(number) => wasm_module.first_table_entry + number
+      Trace(pointed) => match self.traces.table_fragment {
+        Some(table_index) if self.traces.row_codes[pointed] > 0 =>
+          self.data.addresses[table_index] + self.traces.row_codes[pointed]
+        _ => 0
+      }
       Data(pointed) => self.data.addresses[pointed]
     }
     let width = field.width()
@@ -181,19 +226,23 @@ fn Writer.list_exports(self, exports: Map[String, symbol.Symbol], representative
 
 public fn link(
   defined: own definitions.Definitions, system: system.System, exports: Map[String, symbol.Symbol], distinct: Set[symbol.Symbol],
+  files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]],
 ) -> Result[List[UInt8], linker.LinkError]
   can panic, run_forever
 {
+  var definitions = own defined
+  let _ = mut definitions.define(hold_trace_table([]))
   var entries: List[symbol.Symbol] = []
   for entry in exports.values() { mut entries.push(entry) }
-  let merged = linker.merge(own defined, system, entries, distinct)?
+  var merged = linker.merge(own definitions, system, entries, distinct)?
   let retained = merged.list_retained()
+  let traces = build_trace_table(mut merged.graph, retained, own files, frames)?
   let numbering = number_all(merged.graph, retained)?
   let data = lay_out_data(merged.graph, retained)
   let page_count = rounding.round_up(data.end, wasm_module.page_bytes) / wasm_module.page_bytes
   if page_count > wasm_module.most_pages { return Err(linker.LinkError.TooLarge) }
   let (graph, representatives) = own merged
-  var writer = Writer(own graph, own numbering, own data)
+  var writer = Writer(own graph, own numbering, own data, own traces)
   var functions: List[wasm_module.Function] = List.with_capacity(writer.numbering.functions.length())
   for index in (copy writer.numbering.functions).to_list() { mut functions.push(mut writer.write_function(index)?) }
   let bytes = mut writer.write_data()?
