@@ -2317,6 +2317,10 @@ its arguments' values after the call.
 | `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
 | `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
 
+Allocations are counted in the source, for the values of the program: an owned
+text literal that is not empty is one allocation, and a literal that is only
+read is none. The records that a scheduler keeps for its tasks are not counted.
+
 A weighted invocation count sums an integer expression over calls to a
 callback. The verifier proves the expression nonnegative at each invocation.
 The parameter names come from the callback type. For a parameter named
