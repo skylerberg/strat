@@ -687,7 +687,7 @@ internal fn check_method_subtyping(
   symbols: mut symbols_module.SymbolTable,
   model: lowering.ProgramModel,
   method_id: identity.DefinitionId,
-) -> Option[ir.Task]
+) -> Option[ProofSlice]
   can panic, run_forever
 {
   let method_scope = analysis.TypeScope(
@@ -856,21 +856,10 @@ internal fn check_method_subtyping(
     symbols.axioms = symbols_module.AxiomQueue.create()
     return None
   }
-  let local_preamble = drain_axioms(
-    mut symbols,
-    model,
-    recursion_guard: None,
-    task_commands: path.commands,
-    extra_tasks: [],
-  )
-  var commands = ir.widen_preamble(own local_preamble)
-  mut commands.append(own path.commands)
-  Some(
-    ir.Task(
-      builtins: [],
-      commands: own commands,
-    ),
-  )
+  Some(ProofSlice(
+    axioms: drain_axioms(mut symbols, model, recursion_guard: None),
+    task: ir.Task(builtins: [], commands: own path.commands),
+  ))
 }
 
 internal type SuppliedCallbackContract =
@@ -1320,6 +1309,17 @@ fn has_flat_forall_without_exists(arena: logic.Arena, term: logic.Term) -> Bool
   })
 }
 
+internal type AxiomScope(
+  commands: List[ir.PreambleCommand],
+  postconditions: List[CalleePostcondition],
+)
+
+internal type ProofSlice(axioms: AxiomScope, task: ir.Task)
+
+type PostconditionGroup =
+  | Independent(entry: view CalleePostcondition)
+  | Recursive(entries: List[view CalleePostcondition])
+
 type PostconditionRule =
   | RecursiveAxiom(premise: logic.Term)
   | Axiom(premise: logic.Term)
@@ -1530,37 +1530,31 @@ fn CalleePostcondition.equation_body(self, arena: logic.Arena) -> Option[logic.T
   }
 }
 
-fn emit_callee_postconditions(
-  symbols: mut symbols_module.SymbolTable,
-  entries: List[CalleePostcondition],
-  task_commands: List[ir.Command],
-  extra_tasks: List[ir.Task],
-  commands: mut List[ir.PreambleCommand],
-)
+fn postcondition_groups(
+  arena: mut logic.Arena, entries: List[view CalleePostcondition],
+) -> (List[PostconditionGroup], Set[logic.Symbol])
   can panic, run_forever
+  views in entries
 {
-  if entries.is_empty() {
-    return
-  }
-  var symbols_under_forall: Set[logic.Symbol] = []
-  if entries.any(fn(entry) { entry.rule is QuantifiedDefinitionCandidate }) {
-    collect_symbols_under_forall_in_preamble(symbols.arena, commands, mut symbols_under_forall)
-    collect_symbols_under_forall_in_commands(symbols.arena, task_commands, mut symbols_under_forall)
-    for task in extra_tasks {
-      collect_symbols_under_forall_in_commands(symbols.arena, task.commands, mut symbols_under_forall)
-    }
-  }
   var index_by_symbol: Map[logic.Symbol, UInt64] = Map.with_capacity(entries.length())
+  var roots: List[UInt64] = []
+  var conflicts: Set[logic.Symbol] = []
   for index, entry in entries.enumerate() {
-    mut index_by_symbol.insert(entry.full_symbol, value: index)
+    if index_by_symbol.get(entry.full_symbol) is Some(first) {
+      if !entry.agrees_with(mut arena, entries[first]) { mut conflicts.insert(entry.full_symbol) }
+    } else {
+      mut index_by_symbol.insert(entry.full_symbol, value: index)
+      mut roots.push(index)
+    }
   }
   var dependencies: graph.Graph[UInt64] = graph.Graph.new()
   var self_recursive: Set[UInt64] = []
-  for index, entry in entries.enumerate() {
+  for entry in entries {
+    let index = index_by_symbol.at(entry.full_symbol)
     mut dependencies.add_node(index)
     var seen: Set[logic.Term] = []
     var targets: Set[UInt64] = []
-    collect_callee_postcondition_edges(symbols.arena, index_by_symbol, entry.call.term, entry.conclusion, mut seen, mut targets)
+    collect_callee_postcondition_edges(arena, index_by_symbol, entry.call.term, entry.conclusion, mut seen, mut targets)
     for target in own targets {
       if target == index {
         mut self_recursive.insert(index)
@@ -1569,15 +1563,62 @@ fn emit_callee_postconditions(
       }
     }
   }
-  let components = dependencies.strongly_connected_components(List.generate(entries.length(), make: fn(index) { index }))
-  var defined_symbols: Set[logic.Symbol] = []
-  var aliases: List[(UInt64, logic.Term)] = []
-  for component in components {
-    if component.length() != 1 || self_recursive.contains(component[0]) {
-      continue
+  var groups: List[PostconditionGroup] = []
+  for component in dependencies.strongly_connected_components(roots) {
+    if component.length() == 1 && !self_recursive.contains(component[0]) {
+      mut groups.push(PostconditionGroup.Independent(entry: entries[component[0]]))
+    } else {
+      var members: List[view CalleePostcondition] = []
+      for index in component { mut members.push(entries[index]) }
+      mut groups.push(PostconditionGroup.Recursive(entries: own members))
     }
-    let index = component[0]
-    let entry = entries[index]
+  }
+  (own groups, own conflicts)
+}
+
+fn CalleePostcondition.agrees_with(self, arena: mut logic.Arena, other: CalleePostcondition) -> Bool
+  can panic
+{
+  if self.rule != other.rule || self.call.value_type != other.call.value_type
+    || self.param_vars.length() != other.param_vars.length()
+  {
+    return false
+  }
+  match self.rule {
+    Axiom(..) | RecursiveAxiom(..) => return false
+    _ => {}
+  }
+  var substitution: List[logic.SubstitutionEntry] = []
+  for parameter, target in self.param_vars.zip(other.param_vars) {
+    if parameter.sort != target.sort { return false }
+    mut substitution.push(logic.SubstitutionEntry(symbol: parameter.symbol, replacement: mut arena.symbol_term(target.symbol)))
+  }
+  logic.substitute(mut arena, substitution, term: self.arg_premise) == other.arg_premise
+    && logic.substitute(mut arena, substitution, term: self.conclusion) == other.conclusion
+}
+
+fn CalleePostcondition.definition(self, arena: mut logic.Arena, body: logic.Term) -> logic.Declaration.Definition
+  can panic
+{
+  logic.Declaration.Definition(
+    symbol: self.full_symbol, parameters: copy self.param_vars, result: encoding.sort_of(mut arena, self.call.value_type), body,
+  )
+}
+
+fn select_definitions(
+  symbols: mut symbols_module.SymbolTable,
+  groups: List[PostconditionGroup],
+  conflicts: Set[logic.Symbol],
+  symbols_under_forall: Set[logic.Symbol],
+) -> Set[logic.Symbol]
+  can panic, run_forever
+{
+  var definitions: Map[logic.Symbol, logic.Declaration.Definition] = [:]
+  var defined_symbols: Set[logic.Symbol] = []
+  var aliases: List[(view CalleePostcondition, logic.Term)] = []
+  for group in groups {
+    let Independent(entry) = group else { continue }
+    if conflicts.contains(entry.full_symbol) || !symbols.scope.declared.contains(entry.full_symbol) { continue }
     match entry.rule {
       Axiom(..) | RecursiveAxiom(..) => continue
       QuantifiedDefinitionCandidate if symbols_under_forall.contains(entry.full_symbol) => continue
@@ -1589,7 +1630,7 @@ fn emit_callee_postconditions(
     }
     if entry.rule is LinearAliasCandidate {
       if linear_aliases.is_linear_alias_body(symbols.arena, entry.param_vars, body) {
-        mut aliases.push((index, body))
+        mut aliases.push((entry, body))
       }
     } else if has_flat_forall_without_exists(symbols.arena, body) {
       let definition = if entry.arg_premise == logic.true_term() {
@@ -1599,7 +1640,7 @@ fn emit_callee_postconditions(
         let unspecified_call = entry.apply_variant(mut symbols, unspecified)
         logic.ite(mut symbols.arena, condition: entry.arg_premise, then_branch: body, else_branch: unspecified_call)
       }
-      mut symbols.define_function(entry.full_symbol, parameters: entry.param_vars, output: encoding.sort_of(mut symbols.arena, entry.call.value_type), body: definition)
+      mut definitions.insert(entry.full_symbol, value: entry.definition(mut symbols.arena, body: definition))
       mut defined_symbols.insert(entry.full_symbol)
     }
   }
@@ -1607,41 +1648,46 @@ fn emit_callee_postconditions(
     let (_, body) = alias
     !linear_aliases.term_applies_any(symbols.arena, body, defined_symbols)
   })
-  for index, body in aliases {
-    let entry = entries[index]
-    mut symbols.define_function(entry.full_symbol, parameters: entry.param_vars, output: encoding.sort_of(mut symbols.arena, entry.call.value_type), body)
+  for entry, body in aliases {
+    mut definitions.insert(entry.full_symbol, value: entry.definition(mut symbols.arena, body))
     mut defined_symbols.insert(entry.full_symbol)
   }
-  for component in components {
-    if component.length() == 1 && !self_recursive.contains(component[0]) {
-      let entry = entries[component[0]]
-      if defined_symbols.contains(entry.full_symbol) {
-        continue
-      }
+  if !definitions.is_empty() { mut symbols.define_functions(own definitions) }
+  defined_symbols
+}
+
+fn emit_callee_postconditions(
+  symbols: mut symbols_module.SymbolTable,
+  groups: List[PostconditionGroup],
+  defined_symbols: Set[logic.Symbol],
+  commands: mut List[ir.PreambleCommand],
+)
+  can panic, run_forever
+{
+  for group in groups {
+    if group is Independent(entry) {
       let post_body = logic.implies(mut symbols.arena, premise: entry.premise(), conclusion: entry.conclusion)
       mut commands.push(entry.assume(mut symbols.arena, post_body, trigger: entry.call.term))
       if entry.reverse_trigger(symbols.arena, defined_symbols, post_body) is Some(reverse_trigger) {
         mut commands.push(entry.assume(mut symbols.arena, post_body, trigger: reverse_trigger))
       }
-    } else {
-      emit_recursive_postconditions(mut symbols, entries, component, mut commands)
+    } else if group is Recursive(entries) {
+      emit_recursive_postconditions(mut symbols, entries, mut commands)
     }
   }
 }
 
 fn emit_recursive_postconditions(
   symbols: mut symbols_module.SymbolTable,
-  entries: List[CalleePostcondition],
-  component: List[UInt64],
+  entries: List[view CalleePostcondition],
   commands: mut List[ir.PreambleCommand],
 )
   can panic, run_forever
 {
-  let has_static_recursive = component.any(fn(index) { entries[index].rule is RecursiveAxiom(..) })
-  var limited_calls: Map[logic.Symbol, (logic.Symbol, logic.Term)] = Map.with_capacity(component.length())
-  var recursive_symbols: Set[logic.Symbol] = Set.with_capacity(component.length() * 2)
-  for index in component {
-    let entry = entries[index]
+  let has_static_recursive = entries.any(fn(entry) { entry.rule is RecursiveAxiom(..) })
+  var limited_calls: Map[logic.Symbol, (logic.Symbol, logic.Term)] = Map.with_capacity(entries.length())
+  var recursive_symbols: Set[logic.Symbol] = Set.with_capacity(entries.length() * 2)
+  for entry in entries {
     if has_static_recursive && !(entry.rule is RecursiveAxiom(..)) {
       continue
     }
@@ -1665,8 +1711,7 @@ fn emit_recursive_postconditions(
     mut recursive_symbols.insert(entry.full_symbol)
     mut recursive_symbols.insert(limited)
   }
-  for index in component {
-    let entry = entries[index]
+  for entry in entries {
     let rewritten_conclusion = if limited_calls.is_empty() {
       entry.conclusion
     } else {
@@ -2243,13 +2288,76 @@ fn emit_function_value_axiom(
   }
 }
 
+internal fn ProofSlice.unconditional(task: own ir.Task) -> ProofSlice {
+  ProofSlice(axioms: AxiomScope(commands: [], postconditions: []), own task)
+}
+
+fn AxiomScope.emit(
+  own self, symbols: mut symbols_module.SymbolTable, defined_symbols: Set[logic.Symbol],
+) -> List[ir.PreambleCommand]
+  can panic, run_forever
+{
+  var entries: List[view CalleePostcondition] = []
+  for entry in self.postconditions {
+    if !defined_symbols.contains(entry.full_symbol) { mut entries.push(entry) }
+  }
+  var commands = own self.commands
+  if !entries.is_empty() {
+    let (groups, _) = postcondition_groups(mut symbols.arena, entries)
+    emit_callee_postconditions(mut symbols, groups, defined_symbols, mut commands)
+  }
+  commands
+}
+
+fn unit_definitions(
+  symbols: mut symbols_module.SymbolTable, unit: AxiomScope, slices: List[ProofSlice],
+) -> Set[logic.Symbol]
+  can panic, run_forever
+{
+  var entries: List[view CalleePostcondition] = []
+  for entry in unit.postconditions { mut entries.push(entry) }
+  for slice in slices {
+    for entry in slice.axioms.postconditions { mut entries.push(entry) }
+  }
+  let has_quantified = entries.any(fn(entry) { entry.rule is QuantifiedDefinitionCandidate })
+  if !has_quantified && !entries.any(fn(entry) { entry.rule is LinearAliasCandidate }) { return [] }
+  var symbols_under_forall: Set[logic.Symbol] = []
+  if has_quantified {
+    collect_symbols_under_forall_in_preamble(symbols.arena, unit.commands, mut symbols_under_forall)
+    for slice in slices {
+      collect_symbols_under_forall_in_preamble(symbols.arena, slice.axioms.commands, mut symbols_under_forall)
+      collect_symbols_under_forall_in_commands(symbols.arena, slice.task.commands, mut symbols_under_forall)
+    }
+  }
+  let (groups, conflicts) = postcondition_groups(mut symbols.arena, entries)
+  select_definitions(mut symbols, groups, conflicts, symbols_under_forall)
+}
+
+internal fn finalize_axioms(
+  symbols: mut symbols_module.SymbolTable, unit: own AxiomScope, slices: own List[ProofSlice],
+) -> (List[ir.PreambleCommand], List[ir.Task])
+  can panic, run_forever
+{
+  let defined = unit_definitions(mut symbols, unit, slices)
+  let preamble = (own unit).emit(mut symbols, defined)
+  var tasks: List[ir.Task] = List.with_capacity(slices.length())
+  for slice in own slices {
+    if slice.axioms.commands.is_empty() && slice.axioms.postconditions.is_empty() {
+      mut tasks.push(own slice.task)
+      continue
+    }
+    var commands = ir.widen_preamble((own slice.axioms).emit(mut symbols, defined))
+    mut commands.append(own slice.task.commands)
+    mut tasks.push(ir.Task(builtins: own slice.task.builtins, commands: own commands))
+  }
+  (own preamble, own tasks)
+}
+
 internal fn drain_axioms(
   symbols: mut symbols_module.SymbolTable,
   model: lowering.ProgramModel,
   recursion_guard: Option[logic.Term],
-  task_commands: List[ir.Command],
-  extra_tasks: List[ir.Task],
-) -> List[ir.PreambleCommand]
+) -> AxiomScope
   can panic, run_forever
 {
   var commands: List[ir.PreambleCommand] = []
@@ -2282,8 +2390,7 @@ internal fn drain_axioms(
     }
   }
   symbols.axioms = symbols_module.AxiomQueue.create()
-  emit_callee_postconditions(mut symbols, pending_postconditions, task_commands, extra_tasks, mut commands)
-  commands
+  AxiomScope(own commands, postconditions: own pending_postconditions)
 }
 
 internal fn list_sequence_range_axioms(
@@ -2323,7 +2430,8 @@ internal fn list_sequence_range_axioms(
     mut commands,
     mut pending_postconditions,
   )
-  emit_callee_postconditions(mut symbols, pending_postconditions, task_commands: [], extra_tasks: [], mut commands)
+  let scope = AxiomScope(own commands, postconditions: own pending_postconditions)
+  let commands = (own scope).emit(mut symbols, defined_symbols: [])
   var terms: List[logic.Term] = []
   for command in own commands {
     if command is Assume(term) {
