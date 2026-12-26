@@ -12,6 +12,7 @@ use backend.interpreter.objects
 use backend.interpreter.values
 use backend.meaning
 use backend.object
+use backend.object.definitions
 use backend.optimization
 use backend.optimization.simplification
 use backend.optimization.statics
@@ -339,12 +340,41 @@ fn returns_the_same(first: interpreter.Run, second: interpreter.Run) -> Bool {
     && results == others
 }
 
-fn define_program(functions: List[Named], addressed: List[symbol.Symbol]) -> Program {
+fn refer_to(name: symbol.Symbol, targets: List[symbol.Symbol]) -> object.Fragment {
+  var bytes: List[UInt8] = []
+  var references: List[object.Reference] = []
+  for target in targets
+    invariant forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
+  {
+    let offset = bytes.length()
+    mut bytes.append([0, 0, 0, 0, 0, 0, 0, 0])
+    mut references.push(object.Reference(
+      offset, field: object.Field.Absolute64, access: object.Access.Direct, target: symbol.Referent.Defined(target), addend: 0,
+    ))
+  }
+  object.Fragment(symbol: name, name: "table", section: object.Section.ReadOnlyData, alignment: 8, own bytes, own references, lines: None)
+}
+
+fn define_data(fragments: own List[object.Fragment]) -> definitions.Definitions
+  uses Panic
+{
+  var data = definitions.Definitions.empty()
+  mut data.define_all(own fragments).expect("each fragment has a symbol of its own")
+  own data
+}
+
+fn define_functions(functions: List[Named]) -> Map[symbol.Symbol, Definition] {
   var defined: Map[symbol.Symbol, Definition] = [:]
   for (name, function) in functions {
     mut defined.insert(name, Definition.of(Source(symbol: name, name: "tested"), copy function))
   }
-  Program(functions: own defined, references_of_data: [outside: copy addressed], roots: [entry, outside])
+  own defined
+}
+
+fn define_program(functions: List[Named], addressed: List[symbol.Symbol]) -> LiveProgram
+  uses Panic, RunForever
+{
+  LiveProgram.of(define_functions(functions), define_data([refer_to(outside, addressed)]), roots: [entry, outside])
 }
 
 fn optimize_with(functions: List[Named], addressed: List[symbol.Symbol]) -> Map[symbol.Symbol, ssa.Function]
@@ -604,7 +634,7 @@ test "the frame of a function that is reached again through its argument stays b
   assert frames[entry] <= 256
 }
 
-test "a call through a pointer does not reach the program that the runtime starts once" uses Panic {
+test "a call through a pointer does not reach the program that the runtime starts once" uses Panic, RunForever {
   let may_reenter = fn(started: symbol.Symbol) {
     let program = define_program([
       Named(name: entry, function: hold_and_call(HeldCall.OfArgument)), Named(name: started, function: pass_function(entry, passed: helper(3))),
@@ -655,8 +685,8 @@ test "a body moves within a cycle of calls into a function that it does not call
   assert !moved.contains(helper(2))
 }
 
-test "a function that calls itself may be entered while it runs" uses Panic {
-  let program = define_program([Named(name: entry, function: call_each_other(entry)), Named(name: helper(1), function: call_each([entry]))], addressed: [])
+test "a function that calls itself may be entered while it runs" uses Panic, RunForever {
+  let program = define_program([Named(name: entry, function: call_each_other(entry)), Named(name: helper(1), function: call_each([entry]))], addressed: [helper(1)])
   let reentered = reentrancy.ReenteredByStrat.of(program)
   assert reentered.may_reenter(entry) && !reentered.may_reenter(helper(1))
 }
@@ -852,15 +882,10 @@ let table: symbol.Symbol = symbol.Symbol.Item(high: 3, low: 0)
 fn optimize_with_table(functions: List[Named], cleaning: optimization.PassList, behind_table: List[symbol.Symbol]) -> ssa.Function
   uses Panic, RunForever, Tasks
 {
-  let fragment = object.Fragment(
-    symbol: table, name: "table", section: object.Section.ReadOnlyData, alignment: 8, bytes: List.filled(0, count: 8), references: [
-      object.Reference(
-        offset: 0, field: object.Field.Absolute64, access: object.Access.Direct, target: symbol.Referent.Defined(helper(2)), addend: 0,
-      ),
-    ], lines: None,
-  )
-  let program = define_program(functions, addressed: []) with (references_of_data: [table: copy behind_table, outside: []])
-  match own optimize_program(own program, cleaning, canonical: optimization.cleaning, statics.Statics.index([fragment]), worker_count: 2) {
+  let data = define_data([refer_to(table, behind_table)])
+  let program = LiveProgram.of(define_functions(functions), data, roots: [entry])
+  let known = program.index_statics(data)
+  match own optimize_program(own program, cleaning, canonical: optimization.cleaning, known, worker_count: 2) {
     Ok(definitions) => copy definitions[entry].function
     Err(_) => Panic.crash("a function of the optimized program is malformed")
   }
@@ -1238,6 +1263,48 @@ test "a step in a loop has its share of an iteration, whatever runs behind the l
   assert share(500.0, 9) == share(500.0, 0)
 }
 
+test "a cold arm takes no part in the time of its round, however long its callee runs" uses Panic {
+  let measure = fn(convention: signature.Convention.Native | signature.Convention.Cold, time: Float64) {
+    let described = signature.Signature.create(convention, [word], signature.Outcome.Returns([signature.ScalarResult.Plain(word)]))
+    let calls = define(unary(), slots: [], [argument(0), low_byte(0), call(helper(1), own described, [0]), result(2)], [
+      block([], [], ssa.ExitKind.Branch, [1], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+      returning([2], [3]), returning([], [0]),
+    ])
+    measure_with(calls, time).whole
+  }
+  assert measure(signature.Convention.Cold, 500.0) == measure(signature.Convention.Cold, 0.0)
+  assert measure(signature.Convention.Native, 500.0) > measure(signature.Convention.Native, 0.0)
+}
+
+fn time_of_call(function: own signature.Function) -> Float64
+  uses Panic
+{
+  let calls = define(unary(), slots: [], [argument(0), call_of(ssa.Callee.Named(own function), site: None, [0]), result(1)], [
+    returning([1], [2]),
+  ])
+  measure_with(calls, 0.0).whole
+}
+
+test "a call that may ask the system takes longer than a call within the program" uses Panic {
+  let describe_with = fn(convention: signature.Convention.Native | signature.Convention.Foreign, external: signature.ExternalAccess) {
+    var described = signature.Signature.create(convention, [word], signature.Outcome.Returns([signature.ScalarResult.Plain(word)]))
+    mut described.access_external(external)
+    described
+  }
+  let foreign = describe_with(signature.Convention.Foreign, signature.ExternalAccess.Written)
+  let native = describe_with(signature.Convention.Native, signature.ExternalAccess.Written)
+  let imported = symbol.Import(library: None, name: symbol.LinkName.create("poll").expect("a name"), version: None)
+  let within = time_of_call(signature.Function.Defined(symbol: outside, signature: copy native))
+  let switch = symbol.Symbol.Machine(symbol.MachineRoutine.SwitchStack)
+  let read = symbol.Symbol.Machine(symbol.MachineRoutine.ReadThreadPointer)
+  assert time_of_call(signature.Function.Defined(symbol: outside, signature: copy foreign)) > within
+  assert time_of_call(signature.Function.Imported(symbol: copy imported, signature: own foreign)) > within
+  assert time_of_call(signature.Function.Defined(symbol: switch, signature: copy native)) > within
+  assert time_of_call(signature.Function.Defined(symbol: read, signature: own native)) == within
+  let pure = describe_with(signature.Convention.Foreign, signature.ExternalAccess.Untouched)
+  assert time_of_call(signature.Function.Imported(symbol: own imported, signature: own pure)) == within
+}
+
 test "a tail call counts the time of its callee" uses Panic, RunForever {
   let leaves = define_leaving_to(name(helper(1), unary()), unary(), [argument(0)], [leaving([0])])
   assert measure_with(leaves, 500.0).whole == measure_with(call_each([helper(1)]), 500.0).whole
@@ -1295,4 +1362,141 @@ test "a routine of the allocator is neither copied, nor moved, nor shortened" us
   assert optimized[routines.allocate_buffer].signature().parameters().length() == 2
   let passing = [Named(name: entry, function: call_with(routines.allocate_buffer, [0, 0])), Named(name: routines.allocate_buffer, function: choose_by_second(200))]
   assert list_copied(passing, addressed: []).is_empty()
+}
+
+let cell: symbol.Symbol = symbol.Symbol.Item(high: 4, low: 0)
+let other_cell: symbol.Symbol = symbol.Symbol.Item(high: 4, low: 1)
+
+fn hold_zeroed(name: symbol.Symbol) -> object.Fragment {
+  object.Fragment(
+    symbol: name, name: "cell", section: object.Section.ZeroedData(length: 16), alignment: 8, bytes: [], references: [], lines: None,
+  )
+}
+
+fn address(name: symbol.Symbol) -> Written { node(ssa.Operator.SymbolAddress(referent: symbol.Referent.Defined(name), offset: 0), []) }
+
+fn read_cell_behind(functions: List[Named], addressed: List[symbol.Symbol], roots: List[symbol.Symbol]) -> Option[ssa.Operator]
+  uses Panic, RunForever
+{
+  let data = define_data([hold_zeroed(cell), hold_zeroed(other_cell), refer_to(outside, addressed)])
+  LiveProgram.of(define_functions(functions), data, roots).index_statics(data).read(cell, offset: 8, type: word)
+}
+
+fn read_cell(functions: List[Named], addressed: List[symbol.Symbol]) -> Option[ssa.Operator]
+  uses Panic, RunForever
+{
+  read_cell_behind(functions, addressed, roots: [entry, outside])
+}
+
+fn is_zero_beside(function: own ssa.Function) -> Bool
+  uses Panic, RunForever
+{
+  read_cell([Named(name: entry, own function)], addressed: []) == Some(ssa.Operator.Constant(type: word, bits: 0))
+}
+
+fn use_cell(using: List[Written], effects: List[UInt64]) -> ssa.Function
+  uses Panic
+{
+  var nodes = [argument(0), address(cell), address(other_cell), constant(8)]
+  mut nodes.append_items(using)
+  define(unary(), slots: [8], nodes, [returning(effects, [0])])
+}
+
+fn begin_slot() -> Written { node(ssa.Operator.Begin(tables.Id(0)), []) }
+
+fn slot() -> Written { node(ssa.Operator.SlotAddress(tables.Id(0)), []) }
+
+fn atomic(operator: ssa.AtomicOperator, operands: List[UInt64]) -> Written { node(ssa.Operator.Atomic(operator), operands) }
+
+test "an object that is only read holds its initial contents" uses Panic, RunForever {
+  assert is_zero_beside(use_cell([node(ssa.Operator.Load(ssa.Loaded.weakest(word)), [1])], effects: [4]))
+  assert is_zero_beside(use_cell([atomic(ssa.AtomicOperator.Load, [1])], effects: [4]))
+  assert is_zero_beside(use_cell([node(ssa.Operator.Copy, [2, 1, 3])], effects: [4]))
+  assert is_zero_beside(use_cell([node(ssa.Operator.FieldAddress(offset: 8), [1]), node(ssa.Operator.Load(ssa.Loaded.weakest(word)), [4])], effects: [5]))
+}
+
+test "an object that a store writes varies" uses Panic, RunForever {
+  assert !is_zero_beside(use_cell([node(ssa.Operator.Store(word), [1, 0])], effects: [4]))
+}
+
+test "an object that a store writes through the address of a part varies" uses Panic, RunForever {
+  assert !is_zero_beside(use_cell([node(ssa.Operator.FieldAddress(offset: 8), [1]), node(ssa.Operator.Store(word), [4, 0])], effects: [5]))
+  assert !is_zero_beside(use_cell([node(ssa.Operator.ElementAddress(stride: 8), [1, 0]), node(ssa.Operator.Store(word), [4, 0])], effects: [5]))
+}
+
+test "an object that an atomic operation changes varies" uses Panic, RunForever {
+  for operator in [ssa.AtomicOperator.Exchange, ssa.AtomicOperator.Add, ssa.AtomicOperator.Or] {
+    assert !is_zero_beside(use_cell([atomic(operator, [1, 0])], effects: [4]))
+  }
+  assert !is_zero_beside(use_cell([atomic(ssa.AtomicOperator.CompareExchange, [1, 0, 0])], effects: [4]))
+}
+
+test "an object that a copy fills varies" uses Panic, RunForever {
+  assert !is_zero_beside(use_cell([node(ssa.Operator.Copy, [1, 2, 3])], effects: [4]))
+}
+
+test "an object that is exchanged with another varies" uses Panic, RunForever {
+  assert !is_zero_beside(use_cell([node(ssa.Operator.Exchange(bytes: 8), [2, 1])], effects: [4]))
+}
+
+test "an object whose address is stored varies" uses Panic, RunForever {
+  assert !is_zero_beside(use_cell([begin_slot(), slot(), node(ssa.Operator.Store(pointer), [5, 1])], effects: [4, 6]))
+}
+
+test "an object whose address becomes a number varies" uses Panic, RunForever {
+  assert !is_zero_beside(define(unary(), slots: [], [address(cell), node(ssa.Operator.Convert(meaning.Conversion.PointerToInteger), [0])], [
+    returning([], [1]),
+  ]))
+}
+
+test "an object whose address a call receives varies" uses Panic, RunForever {
+  let receives = describe([pointer], signature.Outcome.Returns([]))
+  assert !is_zero_beside(use_cell([call(helper(1), own receives, [1])], effects: [4]))
+}
+
+test "an object whose address a tail call passes on varies" uses Panic, RunForever {
+  let receives = describe([pointer], signature.Outcome.Returns([signature.ScalarResult.Plain(word)]))
+  assert !is_zero_beside(define_leaving_to(name(helper(1), own receives), unary(), [argument(0), address(cell)], [leaving([1])]))
+}
+
+test "an object whose address reaches a parameter of a block varies" uses Panic, RunForever {
+  assert !is_zero_beside(define(unary(), slots: [], [
+    argument(0), low_byte(0), address(cell), address(other_cell), node(ssa.Operator.Parameter(pointer), []), node(ssa.Operator.Store(word), [4, 0]),
+  ], [
+    block([], [], ssa.ExitKind.Branch, [1], [Way(target: 1, arguments: [2]), Way(target: 1, arguments: [3])]),
+    block([4], [5], ssa.ExitKind.Return, [0], []),
+  ]))
+}
+
+test "an object that data or C code names varies" uses Panic, RunForever {
+  let reads = Named(name: entry, function: use_cell([node(ssa.Operator.Load(ssa.Loaded.weakest(word)), [1])], effects: [4]))
+  assert read_cell([reads], addressed: [cell]) is None
+}
+
+test "an object that is a root varies" uses Panic, RunForever {
+  let reads = Named(name: entry, function: use_cell([node(ssa.Operator.Load(ssa.Loaded.weakest(word)), [1])], effects: [4]))
+  assert read_cell_behind([reads], addressed: [], roots: [entry, cell]) is None
+}
+
+test "a writer that the program does not reach leaves an object as it is" uses Panic, RunForever {
+  let reads = Named(name: entry, function: use_cell([node(ssa.Operator.Load(ssa.Loaded.weakest(word)), [1])], effects: [4]))
+  let writes = Named(name: helper(1), function: use_cell([node(ssa.Operator.Store(word), [1, 0])], effects: [4]))
+  assert read_cell([reads, writes], addressed: []) is Some(_)
+  assert read_cell([reads, writes], addressed: [helper(1)]) is None
+}
+
+test "an object that a store writes through a selection between two addresses varies" uses Panic, RunForever {
+  assert !is_zero_beside(define(unary(), slots: [], [
+    argument(0), low_byte(0), address(cell), address(other_cell), node(ssa.Operator.Select(pointer), [1, 2, 3]), node(ssa.Operator.Store(word), [4, 0]),
+  ], [returning([5], [0])]))
+}
+
+test "an object that only an entry of the allocator writes varies in a program that allocates" uses Panic, RunForever {
+  let allocates = Named(name: entry, function: define(unary(), slots: [], [
+    argument(0), constant(8), node(ssa.Operator.Allocate(site: None), [1]), node(ssa.Operator.Free(site: None), [2, 1]),
+  ], [returning([2, 3], [0])]))
+  for routine in routines.allocator_entries {
+    let writes = Named(name: routine, function: use_cell([node(ssa.Operator.Store(word), [1, 0])], effects: [4]))
+    assert read_cell([allocates, writes], addressed: []) is None
+  }
 }
