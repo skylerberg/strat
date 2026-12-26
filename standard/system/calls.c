@@ -1,34 +1,14 @@
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <libproc.h>
-#endif
 
 #include "calls.strat.h"
 
 static int32_t error_of(int64_t result) { return result < 0 ? errno : 0; }
-
-static int32_t record_read(strat_uint8_buffer *buffer, ssize_t count) {
-  if (count < 0) return errno;
-  buffer->length += (uint64_t)count;
-  return 0;
-}
-
-static int32_t append_text(strat_uint8_buffer *buffer, const char *text) {
-  uint64_t length = strlen(text);
-  if (length > buffer->capacity - buffer->length) return ENAMETOOLONG;
-  memcpy(buffer->data + buffer->length, text, length);
-  buffer->length += length;
-  return 0;
-}
 
 void release_descriptor(int32_t descriptor) { close(descriptor); }
 
@@ -38,11 +18,11 @@ int32_t number_of(int32_t descriptor) { return descriptor; }
 
 int32_t close_file(int32_t descriptor) { return error_of(close(descriptor)); }
 
-int32_t open_path(strat_uint8_list path, int32_t access, int32_t creation, bool appends, int32_t *error) {
+int32_t open_path(const char *path, int32_t access, int32_t creation, bool appends, int32_t *error) {
   static const int accesses[] = { O_RDONLY, O_WRONLY, O_RDWR };
   static const int creations[] = { 0, O_CREAT, O_CREAT | O_TRUNC, O_CREAT | O_EXCL };
   int flags = accesses[access] | creations[creation] | (appends ? O_APPEND : 0) | O_CLOEXEC;
-  int descriptor = open((const char *)path.data, flags, 0666);
+  int descriptor = open(path, flags, 0666);
   *error = error_of(descriptor);
   return descriptor;
 }
@@ -53,24 +33,6 @@ int32_t make_nonblocking(int32_t number) {
   int flags = fcntl(number, F_GETFL);
   return flags < 0 ? errno : error_of(fcntl(number, F_SETFL, flags | O_NONBLOCK));
 }
-
-int32_t read_bytes(int32_t number, strat_uint8_buffer *buffer, uint64_t limit) {
-  return record_read(buffer, read(number, buffer->data + buffer->length, limit));
-}
-
-int32_t read_bytes_at(int32_t number, strat_uint8_buffer *buffer, uint64_t limit, int64_t offset) {
-  return record_read(buffer, pread(number, buffer->data + buffer->length, limit, offset));
-}
-
-int32_t move_position(int32_t number, int64_t offset, int32_t origin, int64_t *position) {
-  static const int origins[] = { SEEK_SET, SEEK_CUR, SEEK_END };
-  *position = lseek(number, offset, origins[origin]);
-  return error_of(*position);
-}
-
-int32_t change_length(int32_t number, int64_t length) { return error_of(ftruncate(number, length)); }
-
-int32_t flush_file(int32_t number) { return error_of(fsync(number)); }
 
 void free_status(struct stat *status) { free(status); }
 
@@ -87,11 +49,10 @@ struct stat *describe_descriptor(int32_t number, int32_t *error) {
   return owned_status(fstat(number, status), status, error);
 }
 
-struct stat *describe_path(strat_uint8_list path, bool follows_links, int32_t *error) {
+struct stat *describe_path(const char *path, bool follows_links, int32_t *error) {
   struct stat *status = malloc(sizeof *status);
   if (status == NULL) abort();
-  const char *name = (const char *)path.data;
-  return owned_status(follows_links ? stat(name, status) : lstat(name, status), status, error);
+  return owned_status(follows_links ? stat(path, status) : lstat(path, status), status, error);
 }
 
 int32_t read_kind(struct stat *status) {
@@ -116,53 +77,6 @@ bool read_time(struct stat *status, int32_t moment, int64_t *seconds, int64_t *n
   *seconds = moments[moment].tv_sec;
   *nanoseconds = moments[moment].tv_nsec;
   return true;
-}
-
-int32_t create_directory(strat_uint8_list path) { return error_of(mkdir((const char *)path.data, 0777)); }
-
-int32_t remove_path(strat_uint8_list path) { return error_of(remove((const char *)path.data)); }
-
-int32_t rename_path(strat_uint8_list from, strat_uint8_list to) {
-  return error_of(rename((const char *)from.data, (const char *)to.data));
-}
-
-int32_t link_path(strat_uint8_list target, strat_uint8_list link_name, bool is_symbolic) {
-  const char *from = (const char *)target.data, *to = (const char *)link_name.data;
-  return error_of(is_symbolic ? symlink(from, to) : link(from, to));
-}
-
-int32_t change_mode(strat_uint8_list path, uint32_t mode) { return error_of(chmod((const char *)path.data, (mode_t)mode)); }
-
-int32_t change_modified(strat_uint8_list path, int64_t seconds, int64_t nanoseconds) {
-  struct timespec times[] = { { .tv_nsec = UTIME_OMIT }, { .tv_sec = seconds, .tv_nsec = nanoseconds } };
-  return error_of(utimensat(AT_FDCWD, (const char *)path.data, times, 0));
-}
-
-int32_t read_link_target(strat_uint8_list path, strat_uint8_buffer *target) {
-  return record_read(target, readlink((const char *)path.data, (char *)target->data, target->capacity));
-}
-
-int32_t resolve_path(strat_uint8_list path, strat_uint8_buffer *resolved) {
-  char *absolute = realpath((const char *)path.data, NULL);
-  if (absolute == NULL) return errno;
-  int32_t error = append_text(resolved, absolute);
-  free(absolute);
-  return error;
-}
-
-int32_t read_current_directory(strat_uint8_buffer *path) {
-  if (getcwd((char *)path->data, path->capacity) == NULL) return errno;
-  path->length = strlen((const char *)path->data);
-  return 0;
-}
-
-int32_t read_executable_path(strat_uint8_buffer *path) {
-#ifdef __APPLE__
-  int length = proc_pidpath(getpid(), path->data, (uint32_t)path->capacity);
-  return record_read(path, length > 0 ? length : -1);
-#else
-  return record_read(path, readlink("/proc/self/exe", (char *)path->data, path->capacity));
-#endif
 }
 
 void keep_ended_children(void) {
