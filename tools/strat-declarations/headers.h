@@ -34,5 +34,6 @@
 #include <libproc.h>
 #include <sys/event.h>
 #define st_atim st_atimespec
+#define st_ctim st_ctimespec
 #define st_mtim st_mtimespec
 #endif
