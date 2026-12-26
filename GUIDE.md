@@ -556,8 +556,8 @@ test "moving out of places and scrutinees" {
   `Config.quiet`, or a conventional `default()` constructor (combine with
   `with`, as in `Config.default() with (verbose: true)`).
 - **Tuples** group values by position. A pair such as `(2, true)` has
-  type `(Int64, Bool)`. Both `let number, flag = pair` and
-  `let (number, flag) = pair` bind the components in order. Use `_` to
+  type `(Int64, Bool)`. Tuple patterns require parentheses.
+  `let (number, flag) = pair` binds the components in order. Use `_` to
   discard a component. A parenthesized pattern on a record selects fields
   by name.
 
@@ -1540,7 +1540,7 @@ panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 | `for item in own items` | Moves elements out of the list |
 | `for item in make_items()` | Evaluates the call once and reads each element as in `for item in items` |
 | `for item in own make_items()` | Moves elements out of the returned list |
-| `for index, item in items.enumerate()` | Tuple of index and view |
+| `for (index, item) in items.enumerate()` | Tuple of index and view |
 | `for item in items.reversed()` | Reverse order |
 
 A temporary list lives until the loop exits. A view into its storage cannot
@@ -1659,7 +1659,7 @@ test "tagged templates" {
 - **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
   returns `mut Value`, and `update` mutates an entry through a callback.
 - **Iteration** over a `Map` or `SortedMap` yields `(Key, Value)` pairs.
-  `for key, value in map` borrows the entries. `for key, value in own map`
+  `for (key, value) in map` borrows the entries. `for (key, value) in own map`
   consumes them. The first binding always receives the key, even if
   named `value`. Use `keys()` or `values()` to iterate one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
