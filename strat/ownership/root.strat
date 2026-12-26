@@ -270,8 +270,13 @@ fn Input.contents(self, address: kernel.Address) -> kernel.Transfer {
 
 fn transfer_environment(
   transfers: mut List[kernel.Transfer], operation: kernel.Operation, requested: types.Dependence, extent: kernel.Extent,
+  carriers: List[types.Carrier],
 ) {
-  if !(requested is Exclusive) { mut transfers.push(kernel.Transfer.Contents(copy operation.address)) }
+  if !(requested is Exclusive) {
+    mut transfers.push(if carriers.any(fn(carrier) { carrier is Function(..) | Parameter(_) }) {
+      kernel.Transfer.Contents(copy operation.address)
+    } else { kernel.Transfer.CapturedViews(copy operation.address) })
+  }
   captures(mut transfers, operation, requested, extent)
 }
 
@@ -280,7 +285,7 @@ fn Sources.transfers(self, destination: List[types.Carrier]) -> List[kernel.Tran
   let requested = dependencies(destination)
   var transfers: List[kernel.Transfer] = []
   if self.environment is Some(operation) {
-    transfer_environment(mut transfers, operation, requested, kernel.Extent.Whole)
+    transfer_environment(mut transfers, operation, requested, kernel.Extent.Whole, destination)
   }
   for input in self.arguments {
     if input.carriers.any(fn(source) { type_properties.may_transfer(destination, source) }) {
@@ -488,7 +493,8 @@ fn invocation(
         }
       }
       if call.result_sources.contains(mir.ResultSource.Environment) && indirect is Some(operation) {
-        transfer_environment(mut transfers, operation, requested, extent)
+        if slot.component is Contents(carriers) { transfer_environment(mut transfers, operation, requested, extent, carriers) }
+        else { captures(mut transfers, operation, requested, extent) }
       }
       mut slots.push(SlotTransfer(path: own slot.path, own transfers))
     }
@@ -797,7 +803,7 @@ fn dependency_of(edge: kernel.Dependency) -> Option[mir.Dependency] {
     Carried(index) | Environment(index) => mir.SourceRoot.Incoming(index)
     Static(Constant) => mir.SourceRoot.Static
     Static(External) => mir.SourceRoot.External
-    Frame => return None
+    Frame(_) => return None
   }
   Some(mir.Dependency(
     path: held_path(edge.path),
@@ -1097,7 +1103,9 @@ fn OwnershipResult.returned(
     if edge.relation is Frozen | Suspended { continue }
     if edge.source.root is Static(_) { continue }
     if edge.source.root is Local(local) | Carried(local) | Environment(local) && captures.contains(local) {
-      if contract.views is Some(_) {
+      if body.locals[local].kind is Variable(_) && !edge.carried() {
+        mut self.escape(body, edge, origin)
+      } else if contract.views is Some(_) {
         mut self.reject(diagnostic.OwnershipCode.UndeclaredView, origin)
       } else if edge.relation is Exclusive && !(body.locals[local].kind is Captured(access: Exclusive, ..)) {
         mut self.escape(body, edge, origin)
@@ -1125,7 +1133,7 @@ fn OwnershipResult.stored(
 ) can panic {
   let Local(local) | Carried(local) | Environment(local) = destination.root else { return }
   let info = body.locals[local]
-  let external = captures.contains(local) || destination.root is Carried(_) | Environment(_) || info.kind is Parameter(Exclusive)
+  let external = (captures.contains(local) && !(info.kind is Variable(_))) || destination.root is Carried(_) | Environment(_) || info.kind is Parameter(Exclusive)
   if value.has_exclusive() && (external || info.kind is Variable(is_assignable: true)
     || destination.path.any(fn(part) { part is Element(_) | Iteration(_) | AnyElement | Slice(_) | WholeSlice })) {
     mut self.reject(diagnostic.OwnershipCode.BorrowEscapes, origin)
@@ -1314,6 +1322,20 @@ fn iteration_parent(partition: Option[view Partition], statement: mir.Statement[
   } else { None }
 }
 
+fn retains_environment(
+  flow: kernel.Flow, loans: kernel.Active, analysis: moves.Analysis, initialized: moves.State, lambda: UInt64,
+) -> Bool can panic {
+  for index in 0..flow.count() {
+    let holder = flow.holder(index)
+    if holder is Binding(local) && !loans.contains(holder) && !analysis.may_hold(initialized, local) { continue }
+    let value = flow.value(index)
+    for part in 0..value.count() {
+      if value.at(part).source.root == kernel.Root.Frame(lambda) { return true }
+    }
+  }
+  false
+}
+
 fn OwnershipResult.statement(
   mut self, properties: Properties, body: mir.Body[mir.Written],
   analysis: moves.Analysis, captures: List[UInt64], initialized: mut moves.State, flow: mut kernel.Flow,
@@ -1325,6 +1347,11 @@ fn OwnershipResult.statement(
     && place.projections.is_empty() && (statement.kind is Run(Bind(..) | Call(..) | Assign(is_initialization: true, ..))
       || properties.address(body, place).through is Direct) { Some(local) } else { None }
   let loans = flow.active(boundary.after, output, parent: iteration_parent(element, statement))
+  if statement.kind is Run(Assign(value: Lambda(body: lambda, captures: fields), ..))
+    && fields.any(fn(field) { field.access is Owned }) && retains_environment(flow, loans, analysis, initialized, lambda)
+  {
+    mut self.reject(diagnostic.OwnershipCode.ConflictingLoan, statement.origin)
+  }
   mut self.operands(properties, body, analysis, mut initialized, flow, loans, effect.operands, kind, mut accesses)
   if analysis.assignment_conflict(initialized, effect) is Some(first_move) {
     mut self.unavailable(statement.origin, first_move)
@@ -2058,7 +2085,7 @@ fn aggregate(
 {
   var result_value = kernel.Value.empty()
   match value {
-    Operand(operand) | ToView(operand) | ReadView(operand) | Reborrow(operand) => return operand_value(properties, body, flow, operand)
+    Operand(operand) | ToOnce(operand) | ToView(operand) | ReadView(operand) | Reborrow(operand) => return operand_value(properties, body, flow, operand)
     Copy(operand) => if operand is Use(place, ..) | Borrow(place, ..) {
       if !properties.contains_views(types.strip_wrappers(mir.extract_operand_type(operand))) { return kernel.Value.empty() }
       return properties.address(body, place).carried(flow)
@@ -2078,11 +2105,15 @@ fn aggregate(
     Array(elements) => for operand in elements {
       let _ = mut result_value.join(operand_value(properties, body, flow, operand).summary([]))
     }
-    Lambda(captures, ..) => {
+    Lambda(body: lambda, captures) => {
       if !captures.is_empty() {
-        result_value = kernel.Value.single(kernel.Place(root: kernel.Root.Frame, path: []), kernel.Relation.Lifetime)
+        result_value = kernel.Value.single(kernel.Place(root: kernel.Root.Frame(lambda), path: []), kernel.Relation.Lifetime)
       }
       for capture in captures {
+        if capture.access is Owned {
+          let _ = mut result_value.join(properties.address(body, capture.place).carried(flow).summary([]))
+          continue
+        }
         let binding = resolve(body.locals, capture.place).place
         let relation = match capture.access {
           Read => kernel.Relation.Lifetime

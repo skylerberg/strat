@@ -173,7 +173,7 @@ fields of `List` nor the invariant of `Positive`.
 | Vector or mask | Form and lane type, which is a number or a type parameter bounded by `Lane` |
 | Anonymous tuple | Ordered element types |
 | `view T` and `mut T` | Borrow kind and referent type |
-| Function | Ordered parameter types, modes, proof flags, result and effect requirements |
+| Function | Invocation multiplicity, ordered parameter types, modes, proof flags, result and effect requirements |
 
 This is a list of semantic distinctions. The [current type definition](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/core/types.strat)
 already expresses many of them. Avoid introducing a second type tree for
@@ -815,6 +815,7 @@ generic parameter can change which operations the concrete type supports.
 | `Read` | The lambda has read-only access. |
 | `Modifies` | The lambda has permission to modify the binding but has no potential write to it or callback mutation to forward. |
 | `Forward` | The capture can pass mutation through to a callback's environment while leaving the binding unchanged. |
+| `Owned` | Creation acquires the binding as an owned argument. The lambda can consume it. |
 | `Written` | The lambda or a nested lambda may write the binding, including through a mutable argument. |
 
 The [prover](prover/mutable_captures.strat) derives the closures that
