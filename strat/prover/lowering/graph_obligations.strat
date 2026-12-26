@@ -4,16 +4,22 @@ use core.types
 use prover.call_edges
 use prover.ir
 use prover.logic
-use prover.lowering.recursion as recursion_module
+use prover.reachable
 use prover.quantification
 use prover.verification
 
-type CircularProofEntry(location: verification.Location, circular: verification.CircularProof)
-
-type GraphLookup(
-  core_definitions: view core.Program,
-  recursion: view recursion_module.RecursionAnalysis,
+type ProofCycle(
+  owner: identity.DefinitionId,
+  proofs: view reachable.CyclicComponents,
+  references: view reachable.CyclicComponents,
 )
+
+fn ProofCycle.contains(self, other: identity.DefinitionId) -> Bool
+  cost time O(1)
+  cost allocations == 0
+{
+  self.proofs.same_component(self.owner, other) && !self.references.same_component(self.owner, other)
+}
 
 fn emit_false_assertion(commands: mut List[ir.Command], location: verification.Location, obligation: own verification.Obligation)
   ensures commands.length() == old(commands.length()) + 1
@@ -22,20 +28,6 @@ fn emit_false_assertion(commands: mut List[ir.Command], location: verification.L
   mut commands.push(
     ir.Command.Assert(check: ir.Check(location, obligation: own obligation, goal: logic.false_term(), kind: ir.CheckKind.Unreachable)),
   )
-}
-
-fn finish_graph_task(commands: own List[ir.Command]) -> Option[ir.Task]
-  ensures match result {
-    Some(task) => !task.commands.is_empty()
-    None => true
-  }
-  cost time O(1)
-{
-  if commands.is_empty() {
-    None
-  } else {
-    Some(ir.Task(builtins: [], commands: own commands))
-  }
 }
 
 fn make_proof_dependency(dependency: call_edges.Dependency) -> verification.Dependency
@@ -50,253 +42,118 @@ fn make_proof_dependency(dependency: call_edges.Dependency) -> verification.Depe
   verification.Dependency(kind, definition: dependency.definition)
 }
 
-fn collect_circular_dependencies[capability Granted](
-  definition_id: identity.DefinitionId,
-  in_proof_cycle: (fn(identity.DefinitionId) -> Bool can Granted),
-  dependencies: List[call_edges.Dependency],
-  make_proof: (fn(verification.Dependency) -> verification.CircularProof can Granted),
-  entries: mut List[CircularProofEntry],
-)
-  can Granted
-{
-  for dependency in dependencies {
-    if in_proof_cycle(dependency.definition) {
-      mut entries.push(
-        CircularProofEntry(
-          location: verification.locate(definition_id, dependency.origin),
-          circular: make_proof(make_proof_dependency(dependency)),
-        ),
-      )
+fn emit_circular_proof(
+  commands: mut List[ir.Command], location: verification.Location, circular: own verification.CircularProof,
+) {
+  emit_false_assertion(mut commands, location, verification.Obligation.CircularProof(own circular))
+}
+
+fn ProofCycle.check_instances(self, uses: List[call_edges.InstanceUse], commands: mut List[ir.Command]) {
+  var reported: Set[identity.DefinitionId] = Set.with_capacity(uses.length())
+  for instance_use in uses {
+    let Some(dependency) = instance_use.dependencies.find(fn(id) { self.contains(id) }) else { continue }
+    if !mut reported.insert_new(dependency) { continue }
+    let location = match instance_use.used.origin {
+      Some(origin) => verification.locate(self.owner, origin)
+      None => verification.Location.WholeDefinition
     }
+    emit_circular_proof(mut commands, location, verification.CircularProof.CircularInstance(
+      type_value: copy instance_use.used.type_value, dependency, cyclic: self.owner,
+    ))
   }
 }
 
-fn collect_circular_instance_uses[capability Granted](
-  definition_id: identity.DefinitionId,
-  in_proof_cycle: (fn(identity.DefinitionId) -> Bool can Granted),
-  instance_uses: List[call_edges.InstanceUse],
-  entries: mut List[CircularProofEntry],
-)
-  can Granted
-{
-  var reported: Set[identity.DefinitionId] = Set.with_capacity(instance_uses.length())
-  for instance_use in instance_uses {
-    let cyclic_dependency = instance_use.dependencies.find(in_proof_cycle)
-    if cyclic_dependency is Some(dependency) && mut reported.insert_new(dependency) {
-      let location = match instance_use.used.origin {
-        Some(origin) => verification.locate(definition_id, origin)
-        None => verification.Location.WholeDefinition
-      }
-      mut entries.push(
-        CircularProofEntry(
-          location,
-          circular: verification.CircularProof.CircularInstance(
-            type_value: copy instance_use.used.type_value,
-            dependency,
-            cyclic: definition_id,
-          ),
-        ),
-      )
-    }
+fn ProofCycle.check_contracts(
+  self, written: List[call_edges.Dependency], inherited: List[call_edges.Dependency], commands: mut List[ir.Command],
+) {
+  var reported: Set[identity.DefinitionId] = []
+  for dependency in written {
+    if !self.contains(dependency.definition) { continue }
+    if !inherited.is_empty() { mut reported.insert(dependency.definition) }
+    emit_circular_proof(
+      mut commands, verification.locate(self.owner, dependency.origin),
+      verification.CircularProof.CircularContract(cyclic: self.owner, dependency: make_proof_dependency(dependency)),
+    )
+  }
+  for dependency in inherited {
+    if reported.contains(dependency.definition) || !self.contains(dependency.definition) { continue }
+    emit_circular_proof(
+      mut commands, verification.Location.WholeDefinition,
+      verification.CircularProof.CircularInheritedContract(cyclic: self.owner, dependency: make_proof_dependency(dependency)),
+    )
   }
 }
 
-fn collect_circular_contracts[capability Granted](
-  definition_id: identity.DefinitionId,
-  in_proof_cycle: (fn(identity.DefinitionId) -> Bool can Granted),
-  contract_dependencies: List[call_edges.Dependency],
-  inherited_contract_dependencies: List[call_edges.Dependency],
-  instance_uses: List[call_edges.InstanceUse],
-) -> List[CircularProofEntry]
-  can Granted
-{
-  var contract_entries: List[CircularProofEntry] = []
-  collect_circular_dependencies(
-    definition_id,
-    in_proof_cycle,
-    dependencies: contract_dependencies,
-    make_proof: fn(dependency: verification.Dependency) {
-      verification.CircularProof.CircularContract(cyclic: definition_id, dependency: copy dependency)
-    },
-    entries: mut contract_entries,
-  )
-  var written_definitions: Set[identity.DefinitionId] = Set.with_capacity(contract_dependencies.length())
-  for written in contract_dependencies {
-    mut written_definitions.insert(written.definition)
-  }
-  let inherited_only: List[call_edges.Dependency] = inherited_contract_dependencies.filter(fn(inherited) {
-    !written_definitions.contains(inherited.definition)
-  })
-  var inherited_entries: List[CircularProofEntry] = []
-  collect_circular_dependencies(
-    definition_id,
-    in_proof_cycle,
-    dependencies: inherited_only,
-    make_proof: fn(dependency: verification.Dependency) {
-      verification.CircularProof.CircularInheritedContract(cyclic: definition_id, dependency: copy dependency)
-    },
-    entries: mut inherited_entries,
-  )
-  for entry in own inherited_entries {
-    mut contract_entries.push(CircularProofEntry(location: verification.Location.WholeDefinition, circular: own entry.circular))
-  }
-  collect_circular_instance_uses(definition_id, in_proof_cycle, instance_uses, entries: mut contract_entries)
-  contract_entries
-}
-
-fn collect_circular_type_clauses[capability Granted](
-  definition_id: identity.DefinitionId.Type,
-  type_generics: core.Generics,
-  in_proof_cycle: (fn(identity.DefinitionId) -> Bool can Granted),
-  invariant_dependencies: List[call_edges.Dependency],
-  potential_dependencies: List[call_edges.Dependency],
-  include_instance_uses: Bool,
-  instance_uses: List[call_edges.InstanceUse],
-  entries: mut List[CircularProofEntry],
-)
-  can Granted
-{
-  let value_type = types.Type.Named(types.AppliedType(definition: definition_id, arguments: quantification.type_arguments(type_generics)))
-  collect_circular_dependencies(
-    definition_id,
-    in_proof_cycle,
-    dependencies: invariant_dependencies,
-    make_proof: fn(dependency: verification.Dependency) {
-      verification.CircularProof.CircularClause(clause: verification.TypeClause.InvariantClause, type_value: copy value_type, dependency: copy dependency)
-    },
-    entries: mut entries,
-  )
-  collect_circular_dependencies(
-    definition_id,
-    in_proof_cycle,
-    dependencies: potential_dependencies,
-    make_proof: fn(dependency: verification.Dependency) {
-      verification.CircularProof.CircularClause(clause: verification.TypeClause.PotentialClause, type_value: copy value_type, dependency: copy dependency)
-    },
-    entries: mut entries,
-  )
-  if include_instance_uses {
-    collect_circular_instance_uses(definition_id, in_proof_cycle, instance_uses, entries: mut entries)
-  }
-}
-
-fn GraphLookup.is_in_proof_cycle(self, definition_id: identity.DefinitionId, other: identity.DefinitionId) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  self.recursion.proof_groups.same_component(definition_id, other)
-    && !self.recursion.cyclic_groups.same_component(definition_id, other)
-}
-
-fn GraphLookup.has_proof_cycle(self, definition_id: identity.DefinitionId) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
-  let Some(proof_group) = self.recursion.proof_groups.get(definition_id) else {
-    return false
-  }
-  match self.recursion.cyclic_groups.get(definition_id) {
-    Some(cyclic_group) => proof_group.length() > cyclic_group.length()
-    None => true
-  }
-}
-
-fn GraphLookup.group_has_circular_type_clause(self, definition_id: identity.DefinitionId) -> Bool
-  can panic, run_forever
-{
-  let Some(proof_group) = self.recursion.proof_groups.get(definition_id) else {
-    return false
-  }
-  proof_group.any(fn(member) {
-    if !(member is Type(_)) {
-      return false
-    }
-    let facts = self.recursion.cycle_facts[member]
-    facts.invariant_dependencies.any(fn(dependency) { self.recursion.proof_groups.same_component(definition_id, dependency.definition) })
-      || facts.potential_dependencies.any(fn(dependency) { self.recursion.proof_groups.same_component(definition_id, dependency.definition) })
-  })
-}
-
-fn GraphLookup.check_circular_proofs(
-  self,
-  definition: core.Definition,
+fn ProofCycle.check_clause(
+  self, value_type: types.Type, clause: verification.TypeClause, dependencies: List[call_edges.Dependency],
   commands: mut List[ir.Command],
-)
-  can panic, run_forever
-{
-  let definition_id = definition.id()
-  if !self.has_proof_cycle(definition_id) {
-    return
+) {
+  for dependency in dependencies {
+    if !self.contains(dependency.definition) { continue }
+    emit_circular_proof(
+      mut commands, verification.locate(self.owner, dependency.origin),
+      verification.CircularProof.CircularClause(clause, type_value: copy value_type, dependency: make_proof_dependency(dependency)),
+    )
   }
-  let facts = self.recursion.cycle_facts[definition_id]
-  var entries: List[CircularProofEntry] = []
-  let in_proof_cycle = fn(other: identity.DefinitionId) { self.is_in_proof_cycle(definition_id, other) }
+}
+
+fn ProofCycle.check(
+  self, definition: core.Definition, facts: call_edges.CycleFacts, has_circular_clause: Bool,
+) -> List[ir.Command] {
+  var commands: List[ir.Command] = []
   match definition {
     Type(header, generics, clauses, ..) => {
-      let include_instance_uses = !(clauses is Empty)
-        || !self.group_has_circular_type_clause(definition_id)
-      collect_circular_type_clauses(
-        definition_id: header.id, generics, in_proof_cycle,
-        facts.invariant_dependencies, facts.potential_dependencies, include_instance_uses, facts.instance_uses,
-        entries: mut entries,
-      )
+      let value_type = types.Type.Named(types.AppliedType(definition: header.id, arguments: quantification.type_arguments(generics)))
+      self.check_clause(value_type, verification.TypeClause.InvariantClause, facts.invariant_dependencies, mut commands)
+      self.check_clause(value_type, verification.TypeClause.PotentialClause, facts.potential_dependencies, mut commands)
+      if !(clauses is Empty) || !has_circular_clause {
+        self.check_instances(facts.instance_uses, mut commands)
+      }
     }
-    CapabilitySet(..) => {}
-    _ => {
-      let contract_entries = collect_circular_contracts(
-        definition_id, in_proof_cycle,
-        facts.contract_dependencies, facts.inherited_contract_dependencies, facts.instance_uses,
-      )
-      if !contract_entries.is_empty() && !self.group_has_circular_type_clause(definition_id) {
-        mut entries.append(own contract_entries)
+    Capability(..) | CapabilitySet(..) => {}
+    _ => if !has_circular_clause {
+      self.check_contracts(facts.contract_dependencies, facts.inherited_contract_dependencies, mut commands)
+      self.check_instances(facts.instance_uses, mut commands)
+    }
+  }
+  if commands.is_empty() && definition is Constant(..) {
+    for dependency in facts.code_dependencies {
+      if self.references.same_component(self.owner, dependency.definition) {
+        emit_false_assertion(
+          mut commands, verification.locate(self.owner, dependency.origin),
+          verification.Obligation.ConstantCycle(cyclic: self.owner, dependency: make_proof_dependency(dependency)),
+        )
       }
     }
   }
-  for entry in own entries {
-    emit_false_assertion(mut commands, entry.location, verification.Obligation.CircularProof(circular: own entry.circular))
-  }
+  commands
 }
 
-fn GraphLookup.check_constant_cycles(
-  self,
-  definition_id: identity.DefinitionId,
-  commands: mut List[ir.Command],
-)
-  can panic, run_forever
+internal fn build_cycle_tasks(
+  definitions: core.Program, proofs: reachable.CyclicComponents, references: reachable.CyclicComponents,
+  cycles: Map[identity.DefinitionId, call_edges.CycleFacts],
+) -> Map[identity.DefinitionId, ir.Task]
+  can panic
 {
-  if !self.recursion.cyclic_groups.contains(definition_id) {
-    return
-  }
-  let facts = self.recursion.cycle_facts[definition_id]
-  for dependency in facts.code_dependencies {
-    if self.recursion.cyclic_groups.same_component(definition_id, dependency.definition) {
-      emit_false_assertion(
-        mut commands,
-        verification.locate(definition_id, dependency.origin),
-        verification.Obligation.ConstantCycle(
-          cyclic: definition_id,
-          dependency: make_proof_dependency(dependency),
-        ),
-      )
+  var tasks: Map[identity.DefinitionId, ir.Task] = [:]
+  for group in proofs.members {
+    if group.first() is Some(member) && references.get(member) is Some(component)
+      && component.length() == group.length() && !group.any(fn(id) { id is Constant(_) })
+    {
+      continue
+    }
+    let has_circular_clause = group.any(fn(member) {
+      if !(member is Type(_)) { return false }
+      let facts = cycles[member]
+      facts.invariant_dependencies.any(fn(edge) { proofs.same_component(member, edge.definition) })
+        || facts.potential_dependencies.any(fn(edge) { proofs.same_component(member, edge.definition) })
+    })
+    for owner in group {
+      let cycle = ProofCycle(owner, proofs, references)
+      let definition = definitions.require(owner).expect("Missing proof cycle member")
+      let commands = cycle.check(definition, cycles[owner], has_circular_clause)
+      if !commands.is_empty() { mut tasks.insert(owner, ir.Task(builtins: [], own commands)) }
     }
   }
-}
-
-internal fn build_cycle_task(
-  core_definitions: core.Program,
-  recursion: recursion_module.RecursionAnalysis,
-  definition: core.Definition,
-) -> Option[ir.Task]
-  can panic, run_forever
-{
-  let lookup = GraphLookup(core_definitions, recursion)
-  var commands: List[ir.Command] = []
-  lookup.check_circular_proofs(definition, mut commands)
-  if !commands.is_empty() {
-    return finish_graph_task(own commands)
-  }
-  if definition is Constant(header: declaration, ..) {
-    lookup.check_constant_cycles(declaration.id, mut commands)
-  }
-  finish_graph_task(own commands)
+  tasks
 }
