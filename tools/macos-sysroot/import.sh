@@ -28,6 +28,7 @@ fetch Libc Libc-1725.40.4 &
 fetch Libinfo Libinfo-600 &
 fetch libmalloc libmalloc-792.41.1 &
 fetch libpthread libpthread-539 &
+fetch libplatform libplatform-359.40.3 &
 fetch AvailabilityVersions "AvailabilityVersions-$availability_version" &
 wait
 
@@ -43,6 +44,7 @@ for directory in \
   Libinfo/lookup.subproj \
   libmalloc/include \
   libpthread/include \
+  libplatform/include \
   Libc/include
 do
   cp -R "$work/$directory/." "$include"
