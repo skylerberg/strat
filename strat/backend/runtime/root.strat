@@ -8,6 +8,7 @@ use backend.routines
 use backend.routines.tables as program_tables
 use backend.runtime.allocator
 use backend.runtime.objects
+use backend.runtime.posix.process
 use backend.runtime.services
 use backend.scalar
 use backend.signature
@@ -21,7 +22,7 @@ public let thread_size: UInt64 = objects.thread.size
 
 let decimal_length_limit: UInt64 = 24
 
-fn Body.load_count(mut self, base: tables.Id[ssa.Node], offset: UInt64) -> tables.Id[ssa.Node] {
+internal fn Body.load_count(mut self, base: tables.Id[ssa.Node], offset: UInt64) -> tables.Id[ssa.Node] {
   let address = mut self.builder.offset(base, offset)
   let count = mut self.builder.load(int, address)
   mut self.widen(count)
@@ -154,7 +155,7 @@ fn Body.read_frame_text(mut self, trace: Trace, link_and_column: tables.Id[ssa.N
 fn Body.append_frame_text(mut self, trace: Trace, shown: FrameText, heading: Text, printed: Printed) -> Printed {
   let with_heading = mut self.append_text(printed.length, heading)
   let address = mut self.builder.element(trace.names, index: shown.name, stride: 1)
-  let length = services.measure_text(mut self, address)
+  let length = mut self.require_result(mut self.call_import(imports.CalledImport(function: imports.strlen(), arguments: [address])))
   let with_name = mut self.append_text(with_heading, Text(address, length))
   let coordinate = Target.Routine(routines.Routine.AppendCoordinate)
   let with_line = mut self.call(coordinate, [with_name, shown.line])
@@ -470,6 +471,10 @@ internal fn Body.widen(mut self, value: tables.Id[ssa.Node]) -> tables.Id[ssa.No
   mut self.convert(meaning.Conversion.ZeroExtend(source: scalar.Width.Bits32, target: scalar.Width.Bits64), value)
 }
 
+internal fn Body.narrow(mut self, value: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  mut self.convert(meaning.Conversion.TruncateInteger(source: scalar.Width.Bits64, target: scalar.Width.Bits32), value)
+}
+
 internal fn Body.to_word(mut self, value: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
   mut self.convert(meaning.Conversion.PointerToInteger, value)
 }
@@ -665,6 +670,7 @@ fn describe_machine_routine(routine: symbol.MachineRoutine) -> signature.Signatu
     SwitchStack => describe_unknown_code(signature.Convention.Native, [pointer, pointer], returned: None)
     StartStack => describe_unknown_code(signature.Convention.Native, [pointer, pointer, pointer], returned: Some(pointer))
     ReadFramePointer | ReadThreadPointer => describe_unknown_code(signature.Convention.Native, [], returned: Some(pointer))
+    GrowMemory => describe_unknown_code(signature.Convention.Native, [word], returned: Some(pointer))
   }
 }
 
@@ -936,6 +942,7 @@ fn lower_failure(body: mut Body, outcome: Outcome) {
 fn Body.append_frames(
   mut self, used: tables.Id[ssa.Node], origin_length: tables.Id[ssa.Node], frame: tables.Id[ssa.Node], limit: tables.Id[ssa.Node],
 ) -> tables.Id[ssa.Node] {
+  if self.system is Wasi { return used }
   mut self.call(Target.Routine(routines.Routine.AppendTrace), [used, origin_length, frame, limit])
 }
 
@@ -1041,6 +1048,7 @@ public type RoutineError =
   | MismatchedCall
   | MismatchedStore
   | Defective(defect: emission.Defect)
+  | Unavailable
 
 fn Body.sign_static_locks(mut self) {
   if services.describe_lock(self.system).first_word == 0 { return }
@@ -1048,22 +1056,26 @@ fn Body.sign_static_locks(mut self) {
   mut self.sign_mutex(mut self.static_address(routines.StaticObject.RuntimeLock))
 }
 
-fn lower_program_start(body: mut Body, is_test_runner: Bool) {
+internal fn initialize_seeds(body: mut Body) {
+  let seeds = mut body.static_address(routines.StaticObject.SeedParts)
+  mut body.run(Target.Program(routines.ProgramFunction.InitializeSeeds), [seeds])
+}
+
+fn lower_program_start(body: mut Body, posix: system.Posix, is_test_runner: Bool) {
   let passed_count = mut body.parameter()
   let passed_vector = mut body.parameter()
   let count = mut body.widen(passed_count)
   let vector = mut body.to_word(passed_vector)
   mut body.sign_static_locks()
-  services.prepare_process(mut body)
-  let seeds = mut body.static_address(routines.StaticObject.SeedParts)
-  mut body.run(Target.Program(routines.ProgramFunction.InitializeSeeds), [seeds])
+  process.prepare(mut body, posix)
+  initialize_seeds(mut body)
   if is_test_runner {
-    services.hold_locks_over_forks(mut body)
+    process.hold_locks_over_forks(mut body, posix)
     mut body.store_static(routines.StaticObject.Testing, value: mut body.builder.constant(byte, bits: 1))
     let result = mut body.call(Target.Program(routines.ProgramFunction.RunProgram), [count, vector])
     mut body.builder.return_values([result])
   } else {
-    mut body.builder.return_values([services.run_program(mut body, count, vector)])
+    mut body.builder.return_values([process.run_program(mut body, count, vector)])
   }
 }
 
@@ -1093,7 +1105,10 @@ public fn lower_routine(
   let (symbol: name, signature: described) = routines.define_routine(routine)
   var body = Body.create(own described, system)
   match routine {
-    StartProgram => lower_program_start(mut body, is_test_runner: false)
+    StartProgram | StartTestRunner => {
+      let Posix(posix) = system else { return Err(RoutineError.Unavailable) }
+      lower_program_start(mut body, posix, is_test_runner: routine is StartTestRunner)
+    }
     Panic => lower_failure(mut body, Outcome.Panicked)
     Fail(failure) => mut body.panic(failure.message())
     FailAssertion => lower_failure(mut body, Outcome.Failed)
@@ -1122,6 +1137,8 @@ public fn lower_routine(
     RemoveRun => allocator.lower_run_removal(mut body)
     ExtendHeap => allocator.lower_heap_extension(mut body)
     PurgeHeap => allocator.lower_heap_purge(mut body)
+    MapPages => services.lower_page_mapping(mut body)
+    UnmapPages => services.lower_page_unmapping(mut body)
     StartCoroutine => mut body.start_strand(entry: routines.Routine.EnterCoroutine, objects.coroutine.size, cleared: [])
     ResumeCoroutine => lower_coroutine_resume(mut body)
     SuspendCoroutine => lower_coroutine_suspend(mut body)
@@ -1130,7 +1147,6 @@ public fn lower_routine(
     ReleaseShared => lower_shared_release(mut body)
     FreeShared => lower_shared_free(mut body)
     FindCapability => lower_capability_lookup(mut body)
-    StartTestRunner => lower_program_start(mut body, is_test_runner: true)
     EnterProgram => lower_program_entry(mut body)
     EnterCoroutine => lower_coroutine_entry(mut body)
     FindThread => lower_thread_lookup(mut body)
@@ -1141,14 +1157,12 @@ public fn lower_routine(
       allocator.drain_bins(mut body, thread)
       mut body.builder.return_values([])
     }
-    HandleFault | RestoreSignalStack | DestroyThread | InstallSignals | MeasureStack | AcquireStack | ReleaseStack | MapPages | UnmapPages
-      | LockRuntime | UnlockRuntime => services.lower_posix_routine(mut body, routine)
+    HandleFault | RestoreSignalStack | DestroyThread | InstallSignals | MeasureStack | AcquireStack | ReleaseStack | LockRuntime | UnlockRuntime => {
+      let Posix(posix) = system else { return Err(RoutineError.Unavailable) }
+      process.lower_routine(mut body, posix, routine)
+    }
     LockShared => lower_shared_lock(mut body)
     UnlockShared => lower_shared_unlock(mut body)
-    PrepareLock => lower_lock_service(mut body, fn(serving, lock) { mut serving.write_mutex(lock) })
-    AcquireLock => lower_lock_service(mut body, services.lock)
-    ReleaseLock => lower_lock_service(mut body, services.unlock)
-    DestroyLock => lower_lock_service(mut body, services.destroy_lock)
     WriteText => services.lower_text_write(mut body)
     ReportFailure => lower_failure_report(mut body)
     AppendTrace => lower_trace_append(mut body, code_unit_bytes)
@@ -1263,11 +1277,6 @@ fn lower_shared_unlock(body: mut Body) {
   mut body.builder.return_values([])
 }
 
-fn lower_lock_service(body: mut Body, serve: fn(mut Body, tables.Id[ssa.Node])) {
-  let address = mut body.parameter()
-  serve(mut body, mut body.to_pointer(address))
-  mut body.builder.return_values([])
-}
 
 let failure_text_capacity: UInt64 = 65536
 
@@ -1284,6 +1293,7 @@ fn describe_contents(static_object: routines.StaticObject, system: system.System
     RuntimeLock => StaticContents.Zeroed(services.describe_lock(system).bytes)
     BlockDepots => StaticContents.Zeroed(allocator.measure_depots())
     RunHeap => StaticContents.Zeroed(objects.heap.size)
+    FreePages => StaticContents.Zeroed(objects.free_pages.size)
     FailureText => StaticContents.Zeroed(failure_text_capacity)
     ThreadKey => StaticContents.Zeroed(services.measure_thread_key(system))
     StackCache => StaticContents.Zeroed(stack_cache_capacity * 8)
