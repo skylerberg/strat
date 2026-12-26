@@ -1172,6 +1172,18 @@ it needs with `can`, and each caller must have them too, up to `main`. A call of
 an operation is an ordinary call: `time.now()`. `main` receives real runtime
 implementations for its declared capabilities.
 
+Functions and function types can declare several `can` clauses. Each `unless`
+applies only to the preceding capability. For example, the following clauses
+mean `can random.next, panic unless bound > 0`. The caller always needs
+`random.next` and can omit `panic` when it proves `bound > 0`.
+
+```text
+can random.next
+can panic unless bound > 0
+```
+
+Tests and test groups can also split their capability lists across `can` clauses.
+
 A *capability set* such as `files.Read` abbreviates a list of capabilities. It
 is transparent: `can files.Read` and `can` with every member of the set mean the
 same. Declare a set for brevity, or only the operations that a function
@@ -2055,10 +2067,11 @@ test "a lambda reads one field while the call mutates another" {
 - **`[capability Granted]`** declares a capability parameter among the generic
   parameters. `can Granted` in a callback's type instantiates it with the
   callback's effects, and every `Granted` in the same signature refers to the
-  same set. A capability parameter occurs in the type of a callback. It shadows
-  a definition of the same name in the signature and the body. Because `run_forever`
-  is a capability, higher-order functions get *polymorphic termination*
-  automatically.
+  same set. Each callback type can name at most one capability parameter
+  across all its `can` clauses. A capability parameter must occur in a callback
+  type. It shadows a definition of the same name in the signature and the
+  body. Because `run_forever` is a capability, higher-order functions get
+  *polymorphic termination* automatically.
 - **Callback contracts:** a function-typed parameter can declare `requires` and
   `ensures`, and the enclosing function's `ensures` can reference a callback's
   postcondition relation via `callback.ensures(input, output)` (use a direct
