@@ -15,6 +15,7 @@ const bitsOf = {
   f64: number => { cell.setFloat64(0, number); return cell.getBigUint64(0) },
 }
 const showAs = type => type in bitsOf ? number => Number.isNaN(number) ? 'nan' : bitsOf[type](number) : show
+const readAs = type => type in bitsOf ? bits => showAs(type)(pass[type](bits)) : String
 const show = result => typeof result === 'bigint' ? BigInt.asUintN(64, result) : BigInt(result >>> 0)
 const parse = written => written.split(',').map(BigInt)
 
@@ -55,17 +56,16 @@ for (const line of readFileSync(0, 'utf8').trim().split('\n')) {
     }
     continue
   }
-  const [parameters, returned] = written.split(':')
-  const types = parameters.split(',')
+  const [types, returned] = written.split(':').map(list => list.split(','))
   if (cases.length === 0) throw new Error(`${name} has no case`)
   functions += 1
   for (const [input, stated] of cases.map(one => one.split('='))) {
-    const expected = returned in bitsOf ? String(showAs(returned)(pass[returned](BigInt(stated)))) : stated
+    const expected = stated.split(',').map((bits, position) => readAs(returned[position])(BigInt(bits))).join(',')
     let actual
     try {
       const results = exports[exported](...parse(input).map((number, position) => pass[types[position]](number)))
-      actual = (Array.isArray(results) ? results : [results]).map(showAs(returned)).join(',')
-    } catch (error) { actual = error instanceof WebAssembly.RuntimeError && stated === 'trap' ? 'trap' : error.message }
+      actual = (Array.isArray(results) ? results : [results]).map((result, position) => showAs(returned[position])(result)).join(',')
+    } catch (error) { actual = error.message }
     count += 1
     if (actual !== expected) {
       wrong += 1

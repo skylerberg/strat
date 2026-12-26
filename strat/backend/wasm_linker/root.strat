@@ -1,4 +1,5 @@
 use backend.linker
+use backend.linker.layout
 use backend.linker.relocation
 use backend.linker.resolution
 use backend.object
@@ -8,167 +9,128 @@ use backend.symbol
 use backend.system
 use backend.wasm_module
 use backend.wasm_module.encoding
+use standard.collections
 use standard.numbers.integers
 use support.rounding
 use support.tables
 
-public let stack_bytes: UInt64 = 0x80_0000
+let stack_bytes: UInt64 = 0x80_0000
 
-public let memory_name: String = "memory"
+let stack_end: UInt64 = wasm_module.lowest_object_address + stack_bytes
 
-type Imported(import: libraries.BoundImport, type: tables.Id[wasm_module.FunctionType])
+let memory_name: String = "memory"
 
-type Declared(
-  types: List[wasm_module.FunctionType], type_positions: Map[wasm_module.FunctionType, UInt64], imports: List[Imported],
-  import_positions: Map[Imported, UInt64],
-)
-  invariant forall i in 0..imports.length() => imports[i].type.index < types.length()
-
-fn Declared.add_type(mut self, type: wasm_module.FunctionType) -> tables.Id[wasm_module.FunctionType]
-  ensures result.index < self.types.length() && self.types.length() >= old(self).types.length()
-{
-  if self.type_positions.get(type) is Some(position) && position < self.types.length() { return tables.Id(position) }
-  mut self.type_positions.insert(copy type, self.types.length())
-  mut self.types.push(copy type)
-  tables.Id(self.types.length() - 1)
-}
-
-fn Declared.add_import(mut self, import: libraries.BoundImport, type: wasm_module.FunctionType) -> UInt64 {
-  let imported = Imported(import: copy import, type: mut self.add_type(type))
-  if self.import_positions.get(imported) is Some(position) { return position }
-  mut self.import_positions.insert(copy imported, self.imports.length())
-  mut self.imports.push(own imported)
-  self.imports.length() - 1
-}
+type Imported(import: libraries.BoundImport, type: UInt64)
 
 type Numbering(
-  declared: Declared, functions: List[UInt64], function_positions: List[UInt64], import_positions: List[List[UInt64]],
-  entries: List[UInt64], entry_positions: List[Option[UInt64]],
+  types: collections.Interner[wasm_module.FunctionType], imports: collections.Interner[Imported], functions: collections.Interner[UInt64],
+  entries: collections.Interner[UInt64],
 )
 
-fn find_type(uses: List[object.TypeUse], offset: UInt64) -> Option[view wasm_module.FunctionType] {
-  for index in 0..uses.length() { if uses[index].offset == offset { return Some(uses[index].type) } }
-  None
+type Numbered = Import(position: UInt64) | Function(position: UInt64) | Entry(position: UInt64) | Data(fragment: UInt64)
+
+fn find_imported_type(fragment: object.Fragment, offset: UInt64) -> Option[view wasm_module.FunctionType] {
+  let WasmCode(function) = fragment.section else { return None }
+  function.imported_types.find(fn(imported) { imported.offset == offset }).map(fn(imported) { imported.type })
 }
 
-fn number(graph: resolution.Graph, kept: List[UInt64]) -> Result[Numbering, linker.LinkError]
+fn Numbering.number(mut self, graph: resolution.Graph, index: UInt64, position: UInt64) -> Result[Numbered, linker.LinkError]
   can panic
 {
-  let count = graph.fragments.length()
+  let fragment = graph.fragments[index]
+  let (offset, field, target, ..) = fragment.references[position]
+  match graph.targets[index][position] {
+    Import(import) => {
+      let Some(type) = find_imported_type(fragment, offset) else { return Err(refuse(relocation.Unencodable.OutOfReach, target, fragment)) }
+      Ok(Numbered.Import(mut self.imports.intern(Imported(import: copy import, type: mut self.types.intern(copy type)))))
+    }
+    Fragment(pointed) => {
+      if !(graph.fragments[pointed].section is WasmCode(_)) { return Ok(Numbered.Data(pointed)) }
+      if field is WasmFunctionIndex { return Ok(Numbered.Function(mut self.functions.intern(pointed))) }
+      Ok(Numbered.Entry(mut self.entries.intern(pointed)))
+    }
+  }
+}
+
+fn refuse(cause: relocation.Unencodable, target: symbol.Referent, referrer: object.Fragment) -> linker.LinkError {
+  linker.LinkError.Unencodable(cause, target: copy target, referrer: copy referrer.name)
+}
+
+fn number_all(graph: resolution.Graph, retained: List[UInt64]) -> Result[Numbering, linker.LinkError]
+  can panic
+{
   var numbering = Numbering(
-    declared: Declared(types: [], type_positions: [:], imports: [], import_positions: [:]), functions: [],
-    function_positions: List.filled(0, count), import_positions: List.filled([], count), entries: [], entry_positions: List.filled(None, count),
+    types: collections.Interner.default(), imports: collections.Interner.default(), functions: collections.Interner.default(),
+    entries: collections.Interner.default(),
   )
-  for index in kept {
+  for index in retained {
     let fragment = graph.fragments[index]
     if fragment.section is Code { return Err(linker.LinkError.Undefined(symbol: fragment.symbol, referrer: None)) }
-    if fragment.section is WasmCode(_) {
-      numbering.function_positions[index] = numbering.functions.length()
-      mut numbering.functions.push(index)
-    }
-    var positions: List[UInt64] = []
-    for position, destination in graph.targets[index].enumerate() {
-      let (offset, field, target, ..) = fragment.references[position]
-      match destination {
-        Import(import) => {
-          let type = if field is WasmFunctionIndex && fragment.section is WasmCode(function) { find_type(function.imported_types, offset) } else { None }
-          let Some(described) = type else {
-            return Err(linker.LinkError.Unencodable(cause: relocation.Unencodable.OutOfReach, target: copy target, referrer: copy fragment.name))
-          }
-          mut positions.push(mut numbering.declared.add_import(import, described))
-        }
-        Fragment(pointed) => {
-          mut positions.push(0)
-          if graph.fragments[pointed].section is WasmCode(_) && !(field is WasmFunctionIndex) && numbering.entry_positions[pointed] is None {
-            numbering.entry_positions[pointed] = Some(numbering.entries.length())
-            mut numbering.entries.push(pointed)
-          }
-        }
-      }
-    }
-    numbering.import_positions[index] = own positions
+    if fragment.section is WasmCode(_) { let _ = mut numbering.functions.intern(index) }
+  }
+  for index in retained {
+    for position in 0..graph.targets[index].length() { let _ = mut numbering.number(graph, index, position)? }
   }
   Ok(own numbering)
 }
 
-fn is_zeroed(fragment: object.Fragment) -> Bool {
-  fragment.section is ZeroedData(_) || (fragment.references.is_empty() && fragment.bytes.all(fn(byte) { byte == 0 }))
-}
+type DataLayout(written: layout.SectionLayout, addresses: List[UInt64], start: UInt64, end: UInt64)
 
-type DataLayout(written: List[UInt64], addresses: List[UInt64], start: UInt64, written_end: UInt64, end: UInt64)
-  invariant start <= written_end && written_end <= end
-
-fn place_all(fragments: List[object.Fragment], placed: List[UInt64], start: UInt64, addresses: mut List[UInt64]) -> Option[UInt64]
-  can panic
-  ensures result is Some(end) ==> start <= end
-{
-  let limit = wasm_module.most_pages * wasm_module.page_bytes
-  var end = start
-  for index in placed
-    invariant start <= end
-  {
-    let fragment = fragments[index]
-    if fragment.alignment > limit { return None }
-    let address = rounding.round_up(end, fragment.alignment)
-    addresses[index] = address
-    if fragment.length() > limit { return None }
-    end = address + fragment.length()
-    if end > limit { return None }
-  }
-  Some(end)
-}
-
-fn lay_out_data(graph: resolution.Graph, kept: List[UInt64]) -> Result[DataLayout, linker.LinkError]
+fn DataLayout.place(mut self, laid: layout.SectionLayout) -> UInt64
   can panic
 {
-  var written: List[UInt64] = []
-  var zeroed: List[UInt64] = []
-  for index in kept {
+  let start = rounding.round_up(self.end, laid.alignment)
+  for (fragment, offset) in laid.slots { self.addresses[fragment] = start + offset }
+  self.end = start + laid.length
+  start
+}
+
+fn lay_out_data(graph: resolution.Graph, retained: List[UInt64]) -> DataLayout
+  can panic
+{
+  var written = layout.SectionLayout.empty()
+  var zeroed = layout.SectionLayout.empty()
+  for index in retained {
     let fragment = graph.fragments[index]
-    if fragment.section is Code | WasmCode(_) { continue }
-    if is_zeroed(fragment) { mut zeroed.push(index) } else { mut written.push(index) }
+    match layout.classify(fragment, rebases_pointers: false) {
+      Code => {}
+      Zeroed => mut zeroed.place(index, fragment.length(), fragment.alignment)
+      _ => mut written.place(index, fragment.length(), fragment.alignment)
+    }
   }
-  var addresses: List[UInt64] = List.filled(0, count: graph.fragments.length())
-  let start = wasm_module.lowest_object_address + stack_bytes
-  let Some(written_end) = place_all(graph.fragments, written, start, mut addresses) else { return Err(linker.LinkError.TooLarge) }
-  let Some(end) = place_all(graph.fragments, zeroed, written_end, mut addresses) else { return Err(linker.LinkError.TooLarge) }
-  Ok(DataLayout(own written, own addresses, start, written_end, end))
+  var laid = DataLayout(written: copy written, addresses: List.filled(0, count: graph.fragments.length()), start: 0, end: stack_end)
+  laid.start = mut laid.place(written)
+  let _ = mut laid.place(zeroed)
+  own laid
 }
 
 type Writer(graph: resolution.Graph, numbering: Numbering, data: DataLayout)
 
-fn Writer.find_number(self, index: UInt64, position: UInt64, destination: resolution.Target, field: object.Field) -> UInt64
+fn Writer.find_function(self, position: UInt64) -> tables.Id[wasm_module.Function]
   can panic
 {
-  let import_count = self.numbering.declared.imports.length()
-  match destination {
-    Import(_) => self.numbering.import_positions[index][position]
-    Fragment(pointed) => {
-      if !(self.graph.fragments[pointed].section is WasmCode(_)) { return self.data.addresses[pointed] }
-      if field is WasmFunctionIndex { return import_count + self.numbering.function_positions[pointed] }
-      wasm_module.first_table_entry + self.numbering.entry_positions[pointed].expect("a function whose address is read has a table entry")
-    }
-  }
+  tables.Id(self.numbering.imports.length() + position)
 }
 
-fn Writer.write_fragment(self, index: UInt64) -> Result[List[UInt8], linker.LinkError]
+fn Writer.write_fragment(mut self, index: UInt64) -> Result[List[UInt8], linker.LinkError]
   can panic
-  ensures result is Ok(bytes) ==> bytes.length() == self.graph.fragments[index].bytes.length()
+  ensures result is Ok(bytes) ==> bytes.length() == old(self).graph.fragments[index].bytes.length()
 {
-  let fragment = self.graph.fragments[index]
+  let fragment = copy self.graph.fragments[index]
   var bytes = copy fragment.bytes
-  for position, destination in self.graph.targets[index].enumerate()
+  for position, (offset, field, target, addend, ..) in fragment.references.enumerate()
     invariant bytes.length() == fragment.bytes.length()
   {
-    let (offset, field, target, access, addend) = fragment.references[position]
-    let number = self.find_number(index, position, destination, field)
-    let width = field.width()
-    let encoded = if access is Direct {
-      relocation.encode_field(field, unlinked: relocation.read_word(bytes, offset, width), address: self.data.addresses[index] + offset, destination: number, addend)
-    } else {
-      Err(relocation.Unencodable.OutOfReach)
+    let destination = match mut self.numbering.number(self.graph, index, position)? {
+      Import(number) => number
+      Function(number) => self.find_function(number).index
+      Entry(number) => wasm_module.first_table_entry + number
+      Data(pointed) => self.data.addresses[pointed]
     }
-    let word = encoded.map_error(fn(cause) { linker.LinkError.Unencodable(cause, target: copy target, referrer: copy fragment.name) })?
+    let width = field.width()
+    let unlinked = relocation.read_word(bytes, offset, width)
+    let word = relocation.encode_field(field, unlinked, address: self.data.addresses[index] + offset, destination, addend)
+      .map_error(fn(cause) { refuse(cause, target, fragment) })?
     relocation.write_word(mut bytes, offset, width, word)
   }
   Ok(own bytes)
@@ -176,82 +138,45 @@ fn Writer.write_fragment(self, index: UInt64) -> Result[List[UInt8], linker.Link
 
 fn Writer.write_function(mut self, index: UInt64) -> Result[wasm_module.Function, linker.LinkError]
   can panic
-  ensures self.numbering.declared.types.length() >= old(self).numbering.declared.types.length()
-  ensures result is Ok(function) ==> function.type.index < self.numbering.declared.types.length()
 {
-  var body = self.write_fragment(index)?
   let fragment = copy self.graph.fragments[index]
-  let WasmCode(function) = fragment.section else { return Err(linker.LinkError.Undefined(symbol: fragment.symbol, referrer: None)) }
-  for index in 0..function.type_indexes.length()
-    invariant self.numbering.declared.types.length() >= old(self).numbering.declared.types.length() && body.length() == fragment.bytes.length()
+  var body = mut self.write_fragment(index)?
+  let WasmCode(function) = fragment.section else { panic("a function of the module has no code of WebAssembly") }
+  for position in 0..function.type_indexes.length()
+    invariant body.length() == fragment.bytes.length()
   {
-    let (offset, type) = function.type_indexes[index]
-    let position = (mut self.numbering.declared.add_type(type)).index
-    let word = relocation.encode_field(object.Field.WasmFunctionIndex, unlinked: 0, address: 0, destination: position, addend: 0)
+    let (offset, type) = function.type_indexes[position]
+    let destination = mut self.numbering.types.intern(copy type)
+    let word = relocation.encode_field(object.Field.WasmFunctionIndex, unlinked: 0, address: 0, destination, addend: 0)
       .map_error(fn(_) { linker.LinkError.TooLarge })?
     relocation.write_word(mut body, offset, width: object.index_bytes, word)
   }
-  let type = mut self.numbering.declared.add_type(function.type)
-  Ok(wasm_module.Function(type, locals: copy function.locals, own body, name: copy fragment.name))
+  Ok(wasm_module.Function(
+    type: tables.Id(mut self.numbering.types.intern(copy function.type)), locals: copy function.locals, own body, name: copy fragment.name,
+  ))
 }
 
-fn Writer.write_data(self) -> Result[List[UInt8], linker.LinkError]
+fn Writer.write_data(mut self) -> Result[List[UInt8], linker.LinkError]
   can panic
 {
-  var bytes: List[UInt8] = List.with_capacity(self.data.written_end - self.data.start)
-  for index in self.data.written {
-    mut bytes.append(List.filled(0, count: self.data.addresses[index] - self.data.start - bytes.length()))
-    mut bytes.append(self.write_fragment(index)?)
+  var bytes: List[UInt8] = List.with_capacity(self.data.written.length)
+  for (fragment, offset) in copy self.data.written.slots {
+    mut bytes.append(List.filled(0, count: offset - bytes.length()))
+    mut bytes.append(mut self.write_fragment(fragment)?)
   }
   Ok(own bytes)
 }
 
-fn Declared.list_imports(self) -> List[wasm_module.Import]
-  ensures result.length() == self.imports.length()
-    && forall i in 0..result.length() => result[i].type.index < self.types.length()
-{
-  var listed: List[wasm_module.Import] = []
-  for position in 0..self.imports.length()
-    invariant listed.length() == position && forall i in 0..position => listed[i].type.index < self.types.length()
-  {
-    let (import, type) = self.imports[position]
-    mut listed.push(wasm_module.Import(module: copy import.library.text, name: copy import.name.text, type))
-  }
-  own listed
-}
-
-fn Writer.find_function(self, index: UInt64, space: wasm_module.FunctionSpace) -> Result[tables.Id[wasm_module.Function], linker.LinkError]
+fn Writer.list_exports(self, exports: Map[String, symbol.Symbol], representatives: List[UInt64]) -> Map[String, wasm_module.Exported]
   can panic
-  ensures result is Ok(function) ==> space.holds(function)
 {
-  let fragment = self.graph.fragments[index]
-  let position = self.numbering.function_positions[index]
-  if !(fragment.section is WasmCode(_)) || position >= space.definition_count {
-    return Err(linker.LinkError.Undefined(symbol: fragment.symbol, referrer: None))
+  var exported: Map[String, wasm_module.Exported] = [copy memory_name: wasm_module.Exported.Memory]
+  for name, entry in exports {
+    let resolved = self.graph.fragments.find_index(fn(fragment) { fragment.symbol == entry }).expect("an entry is resolved")
+    let position = self.numbering.functions.index_of(representatives[resolved]).expect("an entry is a function")
+    mut exported.insert(copy name, wasm_module.Exported.Function(self.find_function(position)))
   }
-  Ok(space.defined(position))
-}
-
-fn export(exports: mut Map[String, wasm_module.Exported], name: String, exported: wasm_module.Exported, proof space: wasm_module.FunctionSpace)
-  requires are_held(exports, space) && (exported is Function(function) ==> space.holds(function))
-  ensures are_held(exports, space)
-{
-  mut exports.insert(copy name, exported)
-  proof {
-    assert forall other: String => exports.contains(other) && !old(exports).contains(other) ==> identical(exports.at(other), exported)
-  }
-}
-
-transparent proof fn are_held(exports: Map[String, wasm_module.Exported], space: wasm_module.FunctionSpace) -> Bool {
-  forall name: String => exports.contains(name) && exports.at(name) is Function(function) ==> space.holds(function)
-}
-
-fn describe_memory(end: UInt64) -> Option[wasm_module.Memory]
-  ensures result is Some(memory) ==> end <= memory.minimum_pages * wasm_module.page_bytes
-{
-  let page_count = end / wasm_module.page_bytes + (if end % wasm_module.page_bytes == 0 { 0 } else { 1 })
-  if page_count > wasm_module.most_pages { return None }
-  Some(wasm_module.Memory(minimum_pages: page_count, maximum_pages: None))
+  own exported
 }
 
 public fn link(
@@ -260,46 +185,32 @@ public fn link(
   can panic, run_forever
 {
   var entries: List[symbol.Symbol] = []
-  for (value: entry, ..) in exports { mut entries.push(entry) }
+  for entry in exports.values() { mut entries.push(entry) }
   let merged = linker.merge(own defined, system, entries, distinct)?
-  let kept = merged.list_kept()
-  let numbering = number(merged.graph, kept)?
-  let data = lay_out_data(merged.graph, kept)?
+  let retained = merged.list_retained()
+  let numbering = number_all(merged.graph, retained)?
+  let data = lay_out_data(merged.graph, retained)
+  let page_count = rounding.round_up(data.end, wasm_module.page_bytes) / wasm_module.page_bytes
+  if page_count > wasm_module.most_pages { return Err(linker.LinkError.TooLarge) }
   let (graph, representatives) = own merged
   var writer = Writer(own graph, own numbering, own data)
-  let indexes = copy writer.numbering.functions
-  var functions: List[wasm_module.Function] = List.with_capacity(indexes.length())
-  for position in 0..indexes.length()
-    invariant functions.length() == position
-    invariant forall i in 0..position => functions[i].type.index < writer.numbering.declared.types.length()
-  {
-    mut functions.push(mut writer.write_function(indexes[position])?)
-  }
-  let imports = writer.numbering.declared.list_imports()
-  let space = wasm_module.FunctionSpace(import_count: imports.length(), definition_count: functions.length())
-  var table: List[tables.Id[wasm_module.Function]] = []
-  for index in writer.numbering.entries
-    invariant forall i in 0..table.length() => space.holds(table[i])
-  {
-    mut table.push(writer.find_function(index, space)?)
-  }
-  var exported: Map[String, wasm_module.Exported] = [:]
-  export(mut exported, memory_name, wasm_module.Exported.Memory, space)
-  for (key: name, value: entry) in exports
-    invariant are_held(exported, space)
-  {
-    let fragment = representatives[writer.graph.fragments.find_index(fn(fragment) { fragment.symbol == entry }).expect("an entry is resolved")]
-    export(mut exported, name, wasm_module.Exported.Function(writer.find_function(fragment, space)?), space)
-  }
-  let bytes = writer.write_data()?
-  let start = writer.data.start
-  let Some(memory) = describe_memory(writer.data.end) else { return Err(linker.LinkError.TooLarge) }
-  if start > 0x7FFF_FFFF || bytes.length() > writer.data.end - start { return Err(linker.LinkError.TooLarge) }
-  let segment = wasm_module.Segment(address: integers.from_integer(start), own bytes)
-  let stack = wasm_module.Global(is_mutable: true, initial: wasm_module.Constant.I32(integers.from_integer(wasm_module.lowest_object_address + stack_bytes)))
-  let (numbering: (declared: (types, ..), ..), ..) = own writer
+  var functions: List[wasm_module.Function] = List.with_capacity(writer.numbering.functions.length())
+  for index in (copy writer.numbering.functions).to_list() { mut functions.push(mut writer.write_function(index)?) }
+  let bytes = mut writer.write_data()?
+  if writer.data.start + bytes.length() > page_count * wasm_module.page_bytes { return Err(linker.LinkError.TooLarge) }
   let module = wasm_module.Module(
-    own types, own imports, own functions, own table, memory, globals: [stack], exports: own exported, start: None, data: [own segment],
+    types: (copy writer.numbering.types).to_list(),
+    imports: (copy writer.numbering.imports).to_list().map(fn(imported) {
+      wasm_module.Import(module: copy imported.import.library.text, name: copy imported.import.name.text, type: tables.Id(imported.type))
+    }),
+    own functions,
+    table: (copy writer.numbering.entries).to_list().map(fn(pointed) {
+      writer.find_function(writer.numbering.functions.index_of(pointed).expect("a function with an entry is in the module"))
+    }),
+    page_count,
+    stack_pointer: integers.from_integer(stack_end),
+    exports: writer.list_exports(exports, representatives),
+    data: wasm_module.Segment(address: integers.from_integer(writer.data.start), own bytes),
   )
   encoding.encode(module).map_error(fn(_) { linker.LinkError.TooLarge })
 }
