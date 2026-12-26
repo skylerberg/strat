@@ -1341,6 +1341,82 @@ test "custom and narrowing capability" {
 }
 ```
 
+### Sinks
+
+A *sink capability* is a write-only operation that any function can call, for
+output that never affects a result, such as progress or tracing.
+`sink capability fn` declares one, and `sink capability Name = first, second`
+declares a set of sinks. A caller lists no sink in `can` and needs no grant for
+one. Without a provider, a call does nothing.
+
+A sink returns `Unit`. It takes no `mut` parameter and no function with
+effects, and `requires` is the only clause it can have. The method that
+implements it cannot use `panic` or `run_forever`, not even under a condition.
+
+Only `main` provides a sink, directly in its body: not in a lambda, a
+concurrent task, a helper, or a test. The `provide` block takes ownership of the
+implementation, which cannot hold a mutable borrow. No code can therefore
+observe whether a sink has a provider or what it received. `main` supplies the
+other capabilities that the implementation uses.
+
+```strat
+use standard.console
+
+sink capability fn advance(activity: String, completed: UInt64, total: UInt64)
+sink capability fn finish_stage()
+sink capability Progress = advance, finish_stage
+
+fn sum(numbers: List[Int64]) -> Int64
+  can panic
+{
+  var total: Int64 = 0
+  for index in 0..numbers.length() {
+    advance("adding", completed: index, total: numbers.length())
+    total += numbers[index]
+  }
+  finish_stage()
+  total
+}
+
+type Printed(is_quiet: Bool)
+
+capability fn Printed.advance(self, activity: String, completed: UInt64, total: UInt64)
+  implements advance
+  can console.print_error
+{
+  if !self.is_quiet { console.print_error("${activity} ${completed}/${total}") }
+}
+
+capability fn Printed.finish_stage(self)
+  implements finish_stage
+  can console.print_error
+{
+  if !self.is_quiet { console.print_error("done") }
+}
+
+fn main()
+  can console.Write, panic
+{
+  provide Progress from Printed(is_quiet: false) {
+    console.print_line("${sum([1, 2, 3])}")
+  }
+}
+
+test "a sink without a provider does nothing" can panic {
+  assert sum([1, 2, 3]) == 6
+}
+```
+
+The program is checked for a provider whose methods can emit to that provider
+again, which would not return (`prover.sink_cycle`). In a program with
+concurrent tasks, a lock guards each implementation with a `mut self` method.
+The order of the calls of concurrent tasks is unspecified.
+
+Pass cheap values to a sink and let the implementation format them. Where
+building a value is expensive, take a function such as `build: fn() -> Record`,
+which no one calls without a provider. A constant is evaluated without
+providers.
+
 ## 6. Packages, Modules, and Collections
 
 ### Modules, paths, and visibility
