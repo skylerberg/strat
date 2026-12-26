@@ -270,8 +270,10 @@ Keep a provider's passing mode for the lifetime of an owned temporary.
 
 The field or variant index is relative to the applied type. Evaluate
 fields and updates in written order. A checked construction returns
-`Option[target]`. Specialization expands field initializers and derives
-the runtime check from the target declaration. A field initializer cannot
+`Option[target]`. The elements of a tuple or an array are its fields, numbered
+by position, in both `Fields` and `ForFields`. Specialization expands field
+initializers and derives the runtime check from the target declaration. It
+initializes a long array in a loop, as the `Base` of the construction. A field initializer cannot
 supply a proof field at runtime. Index access `Update` contains both
 selected methods. Ordinary reads and mutable accesses select just the
 method they use. `IndexAssign` identifies the setter separately.
@@ -335,7 +337,8 @@ requires a direct method call with exactly one `BorrowMut` receiver.
 Keeping the enclosing expression preserves its node, origin and result type.
 Evaluate an iterable and its count once. Bind a fresh `UInt64` position
 for each element. A field iteration takes its subject from the enclosing
-loop or checked construction. Only the loop executes a block.
+loop or checked construction. Only the loop executes a block. A loop does not
+visit the elements of an array.
 
 A match arm binds one pattern per scrutinee. Alternatives agree on the
 bindings visible to the guard and body. A variant selected by type can
