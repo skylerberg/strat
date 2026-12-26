@@ -17,7 +17,7 @@ types, visibility, literals, bounds, metrics, comparisons, connectives
 and quantifiers. Keep the existing [stable keys](core/identity.strat),
 paths, files, syntax node IDs, field and variant indices, mathematical
 integers, [type facts and reflection shapes](core/types.strat), and
-[system providers](standard_library/well_known.strat). The concrete
+[default providers](standard_library/well_known.strat). The concrete
 intrinsic catalog and mathematical collections have separate migrations.
 
 ## Definitions
@@ -32,24 +32,24 @@ Definition =
   | Function(Header, FunctionKind, Generics, Parameter*, result: Type,
              Effects, Contract, FunctionBody)
   | Theorem(Header, Generics, Parameter*, Contract, Block)
-  | Test(Header, uses: CapabilitySet, providers: DefinitionId.TestProvider*, Block)
-  | TestProvider(Header, provided: DefinitionId.Capability+, runner: Parameter,
-                 granted: GenericParameter.CapabilitySlot, uses: CapabilitySet, body: Block)
-  | Capability(Header, systemProvider: SystemProvider?)
-  | Operation(Header, owner: DefinitionId.Capability, Generics, Parameter*,
-              result: Type, Effects, Contract, phase: Phase)
-  | Implementation(Header, capability: DefinitionId.Capability, forType: AppliedType,
-                   Generics, receiver: ReceiverAccess, uses: CapabilitySet)
-  | ImplementationMethod(Header, owner: DefinitionId.Implementation,
-                         operation: DefinitionId.Operation, inherited: Substitution,
-                         Receiver, Generics, Parameter*, result: Type,
-                         Effects, Contract, FunctionBody)
-  | Helper(Header, owner: DefinitionId.Implementation, Receiver?, Generics,
-           Parameter*, result: Type, Effects, Contract, FunctionBody)
+  | Test(Header, TestMembership, capabilities: CapabilitySet, Block)
+  | TestGroup(Header, capabilities: CapabilitySet, Block)
+  | Capability(Header, CapabilityBody)
+  | CapabilitySet(Header, members: DefinitionId.Capability+)
 
 Header(id: DefinitionId, path: ItemPath, module: ModulePath, file: FileId,
        origin: Origin, visibility: Visibility, testOnly: Bool)
 FunctionKind = Free | Static(DefinitionId.Type) | Method(DefinitionId.Type, Receiver)
+             | CapabilityMethod(owner: DefinitionId.Type, Receiver,
+                                implemented: DefinitionId.Capability)
+             | Foreign(ForeignBinding)
+CapabilityBody = Marker
+               | Callable(Generics, Parameter*, result: Type, Effects, Contract,
+                          phase: Phase, DefaultProvider)
+DefaultProvider = ExplicitOnly | Stateless(method: DefinitionId.Function)
+                | Constructed(method: DefinitionId.Function,
+                              constructor: DefinitionId.Function)
+TestMembership = Standalone | Grouped(DefinitionId.TestGroup)
 Receiver(Binding, mode: Mode, type: Type)
 ReceiverAccess = Shared | Mutable(Modified*)
 Phase = Runtime | Proof
@@ -64,29 +64,29 @@ Field(name: String, origin: Origin, type: Type, isProof: Bool)
 Variant(name: String, origin: Origin, fields: Field*?, indirect: Bool)
 TypeClauses = Empty | Potential(self: Binding, value: Expression)
             | Checked(self: Binding, invariants: Invariants, potential: Expression?)
-Invariants = Specification(Expression+) | Runtime(Expression+, uses: CapabilitySet)
+Invariants = Specification(Expression+) | Runtime(Expression+, capabilities: CapabilitySet)
 ```
 
 Every header has the ID variant of its definition. The owning map key
 equals that ID. Membership is a precondition for each lookup a pass makes.
 A method binds only its own parameters and refers to the owner's binders.
-An implementation method targets an operation of its implemented capability.
-Its substitution maps the operation's contract onto the implementation.
-An implementation helper has no such obligation. Use the enclosing
-implementation to identify its receiver type.
+A capability is atomic. It is a marker without an operation or a callable
+with one signature and contract. A capability method implements exactly one
+capability and reads or mutates its receiver. A capability set lists the
+atomic capabilities that it expands to. It occurs only as a declaration.
+No other part of Core refers to a set.
 
 The header path supplies the declared name, including a test's name.
 For an associated constant or function, the owner identifies the type
-parameters in scope. Only the method case binds a receiver. Reject a
-provider method whose receiver is incompatible with its implementation.
-Require one target implementation method per operation and reject
-multiple provisions of the same capability in a single provider scope.
+parameters in scope. Only the two method cases bind a receiver. Reject two
+methods of one type that implement the same capability. Reject multiple
+bindings of the same capability in a single provider scope.
 
 The intrinsic cases carry the corresponding implementation from the
 [intrinsic catalog](standard_library/intrinsic.strat). Keep the existing
 intrinsic representation until the separate migration described in
-[Intrinsics](CORE.md#intrinsics). A test provider owns the capability
-parameter forwarded through its runner.
+[Intrinsics](CORE.md#intrinsics). A test group owns the block that runs its
+member tests. A member test names its group and captures no local of it.
 
 Keep an absent variant payload distinct from a present empty payload.
 Use `Empty` exactly when both invariants and potential are absent. The
@@ -156,7 +156,7 @@ Capability = Builtin(BuiltinCapability) | Named(DefinitionId.Capability)
            | Parameter(GenericParameter.CapabilitySlot)
 CapabilitySet(members: Requirement*)
 Requirement(capability: Capability, condition: Always | UnlessValues)
-Effects(uses: CapabilitySet, modifies: Modified*, views: Viewed*?,
+Effects(capabilities: CapabilitySet, modifies: Modified*, views: Viewed*?,
         modifiesCaptures: Bool)
 Input = Receiver | Parameter(position: UInt64)
 Modified(input: Input, path: FieldIndex*, elements: Bool)
@@ -170,9 +170,8 @@ CallbackContract(parameters: Binding*, conditions: Condition*, requires: Express
 Cost(origin: Origin, amortized: Bool, expected: Bool, resource: Resource, bound: CostBound)
 Resource = Metric(Metric) | Calls(CallsTarget) | LocalTime(delegates: LocalId*)
 CallsTarget = Parameter(LocalId, weight: Expression?) | Capability(DefinitionId.Capability)
-            | Operation(DefinitionId.Operation)
 CostBound = OrderOf(Expression) | AtMost(Expression) | Exactly(Expression)
-CostSummary(resource: Metric | DefinitionId.Capability | DefinitionId.Operation,
+CostSummary(resource: Metric | DefinitionId.Capability,
             bound: OrderOf | AtMost(BigInteger) | Exactly(BigInteger), amortized: Bool)
 ```
 
@@ -187,7 +186,7 @@ inputs. It requires a callable parameter. Summaries are the projection of
 costs visible in a function type. Derive them from the full clauses when
 forming a value. A declaration stores the clauses only.
 
-A capability set orders its members strictly by capability. A callback
+A set of requirements orders its members strictly by capability. A callback
 weight belongs to its calls target. Local time names the delegated inputs.
 
 A conditional requirement on a declaration identifies its condition by
@@ -203,7 +202,7 @@ ExpressionKind =
   | Integer(BigInteger) | Float(Float64) | Boolean(Bool) | Literal(Literal)
   | Read(Place) | Move(Place) | BorrowMut(Place) | Copy(Expression)
   | Convert(Conversion, Expression)
-  | FunctionValue(ValueFunctionId, Substitution)
+  | FunctionValue(DefinitionId.Function, Substitution)
   | Call(Call) | Lambda(LambdaParameter*, Capture*, Block)
   | Construct(variant: VariantIndex?, fields: FieldValue*)
   | CheckedConstruct(target: Type, initializer: Initializer)
@@ -226,17 +225,15 @@ ExpressionKind =
   | Specification(Term)
 
 Conversion = Widen | Refine | ToView | ToOwned | RequireCopy
-ValueFunctionId = DefinitionId.Function | DefinitionId.ImplementationMethod
-                | DefinitionId.Helper
-CallableId = ValueFunctionId | DefinitionId.Theorem
-Call(callee: Callee, arguments: Expression*, uses: CapabilitySet,
+CallableId = DefinitionId.Function | DefinitionId.Theorem
+Call(callee: Callee, arguments: Expression*, capabilities: CapabilitySet,
      proofArguments: Set[UInt64])
 Callee = Direct(target: CallableId, Substitution)
-       | Capability(operation: DefinitionId.Operation, Substitution)
+       | Capability(DefinitionId.Capability, Substitution)
        | Indirect(Expression)
-SelectedMethod(target: DefinitionId.Function, Substitution, uses: CapabilitySet)
-Provider(origin: Origin, mode: Mode, value: Expression, receiver: ReceiverAccess, provides: Provision+)
-Provision(implementation: DefinitionId.Implementation, Substitution)
+SelectedMethod(target: DefinitionId.Function, Substitution, capabilities: CapabilitySet)
+Provider(origin: Origin, mode: Mode, value: Expression, receiver: ReceiverAccess, provides: CapabilityBinding+)
+CapabilityBinding(method: DefinitionId.Function, Substitution)
 
 Place(root: Root, projections: Projection*)
 Root = Local(LocalId, Type, Origin) | Static(StaticValue, Type, Origin)
@@ -265,9 +262,9 @@ destination from the enclosing expression.
 Store the solved substitution once. Evaluate an indirect callee before its
 arguments. A receiver occupies the first argument when present. Proof
 positions equal the erased parameter positions of the instantiated target.
-Dispatch determines whether the target is a function, an operation or a
-value. A provider supplies one evaluated value for its selected implementations.
-Derive the capability from each implementation. Compute result sources in MIR.
+Dispatch determines whether the target is a function, a capability or a
+value. A provider supplies one evaluated value for its selected methods.
+Derive the capability from each method's kind. Compute result sources in MIR.
 
 Keep a provider's passing mode for the lifetime of an owned temporary.
 
@@ -299,6 +296,7 @@ StatementKind =
   | ForFields(subject: Type, iteration: FieldIteration, body: Block)
   | Concurrent(branches: Statement*) | Proof(Block)
   | Choose(Binder, condition: Expression) | Assert(Assertion)
+  | RunTest(DefinitionId.Test)
 Target(place: Place, origin: Origin)
 Assertion = Compiled(Expression, bitVector: Bool, message: String)
           | Proof(Expression, bitVector: Bool) | Evaluated(Expression)
