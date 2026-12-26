@@ -52,7 +52,16 @@ int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, u
 
 void enter_thread(void) { strat_runtime_enter_thread(); }
 
-bool start_thread(strat_callback_nothing body) {
+static strat_callback_nothing threads[3];
+
+void install_threads(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller) {
+  threads[0] = worker;
+  threads[1] = monitor;
+  threads[2] = event_poller;
+}
+
+bool start_thread(uint64_t role) {
+  strat_callback_nothing body = threads[role];
   pthread_t thread;
   return pthread_create(&thread, NULL, (void *(*)(void *))body.call, body.context) == 0 && pthread_detach(thread) == 0;
 }
@@ -225,9 +234,3 @@ void drain_signal_pipe(void) {
 }
 
 void unblock_signals(void) { pthread_sigmask(SIG_UNBLOCK, &signal_set, NULL); }
-
-static strat_callback_nothing worker_body;
-
-void install_worker(strat_callback_nothing worker) { worker_body = worker; }
-
-bool start_worker(void) { return start_thread(worker_body); }

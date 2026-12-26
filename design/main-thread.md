@@ -91,9 +91,6 @@ wakes a parked one. Two places differ:
   that holds the thread. Before, it did nothing.
 - The end of the program compares the root's request with one constant.
 
-The loop that serves a holder is installed by the first hold, so a program
-without one does not contain it.
-
 ## Deferred: a check at compile time
 
 The goal is that the checker refuses a call that needs the main thread from
