@@ -1679,8 +1679,8 @@ format themselves through ordinary methods.
 | Bound | Operations | How a type satisfies the bound |
 |---|---|---|
 | `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp`, `hash`, proof-only `encoding`, map keys and set elements | Structural equality, ordering, and hashing |
-| `Decomposable` | Inspect a value with `reflect` | Each runtime field, or the base of a refinement, is decomposable |
-| `Constructible` | Initialize fields or a base with `construct` | Each field, or the base, is constructible and construction can check the invariants |
+| `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
+| `Constructible` | Initialize fields, elements or a base with `construct` | Each field, each element, or the base, is constructible and construction can check the invariants |
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
@@ -1729,12 +1729,12 @@ test "a refinement is reflected through its base" {
 A `reflect` over a type parameter that covers every shape without `_` needs the
 `Refinement` arm. A numeric bound such as `SignedInteger` excludes refinements.
 
-A type parameter without a bound can also be a tuple, an array, or a type that
-`reflect` has no arm for, such as a function, so its `reflect` needs `_`.
+A type parameter without a bound can also be a type that `reflect` has no arm
+for, such as a function, so its `reflect` needs `_`.
 `Tuple(elements)` iterates the elements as `Record(fields)` iterates fields.
-In `Array(elements)`, `elements.Type` is the element type, and
-`elements.get(value)` views the array as a list. `Decomposable` excludes tuples
-and arrays.
+In `Array(elements)`, `elements.Type` is the element type,
+`elements.length()` is the length, and `elements.get(value)` views the array as a
+list.
 
 ```strat
 fn count_numbers[Value](value: Value) -> UInt64
@@ -1759,10 +1759,45 @@ test "a tuple and an array are reflected" can panic {
 }
 ```
 
+`construct` initializes a tuple or an array in a loop over its elements. The
+initializer runs once for each element, in order. An array's `element.index` is
+its position.
+
+```strat
+fn parse_all[Value: Constructible](words: List[String]) -> Option[Value]
+  views nothing
+{
+  reflect Value {
+    Array(elements) => construct Value {
+      for element in elements { element = parse_word(words.get(element.index)?)? }
+    }
+    _ => None
+  }
+}
+
+fn parse_word[Value: Constructible](word: String) -> Option[Value]
+  views nothing
+{
+  reflect Value {
+    Int64 => Int64.parse(word).ok()
+    _ => None
+  }
+}
+
+test "an array is constructed from its elements" {
+  let point: Option[Array[Int64, 2]] = parse_all(["3", "-4"])
+  let short: Option[Array[Int64, 2]] = parse_all(["3"])
+  assert point is Some(values) && values[0] == 3 && values[1] == -4
+  assert short is None
+}
+```
+
 Codecs write a refinement as its base and check its invariant when they read it.
 Binary, JSON, and TOML codecs use reflection. They visit record fields in
 declaration order. A binary sum tag is a variant index. A tree format uses
-the variant name. JSON and TOML readers interpret a missing `Option` field
+the variant name. A binary array has no count, because its type fixes the
+length. A tree format writes a tuple or an array as a list, and rejects a list of
+another length. JSON and TOML readers interpret a missing `Option` field
 as `None`. Construction rejects proof fields and specification-only
 invariants. A failed runtime invariant yields a decoding error.
 
