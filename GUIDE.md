@@ -2050,8 +2050,10 @@ test "a window draws each event until it closes" can panic, run_forever {
   functions that need the main thread. The compiler does not check this.
 - A task can ask at any time. It waits until the task that runs on the main
   thread suspends, and until another holder is done.
-- A branch must not hold the main thread while its parent does: each would wait
-  for the other. `tasks.SeededTasks` reports this deadlock.
+- A branch that calls `main_thread.hold` while its parent holds the main thread
+  deadlocks, because the parent waits for the branch; return the result from the
+  branch, and let the parent call the function that needs the thread.
+  `tasks.SeededTasks` reports this deadlock.
 - Poll for events, as with `nextEventMatchingMask` or `SDL_PollEvent`. A loop
   inside C, such as `NSApplication run`, returns to Strat only in callbacks,
   which cannot use tasks.
