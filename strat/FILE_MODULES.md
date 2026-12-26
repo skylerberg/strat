@@ -52,7 +52,7 @@ Exercise the following cases with a fresh database and after an edit.
   The original owner's declarations retain their identities.
 - Check that a companion can call a private helper, a sibling cannot, and
   a production file cannot use a test import. Reuse test names in distinct
-  modules. Check the scope of `test provide` independently of production.
+  modules. Check that a `test group` provides only to its members.
 - Rename a file. The old import fails, the new import resolves, and the
   cache cannot supply declarations under the old path.
 
@@ -69,4 +69,4 @@ single-file programs.
 Pair companions by stem. For suites split across many files, keep private
 tests with the owner. Give tests of public or internal APIs their own
 test-only modules with explicit imports. Scope a test provider to the
-tests of its module.
+members of a test group.
