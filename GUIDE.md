@@ -181,6 +181,10 @@ type. An empty collection requires an expected type, as in
 | `Never` | Uninhabited type of diverging expressions (`return`, `break`, `continue`) |
 | `Array[Element, count]` | Fixed-size inline array; literal `[a, b, c]` when an array type is expected |
 
+Radix prefixes and decimal exponent markers accept either case. For example,
+`0XFF`, `0B1010`, `0O755`, and `1E9` have the same values as `0xff`, `0b1010`,
+`0o755`, and `1e9`.
+
 **Integer types never convert implicitly.** Use `standard.numbers.integers`
 for conversions. `from_integer` requires a proof that the value fits or the
 `panic` capability. `try_from_integer` returns a `Result`. The operator
@@ -1978,8 +1982,17 @@ test "cent amounts support addition and structural ordering" {
 - Parameter types flow outside-in from the call site; standalone lambdas must
   annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
   inferred from the body.
-- Lambdas capture variables from their enclosing scope **read-only**
-  unless the lambda lists them in `modifies`, as in
+- A repeatable function can satisfy a `fn once` parameter. Invoking a
+  `fn once` value consumes it. The value is neither `Plain` nor
+  `Copyable`. Pass an existing one-shot value with `own` when forwarding
+  it to an owner. A borrowed one-shot function cannot be invoked.
+- Write `fn() own item { own item }` to transfer an item into a closure.
+  Creation acquires the binding like an `own` argument. The closure can
+  be called at most once. If discarded, it drops the owned captures.
+  Invocation transfers them to the body, which can return an owned value
+  or a view it carries. A view into the capture's own storage cannot escape.
+  List owned bindings before `modifies`.
+- Other captures are **read-only** unless the lambda lists them in `modifies`, as in
   `fn(item) modifies total { total += item }`. The function type records this
   effect with `modifies captures`. Calling an alias has the same effect. Concurrent calls must have
   compatible accesses to their captures. Invoking a callback can modify its
@@ -2057,7 +2070,8 @@ test "a lambda reads one field while the call mutates another" {
   to `(fn(Int64) -> Int64 can panic)` drops the guarantee.
 - **Returning and storing functions:** a function value carries the dependencies
   of its captures. You can store it, pass it as `own`, or return it as long as
-  the captured bindings remain live. Moving or copying the function preserves
+  the environment and its borrowed bindings remain live. Moving a function
+  or copying a repeatable function preserves
   these dependencies. A return clause `views in callback` permits the result
   to carry the dependencies of `callback`. Returning a lambda that captures
   a local whose lifetime ends at return is invalid.
