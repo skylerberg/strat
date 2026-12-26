@@ -2009,6 +2009,12 @@ test "cent amounts support addition and structural ordering" {
   Invocation transfers them to the body, which can return an owned value
   or a view it carries. A view into the capture's own storage cannot escape.
   List owned bindings before `modifies`.
+- A one-shot closure can outlive the call that created it when it owns
+  every runtime capture. A view carried by an owned capture still
+  borrows its original referent. Returning a capturing closure allocates
+  its environment once. A loop that retains jobs across iterations
+  allocates a distinct environment for each live job. A scoped job
+  whose storage can be reused needs no heap allocation for its environment.
 - Other captures are **read-only** unless the lambda lists them in `modifies`, as in
   `fn(item) modifies total { total += item }`. The function type records this
   effect with `modifies captures`. Calling an alias has the same effect. Concurrent calls must have
