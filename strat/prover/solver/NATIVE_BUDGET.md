@@ -9,33 +9,18 @@ every decision before exhaustion unchanged, including decisions in speculative
 arithmetic.
 
 Keep the existing solver answers, request classes, Z3 fallback and countermodel
-validation contract. Keep wall time out of search. This plan bounds charged work.
+validation contract. Keep wall time out of search. The allowance bounds charged work.
 It makes no promise about elapsed time on a particular machine.
 
-## Why change the solver
+## Allowances
 
-At revision `a710d6792e`, [solve](native.strat) starts a Full request with
-4,000,000 units and a Reduced request with 200,000. An exhausted Full obligation
-starts over with 8,000,000 units. The second search loses all learned clauses,
-instances and model state. It also follows a different strategy.
-
-- [Budget.lend](native/budget.strat) uses both the allowance and prior spending.
-  [Schedule](native/schedule.strat) attributes intervening work to the previous
-  pursuit and derives an arithmetic limit from the number of pursuits.
-- `Search.examine_model` gives scaled bounds early priority for the first tenth
-  of the allowance. The same theory also appears in `pursuits`.
-- [Arithmetic](native/arithmetic.strat) can return a prefix of a product list.
-  [Instantiation](native/instantiation.strat) can return a partial relevance map.
-  [Propagation](native/propagation.strat) can report a settled assignment after
-  simplex exhaustion. Callers cannot distinguish these results from completed
-  work.
-- Small scans can cost zero. Large traversals can run before the first charge.
-  Existing [statistics](telemetry.strat) aggregate elapsed time across requests
-  and omit native work. They cannot identify the operation that exhausted a
-  particular request.
-
-The migration must expose which proofs depend on the old search order, which
-need more work, and which become cheaper when repeated work disappears.
+Full requests receive 64,000,000 units. Reduced requests receive 200,000.
+The [paired calibration run](https://github.com/skylerberg/strat/actions/runs/52005746803)
+compared 35,092 requests. The most expensive completed proof consumed
+56,322,520 units. The candidate retained every definitive answer and
+proved two additional compiler obligations. Ten reduced refutation requests
+exhausted where the baseline returned incomplete. Both outcomes permit fallback.
+Review the distribution of work again when the cost model changes.
 
 ## Contracts
 
@@ -64,15 +49,11 @@ different strategies, reordered inputs or different solver backends.
 
 ### One global meter
 
-Replace [budget.strat](native/budget.strat) with a remaining count, one
-`Exhausted` error and one fallible mutation. The intended interface is
-
-```text
-Budget(remaining: UInt64)
-Budget.spend(mut self, work: UInt64) -> Result[Unit, Exhausted]
-Budget.spend_sum(mut self, first: UInt64, second: UInt64) -> Result[Unit, Exhausted]
-Budget.spend_product(mut self, count: UInt64, unit: UInt64) -> Result[Unit, Exhausted]
-```
+[Budget](native/budget.strat) owns the remaining allowance and optional
+observations. `spend` accepts an operation name for attribution and the number
+of units to deduct. The operation name has no effect on the price. Shared
+congruence traversals accept a fallible visitor so proof simplification can
+use the same algorithm independently of native work limits.
 
 If the charge exceeds the remaining count, fail before doing the work.
 Otherwise subtract the charge. An exact fit succeeds. A completed proof needs
@@ -87,17 +68,14 @@ allowance. Return `Exhausted` before mutation.
 Split estimates into smaller charges where the cost depends on intermediate
 results. Never wrap, saturate or manufacture a sentinel.
 
-Construct the meter once at the request boundary. Remove `retry`, `lend`,
-`charge`, exhaustion polling and all access to the count from search policy.
+Construct the meter once at the request boundary. Search policy has no access to the count through the spending interface.
 Derive consumed work at the reporting boundary from the initial and remaining
 counts. Report a denied charge separately from work actually consumed.
 
-Strat exposes internal fields throughout a package. Keep production reads and
-construction in the budget module and audit references in review. Use the
-existing package boundary. Avoid a new package solely for field visibility.
-If shared solver code needs the meter, move its single definition to the
-lowest common solver module. Keep shared logic and congruence independent of
-native solver policy.
+Strat makes internal fields visible throughout the package. Keep production
+reads of remaining work in the budget module. The two endpoints of a measured
+interval are observations. The scheduler and arithmetic receive no elapsed
+time or work delta.
 
 ### One exhaustion boundary
 
@@ -111,9 +89,7 @@ model as incomplete answers. Preserve genuine backend errors.
 
 Use `Result[T, Exhausted]` through fallible paths. Keep `Option` for ordinary
 absence and logical variants for completed results. Propagate failure with
-`?` before inspecting an optional result. Remove `Verdict.Exhausted`,
-`Feasibility.Exhausted` and `Solution.Abandoned` once their callers migrate.
-Do not catch global exhaustion to return an earlier proof, an empty collection,
+`?` before inspecting an optional result. Do not catch global exhaustion to return an earlier proof, an empty collection,
 a partial map, a settled event or a candidate model.
 
 A failed global charge discards the entire request's mutable state. No rollback
@@ -127,118 +103,63 @@ for handling unknown answers.
 
 ### Rotate pursuits
 
-Replace the cost history and stable sort with one cursor into the existing
-nonempty `pursuits` list. Start at the first declared pursuit. On each call
-to `refine`, visit at most one full cycle, starting at the cursor. On the first
-step, advance the cursor to the successor of its producer and return the step.
-If all pursuits fail, leave the cursor unchanged and return no step. Use a
-bounded traversal with explicit wraparound. Delete the schedule module if the
-traversal fits directly in `refine`.
+[Search.refine](native.strat) traverses the declared pursuits from a single
+cursor. A successful pursuit advances the cursor to its successor. An
+unsuccessful traversal leaves the cursor unchanged. A continuously productive
+pursuit receives a turn within one cycle of successful refinements. Earlier
+phases can produce steps before search reaches refinement.
 
-A continuously productive pursuit gets a turn within one cycle of successful
-refinements. This guarantee applies only when search reaches `refine`. Measure
-how often it does and how much work each visit costs. `Arrange` can issue a
-decision, and `ScaledBounds` can rebuild a tableau for each inconsistent factor.
-Keep all pursuits in one rotation.
-
-Evaluate rotation with the existing declared order first. Then remove the eager
-scaled bounds pass and `scaling_share`, leaving `ScaledBounds` seventh in the
-rotation. Measure the effect of each change on the same queries. If coverage
-regresses, test a change to the declared order separately and retain the
-one-cycle fairness guarantee. Preserve the precedence of propagation,
-contradiction detection and model correction.
+The first model with products gets one initial scaled bounds examination.
+Subsequent models use the ordinary rotation. Moving all scaling into rotation
+lost the proof of `multiply_high_unsigned` in the backend. Giving scaling
+priority on every model lost the square parity test. The single initial pass
+recovered both. It calls the same theory as the rotation.
 
 ### Bound speculation inside arithmetic
 
-Keep the early examination of mentioned products and the pursuit that introduces
-all products initially. Both are speculative. Give each examination one fixed
-limit on relaxation rounds. A round begins immediately before
-`known.solve(added, ...)` in [saturate](native/arithmetic.strat) and includes
-the subsequent attempts until a result or a new batch of facts. Count rounds
-locally. A final result in the last permitted round succeeds. If another round
-is needed, discard the unfinished examination and return `Outcome.Abandoned`.
-Keep this as the sole representation of a local stop. No other theory or meter
-needs a cap field, a separate spending policy or a second error type.
+[Arithmetic](native/arithmetic.strat) counts relaxation rounds. Each round
+solves the current relaxation and tries to derive facts, split, or finish.
+A solution in the last permitted round succeeds. An examination that needs
+another round discards its relaxation and returns `Outcome.Abandoned`.
+The global allowance applies throughout each round.
 
-A round can be expensive. Inside a single round, `known.solve` (simplex
-pivots), `cuts.separate` inside `multiply_violated`, `projection.relate_factors`,
-and `multiply_each` can each consume large work. Charge all inner operations
-globally. Measure work per round and the proportion of requests that exhaust
-inside the first round. If first-round exhaustion prevents other pursuits
-from running, identify the dominant operation on the affected queries. Test
-replacing the round limit with one structural bound on that operation, such
-as a count of pivots, separation trials or candidate pairs. Compare coverage
-and work on the same queries. Add a second limit only if measurements show
-two independent failure modes and neither limit alone addresses both. Keep
-all speculative limits independent of work accounting.
+The speculative limit is four rounds for mentioned products and eight for
+all products. Four rounds for both lost cube monotonicity and a bound on a
+product of indirectly bounded factors. Eight rounds for both lost square
+parity. Premise minimization uses mentioned products. A locally abandoned
+trial leaves the last established refutation intact. Global exhaustion
+propagates through minimization.
 
-The final examinations in `finish_arithmetic` have no speculative limit. They
-remain subject to global exhaustion. An abandoned examination supplies no
-witness, split or refutation and cannot justify saturation. Preserve the
-existing order of final scopes and the checks after adopting a witness.
+A separate limit prevents repeated one-round examinations from dominating
+search. After 32 speculative outcomes that produce a witness or abandon the
+attempt, search defers further examinations to final arithmetic. Those
+outcomes can occur hundreds of times without exceeding a per-call limit.
+This occurred on the second postcondition of `Course.include`. With the
+limit, the original proof completed without additional proof steps.
 
-Keep speculative mutations in the examination's own relaxation and collections.
-Pass the world and formulas by view. Keep premise minimization separate from
-discovery. Retain the existing finite pass over guesses initially. Each trial
-uses the same examination policy as its caller. End minimization on local
-abandonment and retain the last fully established refutation. Replace premises
-only after a completed shorter refutation. Propagate global exhaustion even
-during minimization. Measure trial cost and learned clause size before deciding
-whether to remove minimization.
+Final arithmetic has no local cap. A settled product model needs no further
+examination. A completed open examination already supplied its splits to
+refinement. A locally abandoned attempt or adoption of a new witness requires
+a fresh examination before saturation.
 
-### Eliminate repeated computation
+### Observe a request
 
-Remove the retry loop, its list of budgets and copies of the translated query
-and universe needed only for restarting. Transfer ownership into one search.
-Preserve the symbols and definitions needed to restore a countermodel.
+Set `STRAT_SOLVER_DETAILS` to a file path to collect one tab-separated row
+per native request. `STRAT_SOLVER_STATS` retains its existing aggregate format.
+In differential mode the selected answer is Z3's. In native-fast mode it is
+the final answer after any fallback. Normal runs retain no event trace.
 
-Trace the two speculative sites and both final scopes on the same model.
-First eliminate repeated product satisfaction checks and repeated completed
-examinations where control flow proves identical inputs. Reuse a completed
-result only if its scope, assumptions, valuation and required outputs still
-match. Witness adoption, assignment changes and new facts invalidate that
-argument. A capped attempt cannot replace a final examination. Prefer passing
-an existing result down the current call chain. Introduce no cross-step cache.
+The first seven fields are the digest of the ordered query rendering, query
+kind, budget class, native outcome, selected outcome, native microseconds and
+total microseconds. Remaining fields are sparse `name=count` pairs. Compare
+multisets of rows by digest, kind and budget. Worker order can differ. Do not
+combine subsystem and pursuit totals. The same work contributes to both.
 
-## Measurements before strategy changes
-
-Extend [telemetry](telemetry.strat) and the existing
-[driver selection](../../driver/proof_backend.strat) with opt-in per-request
-detail. Keep the existing census and differential report formats intact.
-Collect native measurements at the native invocation, before fallback or
-differential selection can replace the answer. Reuse the same native solve
-implementation in every mode. Keep clocks, shared aggregation and file access
-outside search. Accumulate observations per request and publish them once.
-The ordinary path must avoid building traces or rendering queries for reports.
-
-Keep Slice 1 telemetry lean and reusable across all six slices. Avoid building
-elaborate temporary instrumentation solely for the retry and loan machinery
-that Slices 2 and 3 delete. Record the following for each measured request.
-
-- Identify the ordered query by a stable digest of its deterministic rendering,
-  query kind and budget class. Retain multiplicity for repeated queries.
-  Compare multisets when workers finish in different orders. Report unmatched
-  inputs separately. Keep the rendering available only on demand for
-  investigating mismatches.
-- Record native outcome, elapsed native time, initial allowance, consumed work,
-  logical step count and work by subsystem. Record the denied operation and
-  charge when a spend fails. On the baseline, retain each attempt's outcome
-  and total work to identify retry wins. Count loan work once.
-- Count calls to `refine`. For each pursuit record visits, productive steps
-  and work consumed during the visit. End attribution when the pursuit
-  returns. Keep these measurements separate from subsystem totals.
-- Count arithmetic examinations, rounds started, local abandonments and
-  first-round global exhaustions by scope and phase. Separate speculative
-  examinations, final examinations and minimization trials. For focused
-  comparisons record work per round and the size of learned clauses.
-- For differential runs, retain the corresponding Z3 outcome per query.
-  For fallback measurements, distinguish native time from total request time.
-  Do not infer a native success from a successful combined answer.
-
-Keep full logical traces for focused tests and diagnosis only. Reuse the logical
-event sites for counts. No production decision may read counters or timing.
-Compare enabled and disabled runs for identical answers and trace order.
-Measure instrumentation overhead separately.
+`work` and `allowance` report consumed and available work. A `denied_` field
+names a charge that did not fit. The indices in `visits`, `steps` and `work`
+refer to the declared pursuit order. Arithmetic reports calls, abandonments,
+rounds and first-round exhaustions by phase. The `minimize` phase includes
+only premise removal trials.
 
 ## Work accounting
 
@@ -285,46 +206,6 @@ incremental charge that covers it. Test a shared expression with repeated
 operands during model validation. Verify that the meter covers repeated visits
 or that evaluation reuses the result under the same bindings.
 
-## Delivery sequence
-
-Each slice must build and retain its tests. Keep strategy changes separate from
-changes to the cost model. Record the revision and measurements after each
-slice so a lost proof can be attributed to a particular change.
-
-1. **Establish the baseline.** Add per-request observations and focused trace
-   comparisons. Preserve both attempts and all existing strategy decisions.
-   Capture native outcomes, retry wins, timing distributions and expensive
-   failures. Confirm that telemetry leaves behavior unchanged.
-2. **Separate strategy from accounting.** Introduce rotation, remove eager
-   scaling, then replace loans and waste tracking with the arithmetic round
-   limit. Commit and measure each change separately. Use the existing global
-   meter throughout this slice. Keep global exhaustion distinct from local
-   abandonment during the transition. Compare completed traces with ample
-   allowance. Defer strict interruption claims until slice 4.
-3. **Run once.** Remove retry and restart copies. With the old cost model,
-   compare one run at the first allowance, the former retry allowance and the
-   former combined allowance on retry-sensitive obligations. Use the smallest
-   measured allowance that preserves coverage as a provisional value. Check
-   comparisons separately because they also use Full. Remove redundant
-   examinations only where the input equivalence is established.
-4. **Make exhaustion explicit.** Replace the old meter and migrate all existing
-   charge sites and callers together. Follow simplex through propagation,
-   placement, cuts and relaxation. Follow arithmetic, matching and scaling
-   through `Search`, including `state`, `guess`, case analysis, adoption and
-   completion. Include the request boundaries and validation. Update test
-   constructors and preserve the incremental matcher effort test. Delete old
-   polling, silent exits and redundant variants. Establish the trace and
-   boundary tests before repricing work.
-5. **Close accounting gaps.** Migrate one row of the audit at a time. Start
-   with the largest measured sources of uncharged or mispriced work. Compare
-   completed traces before and after each change using ample allowances.
-   Revisit expensive algorithms before increasing their allowances. Finish
-   when each unbounded path has a positive charge or a prepaid finite bound.
-6. **Calibrate and verify.** Freeze strategy, select the two global allowances
-   from the new measurements and run differential checks. Publish the outcome
-   transitions, performance distributions and remaining limitations with the
-   change. Remove temporary measurement switches and obsolete test fixtures.
-
 ## Tests and acceptance criteria
 
 Use small deterministic programs and exact assertions in the owning module.
@@ -370,7 +251,7 @@ for mode in native differential
 do
   database="$(mktemp -d "$PWD/_build/native-budget.XXXXXX")" || exit 1
   STRAT_DATABASE="$database" STRAT_SOLVER="$mode" \
-    STRAT_SOLVER_STATS="$database/report.tsv" \
+    STRAT_SOLVER_DETAILS="$database/details.tsv" STRAT_SOLVER_STATS="$database/report.tsv" \
     _build/toolchain/bin/strat check -C strat/prover || status=1
   printf '%s report in %s\n' "$mode" "$database"
 done
@@ -392,7 +273,7 @@ successes and frequently undecided comparisons. Reserve independent queries
 for validation. Treat observations from different revisions or machines as
 separate samples.
 
-First select the simplest structural limit that preserves the required
+Select the simplest structural limits that preserve the required
 native results without repeated expensive speculative failures. Measure the
 effect on final examinations and minimization. Then freeze that strategy.
 Use completed work counts under a generous allowance to estimate coverage
