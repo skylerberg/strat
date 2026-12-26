@@ -1963,8 +1963,12 @@ test "cent amounts support addition and structural ordering" {
   annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
   inferred from the body.
 - Lambdas capture variables from their enclosing scope **read-only**
-  unless the lambda lists them in `modifies`, as in
-  `fn(item) modifies total { total += item }`. The function type records this
+  unless the lambda lists them in `own` or `modifies`, in canonical order
+  `fn(item) own payload modifies total { ... }`. An `own` capture moves the
+  outer binding into the closure at creation and gives the lambda `fn once`
+  multiplicity: it is neither `Plain` nor `Copyable`, is consumed when invoked
+  or discarded, and drops any unconsumed owned captures immediately when
+  discarded. Repeatable `fn` values convert automatically to `fn once`. The function type records this
   effect with `modifies captures`. Calling an alias has the same effect. Concurrent calls must have
   compatible accesses to their captures. Invoking a callback can modify its
   environment while leaving the callback binding unchanged. A lambda cannot
@@ -1999,6 +2003,7 @@ test "cent amounts support addition and structural ordering" {
 | `(fn(String) can run_forever)` | Potentially diverging function |
 | `(fn(Item) can Granted)` | Callback with polymorphic capabilities |
 | `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
+| `fn once(own Item) -> Out` | One-shot (affine) function consumed on invocation or discard |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
 

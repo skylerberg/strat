@@ -133,7 +133,7 @@ Desugaring = Rewrite | MutableIndex | ForLoop | Quantifier | Try | DefaultMeasur
 LocalId(index: UInt64)
 Binding(id: LocalId, name: String?, origin: Origin)
 Capture(local: LocalId, type: Type, access: CaptureAccess, isProof: Bool)
-CaptureAccess = Read | Modifies | Forward | Written
+CaptureAccess = Read | Modifies | Forward | Written | Owned
 MemberId = Field(index: UInt64) | Variant(index: UInt64)
 MemberBinding[K](id: K, origin: Origin)
 Node(index: UInt64)
@@ -231,7 +231,7 @@ ExpressionKind =
   | FieldCount(MemberId.Variant) | VariantMatches(MemberId.Variant, Expression)
   | Specification(Term)
 
-Conversion = Widen | Refine | ToView | ToOwned | RequireCopy
+Conversion = Widen | Refine | ToView | ToOwned | RequireCopy | ToOnce
 CallableId = DefinitionId.Function | DefinitionId.Theorem
 Call(callee: Callee, arguments: Expression*, capabilities: CapabilitySet,
      proofArguments: Set[UInt64])

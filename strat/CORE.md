@@ -708,7 +708,7 @@ Use composition to share the rules for parameters.
 ParameterType(mode, type, is_proof)
 Parameter(binding, parameter_type)
 LambdaParameter(pattern, parameter_type)
-FunctionType(parameters: List[ParameterType], result, effects)
+FunctionType(multiplicity: Multiplicity, parameters: List[ParameterType], result, effects)
 ```
 
 A declaration keeps each binding with its parameter type. A callback
@@ -816,6 +816,7 @@ generic parameter can change which operations the concrete type supports.
 | `Modifies` | The lambda has permission to modify the binding but has no potential write to it or callback mutation to forward. |
 | `Forward` | The capture can pass mutation through to a callback's environment while leaving the binding unchanged. |
 | `Written` | The lambda or a nested lambda may write the binding, including through a mutable argument. |
+| `Owned` | Creation moves the outer binding into the closure environment; the lambda has `Once` multiplicity and owns the capture on entry. |
 
 The [prover](prover/mutable_captures.strat) derives the closures that
 each call can reach. The call can change their mutable captures.
