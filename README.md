@@ -59,6 +59,105 @@ directories and `0644` otherwise. These modes convey no host access rights.
 `files.copy` skips synthetic modes and `files.set_permissions` returns
 `SystemError.Unsupported`.
 
+### Browser libraries
+
+Use `strat build --target wasm32-browser` in a package with a `[browser]`
+table. For example, put this in `strat.toml`.
+
+```toml
+[package]
+name = "image"
+strat = "0.1"
+
+[browser]
+exports = ["invert"]
+```
+
+Define each export in `root.strat`. A library needs no `main`.
+
+```strat
+public fn invert(bytes: List[UInt8]) -> List[UInt8] {
+  bytes.map(fn(byte) { 255 - byte })
+}
+```
+
+Deploy `image.mjs` and `image.wasm` together. Serve Wasm as
+`application/wasm` for streaming compilation. TypeScript resolves
+`image.d.mts` beside the ES module. With `-o`, give the output a `.wasm`
+extension. The other two files take the same base name.
+
+```js
+import { instantiate } from './image.mjs'
+
+const image = await instantiate(await fetch('./image.wasm'))
+const pixels = image.invert(new Uint8Array([0, 128, 255]))
+```
+
+The factory also accepts an `ArrayBuffer` or a compiled
+`WebAssembly.Module`. Each instance owns its memory. Use a worker for
+computations that could block the UI. Load only matching, trusted files.
+The raw module exposes memory and private runtime functions to its loader.
+
+Export public monomorphic functions with no caller preconditions. Use a
+Strat wrapper to validate inputs before calling a function with `requires`.
+The loader checks arity, types and ranges. It copies byte arrays and
+strings in both directions. Strings must contain valid Unicode scalar
+values. Use `bigint` for 64-bit integers, `number` for narrower integers,
+`boolean` for `Bool`, `string` for `String` and `Uint8Array` for
+`List[UInt8]`. A `Unit` result returns `undefined`.
+
+A call that can suspend returns a Promise. Such modules require WebAssembly
+JavaScript Promise Integration (JSPI). The factory checks for JSPI before
+initialization. A busy instance rejects another call, including one from
+a callback. Await the result before calling that instance again.
+An escaping panic, trap or host exception invalidates the instance.
+Instantiate a fresh copy to recover. A Strat panic includes a backtrace.
+
+The host supplies console output, clocks, timers, randomness, platform
+information and the local time zone. The `browser.fetch` capability takes
+a URL, a byte limit and a timeout in milliseconds. It performs a same-origin
+HTTP GET, omits credentials and rejects redirects. HTTP error statuses
+are responses. Network errors, timeout, cancellation and excess body size
+produce `FetchError` values. The default provider on other targets returns
+`Unsupported`. Native files, sockets, processes and main-thread holds
+are unavailable in the browser.
+
+`concurrent` tasks share memory and run cooperatively on one JS thread.
+A task can suspend on timers, Fetch, channels, locks and joins. Each
+active branch has a separate 8 MiB shadow stack. Bound the number of
+simultaneously suspended branches in a large fan-out. Use
+`tasks.suspend()` to give control back to the event loop during long work.
+
+To call JavaScript, declare a nonblocking foreign function from
+`"strat_application"` in a package with a `[foreign]` table. Declare
+`can system.foreign_io` unconditionally. The function can take read-only
+byte lists and 32-bit or 64-bit integers and return one such integer or
+`Unit`. The loader copies list arguments and validates integer results.
+Application imports must complete synchronously and cannot declare
+postconditions. Encapsulate the call in a capability provider to substitute
+a fake in tests. For example, a drawing provider can submit one batch of
+commands per call.
+
+```text
+foreign nonblocking fn draw(commands: List[UInt8]) -> UInt32 from "strat_application"
+  can system.foreign_io
+```
+
+```js
+const canvas = await instantiate(await fetch('./canvas.wasm'), {
+  draw(commands) {
+    render(commands)
+    return commands.length
+  }
+})
+```
+
+`strat test --target wasm32-browser` runs tests in Node with a fresh
+instance per test and an external timeout. Use a Node version with JSPI
+for tests that suspend. Test browser-only APIs in a browser. The
+[design and verification notes](design/browser-wasm-plan.md) describe
+the ABI and the local browser checks.
+
 ## Building the compiler
 
 The released compiler builds the compiler of a checkout. Run this from the
