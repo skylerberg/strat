@@ -1,6 +1,6 @@
 use backend.optimization.counted_loops
-use backend.optimization.loop_copies
 use backend.optimization.loops
+use backend.optimization.regions
 use backend.routines
 use backend.ssa
 use backend.ssa.bills
@@ -18,7 +18,7 @@ use support.tables
 let greatest_iteration_count: UInt64 = 8
 let greatest_block_count: UInt64 = 64
 
-type Unrolling(loop: loops.Loop, test: loops.LoopTest, iterations: UInt64)
+type Unrolling(loop: loops.Loop, round: regions.Region, last_test: regions.Region, test: loops.LoopTest, iterations: UInt64)
 
 fn join_edges(
   function: ssa.Function, estimation: bills.Estimation, edges: List[graph.IncomingEdge], count: UInt64,
@@ -42,7 +42,7 @@ fn decide_test(test: loops.LoopTest, round: UInt64, iterations: UInt64) -> Map[t
 fn sum_rounds(function: ssa.Function, bill: bills.Bill, estimation: mut bills.Estimation, unrolling: Unrolling, repeated: bills.Part) -> bills.Estimate
   uses Panic
 {
-  let (loop, test, iterations) = unrolling
+  let (loop, test, iterations, ..) = unrolling
   let parameters = function.blocks().entries()[loop.header.index].parameters
   let last_test = mut estimation.describe(function, bill, [loop.header])
   var total = bills.Estimate(bytes: 0.0, saved_steps: 0.0)
@@ -59,16 +59,16 @@ fn sum_rounds(function: ssa.Function, bill: bills.Bill, estimation: mut bills.Es
   total
 }
 
-fn price_unrolling(function: ssa.Function, bill: bills.Bill, estimation: mut bills.Estimation, unrolling: Unrolling) -> Option[Float64]
+fn price_unrolling(function: ssa.Function, bill: bills.Bill, estimation: mut bills.Estimation, unrolling: Unrolling) -> bills.Estimate
   uses Panic
 {
   let repeated = mut estimation.describe(function, bill, unrolling.loop.blocks)
   let straight = sum_rounds(function, bill, mut estimation, unrolling, repeated)
-  let added_bytes = ordering.max(straight.bytes - repeated.bytes, 0.0)
   let header = unrolling.loop.header
-  let saved_steps = bill.prices.weigh_by_depth(function, header, straight.saved_steps / bill.prices.runs.rounds_of(header))
-  let _ = copy_price.measure_surplus(saved_steps, added_bytes)?
-  Some(added_bytes)
+  bills.Estimate(
+    bytes: ordering.max(straight.bytes - repeated.bytes, 0.0),
+    saved_steps: bill.prices.weigh_by_depth(function, header, straight.saved_steps / bill.prices.runs.rounds_of(header)),
+  )
 }
 
 fn repeats_item_call(function: ssa.Function, loop: loops.Loop, runs: frequencies.Frequencies) -> Bool {
@@ -81,49 +81,43 @@ fn repeats_item_call(function: ssa.Function, loop: loops.Loop, runs: frequencies
 }
 
 fn plan_unrolling(function: ssa.Function, loop: own loops.Loop, runs: frequencies.Frequencies) -> Option[Unrolling] {
-  if loop.blocks.length() > greatest_block_count { return None }
+  if !loop.is_innermost() || loop.blocks.length() > greatest_block_count { return None }
   if repeats_item_call(function, loop, runs) { return None }
   let counted = counted_loops.LoopCounters.of(function, loop).find_counted_test(loop.header)?
   let iterations = counted.find_iterations_if_entered(function, loop)?
   if iterations == 0 || iterations > greatest_iteration_count { return None }
-  Some(Unrolling(own loop, test: counted.test, iterations))
+  let test = counted.test
+  let round = regions.Region.of_loop(loop, decided: [test.block: test.staying_position()])
+  let last_test = regions.Region.of_join(function, join: loop.header, taken: Some(test.leaving_position()))?
+  Some(Unrolling(own loop, own round, own last_test, test, iterations))
 }
 
 fn unroll(copies: mut block_copies.BlockCopies, unrolling: Unrolling) {
-  let (loop, test, iterations) = unrolling
-  let (header, blocks, ..) = loop
-  var rounds: List[Map[tables.Id[ssa.Block], tables.Id[ssa.Block]]] = []
-  for _ in 1..iterations { mut rounds.push(loop_copies.copy_blocks(mut copies, blocks)) }
-  mut rounds.push(loop_copies.copy_blocks(mut copies, [header]))
-  var here: Map[tables.Id[ssa.Block], tables.Id[ssa.Block]] = [:]
-  var sources = copy blocks
-  for position, copied in rounds.enumerate() {
-    let Some(next) = copy copied.get(header) else { return }
-    let is_last = position + 1 == rounds.length()
-    loop_copies.decide(mut copies.draft, next, position: if is_last { test.leaving_position() } else { test.staying_position() })
-    mut here.insert(header, next)
-    loop_copies.lead_edges(mut copies.draft, sources, here)
-    sources = blocks.filter_map(fn(block) { copy copied.get(block) })
-    here = copy copied
+  let (loop, round, last_test, iterations, ..) = unrolling
+  var returning = copy loop.back_edges
+  for _ in 1..iterations {
+    let repeated = regions.repeat(mut copies, round, entering: returning)
+    returning = loop.back_edges.filter_map(fn(edge) { repeated.find_edge(edge) })
   }
+  let _ = regions.repeat(mut copies, last_test, entering: returning)
 }
 
 public fn unroll_loops(function: own ssa.Function, itself: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
   uses Panic
 {
-  let innermost = loops.list_loops(function).filter(fn(loop) { loop.is_innermost() })
-  if innermost.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
+  let listed = loops.list_loops(function)
+  if listed.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   let runs = frequencies.measure_blocks(function, own_symbol: itself)
-  let countable = innermost.filter_map(fn(loop) { plan_unrolling(function, copy loop, runs) })
+  let countable = listed.filter_map(fn(loop) { plan_unrolling(function, copy loop, runs) })
   if countable.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   let bill = bills.draw_up(function, own runs)
   var estimation = bill.estimate_parts(function)
-  var budget = copy_price.limit_growth(bill.bytes)
+  var budget = copy_price.Budget.of(bill.bytes)
   var planned: List[Unrolling] = []
   for unrolling in own countable {
-    let Some(added_bytes) = price_unrolling(function, bill, mut estimation, unrolling) else { continue }
-    if added_bytes > budget { continue }
-    budget -= added_bytes
+    let (bytes: added_bytes, saved_steps) = price_unrolling(function, bill, mut estimation, unrolling)
+    if !budget.affords(saved_steps, added_bytes) { continue }
+    mut budget.spend(added_bytes)
     mut planned.push(own unrolling)
   }
   if planned.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }

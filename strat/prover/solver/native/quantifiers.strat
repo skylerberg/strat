@@ -1,0 +1,231 @@
+use prover.logic
+use prover.solver.native.formula
+use prover.solver.native.matching
+use prover.solver.native.satisfiability
+
+internal type Quantifier(
+  literal: satisfiability.Literal,
+  variables: List[logic.BoundVariable],
+  body: logic.Term,
+  triggers: List[matching.Trigger],
+  delay: UInt64,
+)
+
+internal type Quantifiers(functions: Set[logic.Symbol], by_term: Map[logic.Term, Quantifier])
+
+internal fn Quantifiers.create(functions: own Set[logic.Symbol]) -> Quantifiers {
+  Quantifiers(own functions, by_term: [:])
+}
+
+internal type Quantified: logic.TermNode.Forall | logic.TermNode.Exists
+
+internal fn asserts_every_instance(quantified: Quantified, holds: Bool) -> Bool {
+  holds == (quantified is Forall(..))
+}
+
+type Matrix(
+  outer: List[logic.BoundVariable],
+  variables: List[logic.BoundVariable],
+  triggers: List[logic.Term],
+  body: logic.Term,
+)
+
+fn Matrix.list_variables(self) -> List[logic.BoundVariable] {
+  var variables = copy self.outer
+  mut variables.append_items(self.variables)
+  variables
+}
+
+fn Matrix.covers(self, arena: logic.Arena, group: List[logic.Term]) -> Bool
+  uses Panic
+{
+  self.outer.all(fn(variable) { group.any(fn(pattern) { logic.mentions(arena, [variable.symbol], pattern) }) })
+}
+
+fn flatten_matrix(formulas: mut formula.Formulas, matrix: own Matrix) -> Matrix
+  uses Panic, RunForever
+{
+  let conclusion = logic.extract_conclusion(formulas.arena, matrix.body)
+  let Forall(variables, triggers, body: inner, ..) = copy formulas.read(conclusion) else { return own matrix }
+  let is_rebound = variables.any(fn(variable) {
+    matrix.list_variables().any(fn(outer) { outer.symbol == variable.symbol })
+      || logic.mentions(formulas.arena, [variable.symbol], matrix.body)
+  })
+  if is_rebound {
+    return own matrix
+  }
+  var premises: List[logic.Term] = []
+  var current = matrix.body
+  while current != conclusion && copy formulas.read(current) is Binary(operator: Implies, left, right) {
+    mut premises.push(left)
+    current = right
+  }
+  var body = inner
+  for premise in premises.reversed() {
+    body = mut formulas.binary(logic.BinaryOperator.Implies, premise, body)
+  }
+  flatten_matrix(mut formulas, Matrix(outer: matrix.list_variables(), own variables, own triggers, body))
+}
+
+fn choose_named_groups(arena: logic.Arena, functions: Set[logic.Symbol], matrix: Matrix) -> List[List[logic.Term]]
+  uses Panic, RunForever
+{
+  let chosen = logic.choose_triggers(arena, functions, matrix.variables, matrix.triggers, matrix.body)
+  if !chosen.is_empty() {
+    return chosen
+  }
+  matching.infer_shifted_triggers(arena, functions, matrix.variables, matrix.body)
+}
+
+fn list_unmatchable_ground_terms(arena: logic.Arena, matrix: Matrix) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  let bound = matrix.variables.map(fn(variable) { variable.symbol })
+  var visited: Set[logic.Term] = []
+  var ground: List[logic.Term] = []
+  collect_ground_terms(arena, bound, matrix.body, mut visited, mut ground)
+  ground.filter(fn(term) { !logic.is_matchable(arena, term) })
+}
+
+fn choose_groups(
+  formulas: mut formula.Formulas,
+  functions: Set[logic.Symbol],
+  matrix: Matrix,
+) -> List[List[logic.Term]]
+  uses Panic, RunForever
+{
+  var names: Map[logic.Term, logic.Term] = [:]
+  var bindings: List[formula.Binding] = []
+  for ground in list_unmatchable_ground_terms(formulas.arena, matrix) {
+    let Apply(symbol: head, ..) = copy formulas.read(ground) else { continue }
+    let Some(sort) = formulas.symbol_sort(head) else { continue }
+    let symbol = logic.make_variable_symbol(mut formulas.arena, "ground.${ground.index}")
+    mut formulas.declare(symbol, sort)
+    mut names.insert(ground, value: mut formulas.arena.symbol_term(symbol))
+    mut bindings.push(formula.Binding(symbol, value: ground))
+  }
+  if names.is_empty() {
+    return choose_named_groups(formulas.arena, functions, matrix)
+  }
+  var triggers: List[logic.Term] = []
+  for trigger in matrix.triggers { mut triggers.push(mut formulas.replace(names, trigger)) }
+  let named = Matrix(
+    outer: copy matrix.outer,
+    variables: copy matrix.variables,
+    own triggers,
+    body: mut formulas.replace(names, matrix.body),
+  )
+  var groups: List[List[logic.Term]] = []
+  for named_group in choose_named_groups(formulas.arena, functions, named) {
+    var group: List[logic.Term] = []
+    for pattern in named_group { mut group.push(mut formulas.substitute(bindings, pattern)) }
+    mut groups.push(own group)
+  }
+  groups
+}
+
+fn create_quantifier(
+  formulas: mut formula.Formulas,
+  functions: Set[logic.Symbol],
+  quantified: Quantified,
+  literal: satisfiability.Literal,
+) -> Quantifier
+  uses Panic, RunForever
+{
+  let stated = match copy quantified {
+    Forall(variables, triggers, body, ..) => Matrix(outer: [], own variables, own triggers, body)
+    Exists(variables, body) =>
+      Matrix(outer: [], own variables, triggers: [], body: logic.not(mut formulas.arena, body))
+  }
+  var matrix = copy stated
+  var groups = choose_groups(mut formulas, functions, matrix)
+  if groups.is_empty() {
+    matrix = flatten_matrix(mut formulas, own matrix)
+    groups = choose_groups(mut formulas, functions, matrix).filter(fn(group) { matrix.covers(formulas.arena, group) })
+  }
+  if groups.is_empty() {
+    let joined = Matrix(outer: [], variables: matrix.list_variables(), triggers: copy matrix.triggers, body: matrix.body)
+    groups = choose_groups(mut formulas, functions, joined)
+  }
+  let variables = matrix.list_variables()
+  let body = matrix.body
+  let has_stated_triggers = !matrix.triggers.is_empty()
+  let delay: UInt64 = if logic.triggers_have_growing_matching_loop(formulas.arena, variables, body, groups) {
+    2
+  } else if logic.is_implication_with_exists(formulas.arena, body) {
+    1
+  } else {
+    0
+  }
+  if !has_stated_triggers {
+    let limited = logic.list_limited_triggers(mut formulas.arena, functions, variables, groups)
+    mut groups.append(own limited)
+  }
+  var triggers: List[matching.Trigger] = List.with_capacity(groups.length())
+  for group in groups {
+    var trigger: List[matching.Pattern] = List.with_capacity(group.length())
+    for pattern in group {
+      mut trigger.push(matching.compile_pattern(mut formulas, variables, pattern))
+    }
+    mut triggers.push(own trigger)
+  }
+  Quantifier(literal, variables: copy variables, body, own triggers, delay)
+}
+
+fn collect_ground_terms(
+  arena: logic.Arena,
+  bound: List[logic.Symbol],
+  term: logic.Term,
+  visited: mut Set[logic.Term],
+  ground: mut List[logic.Term],
+)
+  uses Panic, RunForever
+{
+  if !mut visited.insert_new(term) {
+    return
+  }
+  match arena.read_term(term) {
+    Forall(variables, body, ..) | Exists(variables, body) => {
+      var within = copy bound
+      mut within.append(variables.map(fn(variable) { variable.symbol }))
+      collect_ground_terms(arena, within, body, mut visited, mut ground)
+    }
+    Apply(..) if !logic.mentions(arena, bound, term) => mut ground.push(term)
+    _ => for operand in logic.list_operands(arena, term) {
+      collect_ground_terms(arena, bound, operand, mut visited, mut ground)
+    }
+  }
+}
+
+internal fn Quantifiers.activate(
+  mut self,
+  formulas: mut formula.Formulas,
+  term: logic.Term,
+  quantified: Quantified,
+  literal: satisfiability.Literal,
+) -> List[logic.Term]
+  uses Panic, RunForever
+{
+  if self.by_term.contains(term) {
+    return []
+  }
+  let quantifier = create_quantifier(mut formulas, self.functions, quantified, literal)
+  var ground: List[logic.Term] = []
+  for trigger in quantifier.triggers {
+    for pattern in trigger { matching.list_ground_terms(pattern, mut ground) }
+  }
+  var visited: Set[logic.Term] = []
+  collect_ground_terms(formulas.arena, [], term, mut visited, mut ground)
+  mut self.by_term.insert(term, value: own quantifier)
+  ground
+}
+
+internal fn Quantifier.instantiate(self, formulas: mut formula.Formulas, values: List[logic.Term]) -> logic.Term
+  uses Panic, RunForever
+{
+  var bindings: List[formula.Binding] = List.with_capacity(values.length())
+  for variable, value in self.variables.zip(values) {
+    mut bindings.push(formula.Binding(symbol: variable.symbol, value))
+  }
+  mut formulas.substitute(bindings, self.body)
+}
