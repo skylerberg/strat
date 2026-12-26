@@ -1788,7 +1788,13 @@ with any of the five.
 bound says which elements have it: integers wrap, unsigned integers shift, and
 floats add and multiply. A comparison returns a `simd.Mask128[Element]`, which
 holds a `Bool` for each lane. `bits` returns the mask as an integer with the
-first lane in the lowest bit.
+first lane in the lowest bit, and `select` takes each lane from one of two
+vectors.
+
+Lanes of floats compare as IEEE 754 does, so a NaN is neither equal to a number
+nor less than one. `minimum` returns the lane of `other` where it is less than
+the lane of `self`, and `maximum` returns it where the lane of `self` is less.
+Each returns the lane of `self` otherwise: beside a NaN, and between two zeros.
 
 ```strat
 use standard.simd
@@ -2344,7 +2350,8 @@ its arguments' values after the call.
 
 Allocations are counted in the source, for the values of the program: an owned
 text literal that is not empty is one allocation, and a literal that is only
-read is none. The records that a scheduler keeps for its tasks are not counted.
+read is none. The same holds for the reflected name of a type or a member. The
+records that a scheduler keeps for its tasks are not counted.
 
 A weighted invocation count sums an integer expression over calls to a
 callback. The verifier proves the expression nonnegative at each invocation.
