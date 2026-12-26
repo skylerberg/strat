@@ -1,0 +1,367 @@
+use backend.interpreter
+use backend.interpreter.faults
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.meaning
+use backend.scalar
+use backend.selection
+use backend.symbol
+use backend.wasm
+use backend.wasm.bodies
+use backend.wasm.code
+use backend.wasm.expressions
+use backend.wasm.functions
+use backend.wasm.integers
+use backend.wasm.instructions
+use backend.wasm.nodes
+use backend.wasm.routines
+use backend.wasm.statements
+use backend.wasm_module
+use backend.wasm_module.encoding
+use standard.console
+use standard.hex
+use standard.numbers.integers as numbers
+use support.format
+use support.tables
+use wasm_check.programs
+
+type Operation =
+  | Unary(operator: meaning.IntegerUnary, width: scalar.Width)
+  | Binary(operator: meaning.IntegerBinary, width: scalar.Width)
+  | Compare(comparison: meaning.IntegerComparison, width: scalar.Width)
+  | Overflow(operator: meaning.CheckedOperator, width: scalar.Width)
+  | Convert(conversion: meaning.IntegerConversion)
+
+let widths: List[scalar.Width] = [scalar.Width.Bits8, scalar.Width.Bits16, scalar.Width.Bits32, scalar.Width.Bits64]
+let signed: scalar.Signedness = scalar.Signedness.Signed
+let unsigned: scalar.Signedness = scalar.Signedness.Unsigned
+let both_routines: List[code.Routine] = [code.Routine.MultiplyHighUnsigned, code.Routine.MultiplyHighSigned]
+
+fn list_operations() -> List[Operation] {
+  let unary: List[meaning.IntegerUnary] = [
+    meaning.IntegerUnary.Complement, meaning.IntegerUnary.LeadingZeros, meaning.IntegerUnary.TrailingZeros, meaning.IntegerUnary.CountOnes,
+    meaning.IntegerUnary.SwapBytes,
+  ]
+  let binary: List[meaning.IntegerBinary] = [
+    meaning.IntegerBinary.Add, meaning.IntegerBinary.Subtract, meaning.IntegerBinary.Multiply, meaning.IntegerBinary.MultiplyHigh(signed),
+    meaning.IntegerBinary.MultiplyHigh(unsigned), meaning.IntegerBinary.Divide(signed), meaning.IntegerBinary.Divide(unsigned),
+    meaning.IntegerBinary.Remainder(signed), meaning.IntegerBinary.Remainder(unsigned), meaning.IntegerBinary.And, meaning.IntegerBinary.Or,
+    meaning.IntegerBinary.ExclusiveOr, meaning.IntegerBinary.ShiftLeft, meaning.IntegerBinary.ShiftRight(signed),
+    meaning.IntegerBinary.ShiftRight(unsigned), meaning.IntegerBinary.RotateLeft,
+  ]
+  let comparisons: List[meaning.IntegerComparison] = [
+    meaning.IntegerComparison.Equal, meaning.IntegerComparison.NotEqual, meaning.IntegerComparison.Less(signed), meaning.IntegerComparison.Less(unsigned),
+    meaning.IntegerComparison.LessOrEqual(signed), meaning.IntegerComparison.LessOrEqual(unsigned),
+  ]
+  let checked: List[meaning.CheckedOperator] = [meaning.CheckedOperator.Add, meaning.CheckedOperator.Subtract, meaning.CheckedOperator.Multiply]
+  var operations: List[Operation] = []
+  for width in widths {
+    for operator in unary { mut operations.push(Operation.Unary(operator, width)) }
+    for operator in binary { mut operations.push(Operation.Binary(operator, width)) }
+    for comparison in comparisons { mut operations.push(Operation.Compare(comparison, width)) }
+    for operator in checked { mut operations.push(Operation.Overflow(operator, width)) }
+    for target in widths {
+      if width.bytes() < target.bytes() {
+        mut operations.push(Operation.Convert(meaning.Conversion.ZeroExtend(source: width, target)))
+        mut operations.push(Operation.Convert(meaning.Conversion.SignExtend(source: width, target)))
+      } else {
+        mut operations.push(Operation.Convert(meaning.Conversion.TruncateInteger(source: width, target)))
+      }
+    }
+  }
+  own operations
+}
+
+fn Operation.operand_width(self) -> scalar.Width
+  ensures match self {
+    Unary(width, ..) | Binary(width, ..) | Compare(width, ..) | Overflow(width, ..) => result == width
+    Convert(conversion: ZeroExtend(source, ..) | SignExtend(source, ..) | TruncateInteger(source, ..)) => result == source
+  }
+  cost allocations == 0
+{
+  match self {
+    Unary(width, ..) | Binary(width, ..) | Compare(width, ..) | Overflow(width, ..) => width
+    Convert(conversion: ZeroExtend(source, ..) | SignExtend(source, ..) | TruncateInteger(source, ..)) => source
+  }
+}
+
+fn Operation.takes_two(self) -> Bool { self is Binary(..) | Compare(..) | Overflow(..) }
+
+fn Operation.result_type(self) -> wasm_module.ValueType {
+  match self {
+    Unary(width, ..) | Binary(width, ..) => wasm.type_of(width)
+    Compare(..) | Overflow(..) => wasm_module.ValueType.I32
+    Convert(conversion: ZeroExtend(target, ..) | SignExtend(target, ..) | TruncateInteger(target, ..)) => wasm.type_of(target)
+  }
+}
+
+fn Operation.select(self, locals: mut expressions.Locals, left: expressions.Local, right: expressions.Local) -> expressions.Expression
+  requires left.type() == wasm.type_of(self.operand_width()) && right.type() == wasm.type_of(self.operand_width())
+{
+  match self {
+    Unary(operator, width) => integers.select_unary(mut locals, operator, width, expressions.get(left))
+    Binary(operator, width) => integers.select_binary(mut locals, operator, width, expressions.get(left), expressions.get(right))
+    Compare(comparison, width) => integers.select_comparison(comparison, width, expressions.get(left), expressions.get(right))
+    Overflow(operator, width) => integers.select_overflow(mut locals, operator, width, expressions.get(left), expressions.get(right))
+    Convert(conversion) => integers.select_conversion(conversion, expressions.get(left))
+  }
+}
+
+fn Operation.evaluate(self, left: UInt64, right: UInt64) -> Option[UInt64] {
+  match self {
+    Unary(operator, width) => Some(meaning.evaluate_integer(operator, width, left))
+    Binary(operator, width) => {
+      let is_accepted = match operator {
+        Divide(signedness) | Remainder(signedness) => meaning.is_divisor(signedness, width, left, right)
+        _ => true
+      }
+      if is_accepted { Some(meaning.evaluate_integers(operator, width, left, right)) } else { None }
+    }
+    Compare(comparison, width) => Some(if meaning.compare_integers(comparison, width, left, right) { 1 } else { 0 })
+    Overflow(operator, width) => Some(if meaning.overflows_signed(operator, width, left, right) { 1 } else { 0 })
+    Convert(conversion) => Some(meaning.convert_integer(conversion, left))
+  }
+}
+
+fn list_edge_values(width: scalar.Width) -> List[UInt64] {
+  let greatest = meaning.maximum_of(width)
+  let highest_bit = greatest / 2 + 1
+  let values: List[UInt64] = [
+    0, 1, 2, 3, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 0x55, 0x80, 0xA7, 0x1234, 0x8001, 0xFFFF_0001, 0x89AB_CDEF, 0x1_0000_0001,
+    0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210, highest_bit - 1, highest_bit, greatest - 1, greatest,
+  ]
+  values.filter(fn(value) { value <= greatest }).distinct()
+}
+
+fn name_type(type: wasm_module.ValueType) -> String {
+  match type {
+    I32 => "i32"
+    I64 => "i64"
+    F32 => "f32"
+    F64 => "f64"
+    V128 => "v128"
+  }
+}
+
+fn name_sign(signedness: scalar.Signedness) -> String {
+  match signedness {
+    Signed => "signed"
+    Unsigned => "unsigned"
+  }
+}
+
+fn name_binary(operator: meaning.IntegerBinary) -> String {
+  match operator {
+    Add => "add"
+    Subtract => "subtract"
+    Multiply => "multiply"
+    MultiplyHigh(signedness) => "multiply_high_${name_sign(signedness)}"
+    Divide(signedness) => "divide_${name_sign(signedness)}"
+    Remainder(signedness) => "remainder_${name_sign(signedness)}"
+    And => "and"
+    Or => "or"
+    ExclusiveOr => "exclusive_or"
+    ShiftLeft => "shift_left"
+    ShiftRight(signedness) => "shift_right_${name_sign(signedness)}"
+    RotateLeft => "rotate_left"
+  }
+}
+
+fn Operation.name(self) -> String {
+  let bits = 8 * self.operand_width().bytes()
+  let operator = match self {
+    Unary(operator: Complement, ..) => "complement"
+    Unary(operator: LeadingZeros, ..) => "leading_zeros"
+    Unary(operator: TrailingZeros, ..) => "trailing_zeros"
+    Unary(operator: CountOnes, ..) => "count_ones"
+    Unary(operator: SwapBytes, ..) => "swap_bytes"
+    Binary(operator: binary, ..) => name_binary(binary)
+    Compare(comparison: Equal, ..) => "equal"
+    Compare(comparison: NotEqual, ..) => "not_equal"
+    Compare(comparison: Less(signedness), ..) => "less_${name_sign(signedness)}"
+    Compare(comparison: LessOrEqual(signedness), ..) => "less_or_equal_${name_sign(signedness)}"
+    Overflow(operator: Add, ..) => "overflows_add"
+    Overflow(operator: Subtract, ..) => "overflows_subtract"
+    Overflow(operator: Multiply, ..) => "overflows_multiply"
+    Convert(conversion: ZeroExtend(target, ..)) => "zero_extend_to_${8 * target.bytes()}"
+    Convert(conversion: SignExtend(target, ..)) => "sign_extend_to_${8 * target.bytes()}"
+    Convert(conversion: TruncateInteger(target, ..)) => "truncate_to_${8 * target.bytes()}"
+  }
+  "${operator}_of_${bits}"
+}
+
+fn number_target(target: code.Target, types: List[wasm_module.FunctionType]) -> UInt32 can panic {
+  let index: UInt64 = match target {
+    OfRoutine(MultiplyHighUnsigned) => 0
+    OfRoutine(MultiplyHighSigned) => 1
+    OfFunction(Defined(Item(low, ..))) => both_routines.length() + low
+    OfAddress(referent: Defined(Item(low, ..)), ..) => wasm_module.first_table_entry + low
+    OfType(type) => types.index_of(type).expect("the type is listed")
+    _ => panic("the module does not hold this")
+  }
+  numbers.from_integer(index)
+}
+
+fn link(body: bodies.Body, types: List[wasm_module.FunctionType]) -> List[UInt8] can panic {
+  body.link(body.references().map(fn(reference) { number_target(reference.target, types) }))
+}
+
+transparent proof fn are_typed(functions: List[wasm_module.Function], type_count: UInt64) -> Bool {
+  forall i in 0..functions.length() => functions[i].type.index < type_count
+}
+
+transparent proof fn are_defined(exports: Map[String, wasm_module.Exported], function_count: UInt64) -> Bool {
+  forall name: String => exports.contains(name) && exports.at(name) is Function(function) ==> function.index < function_count
+}
+
+fn export(exports: mut Map[String, wasm_module.Exported], name: own String, function: UInt64, proof function_count: UInt64)
+  requires function < function_count && are_defined(exports, function_count)
+  ensures are_defined(exports, function_count)
+{
+  let exported = wasm_module.Exported.Function(tables.Id(function))
+  mut exports.insert(own name, exported)
+  proof {
+    assert forall other: String => exports.contains(other) && !old(exports).contains(other) ==> identical(exports.at(other), exported)
+  }
+}
+
+fn describe(operations: List[Operation]) -> wasm_module.Module
+  can panic
+{
+  let two_words = wasm_module.FunctionType(parameters: copy routines.parameters[..], results: [wasm_module.ValueType.I64])
+  var types: List[wasm_module.FunctionType] = [own two_words]
+  var functions: List[wasm_module.Function] = []
+  for routine in both_routines
+    invariant are_typed(functions, type_count: types.length()) && types.length() > 0
+  {
+    let body = routines.define(routine)
+    mut functions.push(wasm_module.Function(type: tables.Id(0), locals: copy body.locals(), body: link(body, types: []), name: "routine"))
+  }
+  var exports: Map[String, wasm_module.Exported] = [:]
+  for operation in operations
+    invariant are_typed(functions, type_count: types.length()) && types.length() > 0
+    invariant are_defined(exports, function_count: functions.length())
+  {
+    let parameter = wasm.type_of(operation.operand_width())
+    let parameters = [parameter, parameter]
+    var locals = expressions.Locals.of(parameters)
+    let (left, right) = (locals.parameter(0), locals.parameter(1))
+    let selected = operation.select(mut locals, left, right)
+    if selected.type() != operation.result_type() { panic("the result has another type") }
+    let body = bodies.Body.of(own locals, statements.give_back([own selected], leaving: statements.none()))
+    export(mut exports, name: "f${functions.length()}", function: functions.length(), function_count: functions.length() + 1)
+    mut functions.push(wasm_module.Function(type: tables.Id(types.length()), locals: copy body.locals(), body: link(body, types: []), name: "operation"))
+    mut types.push(wasm_module.FunctionType(own parameters, results: [operation.result_type()]))
+  }
+  wasm_module.Module(
+    own types, imports: [], own functions, table: [], memory: wasm_module.Memory(minimum_pages: 1, maximum_pages: None), globals: [], own exports,
+    start: None, data: [],
+  )
+}
+
+transparent proof fn are_listed(function_types: List[UInt64], type_count: UInt64) -> Bool {
+  forall i in 0..function_types.length() => function_types[i] < type_count
+}
+
+fn find_type(types: mut List[wasm_module.FunctionType], type: wasm_module.FunctionType) -> UInt64
+  ensures result < types.length() && types.length() >= old(types).length()
+{
+  for index in 0..types.length() { if types[index] == type { return index } }
+  mut types.push(copy type)
+  types.length() - 1
+}
+
+fn encode_samples(samples: List[programs.Sample]) -> List[UInt8] can panic {
+  var types: List[wasm_module.FunctionType] = [wasm_module.FunctionType(parameters: copy routines.parameters[..], results: [wasm_module.ValueType.I64])]
+  var translated: List[bodies.Body] = [routines.define(code.Routine.MultiplyHighUnsigned), routines.define(code.Routine.MultiplyHighSigned)]
+  var function_types: List[UInt64] = [0, 0]
+  for (name, symbol, function, ..) in samples
+    invariant types.length() > 0 && are_listed(function_types, type_count: types.length()) && function_types.length() == translated.length()
+  {
+    let placed = selection.ScheduledFunction.of(symbol, copy function, functions.facts)
+    let Ok(scheduled) = own placed else { panic("${name} has a slot that does not fit") }
+    match functions.translate(scheduled) {
+      Ok(body) => {
+        for reference in body.references()
+          invariant types.length() > 0 && are_listed(function_types, type_count: types.length())
+        { if reference.target is OfType(type) { let _ = find_type(mut types, type) } }
+        mut translated.push(own body)
+      }
+      Err(Unselected(node)) => panic("${name} has the node ${node.index}, which has no code")
+      Err(TooManyBlocks(count)) => panic("${name} has ${count} blocks")
+    }
+    mut function_types.push(find_type(mut types, nodes.describe_type(function.signature())))
+  }
+  var defined: List[wasm_module.Function] = []
+  var exports: Map[String, wasm_module.Exported] = [:]
+  var table: List[tables.Id[wasm_module.Function]] = []
+  let space = wasm_module.FunctionSpace(import_count: 0, definition_count: translated.length())
+  let count = translated.length()
+  for position in 0..count
+    invariant defined.length() == position && are_typed(defined, type_count: types.length()) && are_defined(exports, function_count: count)
+    invariant forall i in 0..table.length() => table[i].index < count
+  {
+    let body = translated[position]
+    let linked = link(body, types)
+    mut defined.push(wasm_module.Function(type: tables.Id(function_types[position]), locals: copy body.locals(), body: own linked, name: "f${position}"))
+    export(mut exports, name: "f${position}", function: position, function_count: count)
+    if position >= both_routines.length() { mut table.push(space.defined(position)) }
+  }
+  let stack = wasm_module.Global(is_mutable: true, initial: wasm_module.Constant.I32(60_000))
+  let module = wasm_module.Module(
+    own types, imports: [], functions: own defined, own table, memory: wasm_module.Memory(minimum_pages: 1, maximum_pages: None), globals: [stack],
+    own exports, start: None, data: [],
+  )
+  encoding.encode(module).expect("the module is small")
+}
+
+fn interpret(samples: List[programs.Sample], sample: programs.Sample, input: List[UInt64]) -> List[UInt64] can panic {
+  var program = interpreter.Program.empty()
+  var memory = objects.Memory.empty()
+  for (symbol: named, function, ..) in samples {
+    mut program.add(named, copy function)
+    let _ = mut memory.define_code(symbol.Referent.Defined(symbol: named))
+  }
+  let run = interpreter.run(program, answer: fn(callee, _, _) { Err(faults.Fault.UnknownSymbol(copy callee)) }, own memory, sample.symbol, input.map(fn(bits) { values.word(bits) }), step_limit: 1_000_000)
+  let Returned(results) = run.ending else { panic("${sample.name} does not return") }
+  results.map(fn(value) {
+    let Word(pointer) = value else { panic("${sample.name} returns no word") }
+    pointer.address
+  })
+}
+
+fn join(numbers: List[UInt64]) -> String { format.join(numbers.map(fn(number) { "${number}" }), separator: ",") }
+
+fn print_samples() can console.print_line, panic {
+  let samples = programs.list_samples()
+  console.print_line("module ${hex.encode(encode_samples(samples))}")
+  for position, sample in samples.enumerate() {
+    let types = format.join(sample.function.signature().parameters().map(fn(type) { name_type(wasm.value_type(type)) }), separator: ",")
+    let cases = sample.inputs.map(fn(input) { "${join(input)}=${join(interpret(samples, sample, input))}" })
+    console.print_line("f${position + both_routines.length()} ${types} ${sample.name} ${format.join(cases, separator: " ")}")
+  }
+}
+
+fn print_operations() can console.print_line, panic {
+  let operations = list_operations()
+  let Ok(module) = encoding.encode(describe(operations)) else { panic("the module is oversized") }
+  console.print_line("module ${hex.encode(module)}")
+  for position, operation in operations.enumerate() {
+    let width = operation.operand_width()
+    let values = list_edge_values(width)
+    let seconds: List[UInt64] = if operation.takes_two() { copy values } else { [0] }
+    var cases: List[String] = []
+    for left in values {
+      for right in seconds {
+        if operation.evaluate(left, right) is Some(expected) { mut cases.push("${left},${right}=${expected}") }
+      }
+    }
+    let type = name_type(wasm.type_of(width))
+    console.print_line("f${position + both_routines.length()} ${type},${type} ${operation.name()} ${format.join(cases, separator: " ")}")
+  }
+}
+
+fn main() can console.print_line, panic {
+  print_operations()
+  print_samples()
+}
