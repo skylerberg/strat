@@ -1,4 +1,6 @@
+use standard.environment
 use standard.ordering
+use standard.tasks
 use support.format
 use packages.manifest
 use packages.project_diagnostics
@@ -8,13 +10,41 @@ use support.grant
 use support.path
 use support.x86_64_level
 
-public type InputFile(path: String, bytes: List[UInt8])
+public type FileStamp(size: UInt64, modified_nanoseconds: Int64)
+
+public type FileContent =
+  | Bytes(bytes: List[UInt8])
+  | OnDisk(path: files.Path, stamp: FileStamp)
+
+public fn FileContent.read_bytes(self) -> Result[List[UInt8], SystemError]
+  can files.Read
+{
+  match self {
+    Bytes(bytes) => Ok(copy bytes)
+    OnDisk(path, ..) => files.read(path)
+  }
+}
+
+public fn FileContent.into_bytes(own self) -> Result[List[UInt8], SystemError]
+  can files.Read
+{
+  match own self {
+    Bytes(bytes) => Ok(own bytes)
+    OnDisk(path, ..) => files.read(path)
+  }
+}
+
+type InputContent =
+  | Manifest(bytes: List[UInt8])
+  | DiskFile(path: files.Path, stamp: FileStamp)
+
+type InputFile(path: String, content: InputContent)
 
 type DirectoryInputs(directory: String, inputs: List[InputFile])
 
-public type CFile(path: String, directory: String, bytes: List[UInt8])
+public type CFile(path: String, directory: String, content: FileContent)
 
-public type SourceFile(path: String, directory: String, file: path.FilePath, bytes: List[UInt8])
+public type SourceFile(path: String, directory: String, file: path.FilePath, content: FileContent)
 
 type MisnamedModule(path: String, name: String)
 
@@ -53,7 +83,7 @@ public type Problem(
 
 public type PackageManifest(directory: String, package: manifest.Package)
 
-public type PackageFile(file: path.FilePath, path: String, bytes: List[UInt8])
+public type PackageFile(file: path.FilePath, path: String, content: FileContent)
 
 type Layout(
   packages: List[PackageManifest],
@@ -280,13 +310,12 @@ public fn describe_sink_grant(
 
 type ParsedManifest(directory: String, manifest: manifest.Manifest)
 
-fn lay_out_inputs(inputs: List[InputFile]) -> Layout {
+fn lay_out_inputs(inputs: own List[InputFile]) -> Layout {
   var problems: List[Problem] = []
   var directories: Map[String, Option[String]] = Map.with_capacity(8)
   for input in inputs {
-    let name = files.Path.new(input.path).file_name()
-    if name == Some(manifest_file()) {
-      mut directories.insert(find_parent(input.path).unwrap_or(""), value: String.from_utf8(copy input.bytes).ok())
+    if input.content is Manifest(bytes) && files.Path.new(input.path).file_name() == Some(manifest_file()) {
+      mut directories.insert(find_parent(input.path).unwrap_or(""), value: String.from_utf8(copy bytes).ok())
     }
   }
   let root_is_project = match directories.get("") {
@@ -412,16 +441,19 @@ fn lay_out_inputs(inputs: List[InputFile]) -> Layout {
   var source_files: List[SourceFile] = []
   var c_files: List[CFile] = []
   var misnamed_modules: List[MisnamedModule] = []
-  for input in inputs {
-    if is_c_file(input.path) {
-      if locate_in_package(input.path, is_package: fn(candidate) { directories.contains(candidate) }) is Some(located)
+  for input in own inputs {
+    let (path: input_path, content) = own input
+    let DiskFile(path: disk_path, stamp) = own content else { continue }
+    let file_content = FileContent.OnDisk(path: own disk_path, stamp)
+    if is_c_file(input_path) {
+      if locate_in_package(input_path, is_package: fn(candidate) { directories.contains(candidate) }) is Some(located)
         && packages_by_directory.contains(located.directory)
       {
-        mut c_files.push(CFile(path: copy input.path, directory: copy located.directory, bytes: copy input.bytes))
+        mut c_files.push(CFile(path: own input_path, directory: own located.directory, content: own file_content))
       }
       continue
     }
-    if input.path.strip_suffix(".strat") is Some(without_extension) {
+    if input_path.strip_suffix(".strat") is Some(without_extension) {
       let location = locate_in_package(
         without_extension,
         is_package: fn(candidate) { directories.contains(candidate) },
@@ -430,12 +462,12 @@ fn lay_out_inputs(inputs: List[InputFile]) -> Layout {
         Some(located) => match packages_by_directory.get(located.directory) {
           Some(package) => {
             let source = SourceFile(
-              path: copy input.path,
-              directory: copy located.directory,
+              path: own input_path,
+              directory: own located.directory,
               file: source_path(
                 package.name, directories: own located.modules, own located.stem,
               ),
-              bytes: copy input.bytes,
+              content: own file_content,
             )
             match find_misnamed_module(source) {
               Some(misnamed) => mut misnamed_modules.push(own misnamed)
@@ -443,10 +475,10 @@ fn lay_out_inputs(inputs: List[InputFile]) -> Layout {
             }
           }
           None => if project_only_directories.contains(located.directory) {
-            report_outside_package(mut problems, input.path)
+            report_outside_package(mut problems, input_path)
           }
         }
-        None => report_outside_package(mut problems, input.path)
+        None => report_outside_package(mut problems, input_path)
       }
     }
   }
@@ -572,42 +604,25 @@ fn sort_package_manifests(packages: List[PackageManifest]) -> List[PackageManife
   sorted
 }
 
-fn build_package(entry: PackageManifest, source_files: List[SourceFile], c_files: List[CFile]) -> Package {
-  var package_files: List[PackageFile] = source_files.filter_map(fn(source) {
-    if source.directory == entry.directory {
-      Some(PackageFile(
-        file: copy source.file,
-        path: copy source.path,
-        bytes: copy source.bytes,
-      ))
-    } else {
-      None
-    }
-  })
+fn build_package(
+  entry: own PackageManifest,
+  sources_by_directory: mut Map[String, List[PackageFile]],
+  c_files_by_directory: mut Map[String, List[CFile]],
+) -> Package {
+  var package_files = mut sources_by_directory.take(entry.directory).unwrap_or([])
   mut package_files.sort_by_stable(fn(left, right) { ordering.compare(left.file, right.file) })
+  let package_c_files = mut c_files_by_directory.take(entry.directory).unwrap_or([])
+  let (directory, package) = own entry
+  let (name, strat, dependencies, foreign) = own package
   Package(
-    name: copy entry.package.name,
-    directory: copy entry.directory,
-    strat: copy entry.package.strat,
-    dependencies: copy entry.package.dependencies,
-    foreign: copy entry.package.foreign,
+    own name,
+    own directory,
+    own strat,
+    own dependencies,
+    own foreign,
     files: own package_files,
-    c_files: c_files.filter(fn(file) { file.directory == entry.directory }),
+    c_files: own package_c_files,
   )
-}
-
-fn find_directory_inputs(
-  directories: view List[DirectoryInputs],
-  directory: String,
-) -> Option[view List[InputFile]]
-  cost time O(directories.length() * (1 + directory.length()))
-{
-  for candidate in directories {
-    if candidate.directory == directory {
-      return Some(candidate.inputs)
-    }
-  }
-  None
 }
 
 fn find_root_package(packages: List[PackageManifest]) -> Option[view manifest.Package]
@@ -624,11 +639,12 @@ fn find_root_package(packages: List[PackageManifest]) -> Option[view manifest.Pa
 fn resolve_path_packages(
   packages: List[PackageManifest],
   paths: List[manifest.PathPackage],
-  directories: List[DirectoryInputs],
+  directories: own Map[String, List[InputFile]],
   problems: mut List[Problem],
   source_files: mut List[SourceFile],
   c_files: mut List[CFile],
 ) -> List[PackageManifest] {
+  var available = own directories
   var resolved: List[PackageManifest] = []
   for path_package in paths {
     let name = path_package.package
@@ -645,7 +661,7 @@ fn resolve_path_packages(
         ),
       )
     } else {
-      match find_directory_inputs(directories, directory) {
+      match mut available.take(directory) {
         None =>
           report_manifest_problem(
             mut problems,
@@ -656,26 +672,31 @@ fn resolve_path_packages(
             ),
           )
         Some(path_inputs) => {
-          let path_layout = lay_out_inputs(path_inputs)
+          let path_layout = lay_out_inputs(own path_inputs)
           match find_root_package(path_layout.packages) {
             Some(package) => {
               if package.name == name {
-                for source in path_layout.files {
+                let package_manifest = copy package
+                for source in own path_layout.files {
                   if source.directory.is_empty() {
                     mut source_files.push(SourceFile(
                       path: join_relative(directory, source.path),
                       directory: copy directory,
-                      file: copy source.file,
-                      bytes: copy source.bytes,
+                      file: own source.file,
+                      content: own source.content,
                     ))
                   }
                 }
-                for file in path_layout.c_files {
+                for file in own path_layout.c_files {
                   if file.directory.is_empty() {
-                    mut c_files.push(CFile(path: join_relative(directory, file.path), directory: copy directory, bytes: copy file.bytes))
+                    mut c_files.push(CFile(
+                      path: join_relative(directory, file.path),
+                      directory: copy directory,
+                      content: own file.content,
+                    ))
                   }
                 }
-                mut resolved.push(PackageManifest(directory: copy directory, package: copy package))
+                mut resolved.push(PackageManifest(directory: copy directory, package: own package_manifest))
               } else {
                 report_manifest_problem(
                   mut problems,
@@ -718,7 +739,7 @@ fn resolve_path_packages(
 fn lay_out_files(
   root: own files.Path,
   layout: own Layout,
-  directories: List[DirectoryInputs],
+  directories: own Map[String, List[InputFile]],
 ) -> Project {
   let time_limit_ms = layout.time_limit_ms
   let x86_64_level = layout.x86_64_level
@@ -728,7 +749,7 @@ fn lay_out_files(
   let path_packages = resolve_path_packages(
     layout.packages,
     layout.paths,
-    directories,
+    own directories,
     mut path_problems,
     mut source_files,
     mut c_files,
@@ -736,7 +757,6 @@ fn lay_out_files(
   var manifests = copy layout.packages
   mut manifests.append(own path_packages)
   let sorted_manifests = sort_package_manifests(manifests)
-  let packages = sorted_manifests.map(fn(entry) { build_package(entry, source_files, c_files) })
   var problems = own layout.problems
   mut problems.append(validate_packages(manifests))
   mut problems.append(own path_problems)
@@ -744,6 +764,24 @@ fn lay_out_files(
     if entry.package.foreign is Some(_) && !entry.directory.is_empty() && !layout.approved_foreign.contains(entry.package.name) {
       report_manifest_problem(mut problems, entry.directory, project_diagnostics.Problem.UnapprovedForeign(name: copy entry.package.name))
     }
+  }
+  var sources_by_directory: Map[String, List[PackageFile]] = Map.with_capacity(sorted_manifests.length())
+  for source in own source_files {
+    let (path: source_path, directory, file, content) = own source
+    mut sources_by_directory.get_or_insert(own directory, default: []).push(PackageFile(
+      own file,
+      path: own source_path,
+      own content,
+    ))
+  }
+  var c_files_by_directory: Map[String, List[CFile]] = Map.with_capacity(4)
+  for file in own c_files {
+    let directory = copy file.directory
+    mut c_files_by_directory.get_or_insert(own directory, default: []).push(own file)
+  }
+  var packages: List[Package] = List.with_capacity(sorted_manifests.length())
+  for entry in own sorted_manifests {
+    mut packages.push(build_package(own entry, mut sources_by_directory, mut c_files_by_directory))
   }
   Project(
     workspace_root: copy root,
@@ -803,7 +841,7 @@ public fn dependency_components(packages: List[Package], include_tests: Bool) ->
 fn is_skipped_directory(name: String) -> Bool
   cost time O(1)
 {
-  name.is_empty() || name.starts_with(".") || name is "_build" | "node_modules"
+  name.is_empty() || name.starts_with(".") || name == "_build"
 }
 
 internal fn is_c_file(name: String) -> Bool {
@@ -847,64 +885,140 @@ fn find_project_root(directory: files.Path) -> Result[Option[files.Path], System
   }
 }
 
+type DirectoryScan(subdirectories: List[String], inputs: List[InputFile], links: List[String])
+
+fn scan_directory(
+  root: files.Path,
+  relative_directory: String,
+  is_package_directory: Bool,
+  is_input: fn(String) -> Bool,
+) -> Result[DirectoryScan, SystemError]
+  can files.Read
+{
+  let directory_path = if relative_directory.is_empty() {
+    copy root
+  } else {
+    root.join(relative_directory)
+  }
+  var entries = files.list(directory_path)?
+  mut entries.sort_by_stable(fn(left, right) { ordering.compare(left.name, right.name) })
+  var subdirectories: List[String] = []
+  var inputs: List[InputFile] = []
+  var links: List[String] = []
+  for entry in entries {
+    let relative_path = join_relative(relative_directory, entry.name)
+    match entry.kind {
+      Directory => {
+        let is_other_package = is_package_directory
+          && files.is_present(root.join(relative_path).join(manifest_file()))
+        if !is_skipped_directory(entry.name) && !is_other_package {
+          mut subdirectories.push(own relative_path)
+        }
+      }
+      File => if is_input(entry.name) {
+        let full_path = root.join(relative_path)
+        if entry.name == manifest_file() {
+          let bytes = files.read(full_path)?
+          mut inputs.push(InputFile(path: own relative_path, content: InputContent.Manifest(own bytes)))
+        } else {
+          let metadata = files.metadata(full_path)?
+          let stamp = FileStamp(
+            size: metadata.length,
+            modified_nanoseconds: metadata.modified.unix_nanoseconds(),
+          )
+          mut inputs.push(InputFile(
+            path: own relative_path,
+            content: InputContent.DiskFile(path: own full_path, stamp),
+          ))
+        }
+      }
+      SymbolicLink => if !is_skipped_directory(entry.name) {
+        mut links.push(own relative_path)
+      }
+      Other => {}
+    }
+  }
+  Ok(DirectoryScan(own subdirectories, own inputs, own links))
+}
+
 fn collect_input_files(
   root: files.Path,
   is_package_directory: Bool,
   is_input: fn(String) -> Bool,
   links: mut List[String],
 ) -> Result[List[InputFile], SystemError]
-  can files.Read, run_forever
+  can environment.Read, files.Read, run_forever, tasks.Run
 {
+  let workers = ordering.max(environment.platform().processor_count, 1)
   var inputs: List[InputFile] = []
-  var pending: List[String] = [copy ""]
-  while mut pending.try_pop() is Some(relative_directory) {
-    let directory_path = if relative_directory.is_empty() {
-      copy root
-    } else {
-      root.join(relative_directory)
+  if workers <= 1 {
+    var pending: List[String] = [copy ""]
+    while mut pending.try_pop() is Some(relative_directory) {
+      var scan = scan_directory(root, relative_directory, is_package_directory, is_input)?
+      mut inputs.append(own scan.inputs)
+      mut links.append(own scan.links)
+      mut scan.subdirectories.reverse()
+      mut pending.append(own scan.subdirectories)
     }
-    var entries = files.list(directory_path)?
-    mut entries.sort_by_stable(fn(left, right) { ordering.compare(left.name, right.name) })
-    var subdirectories: List[String] = []
-    for entry in entries {
-      let relative_path = join_relative(relative_directory, entry.name)
-      match entry.kind {
-        Directory => {
-          let is_other_package = is_package_directory
-            && files.is_present(root.join(relative_path).join(manifest_file()))
-          if !is_skipped_directory(entry.name) && !is_other_package {
-            mut subdirectories.push(own relative_path)
-          }
-        }
-        File => {
-          if is_input(entry.name) {
-            let full_path = root.join(relative_path)
-            let bytes = files.read(full_path)?
-            mut inputs.push(InputFile(path: own relative_path, bytes: own bytes))
-          }
-        }
-        SymbolicLink => if !is_skipped_directory(entry.name) {
-          mut links.push(own relative_path)
-        }
-        Other => {}
+    mut inputs.sort_by_stable(fn(left, right) { ordering.compare(left.path, right.path) })
+    return Ok(own inputs)
+  }
+  let queue_capacity = 2 * workers
+  let ready: tasks.Channel[String] = tasks.Channel.new(capacity: queue_capacity)
+  let completed: tasks.Channel[Result[DirectoryScan, SystemError]] = tasks.Channel.new(capacity: queue_capacity)
+  var failure: Option[SystemError] = None
+  concurrent {
+    concurrent for _ in 0..workers {
+      while ready.receive() is Some(relative_directory) {
+        let _ = completed.send(scan_directory(root, relative_directory, is_package_directory, is_input))
       }
     }
-    mut subdirectories.reverse()
-    mut pending.append(own subdirectories)
+    {
+      var pending: List[String] = [copy ""]
+      var in_flight: UInt64 = 0
+      while true {
+        while failure is None && in_flight < queue_capacity && mut pending.try_pop() is Some(relative_directory) {
+          if ready.send(own relative_directory) is Ok(_) {
+            in_flight += 1
+          }
+        }
+        if in_flight == 0 { break }
+        match completed.receive() {
+          None => break
+          Some(outcome) => {
+            in_flight -= 1
+            match own outcome {
+              Ok(scan) => if failure is None {
+                mut inputs.append(own scan.inputs)
+                mut links.append(own scan.links)
+                var subdirectories = own scan.subdirectories
+                mut subdirectories.reverse()
+                mut pending.append(own subdirectories)
+              }
+              Err(error) => if failure is None { failure = Some(error) }
+            }
+          }
+        }
+      }
+      ready.close()
+    }
   }
-  mut inputs.sort()
+  if failure is Some(error) { return Err(error) }
+  mut inputs.sort_by_stable(fn(left, right) { ordering.compare(left.path, right.path) })
+  mut links.sort()
   Ok(own inputs)
 }
 
 internal fn load_project(root: files.Path, is_input: fn(String) -> Bool) -> Result[Project, SystemError]
-  can files.Read, run_forever
+  can environment.Read, files.Read, run_forever, tasks.Run
 {
   let resolved_root = files.resolve(root)?
   var links: List[String] = []
   let inputs = collect_input_files(resolved_root, is_package_directory: false, is_input, links: mut links)?
-  let layout = lay_out_inputs(inputs)
-  var directories: List[DirectoryInputs] = []
+  let layout = lay_out_inputs(own inputs)
+  var directories: Map[String, List[InputFile]] = Map.with_capacity(layout.paths.length())
   for path_package in layout.paths {
+    if directories.contains(path_package.directory) { continue }
     var path_links: List[String] = []
     match collect_input_files(
       resolved_root.join(path_package.directory),
@@ -913,10 +1027,7 @@ internal fn load_project(root: files.Path, is_input: fn(String) -> Bool) -> Resu
       links: mut path_links,
     ) {
       Ok(path_inputs) =>
-        mut directories.push(DirectoryInputs(
-          directory: copy path_package.directory,
-          inputs: own path_inputs,
-        ))
+        mut directories.insert(copy path_package.directory, value: own path_inputs)
       Err(NotFound) => {}
       Err(error) => return Err(error)
     }
@@ -924,7 +1035,7 @@ internal fn load_project(root: files.Path, is_input: fn(String) -> Bool) -> Resu
       mut links.push(join_relative(path_package.directory, link))
     }
   }
-  var project = lay_out_files(own resolved_root, own layout, directories)
+  var project = lay_out_files(own resolved_root, own layout, own directories)
   for link in own links {
     mut project.problems.push(Problem(
       file: copy link,
@@ -941,13 +1052,18 @@ public fn load_single_file(file_path: files.Path) -> Result[Project, SystemError
   can files.Read
 {
   let resolved = files.resolve(file_path)?
-  let bytes = files.read(resolved)?
+  let metadata = files.metadata(resolved)?
+  let stamp = FileStamp(
+    size: metadata.length,
+    modified_nanoseconds: metadata.modified.unix_nanoseconds(),
+  )
   let Some(root) = resolved.parent() else {
     return Err(SystemError.IsADirectory)
   }
   let Some(file_name) = resolved.file_name() else {
     return Err(SystemError.IsADirectory)
   }
+  let file_name_text = copy file_name
   let entry = PackageManifest(
     directory: copy "",
     package: manifest.Package(
@@ -957,16 +1073,23 @@ public fn load_single_file(file_path: files.Path) -> Result[Project, SystemError
       foreign: None,
     ),
   )
-  let source = SourceFile(
-    path: copy file_name,
-    directory: copy "",
+  let file = PackageFile(
     file: path.FilePath(
       module_path: path.ModulePath(package: copy single_file_package, modules: []),
       name: copy "main",
     ),
-    own bytes,
+    path: own file_name_text,
+    content: FileContent.OnDisk(path: copy resolved, stamp),
   )
-  let package = build_package(entry, source_files: [own source], c_files: [])
+  let package = Package(
+    name: copy entry.package.name,
+    directory: copy entry.directory,
+    strat: copy entry.package.strat,
+    dependencies: copy entry.package.dependencies,
+    foreign: copy entry.package.foreign,
+    files: [own file],
+    c_files: [],
+  )
   Ok(Project(
     own root,
     workspace_root: own resolved,
@@ -979,7 +1102,7 @@ public fn load_single_file(file_path: files.Path) -> Result[Project, SystemError
 }
 
 public fn discover_project(directory: files.Path) -> Result[Option[Project], SystemError]
-  can files.Read, run_forever
+  can environment.Read, files.Read, run_forever, tasks.Run
 {
   match find_project_root(directory)? {
     None => Ok(None)
