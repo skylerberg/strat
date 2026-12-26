@@ -5,6 +5,7 @@ use standard.system
 use standard.system.clock
 use standard.system.environment
 use standard.system.errors
+use standard.system.events
 use standard.system.memory
 use standard.system.threads
 use standard.tasks
@@ -121,6 +122,7 @@ type SchedulerWord =
   | FirstCaller
   | FirstInterrupted
   | PollerStarted
+  | PollerDescriptors
   | SignalsStarted
   | SignalsHandled
   | SignalsPending
@@ -129,7 +131,7 @@ type SchedulerWord =
   | IsEntered
   | CallerKey
 
-let scheduler_word_count: UInt64 = 20
+let scheduler_word_count: UInt64 = 21
 
 fn SchedulerWord.position(self) -> UInt64
   ensures result < scheduler_word_count
@@ -317,28 +319,7 @@ foreign nonblocking fn is_testing() -> Bool = "strat_runtime_is_testing"
 foreign nonblocking fn handle_interrupts() -> Bool
   can system.foreign_io
 
-foreign nonblocking fn open_poller() -> Bool
-  can system.foreign_io
-
-foreign nonblocking fn watch_descriptor(descriptor: Int32, key: UInt64, is_writing: Bool) -> Bool
-  can system.foreign_io
-
-foreign nonblocking fn set_timer(deadline: UInt64, now: UInt64) -> Bool
-  can system.foreign_io
-
-foreign nonblocking fn await_events(event_count: mut UInt64) -> Int32
-  ensures event_count <= 64
-  can system.foreign_io
-
-foreign nonblocking fn read_event_key(index: UInt64) -> UInt64
-  requires index < 64
-  can system.foreign_io
-
-foreign nonblocking fn read_event_readiness(index: UInt64) -> UInt64
-  requires index < 64
-  can system.foreign_io
-
-foreign nonblocking fn open_signal_pipe() -> Bool
+foreign nonblocking fn open_signal_pipe() -> Int32
   can system.foreign_io
 
 foreign nonblocking fn handle_signals(wanted: UInt64, pending: UInt64) -> UInt64
@@ -1095,7 +1076,7 @@ fn cancel_wait(task: TaskAddress)
 fn arm_timer(deadline: UInt64)
   can system.foreign_io
 {
-  if !set_timer(deadline, now: monotonic_time()) {
+  if !shared_poller().set_timer(deadline, now: monotonic_time()) {
     intrinsic.out_of_memory("cannot arm the scheduler timer")
   }
 }
@@ -1409,47 +1390,58 @@ fn notify_cancelled(group: GroupAddress)
   rouse_monitor()
 }
 
-fn dispatch_event(key: UInt64, readiness: UInt64)
+fn dispatch_event(event: events.Event)
   can system.foreign_io, run_forever
 {
-  if key == timer_event {
+  let key = event.key
+  if key == events.timer_key {
     fire_timers()
-  } else if key == signal_event {
+  } else if key == signal_key {
     receive_signal_notifications()
   } else {
-    if (readiness & readable) != 0 { wake_key(key, single: false) }
-    if (key >> 63) != 0 && (readiness & writable) != 0 { wake_key(key | 1, single: false) }
+    if event.is_readable { wake_key(key, single: false) }
+    if is_shared_key(key) && event.is_writable { wake_key(key | 1, single: false) }
   }
+}
+
+fn is_shared_key(key: UInt64) -> Bool {
+  (key >> 63) != 0
+}
+
+fn shared_poller() -> events.Poller
+  can system.foreign_io
+{
+  events.Poller.unpack(intrinsic.atomic_load(scheduler_word(SchedulerWord.PollerDescriptors)))
 }
 
 fn poller()
   can system.foreign_io, run_forever
 {
   begin_thread()
+  let system_poller = shared_poller()
+  var received = events.Received.empty()
   while true {
-    var event_count: UInt64 = 0
-    let error = await_events(mut event_count)
-    if error == 0 {
-      for index in 0..event_count {
-        dispatch_event(read_event_key(index), readiness: read_event_readiness(index))
+    match system_poller.await(mut received) {
+      Ok(count) => for index in 0..count { dispatch_event(received.read(index)) }
+      Err(error) => if error != errors.error_numbers.here().eintr {
+        intrinsic.out_of_memory("cannot wait for scheduler events")
       }
-    } else if error != errors.error_numbers.here().eintr {
-      intrinsic.out_of_memory("cannot wait for scheduler events")
     }
   }
 }
 
-let timer_event: UInt64 = 1
-let signal_event: UInt64 = 2
-let readable: UInt64 = 1
-let writable: UInt64 = 2
+let signal_key: UInt64 = 2
 
 fn ensure_poller()
   can system.foreign_io
 {
   ensure_monitor()
   start_once(scheduler_word(SchedulerWord.PollerStarted), fn() {
-    if !open_poller() || !ThreadRole.Poller.start() {
+    let Ok(opened) = events.open() else {
+      intrinsic.out_of_memory("cannot open the event poller")
+    }
+    store(scheduler_word(SchedulerWord.PollerDescriptors), opened.pack())
+    if !ThreadRole.Poller.start() {
       intrinsic.out_of_memory("cannot start the event poller")
     }
   })
@@ -1489,7 +1481,7 @@ internal fn register_descriptor(descriptor: Int32, key: UInt64, writing: Bool) -
     return false
   }
   ensure_poller()
-  watch_descriptor(descriptor, key, is_writing: writing)
+  shared_poller().watch(descriptor, key, is_shared: is_shared_key(key), is_writing: writing)
 }
 
 let unregistered: Int32 = 2
@@ -1500,7 +1492,8 @@ internal fn install_signals(wanted: UInt64) -> UInt64
   let _ = enter_scheduler()
   ensure_poller()
   start_once(scheduler_word(SchedulerWord.SignalsStarted), fn() {
-    if !open_signal_pipe() {
+    let reader = open_signal_pipe()
+    if reader < 0 || !shared_poller().watch(reader, key: signal_key, is_shared: false, is_writing: false) {
       intrinsic.out_of_memory("cannot receive signals")
     }
   })

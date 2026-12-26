@@ -6,31 +6,14 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <sys/event.h>
-#else
-#include <sys/epoll.h>
-#include <sys/timerfd.h>
-#endif
 
 void strat_runtime_enter_thread(void);
 void strat_runtime_install_hooks(const void *hooks);
 
-enum { EVENTS = 64, TIMER_EVENT = 1, SIGNAL_EVENT = 2, READABLE = 1, WRITABLE = 2 };
-
 static uint64_t *pending_signals;
 static sigset_t signal_set;
-static struct event {
-  uint64_t key, readiness;
-} ready_events[EVENTS];
-static int signal_reader = -1, signal_writer = -1, poller = -1;
-#ifndef __APPLE__
-static int timer = -1;
-#endif
+static int signal_reader = -1, signal_writer = -1;
 
 void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, strat_callback_nothing end,
                    strat_callback_uint64_bool_nothing finish_root) {
@@ -74,111 +57,6 @@ bool handle_interrupts(void) {
   return sigaction(SIGURG, &action, NULL) == 0;
 }
 
-#ifdef __APPLE__
-
-static bool change_events(uintptr_t identifier, int16_t filter, uint16_t flags, uint32_t filter_flags, int64_t data,
-                          uint64_t key) {
-  struct kevent change;
-  EV_SET(&change, identifier, filter, flags, filter_flags, data, (void *)(uintptr_t)key);
-  return kevent(poller, &change, 1, NULL, 0, NULL) == 0;
-}
-
-bool open_poller(void) {
-  poller = kqueue();
-  return poller >= 0 && fcntl(poller, F_SETFD, FD_CLOEXEC) == 0;
-}
-
-bool watch_descriptor(int32_t descriptor, uint64_t key, bool is_writing) {
-  return change_events((uintptr_t)descriptor, is_writing ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, key);
-}
-
-static bool watch_signals(void) {
-  return change_events((uintptr_t)signal_reader, EVFILT_READ, EV_ADD, 0, 0, SIGNAL_EVENT);
-}
-
-bool set_timer(uint64_t deadline, uint64_t now) {
-  uint64_t remaining = deadline > now ? deadline - now : 1;
-  int64_t delay = remaining > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)remaining;
-  return change_events(TIMER_EVENT, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS, delay, TIMER_EVENT);
-}
-
-int32_t await_events(uint64_t *event_count) {
-  struct kevent received[EVENTS];
-  int count = kevent(poller, NULL, 0, received, EVENTS, NULL);
-  if (count < 0) return errno;
-  for (int index = 0; index < count; index++) {
-    ready_events[index] = (struct event){
-      .key = (uint64_t)(uintptr_t)received[index].udata,
-      .readiness = received[index].filter == EVFILT_WRITE ? WRITABLE : READABLE,
-    };
-  }
-  *event_count = (uint64_t)count;
-  return 0;
-}
-
-#else
-
-static bool change_events(int operation, int descriptor, uint32_t interests, uint64_t key) {
-  struct epoll_event event = { .events = interests, .data.u64 = key };
-  return epoll_ctl(poller, operation, descriptor, &event) == 0;
-}
-
-bool open_poller(void) {
-  poller = epoll_create1(EPOLL_CLOEXEC);
-  if (poller < 0) return false;
-  timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-  if (timer >= 0 && change_events(EPOLL_CTL_ADD, timer, EPOLLIN | EPOLLET, TIMER_EVENT)) return true;
-  if (timer >= 0) close(timer);
-  close(poller);
-  timer = -1;
-  poller = -1;
-  return false;
-}
-
-bool watch_descriptor(int32_t descriptor, uint64_t key, bool is_writing) {
-  (void)is_writing;
-  uint32_t interests = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
-  if (change_events(EPOLL_CTL_ADD, descriptor, interests, key)) return true;
-  if (errno != EEXIST) return false;
-  bool is_shared = key >> 63 != 0;
-  return is_shared || change_events(EPOLL_CTL_MOD, descriptor, interests, key);
-}
-
-static bool watch_signals(void) { return change_events(EPOLL_CTL_ADD, signal_reader, EPOLLIN, SIGNAL_EVENT); }
-
-bool set_timer(uint64_t deadline, uint64_t now) {
-  (void)now;
-  if (deadline == 0) deadline = 1;
-  struct itimerspec expiry = {
-    .it_value = { .tv_sec = (time_t)(deadline / 1000000000), .tv_nsec = (long)(deadline % 1000000000) },
-  };
-  return timerfd_settime(timer, TFD_TIMER_ABSTIME, &expiry, NULL) == 0;
-}
-
-int32_t await_events(uint64_t *event_count) {
-  struct epoll_event received[EVENTS];
-  int count = epoll_wait(poller, received, EVENTS, -1);
-  if (count < 0) return errno;
-  for (int index = 0; index < count; index++) {
-    uint32_t ready = received[index].events;
-    bool is_closed = (ready & (EPOLLHUP | EPOLLERR)) != 0;
-    bool is_readable = is_closed || (ready & (EPOLLIN | EPOLLRDHUP)) != 0;
-    bool is_writable = is_closed || (ready & EPOLLOUT) != 0;
-    ready_events[index] = (struct event){
-      .key = received[index].data.u64,
-      .readiness = (is_readable ? READABLE : 0) | (is_writable ? WRITABLE : 0),
-    };
-  }
-  *event_count = (uint64_t)count;
-  return 0;
-}
-
-#endif
-
-uint64_t read_event_key(uint64_t index) { return ready_events[index].key; }
-
-uint64_t read_event_readiness(uint64_t index) { return ready_events[index].readiness; }
-
 static void record_signal(int number) {
   int saved = errno;
   __atomic_fetch_or(__atomic_load_n(&pending_signals, __ATOMIC_ACQUIRE), UINT64_C(1) << number, __ATOMIC_SEQ_CST);
@@ -187,26 +65,17 @@ static void record_signal(int number) {
   errno = saved;
 }
 
-bool open_signal_pipe(void) {
+int32_t open_signal_pipe(void) {
   int ends[2];
-  if (open_private_pipe(ends) != 0) return false;
+  if (open_private_pipe(ends) != 0) return -1;
   sigemptyset(&signal_set);
   for (int index = 0; index < 2; index++) {
     int flags = fcntl(ends[index], F_GETFL);
-    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0) {
-      close(ends[0]);
-      close(ends[1]);
-      return false;
-    }
+    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0) return -1;
   }
   signal_reader = ends[0];
   signal_writer = ends[1];
-  if (watch_signals()) return true;
-  close(signal_reader);
-  close(signal_writer);
-  signal_reader = -1;
-  signal_writer = -1;
-  return false;
+  return signal_reader;
 }
 
 uint64_t handle_signals(uint64_t wanted, uint64_t pending) {
