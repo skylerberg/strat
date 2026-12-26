@@ -2649,8 +2649,10 @@ tests that reach its module again.
   For `strat test`, a `.strat` file inside the current project selects that
   file's tests instead.
 - **Common flags and exit codes:** every command accepts `-C DIRECTORY`, and
-  every command except `new` accepts `--json` and `--skip-proofs`. Exit codes
-  are `0` (ok), `1` (code error), and `2` (invocation/tool error).
+  every command except `new` accepts `--json`, `--verbose` (`-v`), and
+  `--skip-proofs`. `--verbose` shows detailed compiler steps and, for `test`,
+  lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
+  (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
   `linux-arm64`, or `macos-arm64`. The C compiler must be `clang`, and
   `STRAT_CFLAGS` must name the target's headers and libraries, with `-isysroot`
