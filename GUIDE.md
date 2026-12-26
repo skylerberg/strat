@@ -1013,7 +1013,7 @@ test "termination" {
 Without `invariant power >= 1`, `while power <= limit` fails termination
 checking because `power` could be `0`.
 
-### Testing, `todo`, and `echo`
+### Testing, `todo`, and `debug.echo`
 
 - `test "name" { ... }` defines a test in a production file or test file. `strat check`
   type-checks and proves tests like ordinary functions; tests calling panicking
@@ -1053,11 +1053,12 @@ checking because `power` could be `0`.
   and `strat build --dev` build the program, which stops at the `todo` only
   when it uses the constant. `strat build` rejects any program whose `main`
   reaches a `todo` (including inside a `proof` or `theorem`).
-- **`echo expression`** prints a value of any type with its source location
-  (attached to test output or stderr) and returns the value unchanged. Wrap
-  `echo` in parentheses when used as an operand (`cents + (echo cents / 10)`).
-  `strat build` rejects reachable `echo` expressions, including one that the
-  evaluation of a reachable constant runs.
+- **`debug.echo(text)`** of `standard.debug` prints a text with the source
+  location of the call. It is a [sink](#sinks), so any function can call it.
+  `debug.show(value)` gives the text of a value of any type:
+  `debug.echo(debug.show(point))`. A test's report holds its echoes, and any
+  other program writes them to standard error, a release build included. `main`
+  can provide `debug.echo` to send them elsewhere.
 
 ## 5. Error Handling and Capabilities
 
@@ -1202,12 +1203,11 @@ operation's clause.
 | `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
 | `main_thread.Hold` | Keeping a task on the main thread ([Chapter 9](#the-main-thread)) | `tasks.SeededTasks` |
-| `log.record`, `log.enabled` | Structured logging | `log.DiscardLog` |
 | `panic` | Crashing the process | None (uncatchable) |
 | `run_forever` | Unproven termination | None |
 
 The set `time.Clock` joins `time.Read` and `time.sleep`. The sets `console.All`,
-`files.All`, `network.All`, `processes.All` and `log.All` hold every capability
+`files.All`, `network.All` and `processes.All` hold every capability
 of their module.
 
 `simulation.World` deterministically simulates files, networking, processes,
@@ -1348,7 +1348,8 @@ A *sink capability* is a write-only operation that any function can call, for
 output that never affects a result, such as progress or tracing.
 `sink capability fn` declares one, and `sink capability Name = first, second`
 declares a set of sinks. A caller lists no sink in `can` and needs no grant for
-one. Without a provider, a call does nothing.
+one. Without a provider, a call does nothing, except that `debug.echo` has a
+default implementation.
 
 A sink returns `Unit`. It takes no `mut` parameter and no function with
 effects, and `requires` is the only clause it can have. The method that
@@ -1418,6 +1419,11 @@ Pass cheap values to a sink and let the implementation format them. Where
 building a value is expensive, take a function such as `build: fn() -> Record`,
 which no one calls without a provider. A constant is evaluated without
 providers.
+
+`standard.log` writes structured records to the sink `log.record`.
+`log.information("started", fields: [])` needs no capability, and the program
+writes records only if `main` provides the sink:
+`provide log.record from log.ConsoleLog(minimum: log.Level.Information, format: log.Format.Json) { ... }`.
 
 ## 6. Packages, Modules, and Collections
 
@@ -1764,6 +1770,11 @@ Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
 `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`,
 `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
+
+The bound `simd.Lane` of `standard.simd` holds for the ten fixed-width numeric
+types, `Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, and `Float64`. Each of the
+four numeric bounds implies `simd.Lane`. `sizeof` accepts a type parameter
+with any of the five.
 
 The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
 
@@ -2731,6 +2742,19 @@ the one at its own root:
 foreign = ["acme.sqlite"]
 ```
 
+A name that ends in `.framework` names a framework of the macOS SDK:
+
+```toml
+[foreign]
+"objc/message.h" = ["objc", "AppKit.framework"]
+```
+
+A build for Linux skips frameworks, so one manifest serves both systems. The C
+code must then leave out the calls, for example with `#ifdef __APPLE__`. If a
+call remains, the build fails and names the frameworks that it skipped. A
+library that only Linux has fails a build for macOS. A companion is a C file.
+It can call Objective-C through `objc_msgSend`.
+
 Approval trusts the whole package. Its C can reach the system without
 declaring `system.foreign_io`, so a grant such as `"acme.sqlite" = []` does not confine
 it, and a false `ensures` in it can make a false proof anywhere in the project.
@@ -2772,7 +2796,7 @@ tests that reach its module again.
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
 | `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev] [--target TARGET] [FILE]` | Release build; rejects reachable `todo` or `echo` |
+| `strat build [-o PATH] [--dev] [--target TARGET] [FILE]` | Release build; rejects reachable `todo` |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file
