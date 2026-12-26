@@ -1,0 +1,187 @@
+use backend.interpreter.faults
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.signature
+use backend.ssa
+use backend.ssa.exposure
+use backend.symbol
+use standard.numbers.integers
+use support.tables
+
+type Outcome =
+  | Single(value: values.Value)
+  | Results(values: List[values.Value])
+
+type Computed(outcome: Outcome, time: UInt64)
+
+public type Frame(
+  symbol: symbol.Symbol,
+  computed: List[Option[Computed]],
+  entered_at: List[UInt64],
+  time: UInt64,
+  block: tables.Id[ssa.Block],
+  position: UInt64,
+  slots: List[tables.Id[objects.Object]],
+  arguments: List[values.Value],
+  unchanged_parameters: List[Bool],
+  writes_at_entry: UInt64,
+)
+
+public fn Frame.create(
+  symbol: symbol.Symbol, function: ssa.Function, memory: mut objects.Memory, arguments: List[values.Value],
+) -> Frame
+  uses Panic
+{
+  var slots: List[tables.Id[objects.Object]] = List.with_capacity(function.slots().length())
+  for (bytes, alignment) in function.slots().entries() { mut slots.push(mut memory.reserve_slot(bytes, alignment)) }
+  var frame = Frame(
+    symbol, computed: List.filled(None, count: function.nodes().length()),
+    entered_at: List.filled(0, count: function.blocks().length()), time: 0, block: tables.Id(0), position: 0, own slots,
+    arguments: copy arguments, unchanged_parameters: exposure.list_unchanged_parameters(function.signature()),
+    writes_at_entry: memory.write_count(),
+  )
+  mut frame.enter(function, tables.Id(0), arguments: [])
+  own frame
+}
+
+public fn Frame.leave(own self, function: ssa.Function, memory: mut objects.Memory) -> Result[Unit, faults.Fault]
+  uses Panic
+{
+  for (place, ..) in function.signature().effects() {
+    let Parameter(position) = place.root else { continue }
+    if place.path.contains(signature.PathStep.Pointee) { continue }
+    if place.path.first() is Some(Bytes(offset, length)) && self.arguments.get(position) is Some(Word(pointer)) {
+      let start = pointer with (address: integers.wrapping_add(pointer.address, offset))
+      self.require_unchanged(position, memory, start, count: length)?
+    }
+  }
+  for slot in self.slots { mut memory.end(slot) }
+  Ok(Unit)
+}
+
+fn Frame.require_unchanged(
+  self, position: UInt64, memory: objects.Memory, pointer: objects.Pointer, count: UInt64,
+) -> Result[Unit, faults.Fault]
+  uses Panic
+{
+  let is_changed = self.unchanged_parameters.get(position) == Some(true) && memory.is_written_after(pointer, count, self.writes_at_entry)
+  if is_changed { Err(faults.Fault.ChangedParameter(position)) } else { Ok(Unit) }
+}
+
+public fn Frame.require_unchanged_source(
+  self, function: ssa.Function, memory: objects.Memory, address: tables.Id[ssa.Node], pointer: objects.Pointer, count: UInt64,
+) -> Result[Unit, faults.Fault]
+  uses Panic
+  requires function.nodes().knows(address)
+{
+  if function.describe_address(address).object is Received(position) {
+    self.require_unchanged(position, memory, pointer, count)
+  } else {
+    Ok(Unit)
+  }
+}
+
+public fn Frame.enter(mut self, function: ssa.Function, block: tables.Id[ssa.Block], arguments: List[values.Value])
+  uses Panic
+{
+  self.time += 1
+  self.entered_at[block.index] = self.time
+  self.block = block
+  self.position = 0
+  for parameter, argument in function.blocks().entries()[block.index].parameters.zip(arguments) {
+    mut self.record(parameter, Outcome.Single(argument))
+  }
+}
+
+fn Frame.record(mut self, node: tables.Id[ssa.Node], outcome: own Outcome)
+  uses Panic
+{
+  self.computed[node.index] = Some(Computed(own outcome, time: self.time))
+}
+
+public fn Frame.finish(mut self, node: tables.Id[ssa.Node], value: Option[values.Value])
+  uses Panic
+{
+  mut self.record(node, if value is Some(produced) { Outcome.Single(produced) } else { Outcome.Results([]) })
+  self.position += 1
+}
+
+public fn Frame.finish_call(mut self, node: tables.Id[ssa.Node], results: List[values.Value])
+  uses Panic
+{
+  mut self.record(node, Outcome.Results(copy results))
+  self.position += 1
+}
+
+fn Frame.recall(self, function: ssa.Function, node: tables.Id[ssa.Node]) -> Option[view Outcome]
+  uses Panic
+  requires function.nodes().knows(node)
+{
+  let Some(computed) = self.computed[node.index] else { return None }
+  let is_current = match function.definition(node) {
+    From(point) => computed.time >= self.entered_at[point.block]
+    Everywhere | Nowhere => true
+  }
+  if is_current { Some(computed.outcome) } else { None }
+}
+
+public fn Frame.read(
+  mut self, function: ssa.Function, memory: objects.Memory, node: tables.Id[ssa.Node],
+) -> Result[values.Value, faults.Fault]
+  uses Panic
+  requires function.nodes().knows(node)
+  decreases node.index, 1
+{
+  if self.recall(function, node) is Some(outcome) {
+    return if outcome is Single(value) { Ok(value) } else { Err(faults.Fault.WrongType(node)) }
+  }
+  let (operator, operands) = function.node(node)
+  let value = match operator {
+    Argument(position, ..) => self.arguments[position]
+    ResultAddress => self.arguments[0]
+    Result(position, ..) => {
+      let produced = if self.recall(function, operands[0]) is Some(Results(values: results)) { copy results.get(position) } else { None }
+      produced.ok_or(faults.Fault.WrongType(node))?
+    }
+    _ => (mut self.read_operands(function, memory, node))?.evaluate(operator, memory, self.slots)?
+  }
+  mut self.record(node, Outcome.Single(value))
+  Ok(value)
+}
+
+public fn Frame.read_word(
+  mut self, function: ssa.Function, memory: objects.Memory, node: tables.Id[ssa.Node],
+) -> Result[objects.Pointer, faults.Fault]
+  uses Panic
+  requires function.nodes().knows(node)
+{
+  match (mut self.read(function, memory, node))? {
+    Word(pointer) => Ok(pointer)
+    Undefined(..) => Err(faults.Fault.UndefinedValue(node))
+    Vector(_) => Err(faults.Fault.WrongType(node))
+  }
+}
+
+public fn Frame.read_operands(
+  mut self, function: ssa.Function, memory: objects.Memory, node: tables.Id[ssa.Node],
+) -> Result[values.Operands, faults.Fault]
+  uses Panic
+  requires function.nodes().knows(node)
+  decreases node.index, 0
+{
+  let operands = function.node(node).operands
+  var read: List[values.Value] = List.with_capacity(operands.length())
+  for position in 0..operands.length() { mut read.push((mut self.read(function, memory, operands[position]))?) }
+  Ok(values.Operands(node, values: own read))
+}
+
+public fn Frame.read_all(
+  mut self, function: ssa.Function, memory: objects.Memory, nodes: List[tables.Id[ssa.Node]],
+) -> Result[List[values.Value], faults.Fault]
+  uses Panic
+  requires ssa.names_nodes(nodes, count: function.nodes().length())
+{
+  var read: List[values.Value] = List.with_capacity(nodes.length())
+  for position in 0..nodes.length() { mut read.push((mut self.read(function, memory, nodes[position]))?) }
+  Ok(own read)
+}

@@ -70,12 +70,24 @@ of alternatives, even when the body sees one set of IDs.
 ## Function boundaries
 
 A header carries identity, source, visibility and test membership.
-The declaration kind owns every parent reference. A provider's operation
-implementation has a receiver and a contract substitution. Validate the
-correspondence once against the complete operation set. A helper can
-have a receiver without satisfying any operation. A test names the test
-providers selected for it. Keep system providers in the built-in provider
+The declaration kind owns every parent reference. A capability method is a
+function whose kind names the capability that it implements. Validate its
+signature once against that capability. A type satisfies a capability set
+when it implements every member, so no declaration relates a type to a set.
+A provider records the selected method for each capability. A member test
+names its test group. The group's block runs the test with the capabilities
+that enclose the statement. Keep default providers in the built-in provider
 catalog. Capture only their selected identities in the capability.
+
+Expand every capability set during resolution. Requirements, callees, costs
+and bindings then name atomic capabilities only. Keep the declaration of a
+set for other modules and for invalidation.
+
+Pack the providers of a call when lowering it to MIR. A function with runtime
+capabilities receives one hidden pointer to a struct with one slot for each
+capability. Markers and `panic` need no slot. The operations of `tasks.Run`
+and of `streams.Handles` are internal to the standard library and always share
+a provider, so each of the two sets takes one slot.
 
 A function's full contract owns expressions with local references.
 A callback contract uses its own parameter bindings and can refer to
@@ -128,7 +140,8 @@ A break must allow a second loop to resume from the advanced cursor.
 |---|---|
 | `Read`, `Move`, `BorrowMut` | How this occurrence uses storage |
 | `Copy` | An explicit copy with its cost and possible retained views |
-| `Widen`, `Refine` | The checked change of type and any refinement obligation |
+| `Widen` | A checked change to a sum, a larger variant union or the base of a refinement |
+| `Refine` | Construction of a named refinement and the obligation of its invariants. The type checker decides variant membership from the control flow, so no conversion restricts the variants of a sum |
 | `ToView` | A view of an existing place or a materialized value |
 | `ToOwned` | Acquisition of the computed value into owned storage |
 | `RequireCopy` | An owned position reads a place without `own`. The source must stay available, so the type must be plain |
@@ -298,7 +311,7 @@ for edits and integration tests for observable language behavior.
 | Two equally valued array lengths with different names | Editing the newly referenced constant invalidates the user. Editing the old one does not. |
 | Explicit type argument inserted before the source type changes | The explicit call fails. The inferred call adapts. |
 | Unchanged method body after an owner bound changes | The call rechecks against the new bound. |
-| Two operations reorder, then a third is added | Existing calls retain their targets. Incomplete implementations fail. |
+| Two operations reorder, then a third is added | Existing calls retain their targets. A provider that lacks the added operation fails. |
 | A transparent proof body changes | Clients unfolding its equation reprove. Clients of an opaque proof depend on its contract. |
 | A callback gains an erased parameter | Proof traversal sees its argument. Runtime evaluation skips it. |
 | Nested callback writes a sibling's capture | The prover loses stale facts. Forwarding alone leaves the callback binding intact. |
@@ -335,3 +348,13 @@ claim in its owning pass as the corresponding operation lands.
 - Slicing an array yields a list of its element type. Reject nonsequences.
 - Canonicalize each capability once. An unconditional requirement subsumes
   a conditional requirement for the same capability.
+
+## Retired capability declarations
+
+A `capability` block, an `impl capability` block and `test provide` remain
+in the source until the migration to atomic capabilities. The frontend
+declares each operation of a block as an atomic capability and the block as a
+capability set. It declares each method of an `impl` block as a capability
+method. `Implementation` retains the header of an `impl` block.
+`TestProvider` retains a `test provide` declaration. The migration removes
+both kinds.

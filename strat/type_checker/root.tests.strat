@@ -4,10 +4,12 @@ use declarations.names
 use diagnostics.front_diagnostics
 use parser
 use support.diagnostic
+use support.format
 use support.path
 use support.source
 use support.testing
 use type_checker.inference_diagnostics as inference
+use type_checker.interface_diagnostics as interface
 use type_checker.parsed
 use type_checker.resolve
 use type_checker.visibility
@@ -81,12 +83,13 @@ fn ResolvedFile.function_id(self) -> identity.DefinitionId.Function
 
 type Fixture(
   definitions: Map[identity.StableKey, core.Definition],
+  methods: List[(identity.DefinitionId.Type, identity.DefinitionId.Function)],
   reads: List[identity.StableKey],
   fail: Bool,
 )
 
 fn Fixture.empty() -> Fixture {
-  Fixture(definitions: [:], reads: [], fail: false)
+  Fixture(definitions: [:], methods: [], reads: [], fail: false)
 }
 
 impl capability CoreInput for Fixture {
@@ -96,13 +99,9 @@ impl capability CoreInput for Fixture {
     Ok(mut self.definitions.take(key))
   }
 
-  fn list_operations(mut self, capability: identity.DefinitionId.Capability) -> Result[List[identity.DefinitionId.Operation], Unit] {
+  fn list_capability_methods(mut self, owner: identity.DefinitionId.Type) -> Result[List[identity.DefinitionId.Function], Unit] {
     if self.fail { return Err(Unit) }
-    var operations: List[identity.DefinitionId.Operation] = []
-    for _, definition in self.definitions {
-      if definition is Operation(header, owner, ..) && owner == capability { mut operations.push(header.id) }
-    }
-    Ok(own operations)
+    Ok(self.methods.filter_map(fn((implementing, method)) { if implementing == owner { Some(method) } else { None } }))
   }
 }
 
@@ -119,8 +118,15 @@ fn check_prepared(
   var inputs = Inputs(program: own loaded, selected: [:])
   for key in absent_members { mut inputs.selected.insert(key, None) }
   var fixture = Fixture.empty()
+  for id, function in inputs.program.functions {
+    mut inputs.selected.insert(id.stable_key(), Some(id))
+    if function.kind is CapabilityMethod(owner, ..) { mut fixture.methods.push((owner, id)) }
+  }
+  for id, _ in inputs.program.capabilities { mut inputs.selected.insert(id.stable_key(), Some(id)) }
+  for id, _ in inputs.program.capability_sets { mut inputs.selected.insert(id.stable_key(), Some(id)) }
+  var expanded = copy resolutions
   let batch = provide CoreInput from mut fixture {
-    check_batch(pending, declarations, files, resolutions, mut inputs)
+    check_batch(pending, declarations, files, mut expanded, mut inputs)
   }
   if !fixture.reads.is_empty() {
     Panic.crash("expected no requests in a prepared batch, got ${fixture.reads.length()}")
@@ -137,6 +143,26 @@ fn ResolvedFile.check(
 {
   let checked = check_prepared(pending, self.declarations, self.files, self.resolutions, own loaded, absent_members: [])
   own checked.program
+}
+
+fn show_failures(declarations: names.DeclarationTable, failures: List[CheckFailure]) -> String {
+  var messages: List[String] = []
+  for failure in failures {
+    let descriptions = match failure.reason {
+      Rejected(items) => inference.describe_unique(declarations, items)
+      InvalidDeclaration(item) => [interface.describe_interface(declarations, item)]
+      MissingInput => {
+        mut messages.push("missing input for ${declarations.show(failure.id)}")
+        []
+      }
+      Blocked(callee) => {
+        mut messages.push("blocked by ${declarations.show(callee)}")
+        []
+      }
+    }
+    for description in descriptions { mut messages.push("${declarations.show(failure.id)}: ${description.code.name()}") }
+  }
+  format.join(messages, separator: "; ")
 }
 
 internal fn check_library(text: String, module: path.ModulePath) -> core.Program
@@ -160,11 +186,23 @@ internal fn checked_against(text: String, library: own core.Program) -> core.Def
 {
   let input = resolve_source(text)
   let id = input.function_id()
-  let Ok(program) = input.check(input.files.sources.list_ids(), loaded: own library) else {
-    Panic.crash("expected a checked function, got a failed check")
+  let program = match input.check(input.files.sources.list_ids(), loaded: own library) {
+    Ok(checked) => own checked
+    Err(errors) => Panic.crash("expected a checked function, got ${show_failures(input.declarations, errors)}")
   }
   var functions = own program.functions
   (mut functions.take(id)).expect("expected the checked function in the program")
+}
+
+test "a missing variant of a pending type is an unknown name" uses Panic {
+  var input = resolve_source("type Mark = On | Dim\nfn read() -> Mark.Off { todo }")
+  let outcome = mut input.resolutions.bind_inputs(
+    input.files.sources.list_ids(), input.declarations, visibility.PackageGraph.default(), core.Program.empty(), [:],
+  )
+  let Err(Rejected(failures)) = outcome else { Panic.crash("expected an unknown name") }
+  if failures.length() != 1 || !(failures[0].diagnostics.first() is Some(Unknown(..))) {
+    Panic.crash("expected one unknown name, got ${failures.length()} failures")
+  }
 }
 
 test "a function result reads its parameter by local ID" uses Panic, RunForever {
@@ -323,15 +361,15 @@ test "an implementation helper depends on capability membership without targetin
     }
     """)
   let ids = input.files.sources.list_ids()
-  let Some(capability) = ids.find(fn(id) { id is Capability(_) }) else {
-    Panic.crash("expected a capability, got none")
+  let Some(implementation) = ids.find(fn(id) { id is Implementation(_) }) else {
+    Panic.crash("expected an implementation, got none")
   }
-  let Some(helper) = ids.find(fn(id) { id is Helper(_) }) else {
+  let Some(helper) = ids.find(fn(id) { id is Function(_) }) else {
     Panic.crash("expected a helper, got none")
   }
   let dependencies = input.resolutions.read(helper).selections.signature
-  if !dependencies.contains(capability) || dependencies.any(fn(id) { id is Operation(_) }) {
-    Panic.crash("expected a dependency on Read without an operation, got ${dependencies.length()} dependencies")
+  if !dependencies.contains(implementation) || dependencies.any(fn(id) { id is Capability(_) }) {
+    Panic.crash("expected a dependency on the implementation without a capability, got ${dependencies.length()} dependencies")
   }
 }
 
@@ -689,8 +727,9 @@ test "a known method without a prepared definition fails the batch" uses Panic, 
   var inputs = Inputs.empty()
   mut inputs.selected.insert(ids[2].stable_key(), Some(ids[2]))
   var fixture = Fixture.empty()
+  var expanded = copy input.resolutions
   let batch = provide CoreInput from mut fixture {
-    check_batch([ids[0], ids[1]], input.declarations, input.files, input.resolutions, mut inputs)
+    check_batch([ids[0], ids[1]], input.declarations, input.files, mut expanded, mut inputs)
   }
   if !fixture.reads.is_empty() { Panic.crash("expected no reads of a selected key, got ${fixture.reads.length()}") }
   let Err(errors) = batch.program else {
@@ -809,16 +848,6 @@ test "an associated constructor applies the explicit owner argument to Self" use
   {
     Panic.crash("expected Box[Bool].make and a Bool projection, got ${substitution.length()} arguments and ${projections.length()} projections with different results")
   }
-}
-
-test "a method type argument fixes the type of its value argument" uses Panic, RunForever {
-  let text = """
-    type Box[Item](value: Item)
-    fn caller() { Box(true).accept[Int64](false) }
-    fn Box[Item].accept[Other](self, value: Other) {}
-    """
-  let reported = expect_rejection(text, diagnostic.TypesCode.Mismatch)
-  testing.expect_start(reported, text, at: "false")
 }
 
 test "a mutable local retains its identity across assignment and return" uses Panic, RunForever {
@@ -1034,7 +1063,8 @@ test "a repeated method chain reads each selected definition once and skips load
         Rejected(errors) => Panic.crash("expected a bound call to start, got ${errors.length()} failures")
       }
     }
-    check_batch([caller], input.declarations, input.files, input.resolutions, mut inputs)
+    var expanded = copy input.resolutions
+    check_batch([caller], input.declarations, input.files, mut expanded, mut inputs)
   }
   let reads = fixture.reads
   let Ok(checked) = batch.program else { Panic.crash("expected both chains to check, got a failed batch") }
@@ -1054,8 +1084,9 @@ test "two failed callers share the same absent method lookup" uses Panic, RunFor
   let ids = input.files.sources.list_ids()
   var inputs = Inputs.empty()
   var fixture = Fixture.empty()
+  var expanded = copy input.resolutions
   let batch = provide CoreInput from mut fixture {
-    check_batch(ids, input.declarations, input.files, input.resolutions, mut inputs)
+    check_batch(ids, input.declarations, input.files, mut expanded, mut inputs)
   }
   let reads = fixture.reads
   let Err(errors) = batch.program else { Panic.crash("expected two unknown methods, got a checked batch") }
@@ -1076,8 +1107,9 @@ test "a failed read leaves no absence and stops further lookups" uses Panic, Run
   var inputs = Inputs.empty()
   var fixture = Fixture.empty()
   fixture.fail = true
+  var expanded = copy input.resolutions
   let batch = provide CoreInput from mut fixture {
-    check_batch(input.files.sources.list_ids(), input.declarations, input.files, input.resolutions, mut inputs)
+    check_batch(input.files.sources.list_ids(), input.declarations, input.files, mut expanded, mut inputs)
   }
   let Err(errors) = batch.program else { Panic.crash("expected an input failure, got a completed batch") }
   if !(errors.first() is Some((reason: MissingInput, ..))) || !inputs.selected.is_empty() || fixture.reads.length() != 1 {
@@ -1243,7 +1275,7 @@ test "a method used in a contract and another in a body have separate selections
     fn valid(flag: Flag) -> Bool
       requires flag.allowed()
     { flag.read() }
-    fn Flag.allowed(self) -> Bool { true }
+    fn Flag.allowed(self) -> Bool cost allocations == 0 { true }
     fn Flag.read(self) -> Bool { true }
     """)
   let ids = input.files.sources.list_ids()
@@ -1275,74 +1307,78 @@ test "a constant initializer selects its callee in the body" uses Panic, RunFore
 test "a rebound contract call replaces its callee even when the return type stays Bool" uses Panic, RunForever {
   let previous = checked_program("""
     fn valid() requires before() {}
-    fn before() -> Bool { true }
-    fn after() -> Bool { true }
+    fn before() -> Bool cost allocations == 0 { true }
+    fn after() -> Bool cost allocations == 0 { true }
     """)
   let edited = resolve_source("""
     fn valid() requires after() {}
-    fn before() -> Bool { true }
-    fn after() -> Bool { true }
+    fn before() -> Bool cost allocations == 0 { true }
+    fn after() -> Bool cost allocations == 0 { true }
     """)
   let ids = edited.files.sources.list_ids()
   let clean = check_prepared(ids, edited.declarations, edited.files, edited.resolutions, core.Program.empty(), [])
   let incremental = check_prepared([ids[0]], edited.declarations, edited.files, edited.resolutions, own previous, [])
   if clean.program is Err(_) || incremental.program is Err(_) { Panic.crash("expected both checks to succeed, got a failed batch") }
   let actual = incremental.selections[ids[0]]
-  if actual != clean.selections[ids[0]] || !actual.signature.contains(ids[2]) || actual.signature.contains(ids[1]) {
+  if !actual.equals(clean.selections[ids[0]]) || !actual.signature.contains(ids[2]) || actual.signature.contains(ids[1]) {
     Panic.crash("expected the clean contract dependency on after, got ${actual.signature.length()} dependencies")
   }
 }
 
 test "a loaded test provider selects its prerequisites before the runner" uses Panic, RunForever {
   let input = resolve_source("""
-    capability Alpha {}
-    capability Beta {}
+    capability Alpha { fn one() }
+    capability Beta { fn two() }
     test provide Alpha(run) { provide Alpha from Fixed() { run() } }
     test provide Beta(run) uses Alpha { provide Beta from Fixed() { run() } }
     test "uses beta" uses Beta {}
     type Fixed()
-    impl capability Alpha for Fixed {}
-    impl capability Beta for Fixed {}
+    impl capability Alpha for Fixed { fn one(self) {} }
+    impl capability Beta for Fixed { fn two(self) {} }
     """)
   let ids = input.files.sources.list_ids()
   let clean = check_prepared(ids, input.declarations, input.files, input.resolutions, core.Program.empty(), [])
-  let test_id = ids[4]
-  if !(test_id is Test(_)) { Panic.crash("expected a test at index four") }
+  let Some(test_id) = ids.find(fn(id) { id is Test(_) }) else { Panic.crash("expected a test") }
+  if !(test_id is Test(_)) { Panic.crash("expected a test identity") }
+  let provider_ids = ids.filter(fn(id) { id is TestProvider(_) })
   let Ok(program) = own clean.program else { Panic.crash("expected both test providers to check") }
   let providers = copy program.tests[test_id].providers
-  if providers.length() != 2 || providers[0].stable_key() != ids[2].stable_key() || providers[1].stable_key() != ids[3].stable_key() {
+  if providers.length() != 2 || providers[0].stable_key() != provider_ids[0].stable_key()
+    || providers[1].stable_key() != provider_ids[1].stable_key() {
     Panic.crash("expected Alpha then Beta, got ${providers.length()} providers in another order")
   }
   let checked = check_prepared([test_id], input.declarations, input.files, input.resolutions, own program, [])
   let Ok(updated) = checked.program else { Panic.crash("expected a checked test with loaded providers") }
-  if updated.tests[test_id].providers != providers || checked.selections[test_id] != clean.selections[test_id] {
+  if updated.tests[test_id].providers != providers || !checked.selections[test_id].equals(clean.selections[test_id]) {
     Panic.crash("expected both loaded providers in the same order and with the same dependencies")
   }
 }
 
-test "an implementation method depends on its operation and implementation" uses Panic, RunForever {
+test "a capability method records the capability that it implements" uses Panic, RunForever {
   let input = resolve_source("""
-    capability Read {
-      fn read() -> Bool
-    }
+    capability fn read() -> Bool
     type Value()
-    impl capability Read for Value {
-      fn read(self) -> Bool { true }
-      fn helper(self) -> Bool { false }
+    capability fn Value.peek(self) -> Bool
+      implements read
+    {
+      true
     }
+    fn Value.helper(self) -> Bool { false }
     """)
   let ids = input.files.sources.list_ids()
   let batch = check_prepared(ids, input.declarations, input.files, input.resolutions, core.Program.empty(), [])
-  let Ok(program) = batch.program else { Panic.crash("expected a complete implementation, got a failed batch") }
-  for id, method in program.implementation_methods {
-    let dependencies = batch.selections[id].signature
-    if !dependencies.contains(method.owner) || !dependencies.contains(method.operation) {
-      Panic.crash("expected the operation and implementation in ${dependencies.length()} dependencies")
-    }
-    if program.helpers.length() != 1 { Panic.crash("expected a separate helper, got ${program.helpers.length()}") }
-    return
+  let Ok(program) = batch.program else { Panic.crash("expected a checked capability method, got a failed batch") }
+  var methods: List[(identity.DefinitionId.Function, identity.DefinitionId.Capability)] = []
+  for id, function in program.functions {
+    if function.kind is CapabilityMethod(implemented, ..) { mut methods.push((id, implemented)) }
   }
-  Panic.crash("expected a method in the implementation, got none")
+  if methods.length() != 1 || program.functions.length() != 2 {
+    Panic.crash("expected one capability method and one helper, got ${methods.length()} of ${program.functions.length()}")
+  }
+  let (method, implemented) = methods[0]
+  if !batch.selections[method].signature.contains(implemented) {
+    Panic.crash("expected the implemented capability in the method's signature dependencies")
+  }
 }
 
 test "a capability call targets a typed operation in the test body" uses Panic, RunForever {
@@ -1360,7 +1396,7 @@ test "a capability call targets a typed operation in the test body" uses Panic, 
   let batch = check_prepared(ids, input.declarations, input.files, input.resolutions, core.Program.empty(), [])
   let Ok(program) = batch.program else { Panic.crash("expected a checked operation call, got a failed batch") }
   for id, declaration in program.tests {
-    let Some((kind: Assert(Compiled(condition: (kind: Call((callee: Capability(operation, ..), ..)), ..), ..)), ..)) =
+    let Some((kind: Assert(Compiled(condition: (kind: Call((callee: Capability(capability: operation, ..), ..)), ..), ..)), ..)) =
       declaration.body.statements.first() else { Panic.crash("expected a capability call, got another condition") }
     let selected = batch.selections[id]
     if !selected.body.contains(operation) || selected.signature.contains(operation) {
@@ -1371,49 +1407,89 @@ test "a capability call targets a typed operation in the test body" uses Panic, 
   Panic.crash("expected a test, got none")
 }
 
-test "a pending implementation selects loaded operations and receiver methods like a clean check" uses Panic, RunForever {
-  let input = resolve_source("""
-    capability Toggle { fn flip() }
+test "a provider with a mut self method records mutable access" uses Panic, RunForever {
+  let function = checked_function("""
+    fn caller() {
+      var flag = Flag()
+      provide flip from mut flag { flip() }
+    }
+    capability fn flip()
     type Flag()
-    impl capability Toggle for Flag { fn flip(mut self) {} }
+    capability fn Flag.toggle(mut self) implements flip {}
     """)
-  let ids = input.files.sources.list_ids()
-  let clean = check_prepared(ids, input.declarations, input.files, input.resolutions, core.Program.empty(), [])
-  let Ok(program) = own clean.program else { Panic.crash("expected a complete implementation") }
-  let Some(owner) = ids.find(fn(id) { id is Implementation(_) }) else { Panic.crash("expected an implementation") }
-  if !(owner is Implementation(_)) { Panic.crash("expected an implementation ID") }
-  let incremental = check_prepared([owner], input.declarations, input.files, input.resolutions, own program, [])
-  let Ok(checked) = incremental.program else { Panic.crash("expected the implementation to use loaded operations") }
-  let selected = incremental.selections[owner]
-  if selected != clean.selections[owner] || !selected.signature.any(fn(id) { id is Operation(_) })
-    || !selected.signature.any(fn(id) { id is ImplementationMethod(_) })
-  { Panic.crash("expected the same operation and receiver dependencies, got ${selected.signature.length()} dependencies") }
-  if !(checked.implementations[owner].receiver is Mutable(_)) {
-    Panic.crash("expected the loaded method to require a mutable receiver")
+  let Written(body: (value: Some((kind: Provide(providers, ..), ..)), ..), ..) = function.body else {
+    Panic.crash("expected a provider expression")
+  }
+  if !(providers[0].receiver is Mutable(_)) { Panic.crash("expected mutable access to the provider") }
+}
+
+test "a provider of a set must implement each capability in it" uses Panic, RunForever {
+  let input = resolve_source("""
+    capability fn read() -> Bool
+    capability fn next() -> Bool
+    capability Reading = read, next
+    type Value()
+    capability fn Value.read(self) -> Bool implements read { true }
+    fn caller() { provide Reading from Value() {} }
+    """)
+  let Err(errors) = input.check(input.files.sources.list_ids(), core.Program.empty()) else {
+    Panic.crash("expected a missing implementation")
+  }
+  if errors.length() != 1 || !(errors[0].reason is Rejected(items) && items.first() is Some(MissingImplementation(name: "next", ..))) {
+    Panic.crash("expected a missing implementation of next, got ${errors.length()} failures")
   }
 }
 
-test "an added capability operation invalidates an incomplete implementation" uses Panic, RunForever {
-  let previous = checked_program("""
-    capability Read { fn read() -> Bool }
-    type Value()
-    impl capability Read for Value { fn read(self) -> Bool { true } }
+test "a capability set cannot contain itself" uses Panic, RunForever {
+  let input = resolve_source("""
+    capability First = Second
+    capability Second = First
     """)
-  let edited = resolve_source("""
-    capability Read {
-      fn read() -> Bool
-      fn next() -> Bool
+  let Err(errors) = input.check(input.files.sources.list_ids(), core.Program.empty()) else {
+    Panic.crash("expected a cyclic set to be rejected")
+  }
+  if !errors.all(fn(error) { error.reason is InvalidDeclaration(CyclicCapabilitySet) }) {
+    Panic.crash("expected only cyclic sets, got ${errors.length()} failures")
+  }
+}
+
+test "a type implements a capability once" uses Panic, RunForever {
+  let input = resolve_source("""
+    capability fn read() -> Bool
+    type Value()
+    capability fn Value.first(self) -> Bool implements read { true }
+    capability fn Value.second(self) -> Bool implements read { false }
+    """)
+  let Err(errors) = input.check(input.files.sources.list_ids(), core.Program.empty()) else {
+    Panic.crash("expected the second implementation to be rejected")
+  }
+  if errors.length() != 1 || !(errors[0].reason is InvalidDeclaration(ImplementedTwice(..))) {
+    Panic.crash("expected one repeated implementation, got ${errors.length()} failures")
+  }
+}
+
+test "a member test receives the capabilities of its enclosing provide expressions" uses Panic, RunForever {
+  let input = resolve_source("""
+    capability fn read() -> Bool
+    type Value()
+    capability fn Value.read(self) -> Bool implements read { true }
+    test group "values" {
+      provide read from Value() {
+        test "inner" { assert read() }
+      }
     }
-    type Value()
-    impl capability Read for Value { fn read(self) -> Bool { true } }
     """)
-  let ids = edited.files.sources.list_ids()
-  let pending = ids.filter(fn(id) { id is Capability(_) | Operation(_) | Implementation(_) })
-  let Err(incremental) = edited.check(pending, own previous) else { Panic.crash("expected a missing operation after the edit") }
-  let Err(clean) = edited.check(ids, core.Program.empty()) else { Panic.crash("expected the clean check to reject the missing operation") }
-  if incremental.length() != 1 || !(incremental[0].reason is InvalidDeclaration(MissingMethod(name: "next", ..)))
-    || incremental != clean
-  { Panic.crash("expected one missing next method, got ${incremental.length()} incremental and ${clean.length()} clean failures") }
+  let program = match input.check(input.files.sources.list_ids(), core.Program.empty()) {
+    Ok(checked) => own checked
+    Err(errors) => Panic.crash("expected the test group to check, got ${show_failures(input.declarations, errors)}")
+  }
+  for _, member in program.tests {
+    if !(member.membership is Grouped(_)) || member.capabilities.members.length() != 1 {
+      Panic.crash("expected a grouped test with one capability, got ${member.capabilities.members.length()}")
+    }
+    return
+  }
+  Panic.crash("expected a member test, got none")
 }
 
 test "a method cannot implement an operation with a different result" uses Panic, RunForever {
@@ -1455,27 +1531,28 @@ test "a pattern projection reads the loaded payload type once and selects it in 
   mut inputs.program.insert(copy program.find(ids[1]).expect("expected the envelope type"))
   var fixture = Fixture.empty()
   mut fixture.definitions.insert(ids[0].stable_key(), copy program.find(ids[0]).expect("expected the payload type"))
+  var expanded = copy input.resolutions
   let batch = provide CoreInput from mut fixture {
-    check_batch([caller], input.declarations, input.files, input.resolutions, mut inputs)
+    check_batch([caller], input.declarations, input.files, mut expanded, mut inputs)
   }
   let reads = fixture.reads
   if batch.program is Err(errors) { Panic.crash("expected the loaded match to check, got ${errors.length()} failures") }
   let selected = batch.selections[caller]
-  if reads != [ids[0].stable_key()] || selected != clean.selections[caller] || !selected.body.contains(ids[0]) {
+  if reads != [ids[0].stable_key()] || !selected.equals(clean.selections[caller]) || !selected.body.contains(ids[0]) {
     Panic.crash("expected a single read and the clean body selections, got ${reads.length()} reads and ${selected.body.length()} selections")
   }
 }
 
 test "a provider evaluates one temporary for multiple selected implementations" uses Panic, RunForever {
   let input = resolve_source("""
+    fn use_both() -> Bool {
+      provide First, Second from Value() { First.one() && Second.two() }
+    }
     capability First { fn one() -> Bool }
     capability Second { fn two() -> Bool }
     type Value()
     impl capability First for Value { fn one(self) -> Bool { true } }
     impl capability Second for Value { fn two(self) -> Bool { false } }
-    fn use_both() -> Bool {
-      provide First, Second from Value() { First.one() && Second.two() }
-    }
     """)
   let caller = input.function_id()
   let ids = input.files.sources.list_ids()
@@ -1491,12 +1568,15 @@ test "a provider evaluates one temporary for multiple selected implementations" 
     Panic.crash("expected one value and two implementations, got ${providers.length()} and ${provides.length()}")
   }
   for provision in provides {
-    if !clean.selections[caller].body.contains(provision.implementation) {
+    if !clean.selections[caller].body.contains(provision.method) {
       Panic.crash("expected the selected implementation in the body inputs")
     }
   }
   let incremental = check_prepared([caller], input.declarations, input.files, input.resolutions, own program, [])
-  if incremental.program is Err(_) || incremental.selections[caller] != clean.selections[caller] {
+  if incremental.program is Err(errors) {
+    Panic.crash("expected loaded providers to check, got ${show_failures(input.declarations, errors)}")
+  }
+  if !incremental.selections[caller].equals(clean.selections[caller]) {
     Panic.crash("expected identical selections with loaded providers")
   }
 }
@@ -1589,11 +1669,11 @@ test "a shared callback capability parameter infers the union of requirements" u
     fn first() uses Beta {}
     fn second() uses Alpha {}
     """)
-  let Written(body: (value: Some((kind: Call((callee: Direct(substitution, ..), uses, ..)), ..)), ..), ..) = function.body else {
+  let Written(body: (value: Some((kind: Call((callee: Direct(substitution, ..), capabilities: uses, ..)), ..)), ..), ..) = function.body else {
     Panic.crash("expected a direct call to both")
   }
   let Some(Capabilities(value, ..)) = substitution.first() else { Panic.crash("expected a capability substitution") }
-  if uses != value || value.members.length() != 2 || value != function.effects.uses
+  if uses != value || value.members.length() != 2 || value != function.effects.capabilities
   { Panic.crash("expected Alpha and Beta, got ${value.members.length()} requirements") }
 }
 
@@ -1611,10 +1691,10 @@ test "an explicitly allowed callback capability is excluded from the inferred ar
   }
   let Some(Capabilities(value, ..)) = substitution.first() else { Panic.crash("expected a capability substitution") }
   if !value.members.is_empty() { Panic.crash("expected an empty inferred argument, got ${value.members.length()} requirements") }
-  let Some((type: Function((effects: (uses, ..), ..)), ..)) = arguments.first() else {
+  let Some((type: Function((effects: (capabilities: uses, ..), ..)), ..)) = arguments.first() else {
     Panic.crash("expected a lambda as the first argument")
   }
-  if uses != function.effects.uses { Panic.crash("expected Alpha in the lambda type") }
+  if uses != function.effects.capabilities { Panic.crash("expected Alpha in the lambda type") }
 }
 
 test "a Plain method owner permits a read by value through an alias" uses Panic, RunForever {
@@ -1642,7 +1722,7 @@ test "a generic caller rejects a type that does not satisfy a numeric bound" use
 }
 
 test "an Ordered parameter supplies structural equality in the generic body" uses Panic, RunForever {
-  let function = checked_function("fn same[Item: Ordered](x: Item, y: Item) -> Bool { x == y }")
+  let function = checked_function("fn same[Item: Comparable](x: Item, y: Item) -> Bool { x == y }")
   if !(function.body is Written(body: (value: Some((kind: Compare(operator: Equal, ..), ..)), ..), ..)) {
     Panic.crash("expected structural equality through the Ordered bound")
   }
@@ -1667,8 +1747,9 @@ internal fn checked_standard_function(module: String, text: String) -> core.Defi
 {
   let input = resolve_module(text, path.make_standard_module([copy module]))
   let id = input.function_id()
-  let Ok(program) = input.check(input.files.sources.list_ids(), loaded: core.Program.empty()) else {
-    Panic.crash("expected a checked standard function, got a failed check")
+  let program = match input.check(input.files.sources.list_ids(), loaded: core.Program.empty()) {
+    Ok(checked) => own checked
+    Err(errors) => Panic.crash("expected a checked standard function, got ${show_failures(input.declarations, errors)}")
   }
   var functions = own program.functions
   (mut functions.take(id)).expect("expected the standard function")
@@ -1863,7 +1944,7 @@ test "a stored count and a pending count give the same type and signature depend
   let Some(checked) = mut loaded.functions.take(caller) else { Panic.crash("expected a pending consumer, got none") }
   let incremental = check_prepared([caller], input.declarations, input.files, input.resolutions, own loaded, [])
   let Ok(program) = incremental.program else { Panic.crash("expected the stored count to be available, got a failed check") }
-  if program.functions[caller].parameters[0].type != checked.parameters[0].type || incremental.selections[caller] != clean.selections[caller]
+  if program.functions[caller].parameters[0].type != checked.parameters[0].type || !incremental.selections[caller].equals(clean.selections[caller])
     || !clean.selections[caller].signature.any(fn(id) { id is Constant(_) }) {
     Panic.crash("expected the same type and signature reference to the count, got different results")
   }
@@ -1993,18 +2074,12 @@ test "alternatives may bind a plain value that one owns and the other views" use
     """)
 }
 
-test "a restricted method call records the variant obligation" uses Panic, RunForever {
-  let program = checked_program("""
+test "a method restricted to a variant rejects the sum as its receiver" uses Panic, RunForever {
+  let _ = expect_rejection("""
     type Message = Move(distance: UInt64) | Stop
     fn Message.read(self: Self.Move) -> UInt64 { self.distance }
     fn call(message: Message) -> UInt64 { message.read() }
-    """)
-  for _, function in program.functions {
-    if function.body is Written(body: (value: Some((kind: Call((arguments, ..)), ..)), ..), ..)
-      && arguments.first() is Some((kind: Convert(conversion: Refine, ..), type: Variants(indices, ..), ..))
-      && indices.first() is Some((index: 0)) { return }
-  }
-  Panic.crash("expected a conversion to Message.Move on the receiver, got a different argument")
+    """, diagnostic.TypesCode.Mismatch)
 }
 
 test "a variant binding retains the selected payload type" uses Panic, RunForever {
@@ -2057,6 +2132,22 @@ test "a callback postcondition relation takes both values of a mutable input" us
   if function.contract.postconditions.first() is Some((kind: Specification(Apply(function: CallbackEnsures, arguments)), ..))
     && arguments.length() == 3 && arguments.last() is Some((kind: Boolean(true), ..)) { return }
   Panic.crash("expected callback, initial value and final value, got a different relation")
+}
+
+test "a callback nested in a type argument keeps the path that it views" uses Panic, RunForever {
+  let program = checked_program("""
+    type Box[Item](value: Item)
+    type Cell(tag: UInt64)
+    type Picker(pick: Box[(fn(first: Cell, second: Cell) -> view Cell views second)])
+    """)
+  for _, record in program.types {
+    if record.header.path is Top(name: "Picker", ..) && record.shape is Record(fields, ..)
+      && fields.first() is Some((type: Named((arguments, ..)), ..))
+      && arguments.first() is Some(Function(signature))
+      && signature.effects.views is Some(paths) && paths.length() == 1
+      && paths.first() is Some((input: Parameter(1), ..)) { return }
+  }
+  Panic.crash("expected the nested callback to view input 1, got a different effect")
 }
 
 test "a callback field can modify a nested field reached through a later type" uses Panic, RunForever {
@@ -2168,9 +2259,9 @@ test "a conditional capability remains a proof obligation at the call" uses Pani
 
 test "a provided capability remains unavailable in a nested proof block" uses Panic, RunForever {
   let text = """
-    capability Trace {}
+    capability Trace { fn log() }
     type Sink()
-    impl capability Trace for Sink {}
+    impl capability Trace for Sink { fn log(self) {} }
     fn write() uses Trace {}
     fn run() { provide Trace from Sink() { proof { write() } } }
     """
@@ -2308,13 +2399,15 @@ test "a pattern destructuring inside a view binds fields in read mode" uses Pani
   Panic.crash("expected the binding inside a viewed variant to have Read mode")
 }
 
-test "a tuple type argument instantiates a generic function" uses Panic, RunForever {
+test "a tuple type argument instantiates a generic constructor" uses Panic, RunForever {
   let function = checked_function("""
-    fn run() -> (Bool, UInt64) { identity[(Bool, UInt64)]((true, 1)) }
-    fn identity[T](value: T) -> T { value }
+    type Box[T](value: T)
+    fn run() -> Box[(Bool, UInt64)] { Box[(Bool, UInt64)]((true, 1)) }
     """)
-  if function.body is Written(body: (value: Some((type: Tuple(elements), ..)), ..), ..) && elements.length() == 2 { return }
-  Panic.crash("expected a tuple return type from the specialized call")
+  if function.body is Written(body: (value: Some((type: Named(applied), ..)), ..), ..)
+    && applied.arguments.first() is Some(Tuple(elements)) && elements.length() == 2
+  { return }
+  Panic.crash("expected a tuple type argument on the specialized constructor")
 }
 
 test "a proof function can be passed as a value inside a proof phase" uses Panic, RunForever {
@@ -2526,10 +2619,12 @@ test "a runtime constant, field, or signature with Integer is rejected as proof-
 fn checked_panic_function(text: String) -> core.Definition.Function
   uses Panic, RunForever
 {
-  let input = resolve_module(text, path.make_standard_module(["capabilities"]))
+  let source = "capability fn panic() -> Never\n${text}"
+  let input = resolve_module(source, path.make_standard_module(["core"]))
   let id = input.function_id()
-  let Ok(program) = input.check(input.files.sources.list_ids(), loaded: core.Program.empty()) else {
-    Panic.crash("expected a checked function, got a failed check")
+  let program = match input.check(input.files.sources.list_ids(), loaded: core.Program.empty()) {
+    Ok(checked) => own checked
+    Err(errors) => Panic.crash("expected a checked function, got ${show_failures(input.declarations, errors)}")
   }
   var functions = own program.functions
   (mut functions.take(id)).expect("expected the checked function in the program")
@@ -2537,8 +2632,7 @@ fn checked_panic_function(text: String) -> core.Definition.Function
 
 test "a lambda passed to a capability-polymorphic callback inherits Panic from its enclosing function" uses Panic, RunForever {
   let function = checked_panic_function("""
-    capability Panic {}
-    fn increment() uses Panic {
+    fn increment() can panic {
       apply(fn(count) { count += 1 })
     }
     fn apply(step: (fn(mut UInt64) uses generic Granted)) uses generic Granted {}
@@ -2549,7 +2643,7 @@ test "a lambda passed to a capability-polymorphic callback inherits Panic from i
   let Some((type: Function(callback), kind: Lambda(..), ..)) = arguments.first() else {
     Panic.crash("expected a lambda argument")
   }
-  if !callback.effects.uses.members.any(fn(item) { item.capability is Builtin(Panic) && item.condition is Always }) {
+  if !callback.effects.capabilities.members.any(fn(item) { item.capability is Builtin(Panic) && item.condition is Always }) {
     Panic.crash("expected the lambda to inherit Panic from increment")
   }
 }
@@ -2567,15 +2661,14 @@ test "a lambda passed to a capability-polymorphic callback does not inherit Pani
   let Some((type: Function(callback), kind: Lambda(..), ..)) = arguments.first() else {
     Panic.crash("expected a lambda argument")
   }
-  if callback.effects.uses.members.any(fn(item) { item.capability is Builtin(Panic) }) {
+  if callback.effects.capabilities.members.any(fn(item) { item.capability is Builtin(Panic) }) {
     Panic.crash("expected the lambda not to inherit Panic when increment lacks it")
   }
 }
 
 test "a lambda passed to a callback without Panic or a capability parameter does not inherit Panic" uses Panic, RunForever {
   let function = checked_panic_function("""
-    capability Panic {}
-    fn increment() uses Panic {
+    fn increment() can panic {
       apply(fn(count) { count += 1 })
     }
     fn apply(step: fn(mut UInt64)) {}
@@ -2586,7 +2679,7 @@ test "a lambda passed to a callback without Panic or a capability parameter does
   let Some((type: Function(callback), kind: Lambda(..), ..)) = arguments.first() else {
     Panic.crash("expected a lambda argument")
   }
-  if callback.effects.uses.members.any(fn(item) { item.capability is Builtin(Panic) }) {
+  if callback.effects.capabilities.members.any(fn(item) { item.capability is Builtin(Panic) }) {
     Panic.crash("expected the lambda not to inherit Panic for a pure callback")
   }
 }
@@ -2607,17 +2700,41 @@ fn find_monitor_rejection(text: String) -> Option[MonitorRejection]
   uses Panic, RunForever
 {
   let source = """
-    public capability Tasks { fn yield_now() }
+    capability fn open()
+    capability fn spawn()
+    capability fn join()
+    capability fn cancel()
+    capability fn cancelled()
+    capability fn watch()
+    capability fn wait()
+    capability fn wake()
+    capability fn wake_one()
+    capability fn lock()
+    capability fn unlock()
+    capability fn yield_now()
+    capability Run = open, spawn, join, cancel, cancelled, watch, wait, wake, wake_one, lock, unlock, yield_now
     type Scheduler()
-    impl capability Tasks for Scheduler { fn yield_now(self) {} }
-    capability Clock { fn now() -> Bool }
+    capability fn Scheduler.open(self) implements open {}
+    capability fn Scheduler.spawn(self) implements spawn {}
+    capability fn Scheduler.join(self) implements join {}
+    capability fn Scheduler.cancel(self) implements cancel {}
+    capability fn Scheduler.cancelled(self) implements cancelled {}
+    capability fn Scheduler.watch(self) implements watch {}
+    capability fn Scheduler.wait(self) implements wait {}
+    capability fn Scheduler.wake(self) implements wake {}
+    capability fn Scheduler.wake_one(self) implements wake_one {}
+    capability fn Scheduler.lock(self) implements lock {}
+    capability fn Scheduler.unlock(self) implements unlock {}
+    capability fn Scheduler.yield_now(self) implements yield_now {}
+    capability Timer { fn now() -> Bool }
     ${text}
     """
-  let input = resolve_module(source, path.make_standard_module(["capabilities"]))
+  let input = resolve_module(source, path.make_standard_module(["tasks"]))
   var inputs = Inputs.empty()
   var fixture = Fixture.empty()
+  var expanded = copy input.resolutions
   let batch = provide CoreInput from mut fixture {
-    check_batch(input.files.sources.list_ids(), input.declarations, input.files, input.resolutions, mut inputs)
+    check_batch(input.files.sources.list_ids(), input.declarations, input.files, mut expanded, mut inputs)
   }
   let Err(errors) = batch.program else { return None }
   match errors.first() {
@@ -2640,7 +2757,7 @@ fn declare_runner(parameter: String) -> String {
 }
 
 test "a monitor rejects an operation that receives an effectful function inside any value" uses Panic, RunForever {
-  let effectful = "(fn() uses Clock)"
+  let effectful = "(fn() uses Timer)"
   for parameter in [
     effectful, "(Bool, ${effectful})", "Array[${effectful}, 2]", "Choice[${effectful}]", "Holder", "Nested", "fn() -> Holder",
   ] {
@@ -2649,9 +2766,9 @@ test "a monitor rejects an operation that receives an effectful function inside 
       type Holder(work: ${effectful})
       type Nested = Empty | Holding(holder: Choice[Holder])
       ${declare_runner(parameter)}
-      fn drive() uses Tasks {
+      fn drive() uses Run {
         var machine = Machine(is_started: false)
-        provide Runner from mut machine { Tasks.yield_now() }
+        provide Runner from mut machine { Run.yield_now() }
       }
       """
     if find_monitor_rejection(source) != Some(MonitorRejection.CallbackMayDeadlock) {
@@ -2661,29 +2778,29 @@ test "a monitor rejects an operation that receives an effectful function inside 
 }
 
 test "a monitor accepts an operation whose functions are pure" uses Panic, RunForever {
-  for parameter in ["fn() -> Bool", "Chain", "fn((fn() uses Clock))"] {
+  for parameter in ["fn() -> Bool", "Chain", "fn((fn() uses Timer))"] {
     let source = """
       type Chain = Last | indirect Following(work: fn() -> Bool, next: Chain)
       ${declare_runner(parameter)}
-      fn drive() uses Tasks {
+      fn drive() uses Run {
         var machine = Machine(is_started: false)
-        provide Runner from mut machine { Tasks.yield_now() }
+        provide Runner from mut machine { Run.yield_now() }
       }
       """
     if find_monitor_rejection(source) is Some(_) { Panic.crash("expected an accepted parameter of type ${parameter}") }
   }
 }
 
-test "a provider is a monitor where `Tasks` is in scope" uses Panic, RunForever {
-  let runner = declare_runner("(fn() uses Clock)")
+test "a provider is a monitor where the task operations are in scope" uses Panic, RunForever {
+  let runner = declare_runner("(fn() uses Timer)")
   let provision = "var machine = Machine(is_started: false)\n provide Runner from mut machine"
   for function in [
-    "fn drive() uses Tasks { ${provision} {} }",
-    "fn drive() { provide Tasks from Scheduler() { ${provision} {} } }",
-    "fn drive() { ${provision}, Tasks from Scheduler() {} }",
+    "fn drive() uses Run { ${provision} {} }",
+    "fn drive() { provide Run from Scheduler() { ${provision} {} } }",
+    "fn drive() { ${provision}, Run from Scheduler() {} }",
     "fn drive(run: (fn() uses generic Granted)) uses generic Granted { ${provision} { run() } }",
     "test provide Runner(run) { ${provision} { run() } }",
-    "fn hand(work: (fn() uses Tasks)) {}\n fn drive() { hand(fn() { ${provision} { Tasks.yield_now() } }) }",
+    "fn hand(work: (fn() uses Run)) {}\n fn drive() { hand(fn() { ${provision} { Run.yield_now() } }) }",
   ] {
     if find_monitor_rejection("${runner}\n${function}") != Some(MonitorRejection.CallbackMayDeadlock) {
       Panic.crash("expected a rejected callback in ${function}")
@@ -2692,24 +2809,24 @@ test "a provider is a monitor where `Tasks` is in scope" uses Panic, RunForever 
   assert find_monitor_rejection("${runner}\nfn drive() { ${provision} {} }") is None
 }
 
-test "a provider with a `mut self` method needs `Tasks` if `Tasks` is provided inside its block" uses Panic, RunForever {
+test "a provider with a `mut self` method needs the task operations if they are provided inside its block" uses Panic, RunForever {
   let counter = """
     capability Counter { fn count() }
     type Tally(is_counted: Bool)
     impl capability Counter for Tally { fn count(mut self) { self.is_counted = true } }
     """
-  let inside = "provide Tasks from Scheduler() { concurrent for _ in 0..2 { Counter.count() } }"
+  let inside = "provide Run from Scheduler() { concurrent for _ in 0..2 { Counter.count() } }"
   let provision = "var tally = Tally(is_counted: false)\n provide Counter from mut tally { ${inside} }"
   assert find_monitor_rejection("${counter}\nfn drive() { ${provision} }") == Some(MonitorRejection.MonitorNeedsTasks)
-  assert find_monitor_rejection("${counter}\nfn drive() uses Tasks { ${provision} }") is None
+  assert find_monitor_rejection("${counter}\nfn drive() uses Run { ${provision} }") is None
 }
 
 test "an implementation that its methods change cannot take a capability from the caller of an operation" uses Panic, RunForever {
   let source = """
-    capability Alarm { fn ring() uses Clock }
+    capability Alarm { fn ring() uses Timer }
     capability Counter { fn count() }
     type Bell(is_rung: Bool)
-    impl capability Alarm for Bell { fn ring(self) uses Clock { let _ = Clock.now() } }
+    impl capability Alarm for Bell { fn ring(self) uses Timer { let _ = Timer.now() } }
     impl capability Counter for Bell { fn count(mut self) { self.is_rung = true } }
     """
   let provision = "var bell = Bell(is_rung: false)\n provide Alarm, Counter from mut bell {}"

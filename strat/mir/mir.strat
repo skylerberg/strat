@@ -3,6 +3,7 @@ use core.identity
 use core.types
 use mir.constructors
 use mir.elaboration
+use mir.reception
 use type_properties
 use specialization
 use standard.collections
@@ -123,7 +124,17 @@ fn visit_callee(callee: Callee, visit: (fn(Place, Option[view types.Type]) uses 
 {
   match callee.target {
     Indirect(function_value) => visit_operand(function_value, visit)
-    Function(..) | Operation(_) | CapabilityMethod(..) | Intrinsic(..) => {}
+    Function(..) | Operation(_) | Capability(..) | Intrinsic(..) => {}
+  }
+}
+
+fn Instruction.written_place(self) -> Option[view Place]
+  views self
+  cost allocations == 0
+{
+  match self {
+    Assign(target, ..) | Call(destination: Some(target), ..) => Some(target)
+    Bind(..) | Call(destination: None, ..) | Assert(..) | Echo(_) | ProvideStart(..) | ProvideEnd | RunTest(_) => None
   }
 }
 
@@ -132,19 +143,18 @@ fn visit_instruction(
 )
   uses generic Granted
 {
-  match instruction {
-    Bind(local, source, ..) => {
-      visit_untyped_place(Place.local(local), visit)
-      visit_untyped_place(source, visit)
-    }
-    Assign(target, value, ..) => {
-      visit_untyped_place(target, visit)
-      visit_rvalue(value, visit)
-    }
-    Call(destination, call) => {
-      if destination is Some(target) {
-        visit_untyped_place(target, visit)
-      }
+  if instruction is Bind(local, ..) { visit_untyped_place(Place.local(local), visit) }
+  if instruction.written_place() is Some(target) { visit_untyped_place(target, visit) }
+  instruction.visit_inputs(visit)
+}
+
+fn Instruction.visit_inputs(self, visit: (fn(Place, Option[view types.Type]) uses generic Granted modifies captures))
+  uses generic Granted
+{
+  match self {
+    Bind(source, ..) => visit_untyped_place(source, visit)
+    Assign(value, ..) => visit_rvalue(value, visit)
+    Call(call, ..) => {
       visit_callee(call.callee, visit)
       for argument in call.arguments {
         visit_operand(argument.value, visit)
@@ -156,7 +166,7 @@ fn visit_instruction(
         visit_operand(implementation.value, visit)
       }
     }
-    ProvideEnd => {}
+    ProvideEnd | RunTest(_) => {}
   }
 }
 
@@ -227,7 +237,7 @@ fn visit_terminator(terminator: Terminator, visit: (fn(Place, Option[view types.
   }
 }
 
-internal fn visit_statement(
+fn visit_statement(
   statement: Statement[Written], visit: (fn(Place, Option[view types.Type]) uses generic Granted modifies captures),
 )
   uses generic Granted
@@ -267,22 +277,58 @@ public fn visit_executed_places(block: BasicBlock[Executable], visit: (fn(Place)
   uses generic Granted
 {
   block.visit_run_places(visit)
-  for statement in block.statements {
-    let Added(added) = statement.kind else { continue }
-    match added {
-      Drop(place) | DropVariantStorage(place, ..) => visit_place(place, visit)
-      Close(target, captures, environment, ..) => {
-        visit_place(target, visit)
-        visit(Place.local(environment))
-        for capture in captures { for place in capture.borrowed_places { visit_place(place, visit) } }
-      }
-      ReturnRanges(value, headers) => {
-        visit_place(value, visit)
-        visit(Place.local(headers))
-      }
-      EndStorage(_) => {}
+  for statement in block.statements { if statement.kind is Added(added) { visit_added(added, visit) } }
+}
+
+fn visit_added(statement: Executable, visit: (fn(Place) uses generic Granted modifies captures))
+  uses generic Granted
+{
+  if statement is Close(target, ..) { visit_place(target, visit) }
+  statement.visit_inputs(visit)
+}
+
+fn Executable.visit_inputs(self, visit: (fn(Place) uses generic Granted modifies captures))
+  uses generic Granted
+{
+  match self {
+    Drop(place) | DropVariantStorage(place, ..) => visit_place(place, visit)
+    Close(captures, environment, ..) => {
+      visit(Place.local(environment))
+      for capture in captures { for place in capture.borrowed_places { visit_place(place, visit) } }
     }
+    ReturnRanges(value, storage, ..) => {
+      visit_place(value, visit)
+      visit(Place.local(storage))
+    }
+    Locate(places) => for place in places { visit_place(place, visit) }
+    EndStorage(_) => {}
   }
+}
+
+public fn find_written_place(statement: Statement[Executable]) -> Option[view Place]
+  views statement
+  cost allocations == 0
+{
+  match statement.kind {
+    Run(instruction) => instruction.written_place()
+    Added(Close(target, ..)) => Some(target)
+    Added(_) => None
+  }
+}
+
+public fn visit_input_places(statement: Statement[Executable], visit: (fn(Place) uses generic Granted modifies captures))
+  uses generic Granted
+{
+  match statement.kind {
+    Run(instruction) => instruction.visit_inputs(fn(place, _) modifies visit { visit(place) })
+    Added(added) => added.visit_inputs(visit)
+  }
+}
+
+public fn Terminator.visit_places(self, visit: (fn(Place) uses generic Granted modifies captures))
+  uses generic Granted
+{
+  visit_terminator(self, fn(place, _) modifies visit { visit(place) })
 }
 
 public type DropAction =
@@ -321,6 +367,8 @@ public type PathPart =
   | DerefView
   | Elements
 
+public type LentHeader(path: List[PathPart], sequence: types.Type, may_be_range: Bool)
+
 public type SourceRoot =
   | Storage(local: UInt64)
   | Incoming(local: UInt64)
@@ -350,6 +398,7 @@ internal fn CheckedGraph.create(graph: own Graph[Executable], dependencies: own 
 public fn CheckedGraph.graph(self) -> view Graph[Executable]
   views self
   cost time O(1)
+  cost allocations == 0
 {
   self.graph
 }
@@ -368,7 +417,16 @@ public fn CheckedGraph.stop_at_constants(own self, constants: Set[identity.Defin
   CheckedGraph(graph: stop_at_constants(own graph, constants), own dependencies)
 }
 
-fn Dependency.covers(self, other: Dependency) -> Bool {
+public fn CheckedGraph.settle_capabilities(own self, definitions: core.Program, received: reception.Reception) -> CheckedGraph
+  uses Panic, RunForever
+{
+  let (graph, dependencies) = own self
+  CheckedGraph(graph: reception.settle_graph(definitions, own graph, received), own dependencies)
+}
+
+fn Dependency.covers(self, other: Dependency) -> Bool
+  cost allocations == 0
+{
   self.source.root == other.source.root
     && (self.access is Exclusive || other.access is Shared)
     && other.path.starts_with(self.path)
@@ -413,8 +471,9 @@ public type Executable =
   | Drop(place: Place)
   | DropVariantStorage(place: Place, variant: types.VariantIndex)
   | EndStorage(locals: List[UInt64])
+  | Locate(places: List[Place])
   | Close(target: Place, body: UInt64, captures: List[Capture], environment: UInt64)
-  | ReturnRanges(value: Place, headers: UInt64)
+  | ReturnRanges(value: Place, storage: UInt64, headers: List[LentHeader])
 
 public type StatementKind[Added] = Run(instruction: Instruction) | Added(statement: Added)
 
@@ -451,14 +510,14 @@ public fn LoopHead.owns_local(self, local: UInt64) -> Bool
   self.loop.schedule is Concurrent(locals_end: limit, ..) && self.part <= local && local < limit
 }
 
-public type Choice[Subject, Key: Hash](
+public type Choice[Subject, Key: Comparable](
   subject: Subject,
   cases: Map[Key, UInt64],
   rest: Option[UInt64],
 )
   invariant cases.length() > 0
 
-public fn Choice[Subject, Key: Hash].find_only_target(self) -> Option[UInt64] {
+public fn Choice[Subject, Key: Comparable].find_only_target(self) -> Option[UInt64] {
   if self.rest is Some(_) || self.cases.length() > 1 {
     return None
   }
@@ -468,7 +527,7 @@ public fn Choice[Subject, Key: Hash].find_only_target(self) -> Option[UInt64] {
   None
 }
 
-fn Choice[Subject, Key: Hash].visit_targets(self, visit: (fn(UInt64) uses generic Granted modifies captures))
+fn Choice[Subject, Key: Comparable].visit_targets(self, visit: (fn(UInt64) uses generic Granted modifies captures))
   uses generic Granted
 {
   for _, target in self.cases {
@@ -599,7 +658,9 @@ internal fn LambdaBody[Added].from_fields(
   body: own Body[Added],
   captures: own List[UInt64],
   function_type: own types.FunctionType,
-) -> Result[LambdaBody[Added], String] {
+) -> Result[LambdaBody[Added], String]
+  cost allocations == 0
+{
   if !captures.all(fn(index) { index < body.locals.length() }) {
     return Err("a MIR lambda body capture index is out of range")
   }
@@ -623,9 +684,10 @@ public type Graph[Added](
 public fn Graph[Added].lambda_body(self, index: UInt64) -> view LambdaBody[Added]
   uses Panic unless index < self.lambdas.length()
   cost time O(1)
+  cost allocations == 0
 {
   if index >= self.lambdas.length() {
-    Panic.crash("compiler bug in MIR: invalid lambda body index ${index}")
+    Panic.crash("compiler bug in MIR: invalid lambda body index")
   }
   self.lambdas[index]
 }
@@ -756,6 +818,7 @@ fn Body[Added].group(self, groups: Map[UInt64, UInt64], node: UInt64) -> view Te
   views self
   uses Panic
   cost time O(1)
+  cost allocations == 0
 {
   let block = groups[node]
   self.blocks[block].terminator
@@ -816,6 +879,7 @@ public fn BlockSuccessors.block_count(self) -> UInt64
   ensures result == self.edges.length()
   ensures entry_block < result
   cost time O(1)
+  cost allocations == 0
 {
   self.edges.length()
 }
@@ -824,6 +888,7 @@ public fn BlockSuccessors.of(self, block: UInt64) -> view List[UInt64]
   requires block < self.block_count()
   ensures forall j in 0..result.length() => result[j] < self.block_count()
   cost time O(1)
+  cost allocations == 0
 {
   self.edges[block]
 }
@@ -863,10 +928,11 @@ public fn Body[Added].dataflow_successors(self) -> BlockSuccessors
 fn read_closed_block[Added](closed: List[Option[BasicBlock[Added]]], block: UInt64) -> view BasicBlock[Added]
   uses Panic
   cost time O(1)
+  cost allocations == 0
 {
   match closed[block] {
     Some(basic) => basic
-    None => Panic.crash("compiler bug in MIR: block ${block} is reached and was never closed")
+    None => Panic.crash("compiler bug in MIR: a reached block was never closed")
   }
 }
 
@@ -943,7 +1009,7 @@ fn renumber_resumption(renumbered: List[Option[UInt64]], resumption: mut Option[
   }
 }
 
-fn Choice[Subject, Key: Hash].renumber(mut self, renumbered: List[Option[UInt64]])
+fn Choice[Subject, Key: Comparable].renumber(mut self, renumbered: List[Option[UInt64]])
   uses Panic
 {
   mut self.cases.update_values(fn(target) { target = read_renumbered_target(renumbered, block: target) })
@@ -1011,12 +1077,11 @@ internal fn canonicalize[Added](blocks: own List[Option[BasicBlock[Added]]]) -> 
 
 public fn read_loop_head[Added](body: Body[Added], loop_block: UInt64) -> view LoopHead
   uses Panic
+  cost allocations == 0
 {
   match body.blocks[loop_block].terminator {
     For(head) => head
-    _ => Panic.crash(
-      "compiler bug in MIR: the end of an iteration names block ${loop_block}, which is no loop",
-    )
+    _ => Panic.crash("compiler bug in MIR: the end of an iteration names a block that is no loop")
   }
 }
 
@@ -1165,8 +1230,21 @@ public type LocalKind =
   | Reference(access: Access)
   | Name(place: Place)
   | Shallow(viewed_type: types.Type)
-  | Captured(access: Access, is_borrowed: Bool)
+  | Captured(access: Access, is_borrowed: Bool, form: CaptureForm)
   | Proof(is_borrowed: Bool)
+
+public type CaptureForm = Value | Address
+
+public type CapturedVariable(form: CaptureForm, type: view types.Type)
+
+public fn type_environment(captured: List[CapturedVariable]) -> types.Type {
+  types.Type.Tuple(captured.map(fn(variable) {
+    match variable.form {
+      Value => copy variable.type
+      Address => types.Type.Mut(types.Type.Primitive(language.Primitive.Unit))
+    }
+  }))
+}
 
 public type Claim = Owner | BorrowedMut | Untracked
 
@@ -1180,7 +1258,9 @@ public type LocalInfo(
   holding: Holding,
 )
 
-public fn LocalInfo.claim(self) -> Claim {
+public fn LocalInfo.claim(self) -> Claim
+  cost allocations == 0
+{
   if self.local_type is Mut(_) {
     return if self.kind is Temporary | Name(_) | Shallow(_) { Claim.Untracked } else { Claim.BorrowedMut }
   }
@@ -1191,20 +1271,26 @@ public fn LocalInfo.claim(self) -> Claim {
   }
 }
 
-public fn LocalInfo.owns_value(self) -> Bool {
+public fn LocalInfo.owns_value(self) -> Bool
+  cost allocations == 0
+{
   self.kind is Temporary | Variable(_) && !(self.local_type is View(_) | Mut(_))
 }
 
-public fn LocalInfo.is_assignable(self) -> Bool {
+public fn LocalInfo.is_assignable(self) -> Bool
+  cost allocations == 0
+{
   self.kind is Variable(is_assignable: true) | Parameter(Exclusive) | Reference(Exclusive) | Captured(access: Exclusive, ..)
 }
 
-public fn LocalInfo.access_mode(self) -> language.Mode {
+public fn LocalInfo.access_mode(self) -> language.Mode
+  cost allocations == 0
+{
   if self.local_type is Mut(_) { return language.Mode.Mut }
   match self.kind {
     Variable(is_assignable: true) | Parameter(Exclusive) => language.Mode.Own
-    Reference(Exclusive) | Captured(access: Exclusive, is_borrowed: true) | Proof(is_borrowed: true) => language.Mode.Mut
-    Reference(Shared) | Captured(access: Shared, is_borrowed: true) => language.Mode.Read
+    Reference(Exclusive) | Captured(access: Exclusive, is_borrowed: true, ..) | Proof(is_borrowed: true) => language.Mode.Mut
+    Reference(Shared) | Captured(access: Shared, is_borrowed: true, ..) => language.Mode.Read
     Temporary | Variable(_) | Parameter(Shared) | Captured(..) | Proof(_) | Name(_) | Shallow(_) =>
       if self.local_type is View(_) { language.Mode.Read } else { language.Mode.Own }
   }
@@ -1282,16 +1368,19 @@ public type OperationCall(operation: language.StructuralOperation.Equal | langua
 public type Target =
   | Function(callee: identity.DefinitionId, instantiation: List[types.Argument])
   | Operation(call: OperationCall)
-  | CapabilityMethod(
-    operation: identity.DefinitionId.Operation,
-    instantiation: List[types.Argument],
-  )
+  | Capability(capability: identity.DefinitionId.Capability, instantiation: List[types.Argument])
   | Intrinsic(operation: intrinsic.Operation.Buffer | intrinsic.Operation.Vector | intrinsic.Operation.Runtime | intrinsic.Operation.IntegerProperty, type_arguments: List[types.Type])
   | indirect Indirect(value: Operand)
 
 public type DirectTarget: Target.Function
 
-public type Callee(target: Target, uses: types.CapabilitySet)
+public type Callee(target: Target, uses: types.CapabilitySet, withheld: List[types.Capability])
+
+public fn Callee.receiving_all(target: own Target, uses: own types.CapabilitySet) -> Callee
+  ensures identical(result.target, target)
+{
+  Callee(own target, own uses, withheld: [])
+}
 
 public type Argument(
   mode: language.Mode,
@@ -1312,6 +1401,7 @@ public type ResultSource =
 public fn ResultSource.includes(self, index: UInt64) -> Bool
   ensures result == (self is Storage(position) | Contents(position) | Projection(position, ..) && position == index)
   cost time O(1)
+  cost allocations == 0
 {
   match self {
     Storage(position) | Contents(position) | Projection(position, ..) => position == index
@@ -1322,6 +1412,7 @@ public fn ResultSource.includes(self, index: UInt64) -> Bool
 public fn ResultSource.borrows(self, index: UInt64) -> Bool
   ensures result == (self.includes(index) && self is Storage(_) | Projection(carried_only: false, ..))
   cost time O(1)
+  cost allocations == 0
 {
   self.includes(index) && self is Storage(_) | Projection(carried_only: false, ..)
 }
@@ -1337,11 +1428,12 @@ public type Capture(
   place: Place,
   borrowed_places: List[Place],
   access: core.CaptureAccess,
+  form: CaptureForm,
 )
 
 public type Provision(
   capability: identity.DefinitionId.Capability,
-  implementation: identity.DefinitionId.Implementation,
+  method: identity.DefinitionId.Function,
   substitution: List[types.Argument],
 )
 
@@ -1415,7 +1507,7 @@ public type Rvalue =
   | ReadView(value: Operand)
   | Reborrow(value: Operand)
   | Copy(value: Operand)
-  | FunctionValue(function: core.ValueFunctionId, instantiation: List[types.Argument])
+  | FunctionValue(function: identity.DefinitionId.Function, instantiation: List[types.Argument])
   | Lambda(body: UInt64, captures: List[Capture])
 
 public type Instruction =
@@ -1425,6 +1517,7 @@ public type Instruction =
   | Echo(text: Operand)
   | ProvideStart(provided: List[Provided], loan: UInt64)
   | ProvideEnd
+  | RunTest(test: identity.DefinitionId.Test)
   | Bind(local: UInt64, source: Place, mode: language.Mode, origin: core.Origin)
   invariant match self {
     Assign(target, is_initialization: true, ..) | Call(destination: Some(target), ..) => target.root is Local(_) && target.projections.is_empty()
@@ -1437,6 +1530,7 @@ public type ChangedPart(fields: List[types.FieldIndex], is_elements: Bool)
 
 public fn extract_operand_type(operand: view Operand) -> view types.Type
   cost time O(1)
+  cost allocations == 0
 {
   match operand {
     Use(operand_type, ..)
@@ -1445,7 +1539,9 @@ public fn extract_operand_type(operand: view Operand) -> view types.Type
   }
 }
 
-public fn is_in_sequence(place: Place) -> Bool {
+public fn is_in_sequence(place: Place) -> Bool
+  cost allocations == 0
+{
   place.projections.any(fn(projection) { projection is Element(..) | Range(..) })
 }
 
@@ -1559,7 +1655,7 @@ fn PlaceWrites.note_instruction(
         note_modified_parts(mut self.changes, provider.origin, place, parts)
       }
     }
-    Assert(..) | Echo(_) | ProvideEnd => {}
+    Assert(..) | Echo(_) | ProvideEnd | RunTest(_) => {}
   }
 }
 
@@ -1575,6 +1671,8 @@ public fn DisjointPair.ordered(
   second: own List[UInt64],
 ) -> DisjointPair
   requires !first.is_empty() && !second.is_empty()
+  ensures (result.first == first && result.second == second)
+    || (result.first == second && result.second == first)
   cost time O(first.length())
 {
   if first > second {
@@ -1669,6 +1767,7 @@ internal type OpenBlock[Added](
 
 internal fn OpenBlock[Added].empty(index: UInt64) -> OpenBlock[Added]
   cost time O(1)
+  cost allocations == 0
 {
   OpenBlock(index, statements: [], points: [])
 }
@@ -1695,9 +1794,10 @@ internal fn OpenBlock[Added].close(
   uses Panic
   ensures blocks.length() == old(blocks.length())
   cost time O(1)
+  cost allocations == 0
 {
   if blocks[self.index] is Some(_) {
-    Panic.crash("compiler bug in MIR: block ${self.index} was closed twice")
+    Panic.crash("compiler bug in MIR: a block was closed twice")
   }
   blocks[self.index] = Some(
     BasicBlock(
@@ -1830,6 +1930,7 @@ public fn BlockWorklist.length(self) -> UInt64
 public fn BlockWorklist.block_count(self) -> UInt64
   ensures result == self.queued.length()
   cost time O(1)
+  cost allocations == 0
 {
   self.queued.length()
 }
@@ -1877,7 +1978,7 @@ public fn BlockWorklist.pop(mut self) -> Option[UInt64]
   next
 }
 
-internal fn BlockSuccessors.reversed(self) -> BlockSuccessors
+public fn BlockSuccessors.reversed(self) -> BlockSuccessors
   ensures result.block_count() == self.block_count()
 {
   let count = self.block_count()

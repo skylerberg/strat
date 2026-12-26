@@ -1,0 +1,200 @@
+use backend.registers
+use backend.registers.assignment
+use backend.registers.coalescing
+use backend.registers.groups
+use backend.registers.layout
+use backend.registers.pieces
+use backend.registers.prices
+use backend.registers.ranges
+use backend.registers.valuation
+use standard.ordering
+
+type Extensible(piece: UInt64, limit: UInt64, cost: Float64)
+
+type Placed(piece: UInt64, bundle: UInt64, first: UInt64)
+
+fn list_extensible(bundles: coalescing.Bundles, assigned: assignment.Assignment) -> List[Extensible]
+  uses Panic
+{
+  var placed: List[Placed] = []
+  for index, piece in assigned.pieces.items.enumerate() {
+    if piece.register() is Some(_) { mut placed.push(Placed(piece: index, bundle: piece.bundle, first: piece.extent.first)) }
+  }
+  mut placed.sort_by_key_stable(fn(entry) { entry.first })
+  let of_bundles = groups.group(bundles.classes.length(), placed, key: fn(entry) { entry.bundle })
+  var extensible: List[Extensible] = []
+  for bundle in 0..bundles.classes.length() {
+    let siblings = of_bundles.at(bundle)
+    for position, (piece, ..) in siblings.enumerate() {
+      let limit = match siblings.get(position + 1) {
+        Some(next) => next.first
+        None => UInt64.maximum
+      }
+      let cost = assigned.pieces.items[piece].boundaries.fold(
+        0.0,
+        fn(cost, boundary) {
+          match boundary.direction {
+            Enters => cost
+            Leaves => cost + bundles.origins[bundle].price_crossing(boundary.crossing, prices.Direction.Leaves)
+          }
+        },
+      )
+      if cost > 0.0 { mut extensible.push(Extensible(piece, limit, cost)) }
+    }
+  }
+  mut extensible.sort_by_stable(fn(first, second) { ordering.compare(second.cost, first.cost) })
+  extensible
+}
+
+fn price_departure(arranged: layout.Layout, block: UInt64) -> Float64
+  uses Panic
+  cost allocations == 0
+{
+  prices.Origin.Defined.price_crossing(arranged.site_of(block).crossing(), prices.Direction.Leaves)
+}
+
+type Coverage(spans: view List[ranges.Span], extent: layout.Extent)
+
+fn Coverage.holds(self, cell: UInt64) -> Bool {
+  self.extent.contains(cell) && coalescing.covers(self.spans, cell)
+}
+
+fn Coverage.price_entries(
+  self, arranged: layout.Layout, block: UInt64, is_in_memory: (fn(cell: UInt64) -> Bool uses Panic),
+) -> Float64
+  uses Panic
+{
+  let entry = arranged.entries[block]
+  if !coalescing.covers(self.spans, entry) { return 0.0 }
+  var price: Float64 = 0.0
+  for predecessor, carrier in arranged.graph.predecessors.at(block).zip(arranged.graph.carriers_before.at(block)) {
+    let source = arranged.lasts[predecessor]
+    if !coalescing.covers(self.spans, source) { continue }
+    let crossing = price_departure(arranged, block: carrier)
+    if self.extent.contains(source) { price -= crossing } else if is_in_memory(source) { price += crossing }
+  }
+  price
+}
+
+fn Coverage.price_exits(self, arranged: layout.Layout, block: UInt64) -> Float64
+  uses Panic
+{
+  if !self.holds(arranged.lasts[block]) { return 0.0 }
+  var price: Float64 = 0.0
+  for successor, carrier in arranged.graph.successors.at(block).zip(arranged.graph.carriers_after.at(block)) {
+    let entry = arranged.entries[successor]
+    if !coalescing.covers(self.spans, entry) { continue }
+    let crossing = price_departure(arranged, block: carrier)
+    if self.extent.contains(entry) { price -= crossing } else { price += crossing }
+  }
+  price
+}
+
+type Ending(last: UInt64, change: Float64, available: UInt64)
+
+type Endings(in_place: Ending, anywhere: Ending)
+
+fn find_endings(
+  problem: registers.Problem,
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  assigned: assignment.Assignment,
+  piece: pieces.Piece,
+  register: registers.PhysicalRegister,
+  limit: UInt64,
+) -> Endings
+  uses Panic
+{
+  let spans = bundles.spans.at(piece.bundle)
+  let mask = registers.mask_of(register)
+  let is_in_memory = fn(cell: UInt64) { assigned.register_at(piece.bundle, cell) is None }
+  var coverage = Coverage(spans, extent: piece.extent)
+  let unchanged = Ending(last: piece.extent.last, change: 0.0, available: mask)
+  var endings = Endings(in_place: unchanged, anywhere: unchanged)
+  var available = assigned.registers_beside(problem, arranged, bundles, piece, register)
+  var change: Float64 = 0.0
+  while spans.get(groups.search(spans, fn(span) { span.last <= coverage.extent.last })) is Some(span)
+    decreases arranged.cell_count - coverage.extent.last
+  {
+    let ended = coverage.extent.last
+    let position = arranged.position_of(ordering.max(ended + 1, span.first))
+    let block = arranged.order[position]
+    let start = arranged.starts[position]
+    let last = arranged.lasts[block]
+    if last >= limit || last <= ended || last >= arranged.cell_count { break }
+    let Some(added) = layout.Extent.between(ordering.max(ended + 1, start), last) else { break }
+    let Some(longer) = layout.Extent.between(piece.extent.first, last) else { break }
+    let blocked = assignment.find_blocked(bundles, assigned.tree, piece.bundle, added)
+    available = available & ~(blocked.occupied | blocked.reserved)
+    if available == 0 { break }
+    if ended < start {
+      change += coverage.price_entries(arranged, block, is_in_memory)
+    } else if coalescing.covers_range(spans, first: ended, last: ended + 1) {
+      change -= price_departure(arranged, block)
+    }
+    coverage = Coverage(spans, extent: longer)
+    change += coverage.price_exits(arranged, block)
+    if change < endings.anywhere.change { endings.anywhere = Ending(last, change, available) }
+    if (available & mask) != 0 && change < endings.in_place.change {
+      endings.in_place = Ending(last, change, available: mask)
+    }
+  }
+  endings
+}
+
+fn extend_piece(
+  problem: registers.Problem,
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  assigned: mut assignment.Assignment,
+  index: UInt64,
+  limit: UInt64,
+)
+  uses Panic
+  requires index < assigned.pieces.items.length()
+{
+  let piece = assigned.pieces.items[index]
+  let Placed(register) = piece.state else { return }
+  if assigned.is_held_in_memory(bundles, piece) { return }
+  let (in_place, anywhere) = find_endings(problem, arranged, bundles, assigned, piece, register, limit)
+  let (register: beside, loss) = assigned.choose_beside(bundles, piece, register, anywhere.available)
+  let is_moved = anywhere.change + loss < in_place.change
+  let target = if is_moved { beside } else { register }
+  let last = if is_moved { anywhere.last } else { in_place.last }
+  if last > piece.extent.last { mut assigned.lengthen(bundles, index, from: register, to: target, last) }
+}
+
+fn join_neighbors(
+  problem: registers.Problem, arranged: layout.Layout, bundles: coalescing.Bundles, assigned: mut assignment.Assignment, index: UInt64,
+)
+  uses Panic
+  requires index < assigned.pieces.items.length()
+{
+  let Placed(register) = assigned.pieces.items[index].state else { return }
+  if assigned.pieces.items[index].boundaries.is_empty() { return }
+  let spans = bundles.spans.at(assigned.pieces.items[index].bundle)
+  let boundaries = valuation.list_boundaries(arranged, spans, assigned.pieces.items[index].extent)
+  let piece = (copy assigned.pieces.items[index]) with (boundaries: own boundaries)
+  let available = assigned.registers_beside(problem, arranged, bundles, piece, register)
+  let (register: beside, loss) = assigned.choose_beside(bundles, piece, register, available)
+  if loss < 0.0 { mut assigned.lengthen(bundles, index, from: register, to: beside, last: piece.extent.last) }
+}
+
+internal fn extend_pieces(
+  problem: registers.Problem,
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  assigned: own assignment.Assignment,
+) -> assignment.Assignment
+  uses Panic
+{
+  var extended = own assigned
+  for (piece, limit, ..) in list_extensible(bundles, extended) {
+    if piece >= extended.pieces.items.length() { Panic.crash("piece ${piece} is extended without being assigned") }
+    extend_piece(problem, arranged, bundles, mut extended, index: piece, limit)
+  }
+  for index in 0..extended.pieces.items.length() {
+    if index < extended.pieces.items.length() { join_neighbors(problem, arranged, bundles, mut extended, index) }
+  }
+  extended
+}

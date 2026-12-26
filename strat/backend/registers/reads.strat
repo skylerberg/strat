@@ -1,0 +1,296 @@
+use backend.profile
+use backend.registers
+use backend.registers.bits
+use backend.registers.claims
+use backend.registers.flow
+use backend.registers.liveness
+use backend.registers.masks
+use backend.registers.residence
+
+fn position_of(location: registers.Location) -> UInt64
+  uses Panic
+  cost allocations == 0
+{
+  match location {
+    InRegister(register) => masks.number_of(register)
+    InSpillSlot(slot) => registers.physical_count + slot
+  }
+}
+
+fn precede_step(live: mut List[UInt64], step: registers.Step, locations: registers.StepLocations)
+  uses Panic
+{
+  live[0] = live[0] & ~step.clobbers
+  for operand, register in step.registers.zip(locations.registers) {
+    if operand.output() is Some(_) { live[0] = live[0] & ~registers.mask_of(register) }
+  }
+  for (operand, register) in step.fixed {
+    if operand.output() is Some(_) { live[0] = live[0] & ~registers.mask_of(register) }
+  }
+  for operand, register in step.registers.zip(locations.registers) {
+    if operand.input() is Some(_) { live[0] = live[0] | registers.mask_of(register) }
+  }
+  for (operand, register) in step.fixed {
+    if operand.input() is Some(_) { live[0] = live[0] | registers.mask_of(register) }
+  }
+  for location in locations.places { bits.insert(mut live, position_of(location)) }
+}
+
+fn precede_transfer(live: mut List[UInt64], transfer: registers.Transfer) -> Bool
+  uses Panic
+{
+  let target = match transfer {
+    Copy(move) => move.target()
+    Rematerialize(target, ..) => registers.Location.InRegister(target)
+  }
+  if !bits.contains(live, position_of(target)) { return false }
+  bits.remove(mut live, position_of(target))
+  if transfer is Copy(move) { bits.insert(mut live, position_of(move.source())) }
+  true
+}
+
+type Reads(live_entries: bits.Rows, is_read: List[Bool])
+
+fn find_reads(
+  problem: registers.Problem,
+  graph: flow.Graph,
+  operands: List[List[registers.StepLocations]],
+  insertions: registers.Insertions,
+  slot_count: UInt64,
+) -> Reads
+  uses Panic
+{
+  var first_transfers: List[UInt64] = List.with_capacity(insertions.items.length())
+  var transfer_count: UInt64 = 0
+  for insertion in insertions.items {
+    mut first_transfers.push(transfer_count)
+    transfer_count += insertion.transfers.length()
+  }
+  var is_read: List[Bool] = List.filled(false, count: transfer_count)
+  let precede_block = fn(block: UInt64, live: mut List[UInt64]) modifies is_read {
+    let steps = problem.blocks[block].steps
+    let first = insertions.find_first(registers.MovePoint(block, before_step: 0))
+    var end = insertions.find_first(registers.MovePoint(block: block + 1, before_step: 0))
+    for distance in 0..steps.length() + 1 {
+      let before_step = steps.length() - distance
+      if end > first && insertions.items[end - 1].point.before_step == before_step {
+        end -= 1
+        let transfers = insertions.items[end].transfers
+        for offset in 1..transfers.length() + 1 {
+          let index = transfers.length() - offset
+          is_read[first_transfers[end] + index] = precede_transfer(mut live, transfers[index])
+        }
+      }
+      if before_step > 0 { precede_step(mut live, steps[before_step - 1], operands[block][before_step - 1]) }
+    }
+  }
+  let width = bits.count_words(registers.physical_count + slot_count)
+  let live_entries = flow.find_live_entries(graph, problem.blocks.length(), width, precede_block)
+  Reads(own live_entries, own is_read)
+}
+
+fn order_cold_ways_out_last(blocks: List[registers.Block]) -> List[UInt64]
+  ensures result.length() == blocks.length()
+{
+  var order: List[UInt64] = List.with_capacity(blocks.length())
+  var cold_ways_out: List[UInt64] = []
+  for index, block in blocks.enumerate()
+    invariant order.length() + cold_ways_out.length() == visited.length()
+  {
+    if block.successors.is_empty() && block.heat.region == profile.cold { mut cold_ways_out.push(index) } else { mut order.push(index) }
+  }
+  mut order.append(own cold_ways_out)
+  order
+}
+
+fn number_blocks(order: List[UInt64]) -> claims.BlockNumbers
+  uses Panic
+  ensures result.of.length() == order.length()
+{
+  var numbers: List[UInt64] = List.filled(0, count: order.length())
+  for number, block in order.enumerate()
+    invariant numbers.length() == order.length() && (forall i in 0..numbers.length() => numbers[i] < numbers.length())
+  {
+    numbers[block] = number
+  }
+  claims.BlockNumbers(of: own numbers)
+}
+
+type Opening(register: registers.VirtualRegister, first: UInt64)
+
+type Sweep(
+  claims: List[claims.Claims],
+  open: List[Option[Opening]],
+  entered: List[Option[registers.VirtualRegister]],
+  arriving: List[Option[registers.VirtualRegister]],
+  changed: List[UInt64],
+)
+  invariant open.length() == claims.length()
+  invariant forall slot in 0..claims.length() => open[slot] is Some(opening) ==> claims[slot].precede(opening.first)
+
+transparent proof fn Sweep.is_at(self, number: UInt64) -> Bool {
+  forall slot in 0..self.claims.length() =>
+    self.claims[slot].precede(number) && (self.open[slot] is Some(opening) ==> opening.first <= number)
+}
+
+transparent proof fn Sweep.has_passed(self, count: UInt64) -> Bool {
+  forall slot in 0..self.claims.length() =>
+    self.claims[slot].precede(count) && (self.open[slot] is Some(opening) ==> opening.first < count)
+}
+
+fn Sweep.enter(mut self, homes: List[Option[UInt64]], living: liveness.Liveness, before: List[UInt64], after: List[UInt64])
+  uses Panic
+  modifies self.changed, self.entered
+{
+  for word in 0..after.length() {
+    if before[word] == after[word] { continue }
+    var members: List[UInt64] = []
+    bits.append_members(mut members, word: before[word] & ~after[word], first: word * bits.word_bits)
+    let left = members.length()
+    bits.append_members(mut members, word: after[word] & ~before[word], first: word * bits.word_bits)
+    for position, member in members.enumerate() {
+      let register = living.registers[member]
+      let Some(slot) = homes[register.index] else { continue }
+      mut self.changed.push(slot)
+      if position >= left {
+        self.entered[slot] = Some(register)
+      } else if self.entered[slot] == Some(register) {
+        self.entered[slot] = None
+      }
+    }
+  }
+}
+
+fn Sweep.state(mut self, slot: UInt64, number: UInt64, is_live: Bool)
+  uses Panic
+  modifies self.claims, self.open
+  requires self.is_at(number)
+  ensures self.is_at(number) && self.claims.length() == old(self.claims.length())
+{
+  let register: Option[registers.VirtualRegister] =
+    if !is_live { None } else if self.arriving[slot] is Some(parameter) { Some(parameter) } else { self.entered[slot] }
+  let ended = self.open[slot]
+  if ended.map(fn(opening) { opening.register }) == register { return }
+  self.open[slot] = register.map(fn(held) { Opening(register: held, first: number) })
+  if ended is Some(opening) && opening.first < number {
+    mut self.claims[slot].hold(opening.register, opening.first, last: number - 1)
+  }
+}
+
+fn claim_slots(
+  problem: registers.Problem, living: liveness.Liveness, homes: List[Option[UInt64]], slot_count: UInt64, live_entries: bits.Rows,
+  order: List[UInt64],
+) -> List[claims.Claims]
+  uses Panic
+  ensures result.length() == slot_count && (forall slot in 0..result.length() => result[slot].precede(order.length()))
+{
+  let nothing: Option[registers.VirtualRegister] = None
+  var sweep = Sweep(
+    claims: List.filled(claims.Claims(items: []), count: slot_count), open: List.filled(None, count: slot_count),
+    entered: List.filled(nothing, count: slot_count), arriving: List.filled(nothing, count: slot_count), changed: [],
+  )
+  var values: List[UInt64] = List.filled(0, count: living.entries.width)
+  var slots: List[UInt64] = List.filled(0, count: live_entries.width)
+  var received: List[UInt64] = []
+  for number, block in order.enumerate()
+    invariant sweep.claims.length() == slot_count && sweep.has_passed(visited.length())
+  {
+    sweep.changed = own received
+    received = []
+    for slot in sweep.changed { sweep.arriving[slot] = None }
+    let (entering, read) = (living.entries.row(block), live_entries.row(block))
+    mut sweep.enter(homes, living, before: values, after: entering)
+    for parameter in problem.blocks[block].parameters {
+      if homes[parameter.index] is Some(slot) {
+        sweep.arriving[slot] = Some(parameter)
+        mut received.push(slot)
+      }
+    }
+    mut sweep.changed.append_items(received)
+    for word in 1..read.length() {
+      bits.append_members(mut sweep.changed, word: slots[word] ^ read[word], first: (word - 1) * bits.word_bits)
+    }
+    for slot in copy sweep.changed
+      invariant sweep.claims.length() == slot_count && sweep.is_at(number)
+    {
+      mut sweep.state(slot, number, is_live: bits.contains(read, registers.physical_count + slot))
+    }
+    values = copy entering
+    slots = copy read
+  }
+  var claimed = own sweep.claims
+  for slot, opening in sweep.open.enumerate()
+    invariant claimed.length() == slot_count && (forall i in 0..slot_count => claimed[i].precede(order.length()))
+    invariant forall i in visited.length()..slot_count => sweep.open[i] is Some(later) ==> claimed[i].precede(later.first)
+  {
+    if opening is Some((register, first)) { mut claimed[slot].hold(register, first, last: order.length() - 1) }
+  }
+  claimed
+}
+
+fn claim_registers(
+  residents: List[List[residence.Resident]], live_entries: bits.Rows, order: List[UInt64],
+) -> List[claims.Claims]
+  uses Panic
+  requires forall block in 0..residents.length() => residence.are_descending(residents[block])
+  ensures forall i in 0..result.length() => result[i].precede(order.length())
+{
+  var claimed = List.filled(claims.Claims(items: []), count: registers.physical_count)
+  for number, block in order.enumerate()
+    invariant claimed.length() == registers.physical_count
+    invariant forall i in 0..claimed.length() => claimed[i].precede(visited.length())
+  {
+    let live = live_entries.row(block)[0]
+    for (physical, register) in residents[block]
+      invariant claimed.length() == registers.physical_count
+      invariant forall i in 0..claimed.length() => claimed[i].precede(number + 1)
+      invariant forall i in visited.length()..residents[block].length() =>
+        claimed[residents[block][i].physical.index].precede(number)
+    {
+      if registers.has_register(live, physical) {
+        mut claimed[masks.number_of(physical)].hold(register, first: number, last: number)
+      }
+    }
+  }
+  claimed
+}
+
+internal type Retained(transfers: registers.Insertions, certificate: claims.Certificate)
+
+internal fn retain_read(
+  problem: registers.Problem,
+  graph: flow.Graph,
+  living: liveness.Liveness,
+  operands: List[List[registers.StepLocations]],
+  insertions: own registers.Insertions,
+  residents: List[List[residence.Resident]],
+  homes: List[Option[UInt64]],
+  slot_count: UInt64,
+) -> Retained
+  uses Panic
+  requires forall block in 0..residents.length() => residence.are_descending(residents[block])
+  ensures result.certificate.slots.length() == slot_count && result.certificate.numbering.of.length() == problem.blocks.length()
+{
+  let (live_entries, is_read) = find_reads(problem, graph, operands, insertions, slot_count)
+  var retained = registers.Insertions(items: List.with_capacity(insertions.items.length()))
+  var next: UInt64 = 0
+  let items = own insertions.items
+  for (point, transfers) in own items
+    invariant forall i in visited.length()..items.length() => retained.ends_by(items[i].point)
+  {
+    var read: List[registers.Transfer] = List.with_capacity(transfers.length())
+    for transfer in own transfers {
+      if is_read[next] { mut read.push(own transfer) }
+      next += 1
+    }
+    mut retained.append(point, own read)
+  }
+  let order = order_cold_ways_out_last(problem.blocks)
+  Retained(
+    transfers: own retained,
+    certificate: claims.Certificate(
+      registers: claim_registers(residents, live_entries, order),
+      slots: claim_slots(problem, living, homes, slot_count, live_entries, order), numbering: number_blocks(order),
+    ),
+  )
+}

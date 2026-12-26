@@ -1,0 +1,172 @@
+use backend.signature
+use backend.ssa
+use backend.ssa.memory
+use support.tables
+
+public type Exposure = Private | Lent | Known
+
+fn Exposure.join(self, other: Exposure) -> Exposure
+  cost allocations == 0
+{
+  if self is Known || other is Known { Exposure.Known } else if self is Lent { self } else { other }
+}
+
+fn exposes(operator: ssa.Operator, position: UInt64, of_result: Exposure) -> Exposure
+  cost allocations == 0
+{
+  match operator {
+    Load(..) | Copy | Exchange(_) | Free(_) | Assume(_) => Exposure.Private
+    Store(_) => if position == 0 { Exposure.Private } else { Exposure.Known }
+    FieldAddress(_) => of_result
+    ElementAddress(_) => if position == 0 { of_result } else { Exposure.Known }
+    Call(callee, ..) => if callee.signature().keeps_argument(position) { Exposure.Known } else { Exposure.Lent }
+    _ => Exposure.Known
+  }
+}
+
+public fn find_addressed_slots(function: ssa.Function) -> tables.Table[ssa.Node, Option[tables.Id[ssa.Slot]]]
+  ensures result.length() == function.nodes().length()
+{
+  let nodes = function.nodes()
+  var slots: tables.Table[ssa.Node, Option[tables.Id[ssa.Slot]]] = tables.Table.filled(None, count: nodes.length())
+  for position in 0..nodes.length()
+    invariant slots.length() == nodes.length()
+  {
+    let node = nodes.key(position)
+    let (operator, operands) = nodes.at(node)
+    let addressed = match operator {
+      SlotAddress(slot) => Some(slot)
+      ElementAddress(_) | FieldAddress(_) => if operands.first() is Some(base) && slots.has(base) { copy slots.at(base) } else { None }
+      _ => None
+    }
+    mut slots.set(node, addressed)
+  }
+  own slots
+}
+
+fn expose_all(exposures: mut tables.Table[ssa.Node, Exposure], nodes: List[tables.Id[ssa.Node]])
+  ensures exposures.length() == old(exposures.length())
+  cost allocations == 0
+{
+  for node in nodes
+    invariant exposures.length() == old(exposures.length())
+  {
+    if exposures.has(node) { mut exposures.set(node, Exposure.Known) }
+  }
+}
+
+fn find_address_exposures(function: ssa.Function) -> tables.Table[ssa.Node, Exposure]
+  ensures result.length() == function.nodes().length()
+{
+  let nodes = function.nodes()
+  var exposures: tables.Table[ssa.Node, Exposure] = tables.Table.filled(Exposure.Private, count: nodes.length())
+  for (exit, ..) in function.blocks().entries()
+    invariant exposures.length() == nodes.length()
+  {
+    expose_all(mut exposures, exit.operands)
+    for edge in exit.edges
+      invariant exposures.length() == nodes.length()
+    {
+      expose_all(mut exposures, edge.arguments)
+    }
+  }
+  for distance in 0..nodes.length()
+    invariant exposures.length() == nodes.length()
+  {
+    let reader = nodes.key(nodes.length() - 1 - distance)
+    let (operator, operands) = nodes.at(reader)
+    let of_result = exposures.at(reader)
+    for position, operand in operands.enumerate()
+      invariant exposures.length() == nodes.length()
+    {
+      if exposures.has(operand) { mut exposures.set(operand, exposures.at(operand).join(exposes(operator, position, of_result))) }
+    }
+  }
+  own exposures
+}
+
+fn only_reads(described: signature.Signature, parameter: signature.Root) -> Bool {
+  let reaches_storage = fn(effect: signature.Effect) { effect.place.root == parameter && !effect.place.path.contains(signature.PathStep.Pointee) }
+  described.effects().any(reaches_storage)
+    && described.effects().all(fn(effect) { effect.access is Read || !reaches_storage(effect) })
+    && !described.entry_aliases().any(fn(alias) { alias.first.root == parameter || alias.second.root == parameter })
+}
+
+public fn list_unchanged_parameters(described: signature.Signature) -> List[Bool] {
+  List.generate(described.parameters().length(), fn(position) { only_reads(described, signature.Root.Parameter(position)) })
+}
+
+public type Exposures(
+  of_addresses: tables.Table[ssa.Node, Exposure], of_slots: tables.Table[ssa.Slot, Exposure], of_parameters: List[Exposure],
+  unchanged_parameters: List[Bool],
+)
+
+public fn Exposures.of(function: ssa.Function) -> Exposures
+  ensures result.of_addresses.length() == function.nodes().length() && result.of_slots.length() == function.slots().length()
+{
+  let of_addresses = find_address_exposures(function)
+  var of_slots: tables.Table[ssa.Slot, Exposure] = tables.Table.filled(Exposure.Private, count: function.slots().length())
+  var of_parameters: List[Exposure] = List.filled(Exposure.Private, count: function.signature().parameters().length())
+  for position in 0..function.nodes().length()
+    invariant of_slots.length() == function.slots().length() && of_addresses.length() == function.nodes().length()
+  {
+    let node = function.nodes().key(position)
+    if function.nodes().at(node).operator is SlotAddress(slot) && of_slots.has(slot) {
+      mut of_slots.set(slot, of_slots.at(slot).join(of_addresses.at(node)))
+    }
+    if function.nodes().at(node).operator is Argument(position: argument, ..) && mut of_parameters.get_mut(argument) is Some(known) {
+      known = known.join(of_addresses.at(node))
+    }
+  }
+  Exposures(own of_addresses, own of_slots, own of_parameters, unchanged_parameters: list_unchanged_parameters(function.signature()))
+}
+
+fn is_reached_by_address(object: memory.Object) -> Bool
+  cost allocations == 0
+{
+  object is Pointed(_) | Outward(..) | Outside
+}
+
+fn Exposures.is_hidden_from(self, area: memory.Area, other: memory.Area) -> Bool {
+  let object = area.object()
+  !(area is Beneath(_)) && self.is_unseen(object)
+    && (is_reached_by_address(other.object()) || (other is Beneath(object: holder) && holder != object))
+}
+
+fn Exposures.is_unchanged(self, area: memory.Area) -> Bool {
+  match area {
+    Bytes(address: (object: Received(position), ..), ..) | Part(Received(position)) => self.unchanged_parameters.get(position) == Some(true)
+    _ => false
+  }
+}
+
+public fn Exposures.stays_outermost(self, object: memory.Object) -> Bool {
+  match object {
+    Slot(_) | Static(_) | ResultMemory => true
+    Allocated(_) => self.is_unseen(object)
+    Received(position) => self.of_parameters.get(position) is Some(known) && !(known is Known)
+    Pointed(_) | Outward(..) | Outside => false
+  }
+}
+
+fn Exposures.stays_above(self, holder: memory.Object, object: memory.Object) -> Bool {
+  object is Outward(..) && object.outermost() == holder && self.stays_outermost(holder)
+}
+
+public fn Exposures.may_meet(self, first: memory.Area, second: memory.Area) -> Bool {
+  if first.object() != second.object() && (self.is_unchanged(first) || self.is_unchanged(second)) { return false }
+  if !(first is Beneath(_)) && !(second is Beneath(_))
+    && (self.stays_above(first.object(), second.object()) || self.stays_above(second.object(), first.object()))
+  {
+    return false
+  }
+  !self.is_hidden_from(first, second) && !self.is_hidden_from(second, first) && memory.may_meet(first, second)
+}
+
+public fn Exposures.is_unseen(self, object: memory.Object) -> Bool {
+  match object {
+    Slot(slot) => self.of_slots.has(slot) && !(self.of_slots.at(slot) is Known)
+    Allocated(node) => self.of_addresses.has(node) && !(self.of_addresses.at(node) is Known)
+    _ => false
+  }
+}

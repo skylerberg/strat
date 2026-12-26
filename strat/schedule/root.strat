@@ -65,24 +65,6 @@ fn list_dependents(dependencies: List[List[UInt64]]) -> List[List[UInt64]]
   own dependents
 }
 
-public fn run_each[Input: Storable, Output: Storable](
-  inputs: own List[Input],
-  worker_count: UInt64,
-  weigh: (fn(Input) -> UInt64 uses Panic),
-  work: (fn(own Input) -> Output uses Panic, RunForever),
-) -> List[Output]
-  uses Panic, RunForever, Tasks
-{
-  let independent: List[List[UInt64]] = List.filled([], count: inputs.length())
-  var outputs: Outputs[Output] = Outputs.with_length(inputs.length())
-  run_graph(
-    own inputs, independent, worker_count, weigh,
-    work: fn(input, _: own List[Unit]) { Finished(output: work(own input), passed: Unit) },
-    absorb: fn(node, output) modifies outputs { mut outputs.insert(node, own output) },
-  )
-  (own outputs).into_list()
-}
-
 public opaque type Outputs[Output: Storable](by_node: List[Option[Output]])
 
 public fn Outputs[Output: Storable].with_length(count: UInt64) -> Outputs[Output] {
@@ -196,15 +178,87 @@ type Batch[Input](position: UInt64, inputs: List[Input])
 
 type Worked[Output](position: UInt64, outputs: List[Output])
 
-type Closure[Input: Hash + Copyable](requested: Set[Input], waiting: collections.Deque[Input], started: UInt64)
+type Weighed[Input](input: Input, weight: UInt64)
 
-fn Closure[Input: Hash + Copyable].request(mut self, inputs: own List[Input]) {
+fn share_out[Input: Storable](inputs: own List[Input], workers: UInt64, weigh: (fn(Input) -> UInt64 uses Panic)) -> List[Batch[Input]]
+  uses Panic
+{
+  var remaining: UInt64 = 0
+  var weighed: List[Weighed[Input]] = List.with_capacity(inputs.length())
+  for input in own inputs {
+    let weight = weigh(input)
+    remaining += weight
+    mut weighed.push(Weighed(own input, weight))
+  }
+  var batches: List[Batch[Input]] = []
+  var batch: List[Input] = []
+  var filled: UInt64 = 0
+  for (input, weight) in own weighed {
+    if !batch.is_empty() && filled + weight > remaining / (2 * workers) {
+      remaining -= filled
+      filled = 0
+      let position = batches.length()
+      mut batches.push(Batch(position, inputs: own batch))
+      batch = []
+    }
+    filled += weight
+    mut batch.push(own input)
+  }
+  if !batch.is_empty() {
+    let position = batches.length()
+    mut batches.push(Batch(position, inputs: own batch))
+  }
+  own batches
+}
+
+public fn run_each[Input: Storable, Output: Storable](
+  inputs: own List[Input],
+  worker_count: UInt64,
+  weigh: (fn(Input) -> UInt64 uses Panic),
+  work: (fn(own Input) -> Output uses Panic, RunForever),
+) -> List[Output]
+  uses Panic, RunForever, Tasks
+{
+  let input_count = inputs.length()
+  if input_count == 0 { return [] }
+  let workers = ordering.max(ordering.min(worker_count, input_count), 1)
+  let batches = share_out(own inputs, workers, weigh)
+  let batch_count = batches.length()
+  let ready: tasks.Channel[Batch[Input]] = tasks.Channel.new(capacity: batch_count)
+  let completed: tasks.Channel[Worked[Output]] = tasks.Channel.new(capacity: batch_count)
+  var finished: Outputs[List[Output]] = Outputs.with_length(batch_count)
+  concurrent {
+    concurrent for _ in 0..workers {
+      while ready.receive() is Some(batch) {
+        let (position, inputs: shared) = own batch
+        var outputs: List[Output] = List.with_capacity(shared.length())
+        for input in own shared { mut outputs.push(work(own input)) }
+        completed.send(Worked(position, own outputs)).expect("the results of the batches are closed")
+      }
+    }
+    {
+      for batch in own batches { ready.send(own batch).expect("the batches are closed") }
+      ready.close()
+      for _ in 0..batch_count {
+        let (position, outputs) = completed.receive().expect("the workers of the batches ended")
+        mut finished.insert(position, own outputs)
+      }
+    }
+  }
+  var listed: List[Output] = List.with_capacity(input_count)
+  for outputs in own (own finished).into_list() { mut listed.append(own outputs) }
+  own listed
+}
+
+type Closure[Input: Comparable + Copyable](requested: Set[Input], waiting: collections.Deque[Input], started: UInt64)
+
+fn Closure[Input: Comparable + Copyable].request(mut self, inputs: own List[Input]) {
   for input in own inputs {
     if mut self.requested.insert_new(copy input) { mut self.waiting.push_back(own input) }
   }
 }
 
-fn Closure[Input: Hash + Copyable].start_batch(mut self, workers: UInt64) -> Option[Batch[Input]]
+fn Closure[Input: Comparable + Copyable].start_batch(mut self, workers: UInt64) -> Option[Batch[Input]]
   uses Panic
 {
   if self.waiting.is_empty() { return None }
@@ -215,12 +269,12 @@ fn Closure[Input: Hash + Copyable].start_batch(mut self, workers: UInt64) -> Opt
   Some(Batch(position: self.started - 1, own inputs))
 }
 
-public fn run_closure[Input: Hash + Copyable + Storable, Output: Storable, Worker](
+public fn run_closure[Input: Comparable + Copyable + Storable, Output: Storable, Worker](
   roots: own List[Input],
   worker_count: UInt64,
-  start: (fn() -> Worker uses Panic),
+  start: (fn(UInt64) -> Worker uses Panic),
   work: (fn(mut Worker, own Input) -> Output uses Panic, RunForever),
-  absorb: (fn(own Output) -> List[Input] uses Panic modifies captures),
+  absorb: (fn(own Output) -> List[Input] uses Panic, RunForever modifies captures),
 )
   uses Panic, RunForever, Tasks
 {
@@ -230,8 +284,8 @@ public fn run_closure[Input: Hash + Copyable + Storable, Output: Storable, Worke
   var closure = Closure[Input](requested: [], waiting: collections.Deque.default(), started: 0)
   mut closure.request(own roots)
   concurrent {
-    concurrent for _ in 0..workers {
-      var worker = start()
+    concurrent for number in 0..workers {
+      var worker = start(number)
       while ready.receive() is Some(batch) {
         let (position, inputs) = own batch
         var outputs: List[Output] = List.with_capacity(inputs.length())

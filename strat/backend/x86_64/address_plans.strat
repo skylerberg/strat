@@ -1,269 +1,220 @@
 use backend.registers
 use backend.scalar
+use backend.selection.computations
+use backend.selection.demand
 use backend.ssa
 use backend.symbol
-use backend.x86_64.demands
 use backend.x86_64.encoding
 use backend.x86_64.instructions
+use backend.x86_64.integer_selection
 use backend.x86_64.machine
-use backend.x86_64.value_definitions
+use backend.x86_64.operands
 use standard.numbers.integers
+use support.tables
 
-type PlannedIndex(value: ssa.ValueId, scale: encoding.Scale)
+type PlannedIndex(node: tables.Id[ssa.Node], scale: encoding.Scale)
 
 type PlannedBase =
-  | Value(value: ssa.ValueId, index: Option[PlannedIndex])
-  | Slot(slot: UInt64, index: Option[PlannedIndex])
-  | Symbol(symbol: symbol.Symbol, index: Option[PlannedIndex])
+  | Value(node: tables.Id[ssa.Node])
+  | Slot(slot: tables.Id[ssa.Slot])
+  | Symbol(symbol: symbol.Symbol)
 
-internal type AddressPlan(base: PlannedBase, displacement: machine.Displacement)
+internal type AddressPlan(base: PlannedBase, index: Option[PlannedIndex], displacement: machine.Displacement)
 
-internal fn plan_address(
-  definitions: value_definitions.Definitions,
-  address: ssa.ValueId,
-  index: Option[PlannedIndex],
-  displacement: machine.Displacement,
-) -> AddressPlan
-  decreases address.index
-  requires definitions.knows(address)
-  requires forall value: ssa.ValueId in index => definitions.knows(value)
-  ensures forall value: ssa.ValueId in result => definitions.knows(value)
+fn extend_plan(point: computations.Point, node: tables.Id[ssa.Node], plan: AddressPlan) -> Option[AddressPlan]
+  uses Panic
 {
-  let leaf = AddressPlan(base: PlannedBase.Value(value: address, index), displacement)
-  match definitions.values[address.index] {
-    Computed(ElementAddress(base, index: element, stride, offset)) => {
-      let next = definitions.root(base)
-      let Some(moved) = machine.offset_by(displacement, offset.to_unsigned_bits()) else {
-        return leaf
-      }
-      if definitions.constant(element) is Some(position) {
-        return match machine.offset_by(moved, integers.wrapping_multiply(position, stride)) {
-          Some(total) => plan_address(definitions, next, index, displacement: total)
-          None => leaf
-        }
-      }
-      if index is None && machine.scale_of(stride) is Some(scale) {
-        return plan_address(definitions, next, Some(PlannedIndex(value: element, scale)), displacement: moved)
-      }
-      leaf
+  let (operator, operands) = point.node(node)
+  match operator {
+    FieldAddress(offset) => {
+      let displacement = machine.offset_by(plan.displacement, offset.to_unsigned_bits())?
+      Some((copy plan) with (base: PlannedBase.Value(point.computations.source(operands[0])), displacement: displacement))
     }
-    Computed(SlotAddress(slot)) => AddressPlan(base: PlannedBase.Slot(slot: slot.index, index), displacement)
-    Computed(SymbolAddress(referent, offset)) if definitions.header.referent(referent) is Defined(symbol)
-      && machine.offset_by(displacement, offset) is Some(total) =>
-      AddressPlan(base: PlannedBase.Symbol(symbol, index), displacement: total)
-    _ => leaf
+    ElementAddress(stride) => {
+      let base = PlannedBase.Value(point.computations.source(operands[0]))
+      if point.constant(operands[1]) is Some(position) {
+        let displacement = machine.offset_by(plan.displacement, integers.wrapping_multiply(position, stride))?
+        return Some((copy plan) with (base: base, displacement: displacement))
+      }
+      if plan.index is Some(_) { return None }
+      Some((copy plan) with (base: base, index: Some(PlannedIndex(node: operands[1], scale: machine.scale_of(stride)?))))
+    }
+    SlotAddress(slot) => Some((copy plan) with (base: PlannedBase.Slot(slot)))
+    SymbolAddress(referent: Defined(symbol), offset) => {
+      let displacement = machine.offset_by(plan.displacement, offset)?
+      Some((copy plan) with (base: PlannedBase.Symbol(symbol), displacement: displacement))
+    }
+    _ => None
   }
 }
 
-fn use_index(
-  definitions: value_definitions.Definitions,
-  uses: mut demands.Uses,
-  selected: mut demands.SelectedSteps,
-  planned: Option[PlannedIndex],
-) -> Option[machine.AddressIndex]
-  requires demands.is_selecting(definitions, uses, selected)
-  requires forall value: ssa.ValueId in planned => definitions.knows(value)
-  ensures demands.is_selecting(definitions, uses, selected)
+internal fn plan_address(point: computations.Point, address: tables.Id[ssa.Node]) -> AddressPlan
+  uses Panic
 {
-  let Some(index) = planned else {
-    return None
+  let start = point.computations.source(address)
+  var plan = AddressPlan(base: PlannedBase.Value(start), index: None, displacement: machine.Displacement(0))
+  for _ in 0..=start.index {
+    let Value(node) = plan.base else { break }
+    let Some(extended) = extend_plan(point, node, plan) else { break }
+    plan = own extended
   }
-  let register = demands.use_value(definitions, mut uses, mut selected, index.value)
-  Some(machine.AddressIndex(register, scale: index.scale))
+  own plan
 }
 
 internal fn use_plan(
-  definitions: value_definitions.Definitions,
-  uses: mut demands.Uses,
-  selected: mut demands.SelectedSteps,
-  plan: AddressPlan,
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], plan: AddressPlan,
 ) -> machine.Address
-  requires demands.is_selecting(definitions, uses, selected)
-  requires forall value: ssa.ValueId in plan => definitions.knows(value)
-  ensures demands.is_selecting(definitions, uses, selected) && result.displacement == plan.displacement
+  uses Panic
+  ensures result.displacement == plan.displacement && !(result.base is ThreadBase(_))
 {
-  let base: machine.AddressBase = match plan.base {
-    Value(value, index) => {
-      let register = demands.use_value(definitions, mut uses, mut selected, value)
-      machine.AddressBase.InRegister(register, index: use_index(definitions, mut uses, mut selected, index))
-    }
-    Slot(slot, index) => machine.AddressBase.SlotBase(
-      slot, index: use_index(definitions, mut uses, mut selected, index),
-    )
-    Symbol(symbol, index) => machine.AddressBase.SymbolBase(
-      symbol, index: use_index(definitions, mut uses, mut selected, index),
-    )
+  let index = use_index(point, mut demand, mut code, plan)
+  let base = match plan.base {
+    Value(node) => machine.AddressBase.InRegister(register: operands.use_value(point, mut demand, mut code, node), index)
+    Slot(slot) => machine.AddressBase.SlotBase(offset: point.slot_offset(slot), index)
+    Symbol(symbol) => machine.AddressBase.SymbolBase(symbol, index)
   }
-  machine.Address(own base, displacement: plan.displacement)
+  machine.Address(base, displacement: plan.displacement)
+}
+
+fn use_index(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], plan: AddressPlan,
+) -> Option[machine.AddressIndex]
+  uses Panic
+{
+  match plan.index {
+    Some((node, scale)) => Some(machine.AddressIndex(register: operands.use_value(point, mut demand, mut code, node), scale))
+    None => None
+  }
+}
+
+internal fn access_plan(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], plan: AddressPlan,
+) -> machine.Address
+  uses Panic
+  ensures result.displacement == plan.displacement
+{
+  if plan.base is Value(node) && point.names_current_thread(node) {
+    let index = use_index(point, mut demand, mut code, plan)
+    return machine.Address(base: machine.AddressBase.ThreadBase(index), displacement: plan.displacement)
+  }
+  use_plan(point, mut demand, mut code, plan)
 }
 
 internal fn use_address(
-  definitions: value_definitions.Definitions,
-  uses: mut demands.Uses,
-  selected: mut demands.SelectedSteps,
-  address: ssa.ValueId,
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], address: tables.Id[ssa.Node],
 ) -> machine.Address
-  requires demands.is_selecting(definitions, uses, selected)
-  requires definitions.knows(address)
-  ensures demands.is_selecting(definitions, uses, selected)
+  uses Panic
 {
-  let plan = plan_address(
-    definitions, definitions.root(address), index: None, displacement: machine.Displacement(0),
-  )
-  use_plan(definitions, mut uses, mut selected, plan)
+  access_plan(point, mut demand, mut code, plan_address(point, address))
 }
 
 type Factors(multiplier: encoding.Scale, shift: UInt8)
 
 internal fn factor_stride(stride: UInt64) -> Option[Factors] {
-  if stride == 0 {
-    return None
-  }
+  if stride == 0 { return None }
   let shift = integers.trailing_zeros(stride)
-  let odd = stride >> shift
-  let multiplier: encoding.Scale = match odd {
+  let multiplier = match stride >> shift {
     3 => encoding.Scale.Two
     5 => encoding.Scale.Four
     9 => encoding.Scale.Eight
     _ => return None
   }
-  Some(Factors(multiplier, shift: integers.from_integer[UInt8, UInt64](shift)))
+  Some(Factors(multiplier, shift: integers.from_integer(shift)))
 }
 
 internal fn indexed_by(
-  base: registers.VirtualRegister,
-  index: registers.VirtualRegister,
-  scale: encoding.Scale,
-  displacement: machine.Displacement,
-) -> machine.Address {
+  base: registers.VirtualRegister, index: registers.VirtualRegister, scale: encoding.Scale, displacement: machine.Displacement,
+) -> machine.Address
+  ensures !(result.base is ThreadBase(_))
+{
   machine.Address(base: machine.AddressBase.InRegister(register: base, index: Some(machine.AddressIndex(register: index, scale))), displacement)
 }
 
 internal fn multiply_by(
-  uses: mut demands.Uses,
-  selected: mut demands.SelectedSteps,
-  register: registers.VirtualRegister,
-  factor: UInt64,
-) -> registers.VirtualRegister
-  ensures demands.keeps_shape(old(uses), uses)
-  ensures selected.point == old(selected.point)
-{
-  let product = mut uses.supply.add(registers.RegisterClass.General)
-  if value_definitions.fits_immediate(scalar.Width.Bits64, factor) is Some(immediate) {
-    mut selected.add(
-      instructions.multiply_immediate(
-        is_wide: true, left: machine.Operand.Located(register), right: immediate, target: product,
-      ),
-    )
+  demand: mut demand.Demand, code: mut List[machine.Instruction], register: registers.VirtualRegister, factor: UInt64,
+) -> registers.VirtualRegister {
+  let product = operands.add_general(mut demand)
+  let multiplicand = machine.Operand.Located(register)
+  if operands.fits_immediate(scalar.Width.Bits64, factor) is Some(immediate) {
+    mut code.push(instructions.multiply_immediate(is_wide: true, left: multiplicand, right: immediate, target: product))
   } else {
-    let constant = demands.load_integer(mut uses, mut selected, bits: factor)
-    mut selected.add(
-      instructions.multiply(
-        is_wide: true,
-        left: machine.TiedRegisters(input: constant, output: product),
-        right: machine.Operand.Located(register),
-      ),
-    )
+    let constant = operands.load_integer(mut demand, mut code, bits: factor)
+    mut code.push(instructions.multiply(is_wide: true, left: machine.TiedRegisters(input: constant, output: product), right: multiplicand))
   }
   product
 }
 
 internal fn add_constant(
-  uses: mut demands.Uses,
-  selected: mut demands.SelectedSteps,
-  register: registers.VirtualRegister,
-  addend: UInt64,
+  demand: mut demand.Demand, code: mut List[machine.Instruction], register: registers.VirtualRegister, addend: UInt64,
   output: registers.VirtualRegister,
-)
-  ensures demands.keeps_shape(old(uses), uses)
-  ensures selected.point == old(selected.point)
-{
-  if value_definitions.fits_immediate(scalar.Width.Bits64, addend) is Some(immediate) {
-    mut selected.add(
-      instructions.add_immediate(
-        width: scalar.Width.Bits64, left: register, right: immediate, target: output,
-      ),
-    )
+) {
+  let width = scalar.Width.Bits64
+  if operands.fits_immediate(width, addend) is Some(immediate) {
+    mut code.push(instructions.add_immediate(width, left: register, right: immediate, target: output))
   } else {
-    let constant = demands.load_integer(mut uses, mut selected, bits: addend)
-    mut selected.add(
-      instructions.add(width: scalar.Width.Bits64, left: register, right: constant, target: output),
-    )
+    let constant = operands.load_integer(mut demand, mut code, bits: addend)
+    mut code.push(instructions.add(width, left: register, right: constant, target: output))
   }
 }
 
-internal fn select_element_address(
-  definitions: value_definitions.Definitions,
-  uses: mut demands.Uses,
-  selected: mut demands.SelectedSteps,
-  address: ssa.ValueId,
-  base: ssa.ValueId,
-  index: ssa.ValueId,
-  stride: UInt64,
-  offset: Int64,
+type ScaledRegister(register: registers.VirtualRegister, scale: encoding.Scale)
+
+fn scale_index(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], index: tables.Id[ssa.Node], stride: UInt64,
+) -> ScaledRegister
+  uses Panic
+{
+  let (scale, folded): (encoding.Scale, UInt64) = match integers.trailing_zeros(stride) {
+    0 => (encoding.Scale.One, 1)
+    1 => (encoding.Scale.Two, 2)
+    2 => (encoding.Scale.Four, 4)
+    _ => (encoding.Scale.Eight, 8)
+  }
+  let factor = stride / folded
+  if factor == 1 { return ScaledRegister(register: operands.use_value(point, mut demand, mut code, index), scale) }
+  let product = operands.add_general(mut demand)
+  if !integer_selection.multiply_by_constant(point, mut demand, mut code, scalar.Width.Bits64, index, factor, product) {
+    return ScaledRegister(register: multiply_by(mut demand, mut code, operands.use_value(point, mut demand, mut code, index), factor), scale)
+  }
+  ScaledRegister(register: product, scale)
+}
+
+fn find_scaled_sum(point: computations.Point, address: tables.Id[ssa.Node], plan: AddressPlan) -> Option[tables.Id[ssa.Node]]
+  uses Panic
+{
+  let Value(node) = plan.base else { return None }
+  let is_itself = node == point.computations.source(address)
+  if point.node(node).operator is ElementAddress(_) && plan.index is None && (is_itself || point.folds(node)) { Some(node) } else { None }
+}
+
+internal fn select_address(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], address: tables.Id[ssa.Node],
   output: registers.VirtualRegister,
 )
-  requires demands.is_selecting(definitions, uses, selected)
-  requires definitions.knows(address) && definitions.knows(base) && definitions.knows(index)
-  ensures demands.is_selecting(definitions, uses, selected)
+  uses Panic
 {
-  let plan = plan_address(definitions, address, index: None, displacement: machine.Displacement(0))
-  if plan.base != PlannedBase.Value(value: address, index: None) {
-    let planned = use_plan(definitions, mut uses, mut selected, plan)
-    mut selected.add(instructions.load_address(address: planned, target: output))
+  let plan = plan_address(point, address)
+  if find_scaled_sum(point, address, plan) is Some(sum) {
+    let (operator, operands: parts) = point.node(sum)
+    let ElementAddress(stride) = operator else { Panic.crash("node ${sum.index} is no address of an element") }
+    let origin = operands.use_value(point, mut demand, mut code, parts[0])
+    if point.constant(parts[1]) is Some(position) {
+      let signed_distance: Int64 = integers.from_integer(plan.displacement.bytes)
+      let distance = signed_distance.to_unsigned_bits()
+      let addend = integers.wrapping_add(integers.wrapping_multiply(position, stride), distance)
+      add_constant(mut demand, mut code, origin, addend, output)
+      return
+    }
+    let (register, scale) = scale_index(point, mut demand, mut code, index: parts[1], stride)
+    mut code.push(instructions.load_address(address: indexed_by(origin, register, scale, plan.displacement), target: output))
     return
   }
-  let origin = demands.use_value(definitions, mut uses, mut selected, base)
-  if definitions.constant(index) is Some(position) {
-    let distance = integers.wrapping_add(integers.wrapping_multiply(position, stride), offset.to_unsigned_bits())
-    add_constant(mut uses, mut selected, origin, addend: distance, output)
+  let (operator, operands: parts) = point.node(address)
+  if operator is FieldAddress(offset) && plan.base == PlannedBase.Value(point.computations.source(address)) {
+    let origin = operands.use_value(point, mut demand, mut code, parts[0])
+    add_constant(mut demand, mut code, origin, addend: offset.to_unsigned_bits(), output)
     return
   }
-  let element = demands.use_value(definitions, mut uses, mut selected, index)
-  var unscaled = element
-  var shift: UInt64 = 0
-  if integers.count_ones(stride) == 1 {
-    shift = integers.trailing_zeros(stride)
-  } else if factor_stride(stride) is Some(factors) {
-    let multiple = mut uses.supply.add(registers.RegisterClass.General)
-    let address = indexed_by(element, element, factors.multiplier, displacement: machine.Displacement(0))
-    mut selected.add(instructions.load_address(address, target: multiple))
-    unscaled = multiple
-    shift = integers.from_integer[UInt64, UInt8](factors.shift)
-  } else {
-    unscaled = multiply_by(mut uses, mut selected, element, factor: stride)
-  }
-  var scale = encoding.Scale.One
-  let scaled = if shift <= 3 {
-    scale = match shift {
-      0 => encoding.Scale.One
-      1 => encoding.Scale.Two
-      2 => encoding.Scale.Four
-      _ => encoding.Scale.Eight
-    }
-    unscaled
-  } else {
-    let shifted = mut uses.supply.add(registers.RegisterClass.General)
-    mut selected.add(
-      instructions.shift_immediate(
-        operator: encoding.Shift.ShiftLeft,
-        width: scalar.Width.Bits64,
-        value: machine.TiedRegisters(input: unscaled, output: shifted),
-        amount: integers.from_integer[UInt8, UInt64](shift - 3),
-      ),
-    )
-    scale = encoding.Scale.Eight
-    shifted
-  }
-  match machine.offset_by(machine.Displacement(0), offset.to_unsigned_bits()) {
-    Some(displacement) => mut selected.add(
-      instructions.load_address(address: indexed_by(origin, scaled, scale, displacement), target: output),
-    )
-    None => {
-      let sum = mut uses.supply.add(registers.RegisterClass.General)
-      let address = indexed_by(origin, scaled, scale, displacement: machine.Displacement(0))
-      mut selected.add(instructions.load_address(address, target: sum))
-      add_constant(mut uses, mut selected, sum, addend: offset.to_unsigned_bits(), output)
-    }
-  }
+  let planned = use_plan(point, mut demand, mut code, plan)
+  mut code.push(instructions.load_address(address: planned, target: output))
 }

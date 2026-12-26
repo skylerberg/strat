@@ -44,28 +44,25 @@ internal type Prepared(
   pending: List[identity.DefinitionId],
 )
 
-fn write_grants(encoder: mut binary.Encoder, capabilities: List[grant.Capability]) {
-  var ordered = copy capabilities
-  mut ordered.sort_unique()
-  mut encoder.variable_uint64(ordered.length())
-  for granted in ordered {
-    binary.write_text(granted.to_string(), sink: mut encoder)
+fn locate_grant(package_graph: visibility.PackageGraph, dependency: manifest.Dependency) -> grants.Grant {
+  match dependency {
+    Runtime(capabilities, test_capabilities, ..) => grants.Grant(
+      production: grants.locate(package_graph, capabilities),
+      tests: grants.locate(package_graph, test_capabilities),
+    )
+    TestOnly(capabilities, ..) => grants.Grant(production: [], tests: grants.locate(package_graph, capabilities))
   }
 }
 
-fn encode_grants(dependency: manifest.Dependency) -> List[UInt8] {
+fn encode_grants(package_graph: visibility.PackageGraph, dependency: manifest.Dependency) -> List[UInt8] {
+  let granted = locate_grant(package_graph, dependency)
   var encoder = binary.Encoder.new()
-  match dependency {
-    Runtime(capabilities, test_capabilities, ..) => {
-      binary.write_boolean(false, sink: mut encoder)
-      write_grants(mut encoder, capabilities)
-      write_grants(mut encoder, test_capabilities)
-    }
-    TestOnly(capabilities, ..) => {
-      binary.write_boolean(true, sink: mut encoder)
-      write_grants(mut encoder, [])
-      write_grants(mut encoder, capabilities)
-    }
+  binary.write_boolean(dependency is TestOnly(..), sink: mut encoder)
+  for keys in [granted.production, granted.tests] {
+    var ordered: List[identity.StableKey] = []
+    for key in keys { mut ordered.push(key) }
+    mut ordered.sort_unique()
+    binary.write_value(ordered, mut encoder)
   }
   own encoder.finish()
 }
@@ -77,9 +74,10 @@ fn compute_package_source_hash(files: List[ProjectFileEntry], package: project.P
     binary.write_text(file.canonical_path, sink: mut encoder)
     workspace.write_length_prefixed_bytes(mut encoder, file.source_hash)
   }
+  let directory_prefix = if package.directory.is_empty() { "" } else { "${package.directory}/" }
   mut encoder.variable_uint64(package.c_files.length())
   for file in package.c_files {
-    binary.write_text(file.path.strip_prefix(package.directory).unwrap_or(file.path), sink: mut encoder)
+    binary.write_text(file.path.strip_prefix(directory_prefix).unwrap_or(file.path), sink: mut encoder)
     workspace.write_length_prefixed_bytes(mut encoder, workspace.sha256_bytes(file.bytes))
   }
   workspace.sha256_bytes(own encoder.finish())
@@ -87,9 +85,9 @@ fn compute_package_source_hash(files: List[ProjectFileEntry], package: project.P
 
 type PackageFiles(entries: List[ProjectFileEntry], source_hash: List[UInt8])
 
-fn list_source_dependencies(package: project.Package) -> List[database.SourceDependency] {
+fn list_source_dependencies(package_graph: visibility.PackageGraph, package: project.Package) -> List[database.SourceDependency] {
   var dependencies: List[database.SourceDependency] = package.dependencies.map(fn(dependency) {
-    database.SourceDependency(name: dependency.package().to_string(), grants: encode_grants(dependency))
+    database.SourceDependency(name: dependency.package().to_string(), grants: encode_grants(package_graph, dependency))
   })
   if package.name != path.standard_package() {
     mut dependencies.push(database.SourceDependency(name: path.standard_package().to_string(), grants: []))
@@ -98,6 +96,7 @@ fn list_source_dependencies(package: project.Package) -> List[database.SourceDep
 }
 
 fn collect_package_sources(
+  package_graph: visibility.PackageGraph,
   packages: List[project.Package],
   targets: List[path.Package],
   prebuilt_packages: Set[path.Package],
@@ -113,7 +112,7 @@ fn collect_package_sources(
     mut package_sources.push(database.PackageSource(
       name: package.name.to_string(),
       source_hash: copy source_hash,
-      dependencies: list_source_dependencies(package),
+      dependencies: list_source_dependencies(package_graph, package),
     ))
     mut package_files.insert(copy package.name, value: PackageFiles(own entries, own source_hash))
   }
@@ -206,6 +205,23 @@ fn hash_definition(
   workspace.sha256_bytes(own encoder.finish())
 }
 
+fn select_text(
+  definition: syntax.Node[syntax.Definition], start: UInt64, stop: UInt64, source_bytes: List[UInt8],
+) -> List[UInt8]
+  uses Panic
+{
+  let TestGroup(definition: group) = definition.syntax else { return copy source_bytes[start..stop] }
+  var text: List[UInt8] = []
+  var position = start
+  for member in walk.list_member_tests(group.body) {
+    let body = member.positions.locate(member.definition.syntax.body.id)
+    mut text.append_items(source_bytes[position..body.start])
+    position = body.stop
+  }
+  mut text.append_items(source_bytes[position..stop])
+  own text
+}
+
 fn declaration_hashes(
   definition: syntax.Node[syntax.Definition],
   positions: source.Positions,
@@ -223,7 +239,7 @@ fn declaration_hashes(
     _ => span.stop
   }
   let signature_stop = match definition.syntax {
-    Function(definition: function, ..) if function.signature.kind is Runtime | Proof => positions.locate(function.body.id).start
+    Function(definition: function, ..) | CapabilityMethod(definition: function, ..) if function.signature.kind is Runtime | Proof => positions.locate(function.body.id).start
     _ => declaration_stop
   }
   var names: Set[String] = []
@@ -238,7 +254,7 @@ fn declaration_hashes(
       }
     }, definition)
   }
-  let text_hash = hash_definition(source_bytes[span.start..declaration_stop], imports, names)
+  let text_hash = hash_definition(select_text(definition, span.start, declaration_stop, source_bytes), imports, names)
   let signature_hash = if signature_stop == declaration_stop {
     copy text_hash
   } else {
@@ -331,11 +347,7 @@ fn recover_pending_files(
     let Some(declaration) = declarations.declarations.get(item.key.stable_key()) else {
       return Err(database.corrupt("Missing pending declaration for ${item.key.stable_key().to_string()}"))
     }
-    if declaration.header.id != item.key && !(
-      declaration.container is Some(Implementation(_))
-      && item.key is Function(_) | Helper(_) | ImplementationMethod(_)
-      && declaration.header.id.stable_key() == item.key.stable_key()
-    ) {
+    if declaration.header.id != item.key {
       return Err(database.corrupt("Wrong kind for pending declaration ${item.key.stable_key().to_string()}"))
     }
     if declaration.header.file != item.file {
@@ -367,16 +379,16 @@ fn check_retained_names(
       let Some(declaration) = declarations.declarations.get(key) else { continue }
       if !changed.contains(declaration.header.file) { continue }
       let path = copy sources.read_file(declaration.header.file).file_path
-      let first, duplicate, span = if ordering.compare(path, index.file_path) is Less {
+      let first, duplicate, duplicate_location = if ordering.compare(path, index.file_path) is Less {
         workspace.load_file_sources_for_files(mut store, mut sources, [row.file_id])?
-        (copy path, row.file_id, location.span)
+        (copy path, row.file_id, location)
       } else {
-        (copy index.file_path, declaration.header.file, sources.locate_definition(declaration.header.id))
+        (copy index.file_path, declaration.header.file, sources.definition_locations[declaration.header.id.stable_key()])
       }
       let file = sources.read_file(duplicate)
       let description = diagnostic.Description(
         code: diagnostic.Code.Resolve(diagnostic.ResolveCode.DuplicateDefinition),
-        location: diagnostic.Location.At(span),
+        location: duplicate_location.locate_name(),
         message: [diagnostic.Piece.Text(resolve.duplicate_message(declaration.header.path, Some(own first)))],
         notes: [],
       )
@@ -436,14 +448,7 @@ internal fn prepare_and_sync_frontend(
 
   for package in own active_packages {
     for dependency in package.dependencies {
-      let permissions = match dependency {
-        Runtime(capabilities, test_capabilities, ..) => grants.Grant(
-          production: grants.resolve(package_graph, capabilities),
-          tests: grants.resolve(package_graph, test_capabilities),
-        )
-        TestOnly(capabilities, ..) => grants.Grant(production: [], tests: grants.resolve(package_graph, capabilities))
-      }
-      mut package_grants.insert((copy package.name, copy dependency.package()), own permissions)
+      mut package_grants.insert((copy package.name, copy dependency.package()), locate_grant(package_graph, dependency))
     }
 
     mut packages.insert(copy package.name, own package)
@@ -458,7 +463,7 @@ internal fn prepare_and_sync_frontend(
   var stored_files_count: UInt64 = 0
 
   report_progress(workspace.Progress.Activity(text: "hashing source files"))
-  let package_files, package_sources = collect_package_sources(ordered_packages, target_packages, prebuilt_packages, mut file_table.sources.paths)
+  let package_files, package_sources = collect_package_sources(package_graph, ordered_packages, target_packages, prebuilt_packages, mut file_table.sources.paths)
   report_progress(workspace.Progress.Activity(text: "synchronizing packages"))
   let synced = mut store.sync_packages(package_sources).map_error(fn(error) { pipeline.Failure.Store(own error) })?
   let synced_ids = synced.map(fn(package) { package.package_id })

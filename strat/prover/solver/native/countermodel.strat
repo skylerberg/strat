@@ -1,0 +1,202 @@
+use prover.logic
+use prover.solver.model
+use prover.solver.native.assignment
+use prover.solver.native.formula
+use prover.solver.native.rational
+
+internal type Candidate(
+  formulas: view formula.Formulas,
+  datatypes: view Map[logic.Sort, List[logic.Constructor]],
+  assignment: view assignment.Assignment,
+)
+
+fn Candidate.choose_default(self, term: logic.Term) -> Option[model.Value]
+  uses Panic, RunForever
+{
+  let sort = match self.formulas.read(term) {
+    Symbol(symbol) | Apply(symbol, ..) => self.formulas.symbol_sort(symbol)?
+    _ => return None
+  }
+  let is_opaque = self.formulas.arena.read_sort(sort) is TypeSort(_) && !self.datatypes.contains(sort)
+  if is_opaque {
+    return Some(model.Value.Element(index: self.assignment.classes.root(term).index))
+  }
+  model.choose_default(self.formulas.arena, self.datatypes, sort)
+}
+
+fn Candidate.value_of(self, term: logic.Term) -> Option[model.Value]
+  uses Panic, RunForever
+{
+  if self.assignment.classes.literal(term) is Some(literal) {
+    return match self.formulas.read(literal) {
+      Integer(value) => Some(model.Value.Integer(copy value))
+      Boolean(value) => Some(model.Value.Boolean(value))
+      Bits(width, value) => Some(model.Value.Bits(width, value: copy value))
+      _ => None
+    }
+  }
+  match self.formulas.kind_of(term) {
+    Integer => {
+      let value = self.assignment.evaluate(self.formulas, term).unwrap_or(copy rational.Rational.zero)
+      if value.is_integer() { Some(model.Value.Integer(value.floor())) } else { None }
+    }
+    Boolean => {
+      let value = match self.assignment.atoms.find_literal(self.formulas.arena, term) {
+        Some(literal) => self.assignment.truths.value(literal).unwrap_or(false)
+        None => false
+      }
+      Some(model.Value.Boolean(value))
+    }
+    Other => match self.assignment.classes.construction(term) {
+      Some(construction) => {
+        let Apply(symbol, arguments) = self.formulas.read(construction) else { return None }
+        var fields: List[model.Value] = List.with_capacity(arguments.length())
+        for argument in arguments {
+          mut fields.push(self.value_of(argument)?)
+        }
+        Some(model.Value.Constructed(constructor: symbol, own fields))
+      }
+      None => self.choose_default(term)
+    }
+  }
+}
+
+internal fn Candidate.build_model(self, entered: List[logic.Term]) -> Option[model.Model]
+  uses Panic, RunForever
+{
+  var constants: Map[logic.Symbol, model.Value] = [:]
+  var functions: Map[logic.Symbol, model.FunctionTable] = [:]
+  for term in entered {
+    match self.formulas.read(term) {
+      Symbol(symbol) => mut constants.insert(symbol, value: self.value_of(term)?)
+      Apply(symbol, arguments) => {
+        var inputs: List[model.Value] = List.with_capacity(arguments.length())
+        for argument in arguments {
+          mut inputs.push(self.value_of(argument)?)
+        }
+        let output = self.value_of(term)?
+        let table = mut functions.get_or_insert(
+          symbol,
+          default: model.FunctionTable(entries: [:], default: copy output),
+        )
+        mut table.entries.insert(own inputs, value: own output)
+      }
+      _ => {}
+    }
+  }
+  Some(model.Model(own constants, own functions))
+}
+
+fn invert(symbols: Map[logic.Symbol, logic.Symbol]) -> Map[logic.Symbol, logic.Symbol]
+  uses Panic
+{
+  var inverse: Map[logic.Symbol, logic.Symbol] = [:]
+  for source, translated in symbols {
+    mut inverse.insert(translated, value: source)
+  }
+  inverse
+}
+
+fn restore_value(sources: Map[logic.Symbol, logic.Symbol], value: model.Value) -> Option[model.Value]
+  uses Panic, RunForever
+{
+  match value {
+    Constructed(constructor, fields) => Some(model.Value.Constructed(
+      constructor: copy sources.get(constructor)?,
+      fields: restore_values(sources, fields)?,
+    ))
+    _ => Some(copy value)
+  }
+}
+
+fn restore_values(
+  sources: Map[logic.Symbol, logic.Symbol],
+  values: List[model.Value],
+) -> Option[List[model.Value]]
+  uses Panic, RunForever
+{
+  var restored: List[model.Value] = List.with_capacity(values.length())
+  for value in values {
+    mut restored.push(restore_value(sources, value)?)
+  }
+  Some(own restored)
+}
+
+fn restore_table(
+  sources: Map[logic.Symbol, logic.Symbol],
+  table: model.FunctionTable,
+) -> Option[model.FunctionTable]
+  uses Panic, RunForever
+{
+  var restored = model.FunctionTable(entries: [:], default: restore_value(sources, table.default)?)
+  for inputs, output in table.entries {
+    mut restored.entries.insert(restore_values(sources, inputs)?, value: restore_value(sources, output)?)
+  }
+  Some(own restored)
+}
+
+fn list_datatypes(query: logic.Query) -> Map[logic.Sort, List[logic.Constructor]] {
+  var datatypes: Map[logic.Sort, List[logic.Constructor]] = [:]
+  for declaration in query.declarations {
+    if declaration is Datatype(sort, constructors) {
+      mut datatypes.insert(sort, value: copy constructors)
+    }
+  }
+  datatypes
+}
+
+internal fn complete_definitions(
+  arena: logic.Arena,
+  partial: own model.Model,
+  definitions: List[formula.Binding],
+) -> model.Model
+  uses Panic, RunForever
+{
+  var completed = own partial
+  for definition in definitions.reversed() {
+    if model.evaluate(arena, completed, definition.value) is Some(value) {
+      mut completed.constants.insert(definition.symbol, value: own value)
+    }
+  }
+  completed
+}
+
+internal fn restore(
+  arena: logic.Arena,
+  query: logic.Query,
+  symbols: Map[logic.Symbol, logic.Symbol],
+  translated: model.Model,
+) -> Option[model.Model]
+  uses Panic, RunForever
+{
+  let sources = invert(symbols)
+  let datatypes = list_datatypes(query)
+  var restored = model.Model(constants: [:], functions: [:])
+  for declaration in query.declarations {
+    match declaration {
+      Constant(symbol, sort) => {
+        let value = match translated.constants.get(symbols.get(symbol)?) {
+          Some(present) => Some(restore_value(sources, present)?)
+          None => model.choose_default(arena, datatypes, sort)
+        }
+        if own value is Some(chosen) {
+          mut restored.constants.insert(symbol, value: own chosen)
+        }
+      }
+      Function(symbol, output, ..) => {
+        let table = match translated.functions.get(symbols.get(symbol)?) {
+          Some(present) => Some(restore_table(sources, present)?)
+          None => match model.choose_default(arena, datatypes, output) {
+            Some(default) => Some(model.FunctionTable(entries: [:], own default))
+            None => None
+          }
+        }
+        if own table is Some(chosen) {
+          mut restored.functions.insert(symbol, value: own chosen)
+        }
+      }
+      Definition(..) | Datatype(..) => {}
+    }
+  }
+  Some(own restored)
+}

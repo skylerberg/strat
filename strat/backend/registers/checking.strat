@@ -1,4 +1,7 @@
 use backend.registers
+use backend.registers.claim_index
+use backend.registers.claims
+use backend.registers.constraints
 use backend.registers.frame_paths
 use standard.numbers.integers
 use standard.ordering
@@ -16,6 +19,8 @@ internal type Violation =
   | WrongValue(point: registers.MovePoint, operand: OperandPosition, expected: registers.VirtualRegister)
   | WrongEntry(block: UInt64, predecessor: UInt64, location: registers.Location, expected: registers.VirtualRegister)
   | InvalidRematerialization(point: registers.MovePoint, register: registers.VirtualRegister)
+  | RestoredOperand(block: UInt64)
+  | WrongClaim(register: registers.VirtualRegister)
 
 internal fn Violation.describe(self) -> String {
   match self {
@@ -29,6 +34,8 @@ internal fn Violation.describe(self) -> String {
       "block ${predecessor} does not leave ${expected.index} where block ${block} expects it"
     InvalidRematerialization(point, register) =>
       "step ${point.before_step} of block ${point.block} cannot rematerialize ${register.index}"
+    WrongClaim(register) => "the claims of ${register.index} name no value, precede its definition or span an edge of the frame"
+    RestoredOperand(block) => "the last step of block ${block} uses what leaving the frame restores"
   }
 }
 
@@ -38,6 +45,7 @@ transparent proof fn is_step_shaped(step: registers.Step, locations: registers.S
 
 fn is_overwritten_while_live(written: registers.Operand, other: registers.Operand) -> Bool
   ensures written.output() is Some(_) && other.output() is Some(_) ==> result
+  cost allocations == 0
 {
   match written, other {
     EarlyOutput(_), _ => true
@@ -57,12 +65,13 @@ fn preserves_registers(
   ensures result && written.output() is Some(_) ==>
     (forall i in 0..step.registers.length() =>
       step.registers[i].output() is Some(_) && locations.registers[i] == register ==> except == Some(i))
+  cost allocations == 0
 {
   forall i in 0..step.registers.length() =>
     except == Some(i) || locations.registers[i] != register || !is_overwritten_while_live(written, step.registers[i])
 }
 
-fn preserves_fixed(
+internal fn preserves_fixed(
   step: registers.Step,
   written: registers.Operand,
   register: registers.PhysicalRegister,
@@ -71,6 +80,7 @@ fn preserves_fixed(
   ensures result && written.output() is Some(_) ==>
     (forall i in 0..step.fixed.length() =>
       step.fixed[i].operand.output() is Some(_) && step.fixed[i].register == register ==> except == Some(i))
+  cost allocations == 0
 {
   forall i in 0..step.fixed.length() =>
     except == Some(i)
@@ -85,34 +95,23 @@ fn preserves_places(
   register: registers.PhysicalRegister,
 ) -> Bool
   requires is_step_shaped(step, locations)
+  cost allocations == 0
 {
   forall i in 0..step.places.length() =>
     locations.places[i] != registers.Location.InRegister(register)
       || !is_overwritten_while_live(written, registers.Operand.Input(step.places[i]))
 }
 
-fn passes_every_parameter(problem: registers.Problem, successor: registers.Successor) -> Bool
-  ensures result ==>
-    successor.block < problem.blocks.length()
-      && successor.arguments.length() == problem.blocks[successor.block].parameters.length()
-{
-  problem.blocks.get(successor.block) is Some(target) && successor.arguments.length() == target.parameters.length()
-}
-
-fn is_block_shaped(problem: registers.Problem, block: registers.Block, locations: List[registers.StepLocations]) -> Bool
+fn is_block_shaped(block: registers.Block, locations: List[registers.StepLocations]) -> Bool
   ensures result ==> locations.length() == block.steps.length()
   ensures result ==> (forall i in 0..block.steps.length() => is_step_shaped(block.steps[i], locations[i]))
-  ensures result ==>
-    (forall i in 0..block.successors.length() =>
-      block.successors[i].block < problem.blocks.length()
-        && block.successors[i].arguments.length() == problem.blocks[block.successors[i].block].parameters.length())
+  cost allocations == 0
 {
   locations.length() == block.steps.length()
     && (forall i in 0..block.steps.length() =>
       i < locations.length()
         && locations[i].registers.length() == block.steps[i].registers.length()
         && locations[i].places.length() == block.steps[i].places.length())
-    && (forall i in 0..block.successors.length() => passes_every_parameter(problem, block.successors[i]))
 }
 
 internal type Passage(block: UInt64, successor: UInt64)
@@ -162,9 +161,8 @@ transparent proof fn exit_of(problem: registers.Problem, block: UInt64) -> regis
 }
 
 transparent proof fn has_shape(problem: registers.Problem, proposal: registers.Proposal) -> Bool {
-  has_separate_classes(problem)
-    && proposal.operands.length() == problem.blocks.length()
-    && (forall i in 0..problem.blocks.length() => is_block_shaped(problem, problem.blocks[i], proposal.operands[i]))
+  proposal.operands.length() == problem.blocks.length()
+    && (forall i in 0..problem.blocks.length() => is_block_shaped(problem.blocks[i], proposal.operands[i]))
 }
 
 internal transparent proof fn is_path(problem: registers.Problem, path: List[Passage]) -> Bool {
@@ -207,18 +205,42 @@ transparent proof fn is_step_placed(
     && (forall i in 0..step.fixed.length() => is_fixed_placed(problem, proposal, frame, step, locations, index: i))
 }
 
+fn outlives_frame(problem: registers.Problem, step: registers.Step, locations: registers.StepLocations) -> Bool
+  cost allocations == 0
+{
+  (step.clobbers & problem.callee_saved) == 0
+    && (forall i in 0..locations.registers.length() =>
+      !claim_index.is_in_frame(problem, registers.Location.InRegister(locations.registers[i])))
+    && (forall i in 0..locations.places.length() => !claim_index.is_in_frame(problem, locations.places[i]))
+    && (forall i in 0..step.fixed.length() =>
+      !claim_index.is_in_frame(problem, registers.Location.InRegister(step.fixed[i].register)))
+}
+
+fn leaves_after_frame(problem: registers.Problem, proposal: registers.Proposal, block: UInt64) -> Bool
+  requires has_shape(problem, proposal)
+  requires block < problem.blocks.length()
+  cost allocations == 0
+{
+  let steps = problem.blocks[block].steps
+  !problem.needs[block].leaves
+    || !proposal.frame_of(block).is_framed
+    || steps.length() == 0
+    || outlives_frame(problem, steps[steps.length() - 1], proposal.operands[block][steps.length() - 1])
+}
+
 transparent proof fn is_block_placed(problem: registers.Problem, proposal: registers.Proposal, block: UInt64) -> Bool
   requires has_shape(problem, proposal)
   requires block < problem.blocks.length()
 {
-  forall step in 0..problem.blocks[block].steps.length() =>
-    is_step_placed(
-      problem,
-      proposal,
-      frame: proposal.frame_of(block),
-      problem.blocks[block].steps[step],
-      proposal.operands[block][step],
-    )
+  leaves_after_frame(problem, proposal, block)
+    && (forall step in 0..problem.blocks[block].steps.length() =>
+      is_step_placed(
+        problem,
+        proposal,
+        frame: proposal.frame_of(block),
+        problem.blocks[block].steps[step],
+        proposal.operands[block][step],
+      ))
 }
 
 fn is_reached(
@@ -226,7 +248,9 @@ fn is_reached(
   proposal: registers.Proposal,
   frame: registers.BlockFrame,
   register: registers.PhysicalRegister,
-) -> Bool {
+) -> Bool
+  cost allocations == 0
+{
   registers.has_register(proposal.occupied, register)
     && (frame.is_framed || !registers.has_register(problem.callee_saved, register))
 }
@@ -236,7 +260,9 @@ fn reaches_clobbers(
   proposal: registers.Proposal,
   frame: registers.BlockFrame,
   step: registers.Step,
-) -> Bool {
+) -> Bool
+  cost allocations == 0
+{
   (step.clobbers & ~proposal.occupied) == 0 && (frame.is_framed || (step.clobbers & problem.callee_saved) == 0)
 }
 
@@ -246,12 +272,19 @@ fn is_storage(
   frame: registers.BlockFrame,
   class: registers.RegisterClass,
   location: registers.Location,
-) -> Bool {
+) -> Bool
+  ensures result ==>
+    (match location {
+      InRegister(register) => registers.has_register(problem.registers_of(class), register)
+      InSpillSlot(slot) => slot < proposal.spill_slots.length()
+    })
+  cost allocations == 0
+{
   match location {
     InRegister(register) =>
       registers.has_register(problem.registers_of(class), register)
         && is_reached(problem, proposal, frame, register)
-    InSpillSlot(slot) => frame.is_framed && proposal.spill_slots.get(slot) == Some(class)
+    InSpillSlot(slot) => frame.is_framed && slot < proposal.spill_slots.length() && proposal.spill_slots[slot] == class
   }
 }
 
@@ -261,8 +294,12 @@ fn stores_register(
   frame: registers.BlockFrame,
   register: registers.VirtualRegister,
   location: registers.Location,
-) -> Bool {
-  problem.classes.get(register.index) is Some(class) && is_storage(problem, proposal, frame, class, location)
+) -> Bool
+  ensures result && location is InRegister(physical) ==> registers.is_in_class(problem, register, physical)
+  ensures result && location is InSpillSlot(slot) ==> slot < proposal.spill_slots.length()
+  cost allocations == 0
+{
+  register.index < problem.classes.length() && is_storage(problem, proposal, frame, problem.classes[register.index], location)
 }
 
 fn is_operand_stored(
@@ -272,7 +309,9 @@ fn is_operand_stored(
   operand: registers.Operand,
   register: registers.PhysicalRegister,
 ) -> Bool
-  ensures result && operand.output() is Some(written) ==> !problem.is_constant(written)
+  ensures result && operand.input() is Some(read) ==> registers.is_in_class(problem, read, register)
+  ensures result && operand.output() is Some(written) ==> registers.is_in_class(problem, written, register)
+  cost allocations == 0
 {
   let is_input_stored = match operand.input() {
     Some(read) => stores_register(problem, proposal, frame, read, registers.Location.InRegister(register))
@@ -286,7 +325,7 @@ fn is_operand_stored(
         frame,
         written,
         registers.Location.InRegister(register),
-      ) && !problem.is_constant(written)
+      )
     None => true
   }
   is_input_stored && is_output_stored
@@ -307,6 +346,11 @@ fn is_register_placed(
       step.registers[i].output() is Some(_) && locations.registers[i] == locations.registers[index] ==> i == index)
       && (forall i in 0..step.fixed.length() =>
         step.fixed[i].operand.output() is Some(_) ==> step.fixed[i].register != locations.registers[index])
+  ensures result && step.registers[index].input() is Some(read) ==>
+    registers.is_in_class(problem, read, locations.registers[index])
+  ensures result && step.registers[index].output() is Some(written) ==>
+    registers.is_in_class(problem, written, locations.registers[index])
+  cost allocations == 0
 {
   let operand = step.registers[index]
   let register = locations.registers[index]
@@ -327,11 +371,13 @@ fn is_place_placed(
 ) -> Bool
   requires is_step_shaped(step, locations)
   requires index < step.places.length()
+  ensures result && locations.places[index] is InSpillSlot(slot) ==> slot < proposal.spill_slots.length()
+  cost allocations == 0
 {
   stores_register(problem, proposal, frame, step.places[index], locations.places[index])
 }
 
-fn is_fixed_placed(
+transparent proof fn is_fixed_placed(
   problem: registers.Problem,
   proposal: registers.Proposal,
   frame: registers.BlockFrame,
@@ -341,16 +387,26 @@ fn is_fixed_placed(
 ) -> Bool
   requires is_step_shaped(step, locations)
   requires index < step.fixed.length()
-  ensures result && step.fixed[index].operand.output() is Some(_) ==>
-    (forall i in 0..step.fixed.length() =>
-      step.fixed[i].operand.output() is Some(_) && step.fixed[i].register == step.fixed[index].register ==> i == index)
 {
-  let operand = step.fixed[index].operand
-  let register = step.fixed[index].register
-  is_operand_stored(problem, proposal, frame, operand, register)
-    && (operand is Input(_) | Output(_) || !registers.has_register(step.clobbers, register))
+  constraints.is_fixed_soundly(problem.classes, step, problem.general, problem.floating_point, index)
+    && is_reached_undisturbed(problem, proposal, frame, step, locations, index)
+}
+
+fn is_reached_undisturbed(
+  problem: registers.Problem,
+  proposal: registers.Proposal,
+  frame: registers.BlockFrame,
+  step: registers.Step,
+  locations: registers.StepLocations,
+  index: UInt64,
+) -> Bool
+  requires is_step_shaped(step, locations)
+  requires index < step.fixed.length()
+  cost allocations == 0
+{
+  let (operand, register) = step.fixed[index]
+  is_reached(problem, proposal, frame, register)
     && preserves_registers(step, locations, operand, register, except: None)
-    && preserves_fixed(step, operand, register, except: Some(index))
     && preserves_places(step, locations, operand, register)
 }
 
@@ -359,11 +415,14 @@ fn is_transfer_placed(
   proposal: registers.Proposal,
   frame: registers.BlockFrame,
   transfer: registers.Transfer,
-) -> Bool {
+) -> Bool
+  ensures result ==> registers.is_performed(problem, transfer, slot_count: proposal.spill_slots.length())
+  cost allocations == 0
+{
   match transfer {
     Copy(move) =>
-      is_storage(problem, proposal, frame, move.class, move.source)
-        && is_storage(problem, proposal, frame, move.class, move.target)
+      is_storage(problem, proposal, frame, move.class(), move.source())
+        && is_storage(problem, proposal, frame, move.class(), move.target())
     Rematerialize(register, target) =>
       problem.is_constant(register)
         && (frame.exposes_stack || !problem.materializes_stack_address(register))
@@ -371,10 +430,12 @@ fn is_transfer_placed(
   }
 }
 
-fn is_executed(problem: registers.Problem, point: registers.MovePoint) -> Bool {
-  problem.blocks.get(point.block) is Some(block)
-    && (point.before_step < block.steps.length()
-      || (point.before_step == block.steps.length() && block.successors.length() == 1))
+fn is_executed(problem: registers.Problem, point: registers.MovePoint) -> Bool
+  cost allocations == 0
+{
+  point.block < problem.blocks.length()
+    && (point.before_step < problem.blocks[point.block].steps.length()
+      || (point.before_step == problem.blocks[point.block].steps.length() && problem.blocks[point.block].successors.length() == 1))
 }
 
 transparent proof fn is_insertion_placed(
@@ -388,13 +449,13 @@ transparent proof fn is_insertion_placed(
 }
 
 transparent proof fn has_passed(
-  transfers: List[registers.InsertedTransfers],
+  insertions: registers.Insertions,
   cursor: UInt64,
   point: registers.MovePoint,
 ) -> Bool {
-  cursor <= transfers.length()
-    && (forall i in 0..cursor => !registers.is_before(point, transfers[i].point))
-    && (forall i in cursor..transfers.length() => registers.is_before(point, transfers[i].point))
+  cursor <= insertions.items.length()
+    && (forall i in 0..cursor => !registers.is_before(point, insertions.items[i].point))
+    && (forall i in cursor..insertions.items.length() => registers.is_before(point, insertions.items[i].point))
 }
 
 type Trace =
@@ -421,8 +482,8 @@ transparent proof fn trace_transfers(
   } else {
     match transfers[count - 1] {
       Copy(move) =>
-        if move.target == location {
-          trace_transfers(transfers, count: count - 1, location: move.source, register)
+        if move.target() == location {
+          trace_transfers(transfers, count: count - 1, location: move.source(), register)
         } else {
           trace_transfers(transfers, count: count - 1, location, register)
         }
@@ -441,16 +502,16 @@ transparent proof fn trace_transfers(
 }
 
 transparent proof fn trace_insertion(
-  insertions: List[registers.InsertedTransfers],
+  insertions: registers.Insertions,
   point: registers.MovePoint,
   location: registers.Location,
   register: registers.VirtualRegister,
 ) -> TransferTrace {
-  match registers.find_transfers(insertions, point) {
+  match insertions.find(point) {
     None => TransferTrace.From(location)
     Some(index) => trace_transfers(
-      insertions[index].transfers,
-      count: insertions[index].transfers.length(),
+      insertions.items[index].transfers,
+      count: insertions.items[index].transfers.length(),
       location,
       register,
     )
@@ -461,7 +522,7 @@ transparent proof fn trace_before_transfers(
   block: UInt64,
   steps: List[registers.Step],
   locations: List[registers.StepLocations],
-  insertions: List[registers.InsertedTransfers],
+  insertions: registers.Insertions,
   step: Integer,
   location: registers.Location,
   register: registers.VirtualRegister,
@@ -502,7 +563,7 @@ transparent proof fn trace_after_transfers(
   block: UInt64,
   steps: List[registers.Step],
   locations: List[registers.StepLocations],
-  insertions: List[registers.InsertedTransfers],
+  insertions: registers.Insertions,
   step: Integer,
   location: registers.Location,
   register: registers.VirtualRegister,
@@ -540,22 +601,20 @@ transparent proof fn trace_block(
   )
 }
 
-internal fn is_in_frame(problem: registers.Problem, location: registers.Location) -> Bool {
-  match location {
-    InRegister(register) => registers.has_register(problem.callee_saved, register)
-    InSpillSlot(_) => true
-  }
-}
-
 fn survives_edge(
   problem: registers.Problem,
   proposal: registers.Proposal,
   source: UInt64,
   target: UInt64,
   location: registers.Location,
-) -> Bool {
+) -> Bool
+  ensures result
+    == ((proposal.frame_of(source).at_end is None && proposal.frame_of(target).at_start is None)
+      || !claim_index.is_in_frame(problem, location))
+  cost allocations == 0
+{
   (proposal.frame_of(source).at_end is None && proposal.frame_of(target).at_start is None)
-    || !is_in_frame(problem, location)
+    || !claim_index.is_in_frame(problem, location)
 }
 
 transparent proof fn holds_at_exit(
@@ -673,18 +732,65 @@ transparent proof fn delivers_operands(
 transparent proof fn is_placed(problem: registers.Problem, proposal: registers.Proposal) -> Bool
   requires has_shape(problem, proposal)
 {
-  registers.has_ordered_points(proposal.transfers)
-    && (forall i in 0..proposal.transfers.length() =>
-      is_insertion_placed(problem, proposal, proposal.transfers[i]))
+  (forall i in 0..proposal.transfers.items.length() =>
+    is_insertion_placed(problem, proposal, proposal.transfers.items[i]))
     && (forall block in 0..problem.blocks.length() => is_block_placed(problem, proposal, block))
 }
 
 internal transparent proof fn is_valid(problem: registers.Problem, proposal: registers.Proposal) -> Bool {
   has_shape(problem, proposal)
     && is_placed(problem, proposal)
+    && frame_paths.holds_each_record(problem, proposal.frames)
     && (forall path: List[Passage] =>
       is_path(problem, path) ==>
         delivers_operands(problem, proposal, path) && frame_paths.keeps_frame(problem, proposal.frames, path))
+}
+
+internal theorem valid_steps_are_located(
+  problem: registers.Problem, proposal: registers.Proposal, point: registers.MovePoint,
+)
+  requires is_valid(problem, proposal) && point.block < problem.blocks.length()
+  requires point.before_step < problem.blocks[point.block].steps.length()
+  ensures point.block < proposal.operands.length() && point.before_step < proposal.operands[point.block].length()
+  ensures registers.is_located(
+    problem,
+    problem.blocks[point.block].steps[point.before_step],
+    proposal.operands[point.block][point.before_step],
+    slot_count: proposal.spill_slots.length(),
+  )
+{
+  let step = problem.blocks[point.block].steps[point.before_step]
+  let locations = proposal.operands[point.block][point.before_step]
+  let frame = proposal.frame_of(point.block)
+  assert is_block_placed(problem, proposal, point.block)
+  assert is_step_placed(problem, proposal, frame, step, locations)
+  assert forall i in 0..step.registers.length() =>
+    {
+      assert is_register_placed(problem, proposal, frame, step, locations, index: i)
+      (step.registers[i].input() is Some(read) ==> registers.is_in_class(problem, read, locations.registers[i]))
+        && (step.registers[i].output() is Some(written) ==>
+          registers.is_in_class(problem, written, locations.registers[i]))
+    }
+  assert forall i in 0..locations.places.length() =>
+    {
+      assert is_place_placed(problem, proposal, frame, step, locations, index: i)
+      locations.places[i] is InSpillSlot(slot) ==> slot < proposal.spill_slots.length()
+    }
+}
+
+internal theorem valid_frames_hold_each_record(problem: registers.Problem, proposal: registers.Proposal)
+  requires is_valid(problem, proposal)
+  ensures proposal.frames.length() == problem.blocks.length() && problem.needs.length() == problem.blocks.length()
+  ensures forall i in 0..proposal.frames.length() => problem.needs[i].needs_record ==> proposal.frames[i].is_framed
+{}
+
+internal theorem valid_transfers_are_performed(problem: registers.Problem, proposal: registers.Proposal)
+  requires is_valid(problem, proposal)
+  ensures forall i in 0..proposal.transfers.items.length() =>
+    forall j in 0..proposal.transfers.items[i].transfers.length() =>
+      registers.is_performed(problem, proposal.transfers.items[i].transfers[j], slot_count: proposal.spill_slots.length())
+{
+  assert forall i in 0..proposal.transfers.items.length() => is_insertion_placed(problem, proposal, proposal.transfers.items[i])
 }
 
 theorem trace_no_transfer(
@@ -721,7 +827,7 @@ theorem trace_last_transfer(
         trace_transfers(
           transfers,
           count,
-          location: if location == move.target { move.source } else { location },
+          location: if location == move.target() { move.source() } else { location },
           register,
         )
       Rematerialize(register: source, target) =>
@@ -747,7 +853,7 @@ theorem extend_traced_transfers(transfers: List[registers.Transfer], count: Inte
             trace_transfers(
               transfers,
               count,
-              location: if location == move.target { move.source } else { location },
+              location: if location == move.target() { move.source() } else { location },
               register,
             )
           Rematerialize(register: source, target) =>
@@ -772,7 +878,7 @@ theorem extend_traced_transfers(transfers: List[registers.Transfer], count: Inte
               trace_transfers(
                 transfers,
                 count,
-                location: if location == move.target { move.source } else { location },
+                location: if location == move.target() { move.source() } else { location },
                 register,
               )
             Rematerialize(register: source, target) =>
@@ -789,235 +895,162 @@ theorem extend_traced_transfers(transfers: List[registers.Transfer], count: Inte
       }
 }
 
-internal type Holding(location: registers.Location, register: registers.VirtualRegister)
+type Content(register: Option[registers.VirtualRegister], block: UInt64)
 
-transparent proof fn is_held(
-  entry: List[Holding],
-  location: registers.Location,
-  register: registers.VirtualRegister,
-) -> Bool {
-  exists i in 0..entry.length() => entry[i].location == location && entry[i].register == register
+transparent proof fn are_placed_by(contents: List[Option[Content]], block: UInt64) -> Bool {
+  forall i in 0..contents.length() => contents[i] is Some(content) ==> content.block <= block
 }
 
-type Fact(register: registers.VirtualRegister, next: UInt64)
+transparent proof fn are_placed_before(contents: List[Option[Content]], block: UInt64) -> Bool {
+  forall i in 0..contents.length() => contents[i] is Some(content) ==> content.block < block
+}
 
-type Facts(facts: List[Fact], registers: List[UInt64], slots: List[UInt64], births: List[UInt64], floor: UInt64)
-  invariant floor <= facts.length()
-  invariant forall i in 0..registers.length() => registers[i] <= facts.length()
-  invariant forall i in 0..slots.length() => slots[i] <= facts.length()
-  invariant forall i in 0..births.length() => births[i] <= facts.length()
+transparent proof fn is_listed(slots: List[UInt64], slot: UInt64) -> Bool { exists i in 0..slots.length() => slots[i] == slot }
 
-transparent proof fn lists(facts: List[Fact], floor: UInt64, head: UInt64, register: registers.VirtualRegister) -> Bool
-  decreases head
+transparent proof fn lists_written(written: List[UInt64], contents: List[Option[Content]], block: UInt64) -> Bool {
+  forall slot in 0..contents.length() => contents[slot] is Some(content) && content.block == block ==> is_listed(written, slot)
+}
+
+fn list_slot(written: mut List[UInt64], slot: UInt64)
+  ensures is_listed(written, slot)
+  ensures forall other: UInt64 => is_listed(old(written), other) ==> is_listed(written, other)
+  cost allocations <= 1
 {
-  if head <= floor || head > facts.length() {
-    false
-  } else {
-    facts[head - 1].register == register
-      || (facts[head - 1].next < head && lists(facts, floor, head: facts[head - 1].next, register))
+  proof let before: List[UInt64] = written
+  mut written.push(slot)
+  proof {
+    assert written[before.length()] == slot
+    assert forall i in 0..before.length() => written[i] == before[i]
   }
 }
 
-fn is_listed(facts: List[Fact], floor: UInt64, head: UInt64, register: registers.VirtualRegister) -> Bool
-  ensures result == lists(facts, floor, head, register)
-  decreases head
-{
-  if head <= floor || head > facts.length() {
-    return false
-  }
-  let fact = facts[head - 1]
-  fact.register == register || (fact.next < head && is_listed(facts, floor, head: fact.next, register))
-}
+type Facts(in_registers: List[Option[Content]], in_slots: List[Option[Content]], written_slots: List[UInt64], block: UInt64)
+  invariant in_registers.length() == registers.physical_count
+  invariant are_placed_by(in_registers, block) && are_placed_by(in_slots, block)
+  invariant lists_written(written_slots, in_slots, block)
 
-theorem appending_preserves_lists(
-  facts: List[Fact],
-  extended: List[Fact],
-  floor: UInt64,
-  head: UInt64,
-  register: registers.VirtualRegister,
-)
-  requires extended.length() == facts.length() + 1
-  requires forall i in 0..facts.length() => extended[i] == facts[i]
-  requires head <= facts.length()
-  ensures lists(extended, floor, head, register) == lists(facts, floor, head, register)
-  decreases head
+fn Facts.new(spill_slots: UInt64) -> Facts
+  ensures result.precedes(0) && result.in_slots.length() == spill_slots
 {
-  if head > floor && facts[head - 1].next < head {
-    appending_preserves_lists(facts, extended, floor, head: facts[head - 1].next, register)
-  }
-}
-
-fn Facts.new(problem: registers.Problem, spill_slots: UInt64) -> Facts {
   Facts(
-    facts: [],
-    registers: List.filled(0, count: 64),
-    slots: List.filled(0, count: spill_slots),
-    births: List.filled(0, count: problem.classes.length()),
-    floor: 0,
+    in_registers: List.filled(None, count: registers.physical_count), in_slots: List.filled(None, count: spill_slots), written_slots: [], block: 0,
   )
 }
 
-fn Facts.head_of(self, location: registers.Location) -> UInt64
-  ensures result <= self.facts.length()
+transparent proof fn Facts.precedes(self, block: UInt64) -> Bool {
+  are_placed_before(self.in_registers, block) && are_placed_before(self.in_slots, block)
+}
+
+transparent proof fn Facts.continues(self, earlier: Facts) -> Bool {
+  self.block == earlier.block && self.in_slots.length() == earlier.in_slots.length()
+}
+
+fn Facts.content_of(self, location: registers.Location) -> Option[Option[Content]]
   ensures result
     == (match location {
-      InRegister(register) => if register.index < self.registers.length() { self.registers[register.index] } else { 0 }
-      InSpillSlot(slot) => if slot < self.slots.length() { self.slots[slot] } else { 0 }
+      InRegister(register) => if register.index < self.in_registers.length() { Some(self.in_registers[register.index]) } else { None }
+      InSpillSlot(slot) => if slot < self.in_slots.length() { Some(self.in_slots[slot]) } else { None }
     })
+  cost allocations == 0
 {
   match location {
     InRegister(register) => {
-      let index = integers.from_integer[UInt64, UInt8](register.index)
-      if index < self.registers.length() { self.registers[index] } else { 0 }
+      let index: UInt64 = integers.from_integer(register.index)
+      if index < self.in_registers.length() { Some(self.in_registers[index]) } else { None }
     }
-    InSpillSlot(slot) => if slot < self.slots.length() { self.slots[slot] } else { 0 }
+    InSpillSlot(slot) => if slot < self.in_slots.length() { Some(self.in_slots[slot]) } else { None }
   }
 }
 
-fn Facts.floor_of(self, register: registers.VirtualRegister) -> UInt64
-  ensures result <= self.facts.length()
-  ensures register.index >= self.births.length() ==> result == self.facts.length()
-  ensures register.index < self.births.length() ==>
-    result == (if self.floor >= self.births[register.index] { self.floor } else { self.births[register.index] })
+fn Facts.has_written(self, location: registers.Location) -> Bool
+  ensures result == (self.content_of(location) is Some(Some(content)) && content.block == self.block)
+  cost allocations == 0
 {
-  if register.index < self.births.length() {
-    ordering.max(self.floor, self.births[register.index])
-  } else {
-    self.facts.length()
+  self.content_of(location) is Some(Some(content)) && content.block == self.block
+}
+
+fn Facts.value_at(self, certificate: claims.Certificate, location: registers.Location) -> Option[registers.VirtualRegister]
+  ensures self.content_of(location) is None ==> result is None
+  ensures self.content_of(location) is Some(Some(content)) && content.block == self.block ==> result == content.register
+  ensures self.content_of(location) is Some(held) && !(held is Some(content) && content.block == self.block) ==>
+    result == certificate.find(location, self.block)
+  cost allocations == 0
+{
+  match self.content_of(location) {
+    None => None
+    Some(Some(content)) if content.block == self.block => content.register
+    Some(_) => certificate.find(location, self.block)
   }
 }
 
-transparent proof fn Facts.holds(self, location: registers.Location, register: registers.VirtualRegister) -> Bool {
-  lists(self.facts, self.floor_of(register), self.head_of(location), register)
+fn Facts.holds(self, certificate: claims.Certificate, location: registers.Location, register: registers.VirtualRegister) -> Bool
+  ensures result == (self.value_at(certificate, location) == Some(register))
+  cost allocations == 0
+{
+  self.value_at(certificate, location) == Some(register)
 }
 
-fn Facts.contains(self, location: registers.Location, register: registers.VirtualRegister) -> Bool
-  ensures result == self.holds(location, register)
+fn Facts.set_value(mut self, location: registers.Location, register: Option[registers.VirtualRegister])
+  modifies self.in_registers, self.in_slots, self.written_slots
+  ensures self.continues(old(self))
+  ensures forall other: registers.Location => other != location ==> self.content_of(other) == old(self).content_of(other)
+  ensures self.content_of(location) == Some(Some(Content(register, block: self.block))) || self.content_of(location) is None
+  cost allocations <= if location is InSpillSlot(_) { 1 } else { 0 }
 {
-  is_listed(self.facts, self.floor_of(register), self.head_of(location), register)
-}
-
-fn Facts.set_head(mut self, location: registers.Location, head: UInt64)
-  modifies self.registers, self.slots
-  requires head <= self.facts.length()
-  ensures forall other: registers.Location => other != location ==> self.head_of(other) == old(self).head_of(other)
-  ensures self.head_of(location) == head || self.head_of(location) == 0
-{
+  let content = Content(register, block: self.block)
   match location {
-    InRegister(register) => {
-      let index = integers.from_integer[UInt64, UInt8](register.index)
-      if index < self.registers.length() {
-        self.registers[index] = head
-      }
+    InRegister(physical) => {
+      let index: UInt64 = integers.from_integer(physical.index)
+      if index < self.in_registers.length() { self.in_registers[index] = Some(content) }
     }
-    InSpillSlot(slot) => {
-      if slot < self.slots.length() {
-        self.slots[slot] = head
-      }
+    InSpillSlot(slot) => if slot < self.in_slots.length() {
+      if !self.has_written(location) { list_slot(mut self.written_slots, slot) }
+      self.in_slots[slot] = Some(content)
     }
   }
 }
 
-fn Facts.forget_location(mut self, location: registers.Location)
-  ensures forall other: registers.Location =>
-    forall register: registers.VirtualRegister =>
-      self.holds(other, register) ==> old(self).holds(other, register) && other != location
-{
-  mut self.set_head(location, head: 0)
-}
-
-fn Facts.forget_register(mut self, register: registers.VirtualRegister)
-  ensures forall location: registers.Location =>
-    forall other: registers.VirtualRegister =>
-      self.holds(location, other) ==> old(self).holds(location, other) && other != register
-{
-  if register.index < self.births.length() {
-    self.births[register.index] = self.facts.length()
-  }
-}
-
-fn Facts.add(mut self, location: registers.Location, register: registers.VirtualRegister, next: UInt64)
-  requires next <= self.facts.length()
+fn Facts.place(mut self, certificate: claims.Certificate, location: registers.Location, register: registers.VirtualRegister)
+  ensures self.continues(old(self))
   ensures forall other: registers.Location =>
     forall held: registers.VirtualRegister =>
-      self.holds(other, held) ==>
-        (if other == location {
-          held == register || lists(old(self).facts, old(self).floor_of(held), next, held)
-        } else {
-          old(self).holds(other, held)
-        })
+      self.holds(certificate, other, held) ==> (if other == location { held == register } else { old(self).holds(certificate, other, held) })
+  cost allocations <= if location is InSpillSlot(_) { 1 } else { 0 }
 {
-  mut self.facts.push(Fact(register, next))
-  mut self.set_head(location, head: self.facts.length())
-  proof {
-    assert forall other: registers.Location =>
-      forall held: registers.VirtualRegister =>
-        self.holds(other, held) ==>
-          {
-            if held.index < self.births.length() {
-              appending_preserves_lists(
-                old(self).facts,
-                extended: self.facts,
-                floor: old(self).floor_of(held),
-                head: if other == location { next } else { old(self).head_of(other) },
-                register: held,
-              )
-            }
-            if other == location {
-              held == register || lists(old(self).facts, old(self).floor_of(held), next, held)
-            } else {
-              old(self).holds(other, held)
-            }
-          }
-  }
+  mut self.set_value(location, Some(register))
 }
 
-fn Facts.define(mut self, location: registers.Location, register: registers.VirtualRegister)
-  ensures forall other: registers.Location =>
-    forall held: registers.VirtualRegister =>
-      self.holds(other, held) ==> (if other == location { held == register } else { old(self).holds(other, held) })
-{
-  mut self.add(location, register, next: 0)
-}
-
-fn Facts.assume(mut self, location: registers.Location, register: registers.VirtualRegister)
-  ensures forall other: registers.Location =>
-    forall held: registers.VirtualRegister =>
-      self.holds(other, held) ==> old(self).holds(other, held) || (other == location && held == register)
-{
-  mut self.add(location, register, next: self.head_of(location))
-}
-
-fn Facts.enter(mut self, entry: List[Holding])
-  ensures forall location: registers.Location =>
-    forall register: registers.VirtualRegister => self.holds(location, register) ==> is_held(entry, location, register)
-{
-  self.floor = self.facts.length()
-  for holding in entry
-    invariant forall location: registers.Location =>
-      forall register: registers.VirtualRegister =>
-        self.holds(location, register) ==>
-          (exists i in 0..visited.length() => entry[i].location == location && entry[i].register == register)
-  {
-    mut self.assume(holding.location, holding.register)
-  }
-}
-
-fn Facts.move(mut self, move: registers.Move)
+fn Facts.enter(mut self, certificate: claims.Certificate, block: UInt64)
+  modifies self.block, self.written_slots
+  requires self.precedes(block)
+  ensures self.block == block
   ensures forall location: registers.Location =>
     forall register: registers.VirtualRegister =>
-      self.holds(location, register) ==>
-        old(self).holds(if location == move.target { move.source } else { location }, register)
+      self.holds(certificate, location, register) ==> certificate.find(location, block) == Some(register)
+  cost allocations == 0
 {
-  mut self.set_head(move.target, head: self.head_of(move.source))
+  self.block = block
+  mut self.written_slots.clear()
 }
 
-fn Facts.apply_transfers(mut self, transfers: List[registers.Transfer])
+fn Facts.move(mut self, certificate: claims.Certificate, move: registers.Move)
+  ensures self.continues(old(self))
   ensures forall location: registers.Location =>
     forall register: registers.VirtualRegister =>
-      self.holds(location, register) ==>
+      self.holds(certificate, location, register) ==>
+        old(self).holds(certificate, if location == move.target() { move.source() } else { location }, register)
+  cost allocations <= if move.target() is InSpillSlot(_) { 1 } else { 0 }
+{
+  mut self.set_value(move.target(), self.value_at(certificate, move.source()))
+}
+
+fn Facts.apply_transfers(mut self, certificate: claims.Certificate, transfers: List[registers.Transfer])
+  ensures self.continues(old(self))
+  ensures forall location: registers.Location =>
+    forall register: registers.VirtualRegister =>
+      self.holds(certificate, location, register) ==>
         match trace_transfers(transfers, count: transfers.length(), location, register) {
-          From(origin) => old(self).holds(origin, register)
+          From(origin) => old(self).holds(certificate, origin, register)
           Rematerialized => true
           Overwritten => false
         }
@@ -1026,11 +1059,12 @@ fn Facts.apply_transfers(mut self, transfers: List[registers.Transfer])
     trace_no_transfers(transfers)
   }
   for index, transfer in transfers.enumerate()
+    invariant self.continues(old(self))
     invariant forall location: registers.Location =>
       forall register: registers.VirtualRegister =>
-        self.holds(location, register) ==>
+        self.holds(certificate, location, register) ==>
           match trace_transfers(transfers, count: visited.length(), location, register) {
-            From(origin) => old(self).holds(origin, register)
+            From(origin) => old(self).holds(certificate, origin, register)
             Rematerialized => true
             Overwritten => false
           }
@@ -1039,39 +1073,35 @@ fn Facts.apply_transfers(mut self, transfers: List[registers.Transfer])
       extend_traced_transfers(transfers, count: index)
     }
     match transfer {
-      Copy(move) => mut self.move(move)
-      Rematerialize(register, target) => mut self.define(registers.Location.InRegister(target), register)
+      Copy(move) => mut self.move(certificate, move)
+      Rematerialize(register, target) => mut self.place(certificate, registers.Location.InRegister(target), register)
     }
   }
 }
 
 fn Facts.apply_insertion(
-  mut self,
-  insertions: List[registers.InsertedTransfers],
-  cursor: UInt64,
-  point: registers.MovePoint,
+  mut self, certificate: claims.Certificate, insertions: registers.Insertions, cursor: UInt64, point: registers.MovePoint,
 ) -> UInt64
-  requires registers.has_ordered_points(insertions)
-  requires registers.is_cursor(insertions, cursor, point)
-  ensures has_passed(insertions, result, point)
+  requires insertions.is_cursor(cursor, point)
+  ensures has_passed(insertions, result, point) && self.continues(old(self))
   ensures forall location: registers.Location =>
     forall register: registers.VirtualRegister =>
-      self.holds(location, register) ==>
+      self.holds(certificate, location, register) ==>
         match trace_insertion(insertions, point, location, register) {
-          From(origin) => old(self).holds(origin, register)
+          From(origin) => old(self).holds(certificate, origin, register)
           Rematerialized => true
           Overwritten => false
         }
 {
-  if cursor < insertions.length() && insertions[cursor].point == point {
+  if cursor < insertions.items.length() && insertions.items[cursor].point == point {
     proof {
-      assert registers.find_transfers(insertions, point) == Some(cursor)
+      assert insertions.find(point) == Some(cursor)
     }
-    mut self.apply_transfers(insertions[cursor].transfers)
+    mut self.apply_transfers(certificate, insertions.items[cursor].transfers)
     cursor + 1
   } else {
     proof {
-      assert registers.find_transfers(insertions, point) is None
+      assert insertions.find(point) is None
     }
     cursor
   }
@@ -1098,22 +1128,25 @@ transparent proof fn has_distinct_outputs(step: registers.Step, locations: regis
           i == j)
 }
 
-fn Facts.forget_clobbered(mut self, clobbers: UInt64)
+fn Facts.forget_clobbered(mut self, certificate: claims.Certificate, clobbers: UInt64)
+  ensures self.continues(old(self))
   ensures forall location: registers.Location =>
     forall register: registers.VirtualRegister =>
-      self.holds(location, register) ==>
-        old(self).holds(location, register)
+      self.holds(certificate, location, register) ==>
+        old(self).holds(certificate, location, register)
           && (forall physical: registers.PhysicalRegister =>
             registers.has_register(clobbers, physical) ==> location != registers.Location.InRegister(physical))
+  cost allocations == 0
 {
   if clobbers == 0 {
     return
   }
   for index: UInt8 in 0..64
+    invariant self.continues(old(self))
     invariant forall location: registers.Location =>
       forall register: registers.VirtualRegister =>
-        self.holds(location, register) ==>
-          old(self).holds(location, register)
+        self.holds(certificate, location, register) ==>
+          old(self).holds(certificate, location, register)
             && (forall physical: registers.PhysicalRegister =>
               physical.index < index && registers.has_register(
                 clobbers,
@@ -1122,92 +1155,66 @@ fn Facts.forget_clobbered(mut self, clobbers: UInt64)
   {
     let physical = registers.PhysicalRegister(index)
     if registers.has_register(clobbers, physical) {
-      mut self.forget_location(registers.Location.InRegister(physical))
+      mut self.set_value(registers.Location.InRegister(physical), None)
     }
   }
 }
 
-fn Facts.forget_redefined(mut self, step: registers.Step)
-  ensures forall location: registers.Location =>
-    forall register: registers.VirtualRegister =>
-      self.holds(location, register) ==> old(self).holds(location, register) && !redefines(step, register)
-{
-  for operand in step.registers
-    invariant forall location: registers.Location =>
-      forall register: registers.VirtualRegister =>
-        self.holds(location, register) ==>
-          old(self).holds(location, register)
-            && (forall i in 0..visited.length() => step.registers[i].output() != Some(register))
-  {
-    if operand.output() is Some(redefined) {
-      mut self.forget_register(redefined)
-    }
-  }
-  for fixed in step.fixed
-    invariant forall location: registers.Location =>
-      forall register: registers.VirtualRegister =>
-        self.holds(location, register) ==>
-          old(self).holds(location, register)
-            && (forall i in 0..step.registers.length() => step.registers[i].output() != Some(register))
-            && (forall i in 0..visited.length() => step.fixed[i].operand.output() != Some(register))
-  {
-    if fixed.operand.output() is Some(redefined) {
-      mut self.forget_register(redefined)
-    }
-  }
-}
-
-fn Facts.execute(mut self, step: registers.Step, locations: registers.StepLocations)
+fn Facts.execute(mut self, certificate: claims.Certificate, step: registers.Step, locations: registers.StepLocations)
   requires is_step_shaped(step, locations)
   requires has_distinct_outputs(step, locations)
+  requires forall location: registers.Location =>
+    forall register: registers.VirtualRegister => self.holds(certificate, location, register) ==> !redefines(step, register)
+  ensures self.continues(old(self))
   ensures forall location: registers.Location =>
     forall register: registers.VirtualRegister =>
-      self.holds(location, register) ==>
+      self.holds(certificate, location, register) ==>
         (if is_written(step, locations, location) {
           writes_only(step, locations, location, register)
         } else {
-          old(self).holds(location, register) && !is_clobbered(step, location) && !redefines(step, register)
+          old(self).holds(certificate, location, register) && !is_clobbered(step, location) && !redefines(step, register)
         })
 {
-  mut self.forget_clobbered(step.clobbers)
-  mut self.forget_redefined(step)
+  mut self.forget_clobbered(certificate, step.clobbers)
   for index in 0..step.registers.length()
+    invariant self.continues(old(self))
     invariant forall location: registers.Location =>
       forall register: registers.VirtualRegister =>
-        self.holds(location, register) ==>
+        self.holds(certificate, location, register) ==>
           (forall i in 0..index =>
             step.registers[i].output() is Some(written) && registers.Location.InRegister(locations.registers[i]) == location ==>
               written == register)
     invariant forall location: registers.Location =>
       forall register: registers.VirtualRegister =>
-        self.holds(location, register) && !is_written(step, locations, location) ==>
-          old(self).holds(location, register) && !is_clobbered(step, location) && !redefines(step, register)
+        self.holds(certificate, location, register) && !is_written(step, locations, location) ==>
+          old(self).holds(certificate, location, register) && !is_clobbered(step, location) && !redefines(step, register)
   {
     if step.registers[index].output() is Some(written) {
-      mut self.define(registers.Location.InRegister(locations.registers[index]), register: written)
+      mut self.place(certificate, registers.Location.InRegister(locations.registers[index]), register: written)
     }
   }
   for index in 0..step.fixed.length()
+    invariant self.continues(old(self))
     invariant forall location: registers.Location =>
       forall register: registers.VirtualRegister =>
-        self.holds(location, register) ==>
+        self.holds(certificate, location, register) ==>
           (forall i in 0..step.registers.length() =>
             step.registers[i].output() is Some(written) && registers.Location.InRegister(locations.registers[i]) == location ==>
               written == register)
     invariant forall location: registers.Location =>
       forall register: registers.VirtualRegister =>
-        self.holds(location, register) ==>
+        self.holds(certificate, location, register) ==>
           (forall i in 0..index =>
             step.fixed[i].operand.output() is Some(written)
               && registers.Location.InRegister(step.fixed[i].register) == location ==>
               written == register)
     invariant forall location: registers.Location =>
       forall register: registers.VirtualRegister =>
-        self.holds(location, register) && !is_written(step, locations, location) ==>
-          old(self).holds(location, register) && !is_clobbered(step, location) && !redefines(step, register)
+        self.holds(certificate, location, register) && !is_written(step, locations, location) ==>
+          old(self).holds(certificate, location, register) && !is_clobbered(step, location) && !redefines(step, register)
   {
     if step.fixed[index].operand.output() is Some(written) {
-      mut self.define(registers.Location.InRegister(step.fixed[index].register), register: written)
+      mut self.place(certificate, registers.Location.InRegister(step.fixed[index].register), register: written)
     }
   }
 }
@@ -1270,21 +1277,23 @@ theorem placed_blocks_have_distinct_outputs(problem: registers.Problem, proposal
     }
 }
 
-transparent proof fn is_justified(trace: Trace, entry: List[Holding], register: registers.VirtualRegister) -> Bool {
+transparent proof fn is_justified(
+  trace: Trace, certificate: claims.Certificate, block: UInt64, register: registers.VirtualRegister,
+) -> Bool {
   match trace {
     Defined => true
     Lost => false
-    Inherited(location) => is_held(entry, location, register)
+    Inherited(location) => certificate.find(location, block) == Some(register)
   }
 }
 
 transparent proof fn is_traced(
   facts: Facts,
-  entry: List[Holding],
+  certificate: claims.Certificate,
   block: UInt64,
   steps: List[registers.Step],
   locations: List[registers.StepLocations],
-  insertions: List[registers.InsertedTransfers],
+  insertions: registers.Insertions,
   step: Integer,
 ) -> Bool
   requires 0 <= step && step <= steps.length()
@@ -1293,21 +1302,22 @@ transparent proof fn is_traced(
 {
   forall location: registers.Location =>
     forall register: registers.VirtualRegister =>
-      facts.holds(location, register) ==>
+      facts.holds(certificate, location, register) ==>
         is_justified(
           trace_before_transfers(block, steps, locations, insertions, step, location, register),
-          entry,
+          certificate,
+          block,
           register,
         )
 }
 
 transparent proof fn is_traced_after_transfers(
   facts: Facts,
-  entry: List[Holding],
+  certificate: claims.Certificate,
   block: UInt64,
   steps: List[registers.Step],
   locations: List[registers.StepLocations],
-  insertions: List[registers.InsertedTransfers],
+  insertions: registers.Insertions,
   step: Integer,
 ) -> Bool
   requires 0 <= step && step <= steps.length()
@@ -1316,20 +1326,21 @@ transparent proof fn is_traced_after_transfers(
 {
   forall location: registers.Location =>
     forall register: registers.VirtualRegister =>
-      facts.holds(location, register) ==>
+      facts.holds(certificate, location, register) ==>
         is_justified(
           trace_after_transfers(block, steps, locations, insertions, step, location, register),
-          entry,
+          certificate,
+          block,
           register,
         )
 }
 
 transparent proof fn is_delivered(
-  entry: List[Holding],
+  certificate: claims.Certificate,
   block: UInt64,
   steps: List[registers.Step],
   locations: List[registers.StepLocations],
-  insertions: List[registers.InsertedTransfers],
+  insertions: registers.Insertions,
   step: Integer,
   location: registers.Location,
   register: registers.VirtualRegister,
@@ -1340,17 +1351,18 @@ transparent proof fn is_delivered(
 {
   is_justified(
     trace_after_transfers(block, steps, locations, insertions, step, location, register),
-    entry,
+    certificate,
+    block,
     register,
   )
 }
 
 transparent proof fn delivers_inputs(
-  entry: List[Holding],
+  certificate: claims.Certificate,
   block: UInt64,
   steps: List[registers.Step],
   locations: List[registers.StepLocations],
-  insertions: List[registers.InsertedTransfers],
+  insertions: registers.Insertions,
   step: Integer,
 ) -> Bool
   requires 0 <= step && step < steps.length()
@@ -1360,7 +1372,7 @@ transparent proof fn delivers_inputs(
   (forall i in 0..steps[step].registers.length() =>
     steps[step].registers[i].input() is Some(register) ==>
       is_delivered(
-        entry,
+        certificate,
         block,
         steps,
         locations,
@@ -1371,7 +1383,7 @@ transparent proof fn delivers_inputs(
       ))
     && (forall i in 0..steps[step].places.length() =>
       is_delivered(
-        entry,
+        certificate,
         block,
         steps,
         locations,
@@ -1383,7 +1395,7 @@ transparent proof fn delivers_inputs(
     && (forall i in 0..steps[step].fixed.length() =>
       steps[step].fixed[i].operand.input() is Some(register) ==>
         is_delivered(
-          entry,
+          certificate,
           block,
           steps,
           locations,
@@ -1396,44 +1408,45 @@ transparent proof fn delivers_inputs(
 
 type Undelivered(operand: OperandPosition, expected: registers.VirtualRegister)
 
-fn find_undelivered(facts: Facts, step: registers.Step, locations: registers.StepLocations) -> Option[Undelivered]
+fn find_undelivered(facts: Facts, certificate: claims.Certificate, step: registers.Step, locations: registers.StepLocations) -> Option[Undelivered]
   requires is_step_shaped(step, locations)
   ensures result is None ==>
     (forall i in 0..step.registers.length() =>
       step.registers[i].input() is Some(register) ==>
-        facts.holds(registers.Location.InRegister(locations.registers[i]), register))
-      && (forall i in 0..step.places.length() => facts.holds(locations.places[i], step.places[i]))
+        facts.holds(certificate, registers.Location.InRegister(locations.registers[i]), register))
+      && (forall i in 0..step.places.length() => facts.holds(certificate, locations.places[i], step.places[i]))
       && (forall i in 0..step.fixed.length() =>
         step.fixed[i].operand.input() is Some(register) ==>
-          facts.holds(registers.Location.InRegister(step.fixed[i].register), register))
+          facts.holds(certificate, registers.Location.InRegister(step.fixed[i].register), register))
+  cost allocations == 0
 {
   for index in 0..step.registers.length()
     invariant forall i in 0..index =>
-      step.registers[i].input() is Some(register) ==> facts.holds(
+      step.registers[i].input() is Some(register) ==> facts.holds(certificate, 
         registers.Location.InRegister(locations.registers[i]),
         register,
       )
   {
     if step.registers[index].input() is Some(expected)
-      && !facts.contains(registers.Location.InRegister(locations.registers[index]), expected)
+      && !facts.holds(certificate, registers.Location.InRegister(locations.registers[index]), expected)
     {
       return Some(Undelivered(operand: OperandPosition.Register(index), expected))
     }
   }
   for index in 0..step.places.length()
-    invariant forall i in 0..index => facts.holds(locations.places[i], step.places[i])
+    invariant forall i in 0..index => facts.holds(certificate, locations.places[i], step.places[i])
   {
-    if !facts.contains(locations.places[index], step.places[index]) {
+    if !facts.holds(certificate, locations.places[index], step.places[index]) {
       return Some(Undelivered(operand: OperandPosition.Place(index), expected: step.places[index]))
     }
   }
   for index in 0..step.fixed.length()
     invariant forall i in 0..index =>
       step.fixed[i].operand.input() is Some(register) ==>
-        facts.holds(registers.Location.InRegister(step.fixed[i].register), register)
+        facts.holds(certificate, registers.Location.InRegister(step.fixed[i].register), register)
   {
     if step.fixed[index].operand.input() is Some(expected)
-      && !facts.contains(registers.Location.InRegister(step.fixed[index].register), expected)
+      && !facts.holds(certificate, registers.Location.InRegister(step.fixed[index].register), expected)
     {
       return Some(Undelivered(operand: OperandPosition.Fixed(index), expected))
     }
@@ -1441,84 +1454,166 @@ fn find_undelivered(facts: Facts, step: registers.Step, locations: registers.Ste
   None
 }
 
+transparent proof fn redefines_between(
+  steps: List[registers.Step], start: Integer, end: Integer, register: registers.VirtualRegister,
+) -> Bool
+  requires 0 <= start && end <= steps.length()
+{
+  exists i in start..end => redefines(steps[i], register)
+}
+
+transparent proof fn defines_once(steps: List[registers.Step]) -> Bool {
+  forall register: registers.VirtualRegister =>
+    forall i in 0..steps.length() =>
+      forall j in 0..steps.length() => redefines(steps[i], register) && redefines(steps[j], register) ==> i == j
+}
+
+transparent proof fn materializes(transfers: List[registers.Transfer], register: registers.VirtualRegister) -> Bool {
+  exists i in 0..transfers.length() => transfers[i] is Rematerialize(register: source, ..) && source == register
+}
+
+transparent proof fn materializes_no_definition(insertions: registers.Insertions, steps: List[registers.Step]) -> Bool {
+  forall i in 0..insertions.items.length() =>
+    forall register: registers.VirtualRegister =>
+      materializes(insertions.items[i].transfers, register) ==> !redefines_between(steps, start: 0, end: steps.length(), register)
+}
+
+transparent proof fn claims_no_definition(certificate: claims.Certificate, block: UInt64, steps: List[registers.Step]) -> Bool {
+  forall location: registers.Location =>
+    certificate.find(location, block) is Some(register) ==> !redefines_between(steps, start: 0, end: steps.length(), register)
+}
+
+theorem traced_rematerializations_are_listed(
+  transfers: List[registers.Transfer], count: Integer, location: registers.Location, register: registers.VirtualRegister,
+)
+  requires 0 <= count && count <= transfers.length()
+  requires trace_transfers(transfers, count, location, register) is Rematerialized
+  ensures materializes(transfers, register)
+  decreases count
+{
+  if count > 0 {
+    match transfers[count - 1] {
+      Copy(move) => {
+        let origin = if move.target() == location { move.source() } else { location }
+        traced_rematerializations_are_listed(transfers, count: count - 1, location: origin, register)
+      }
+      Rematerialize(target, ..) => {
+        if registers.Location.InRegister(target) != location {
+          traced_rematerializations_are_listed(transfers, count: count - 1, location, register)
+        }
+      }
+    }
+  }
+}
+
+theorem justified_values_have_no_later_definition(
+  certificate: claims.Certificate, block: UInt64, steps: List[registers.Step], locations: List[registers.StepLocations],
+  insertions: registers.Insertions, step: Integer, location: registers.Location, register: registers.VirtualRegister,
+)
+  requires 0 <= step && step <= steps.length() && locations.length() == steps.length()
+  requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
+  requires defines_once(steps) && materializes_no_definition(insertions, steps) && claims_no_definition(certificate, block, steps)
+  requires is_justified(trace_after_transfers(block, steps, locations, insertions, step, location, register), certificate, block, register)
+  ensures !redefines_between(steps, start: step, end: steps.length(), register)
+  decreases step
+{
+  let point = registers.MovePoint(block, before_step: step)
+  match trace_insertion(insertions, point, location, register) {
+    From(origin) => {
+      if step > 0 {
+        if is_written(steps[step - 1], locations[step - 1], location: origin) {
+          assert redefines(steps[step - 1], register)
+        } else {
+          justified_values_have_no_later_definition(
+            certificate, block, steps, locations, insertions, step: step - 1, location: origin, register,
+          )
+        }
+      }
+    }
+    Rematerialized => {
+      if insertions.find(point) is Some(index) {
+        let transfers = insertions.items[index].transfers
+        traced_rematerializations_are_listed(transfers, count: transfers.length(), location, register)
+      }
+    }
+    Overwritten => {}
+  }
+}
+
 fn simulate_block(
   facts: mut Facts,
-  entry: List[Holding],
+  certificate: claims.Certificate,
   block: UInt64,
   steps: List[registers.Step],
   locations: List[registers.StepLocations],
-  insertions: List[registers.InsertedTransfers],
-) -> Result[Unit, Violation]
+  insertions: registers.Insertions,
+) -> Option[Violation]
   requires locations.length() == steps.length()
   requires forall i in 0..steps.length() => is_step_shaped(steps[i], locations[i])
   requires forall i in 0..steps.length() => has_distinct_outputs(steps[i], locations[i])
-  requires registers.has_ordered_points(insertions)
-  ensures result is Ok(_) ==>
-    is_traced_after_transfers(facts, entry, block, steps, locations, insertions, step: steps.length())
-  ensures result is Ok(_) ==>
-    (forall step in 0..steps.length() => delivers_inputs(entry, block, steps, locations, insertions, step))
+  requires facts.precedes(block)
+  requires defines_once(steps) && materializes_no_definition(insertions, steps) && claims_no_definition(certificate, block, steps)
+  ensures facts.block == block && facts.in_slots.length() == old(facts.in_slots.length())
+  ensures result is None ==>
+    is_traced_after_transfers(facts, certificate, block, steps, locations, insertions, step: steps.length())
+  ensures result is None ==>
+    (forall step in 0..steps.length() => delivers_inputs(certificate, block, steps, locations, insertions, step))
 {
-  mut facts.enter(entry)
+  mut facts.enter(certificate, block)
   proof {
-    assert is_traced(facts, entry, block, steps, locations, insertions, step: 0)
+    assert is_traced(facts, certificate, block, steps, locations, insertions, step: 0)
   }
-  var cursor = registers.find_first_insertion(insertions, registers.MovePoint(block, before_step: 0))
+  var cursor = insertions.find_first(registers.MovePoint(block, before_step: 0))
   for index in 0..steps.length()
-    invariant registers.is_cursor(insertions, cursor, registers.MovePoint(block, before_step: index))
-    invariant is_traced(facts, entry, block, steps, locations, insertions, step: index)
-    invariant forall step in 0..index => delivers_inputs(entry, block, steps, locations, insertions, step)
+    invariant facts.block == block && facts.in_slots.length() == old(facts.in_slots.length())
+    invariant insertions.is_cursor(cursor, registers.MovePoint(block, before_step: index))
+    invariant is_traced(facts, certificate, block, steps, locations, insertions, step: index)
+    invariant forall step in 0..index => delivers_inputs(certificate, block, steps, locations, insertions, step)
   {
     let step = steps[index]
     let point = registers.MovePoint(block, before_step: index)
-    cursor = mut facts.apply_insertion(insertions, cursor, point)
+    cursor = mut facts.apply_insertion(certificate, insertions, cursor, point)
     proof {
-      assert is_traced_after_transfers(facts, entry, block, steps, locations, insertions, step: index)
+      assert is_traced_after_transfers(facts, certificate, block, steps, locations, insertions, step: index)
     }
-    if find_undelivered(facts, step, locations[index]) is Some(undelivered) {
-      return Err(Violation.WrongValue(point, operand: undelivered.operand, expected: undelivered.expected))
+    if find_undelivered(facts, certificate, step, locations[index]) is Some(undelivered) {
+      return Some(Violation.WrongValue(point, operand: undelivered.operand, expected: undelivered.expected))
     }
-    mut facts.execute(step, locations[index])
+    proof {
+      assert forall location: registers.Location =>
+        forall register: registers.VirtualRegister =>
+          facts.holds(certificate, location, register) ==>
+            {
+              justified_values_have_no_later_definition(
+                certificate, block, steps, locations, insertions, step: index, location, register,
+              )
+              !redefines(step, register)
+            }
+    }
+    mut facts.execute(certificate, step, locations[index])
   }
-  let _ = mut facts.apply_insertion(insertions, cursor, registers.MovePoint(block, before_step: steps.length()))
-  Ok(Unit)
+  let point = registers.MovePoint(block, before_step: steps.length())
+  let _ = mut facts.apply_insertion(certificate, insertions, cursor, point)
+  None
 }
 
 fn is_shaped(problem: registers.Problem, proposal: registers.Proposal) -> Bool
   ensures result ==> has_shape(problem, proposal)
 {
-  has_separate_classes(problem)
-    && proposal.operands.length() == problem.blocks.length()
+  proposal.operands.length() == problem.blocks.length()
     && (forall i in 0..problem.blocks.length() =>
-      i < proposal.operands.length() && is_block_shaped(problem, problem.blocks[i], proposal.operands[i]))
-}
-
-theorem adjacent_points_are_ordered(transfers: List[registers.InsertedTransfers], first: Integer, second: Integer)
-  requires forall i in 1..transfers.length() => registers.is_before(transfers[i - 1].point, transfers[i].point)
-  requires 0 <= first && first < second && second < transfers.length()
-  ensures registers.is_before(transfers[first].point, transfers[second].point)
-  decreases second - first
-{
-  if first + 1 < second {
-    adjacent_points_are_ordered(transfers, first, second: second - 1)
-  }
+      i < proposal.operands.length() && is_block_shaped(problem.blocks[i], proposal.operands[i]))
 }
 
 fn find_misplaced_insertion(problem: registers.Problem, proposal: registers.Proposal) -> Option[Violation]
   ensures result is None ==>
-    registers.has_ordered_points(proposal.transfers)
-      && (forall i in 0..proposal.transfers.length() => is_insertion_placed(problem, proposal, proposal.transfers[i]))
+    (forall i in 0..proposal.transfers.items.length() => is_insertion_placed(problem, proposal, proposal.transfers.items[i]))
 {
-  for index in 0..proposal.transfers.length()
-    invariant forall i in 1..index => registers.is_before(proposal.transfers[i - 1].point, proposal.transfers[i].point)
-    invariant forall i in 0..index => is_insertion_placed(problem, proposal, proposal.transfers[i])
+  for insertion in proposal.transfers.items
+    invariant forall i in 0..visited.length() => is_insertion_placed(problem, proposal, proposal.transfers.items[i])
   {
-    let insertion = proposal.transfers[index]
     let frame = proposal.frame_of(insertion.point.block)
-    if (
-      index > 0 && !registers.is_before(proposal.transfers[index - 1].point, insertion.point)
-    ) || !is_executed(problem, insertion.point) {
-      return Some(Violation.WrongShape)
-    }
+    if !is_executed(problem, insertion.point) { return Some(Violation.WrongShape) }
     for transfer in insertion.transfers
       invariant forall j in 0..visited.length() => is_transfer_placed(problem, proposal, frame, insertion.transfers[j])
     {
@@ -1529,15 +1624,6 @@ fn find_misplaced_insertion(problem: registers.Problem, proposal: registers.Prop
         }
       }
     }
-  }
-  proof {
-    assert forall i in 0..proposal.transfers.length() =>
-      forall j in 0..proposal.transfers.length() =>
-        i < j ==>
-          {
-            adjacent_points_are_ordered(proposal.transfers, first: i, second: j)
-            registers.is_before(proposal.transfers[i].point, proposal.transfers[j].point)
-          }
   }
   None
 }
@@ -1550,6 +1636,8 @@ fn find_misplaced_in_step(
   locations: registers.StepLocations,
 ) -> Option[OperandPosition]
   requires is_step_shaped(step, locations)
+  requires forall i in 0..step.fixed.length() =>
+    constraints.is_fixed_soundly(problem.classes, step, problem.general, problem.floating_point, index: i)
   ensures result is None ==> is_step_placed(problem, proposal, frame, step, locations)
 {
   if !reaches_clobbers(problem, proposal, frame, step) {
@@ -1572,7 +1660,7 @@ fn find_misplaced_in_step(
   for index in 0..step.fixed.length()
     invariant forall i in 0..index => is_fixed_placed(problem, proposal, frame, step, locations, index: i)
   {
-    if !is_fixed_placed(problem, proposal, frame, step, locations, index) {
+    if !is_reached_undisturbed(problem, proposal, frame, step, locations, index) {
       return Some(OperandPosition.Fixed(index))
     }
   }
@@ -1584,6 +1672,7 @@ fn find_misplaced_in_block(problem: registers.Problem, proposal: registers.Propo
   requires block < problem.blocks.length()
   ensures result is None ==> is_block_placed(problem, proposal, block)
 {
+  if !leaves_after_frame(problem, proposal, block) { return Some(Violation.RestoredOperand(block)) }
   let steps = problem.blocks[block].steps
   let frame = proposal.frame_of(block)
   for index in 0..steps.length()
@@ -1617,171 +1706,82 @@ fn find_misplaced(problem: registers.Problem, proposal: registers.Proposal) -> O
   find_misplaced_insertion(problem, proposal)
 }
 
-transparent proof fn is_positioned(positions: List[UInt64], parameters: List[registers.VirtualRegister]) -> Bool {
-  forall i in 0..parameters.length() =>
-    parameters[i].index < positions.length() && positions[parameters[i].index] == i
-}
-
-fn are_positioned(positions: List[UInt64], parameters: List[registers.VirtualRegister]) -> Bool
-  ensures result ==> is_positioned(positions, parameters)
+fn names_parameter(problem: registers.Problem, block: UInt64, register: registers.VirtualRegister) -> Option[UInt64]
+  requires block < problem.blocks.length()
+  ensures result is Some(position) ==>
+    position < problem.blocks[block].parameters.length() && problem.blocks[block].parameters[position] == register
+  ensures forall i in 0..problem.blocks[block].parameters.length() => problem.blocks[block].parameters[i] == register ==> result == Some(i)
+  cost allocations == 0
 {
-  forall i in 0..parameters.length() =>
-    parameters[i].index < positions.length() && positions[parameters[i].index] == i
-}
-
-fn position_parameters(problem: registers.Problem) -> Option[List[UInt64]]
-  ensures result is Some(positions) ==>
-    (forall block in 0..problem.blocks.length() => is_positioned(positions, problem.blocks[block].parameters))
-{
-  var positions: List[UInt64] = List.filled(0, count: problem.classes.length())
-  for block in problem.blocks {
-    for index, parameter in block.parameters.enumerate() {
-      let position = mut positions.get_mut(parameter.index)?
-      position = index
-    }
-  }
-  for index in 0..problem.blocks.length()
-    invariant forall block in 0..index => is_positioned(positions, problem.blocks[block].parameters)
+  let parameters = problem.blocks[block].parameters
+  if register.index < problem.definitions.length() && problem.definitions[register.index] is Some(AtEntry(block: entered, position))
+    && entered == block && position < parameters.length() && parameters[position] == register
   {
-    let parameters = problem.blocks[index].parameters
-    if !are_positioned(positions, parameters) || parameters.any(fn(parameter) { problem.is_constant(parameter) }) {
-      return None
-    }
-  }
-  Some(own positions)
-}
-
-transparent proof fn is_passed(
-  exit: Facts,
-  parameters: List[registers.VirtualRegister],
-  arguments: List[registers.VirtualRegister],
-  location: registers.Location,
-  register: registers.VirtualRegister,
-) -> Bool
-  requires arguments.length() == parameters.length()
-{
-  if exists i in 0..parameters.length() => parameters[i] == register {
-    forall i in 0..parameters.length() => parameters[i] == register ==> exit.holds(location, arguments[i])
+    Some(position)
   } else {
-    exit.holds(location, register)
+    None
   }
-}
-
-fn supports_holding(
-  exit: Facts,
-  positions: List[UInt64],
-  parameters: List[registers.VirtualRegister],
-  arguments: List[registers.VirtualRegister],
-  holding: Holding,
-) -> Bool
-  requires arguments.length() == parameters.length()
-  requires is_positioned(positions, parameters)
-  ensures result ==> is_passed(exit, parameters, arguments, holding.location, holding.register)
-{
-  if holding.register.index < positions.length() {
-    let position = positions[holding.register.index]
-    if position < parameters.length() && parameters[position] == holding.register {
-      return exit.contains(holding.location, arguments[position])
-    }
-  }
-  exit.contains(holding.location, holding.register)
-}
-
-fn find_unsupported(
-  exit: Facts,
-  positions: List[UInt64],
-  entry: List[Holding],
-  parameters: List[registers.VirtualRegister],
-  arguments: List[registers.VirtualRegister],
-) -> Option[Holding]
-  requires arguments.length() == parameters.length()
-  requires is_positioned(positions, parameters)
-  ensures result is None ==>
-    (forall i in 0..entry.length() => is_passed(exit, parameters, arguments, entry[i].location, entry[i].register))
-{
-  for holding in entry
-    invariant forall i in 0..visited.length() =>
-      is_passed(exit, parameters, arguments, entry[i].location, entry[i].register)
-  {
-    if !supports_holding(exit, positions, parameters, arguments, holding) {
-      return Some(holding)
-    }
-  }
-  None
-}
-
-fn find_lost(
-  problem: registers.Problem,
-  proposal: registers.Proposal,
-  source: UInt64,
-  target: UInt64,
-  entry: List[Holding],
-) -> Option[Holding]
-  ensures result is None ==>
-    (forall i in 0..entry.length() => survives_edge(problem, proposal, source, target, entry[i].location))
-{
-  for holding in entry
-    invariant forall i in 0..visited.length() => survives_edge(problem, proposal, source, target, entry[i].location)
-  {
-    if !survives_edge(problem, proposal, source, target, holding.location) {
-      return Some(holding)
-    }
-  }
-  None
 }
 
 transparent proof fn is_justified_across(
   problem: registers.Problem,
   proposal: registers.Proposal,
-  entries: List[List[Holding]],
+  certificate: claims.Certificate,
   block: UInt64,
   successor: registers.Successor,
-  holding: Holding,
+  location: registers.Location,
+  register: registers.VirtualRegister,
 ) -> Bool
   requires has_shape(problem, proposal)
-  requires entries.length() == problem.blocks.length()
   requires block < problem.blocks.length()
   requires successor.block < problem.blocks.length()
   requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
 {
   let parameters = problem.blocks[successor.block].parameters
   let point = exit_of(problem, block)
-  survives_edge(
-    problem,
-    proposal,
-    source: block,
-    target: successor.block,
-    holding.location,
-  ) && (if exists i in 0..parameters.length() => parameters[i] == holding.register {
-    forall i in 0..parameters.length() =>
-      parameters[i] == holding.register ==>
-        is_justified(
-          trace_block(problem, proposal, point, holding.location, successor.arguments[i]),
-          entries[block],
-          successor.arguments[i],
-        )
-  } else {
-    is_justified(
-      trace_block(problem, proposal, point, holding.location, holding.register),
-      entries[block],
-      holding.register,
-    )
-  })
+  survives_edge(problem, proposal, source: block, target: successor.block, location)
+    && (if exists i in 0..parameters.length() => parameters[i] == register {
+      forall i in 0..parameters.length() =>
+        parameters[i] == register ==>
+          is_justified(trace_block(problem, proposal, point, location, successor.arguments[i]), certificate, block, successor.arguments[i])
+    } else {
+      is_justified(trace_block(problem, proposal, point, location, register), certificate, block, register)
+    })
+}
+
+transparent proof fn is_entered_as_claimed(
+  problem: registers.Problem,
+  proposal: registers.Proposal,
+  certificate: claims.Certificate,
+  block: UInt64,
+  successor: registers.Successor,
+) -> Bool
+  requires has_shape(problem, proposal)
+  requires block < problem.blocks.length()
+  requires successor.block < problem.blocks.length()
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
+{
+  forall location: registers.Location =>
+    certificate.find(location, successor.block) is Some(register) ==>
+      is_justified_across(problem, proposal, certificate, block, successor, location, register)
+}
+
+transparent proof fn enters_empty(certificate: claims.Certificate) -> Bool {
+  forall location: registers.Location => certificate.find(location, 0) is None
 }
 
 transparent proof fn is_inductive_at(
   problem: registers.Problem,
   proposal: registers.Proposal,
-  entries: List[List[Holding]],
+  certificate: claims.Certificate,
   block: UInt64,
 ) -> Bool
   requires has_shape(problem, proposal)
-  requires entries.length() == problem.blocks.length()
   requires block < problem.blocks.length()
 {
   (forall step in 0..problem.blocks[block].steps.length() =>
     delivers_inputs(
-      entries[block],
+      certificate,
       block,
       problem.blocks[block].steps,
       proposal.operands[block],
@@ -1789,35 +1789,27 @@ transparent proof fn is_inductive_at(
       step,
     ))
     && (forall s in 0..problem.blocks[block].successors.length() =>
-      forall i in 0..entries[problem.blocks[block].successors[s].block].length() =>
-        is_justified_across(
-          problem,
-          proposal,
-          entries,
-          block,
-          problem.blocks[block].successors[s],
-          entries[problem.blocks[block].successors[s].block][i],
-        ))
+      is_entered_as_claimed(problem, proposal, certificate, block, problem.blocks[block].successors[s]))
 }
 
 theorem exit_facts_hold(
   problem: registers.Problem,
   proposal: registers.Proposal,
-  entries: List[List[Holding]],
+  certificate: claims.Certificate,
   path: List[Passage],
   position: Integer,
   location: registers.Location,
   register: registers.VirtualRegister,
 )
   requires has_shape(problem, proposal)
-  requires entries.length() == problem.blocks.length()
-  requires entries.length() > 0 && entries[0].length() == 0
-  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, entries, block)
+  requires enters_empty(certificate)
+  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, certificate, block)
   requires is_path(problem, path)
   requires 0 <= position && position < path.length()
   requires is_justified(
     trace_block(problem, proposal, exit_of(problem, path[position].block), location, register),
-    entries[path[position].block],
+    certificate,
+    path[position].block,
     register,
   )
   ensures holds_at_exit(problem, proposal, path, position, location, register)
@@ -1825,7 +1817,7 @@ theorem exit_facts_hold(
 {
   assert reached_block(problem, path, position) == path[position].block
   match trace_block(problem, proposal, exit_of(problem, path[position].block), location, register) {
-    Inherited(origin) => entry_facts_hold(problem, proposal, entries, path, position, location: origin, register)
+    Inherited(origin) => entry_facts_hold(problem, proposal, certificate, path, position, location: origin, register)
     _ => {}
   }
 }
@@ -1833,19 +1825,18 @@ theorem exit_facts_hold(
 theorem entry_facts_hold(
   problem: registers.Problem,
   proposal: registers.Proposal,
-  entries: List[List[Holding]],
+  certificate: claims.Certificate,
   path: List[Passage],
   position: Integer,
   location: registers.Location,
   register: registers.VirtualRegister,
 )
   requires has_shape(problem, proposal)
-  requires entries.length() == problem.blocks.length()
-  requires entries.length() > 0 && entries[0].length() == 0
-  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, entries, block)
+  requires enters_empty(certificate)
+  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, certificate, block)
   requires is_path(problem, path)
   requires 0 <= position && position <= path.length()
-  requires is_held(entries[reached_block(problem, path, position)], location, register)
+  requires certificate.find(location, reached_block(problem, path, position)) == Some(register)
   ensures holds_at_entry(problem, proposal, path, position, location, register)
   decreases position, 0
 {
@@ -1853,8 +1844,9 @@ theorem entry_facts_hold(
     let source = path[position - 1].block
     let successor = problem.blocks[source].successors[path[position - 1].successor]
     let parameters = problem.blocks[successor.block].parameters
-    assert is_inductive_at(problem, proposal, entries, source)
-    assert is_justified_across(problem, proposal, entries, source, successor, Holding(location, register))
+    assert is_inductive_at(problem, proposal, certificate, source)
+    assert is_entered_as_claimed(problem, proposal, certificate, source, successor)
+    assert is_justified_across(problem, proposal, certificate, source, successor, location, register)
     if exists i in 0..parameters.length() => parameters[i] == register {
       assert forall i in 0..parameters.length() =>
         parameters[i] == register ==>
@@ -1862,7 +1854,7 @@ theorem entry_facts_hold(
             exit_facts_hold(
               problem,
               proposal,
-              entries,
+              certificate,
               path,
               position: position - 1,
               location,
@@ -1871,7 +1863,7 @@ theorem entry_facts_hold(
             holds_at_exit(problem, proposal, path, position: position - 1, location, successor.arguments[i])
           }
     } else {
-      exit_facts_hold(problem, proposal, entries, path, position: position - 1, location, register)
+      exit_facts_hold(problem, proposal, certificate, path, position: position - 1, location, register)
     }
   }
 }
@@ -1879,13 +1871,12 @@ theorem entry_facts_hold(
 theorem inductive_entries_deliver_operands(
   problem: registers.Problem,
   proposal: registers.Proposal,
-  entries: List[List[Holding]],
+  certificate: claims.Certificate,
   path: List[Passage],
 )
   requires has_shape(problem, proposal)
-  requires entries.length() == problem.blocks.length()
-  requires entries.length() > 0 ==> entries[0].length() == 0
-  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, entries, block)
+  requires enters_empty(certificate)
+  requires forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, certificate, block)
   requires is_path(problem, path)
   ensures delivers_operands(problem, proposal, path)
 {
@@ -1894,17 +1885,17 @@ theorem inductive_entries_deliver_operands(
     let steps = problem.blocks[block].steps
     let locations = proposal.operands[block]
     let transfers = proposal.transfers
-    assert is_inductive_at(problem, proposal, entries, block)
+    assert is_inductive_at(problem, proposal, certificate, block)
     assert forall step in 0..steps.length() =>
       forall location: registers.Location =>
         forall register: registers.VirtualRegister =>
-          is_delivered(entries[block], block, steps, locations, transfers, step, location, register) ==>
+          is_delivered(certificate, block, steps, locations, transfers, step, location, register) ==>
             {
               match trace_block(problem, proposal, registers.MovePoint(block, before_step: step), location, register) {
                 Inherited(origin) => entry_facts_hold(
                   problem,
                   proposal,
-                  entries,
+                  certificate,
                   path,
                   position: path.length(),
                   location: origin,
@@ -1918,188 +1909,627 @@ theorem inductive_entries_deliver_operands(
       forall i in 0..steps[step].registers.length() =>
         steps[step].registers[i].input() is Some(register) ==>
           {
-            assert delivers_inputs(entries[block], block, steps, locations, transfers, step)
+            assert delivers_inputs(certificate, block, steps, locations, transfers, step)
             let location = registers.Location.InRegister(locations[step].registers[i])
-            assert is_delivered(entries[block], block, steps, locations, transfers, step, location, register)
+            assert is_delivered(certificate, block, steps, locations, transfers, step, location, register)
             holds_at(problem, proposal, path, step, location, register)
           }
     assert forall step in 0..steps.length() =>
       forall i in 0..steps[step].places.length() =>
         {
-          assert delivers_inputs(entries[block], block, steps, locations, transfers, step)
+          assert delivers_inputs(certificate, block, steps, locations, transfers, step)
           let location = locations[step].places[i]
           let register = steps[step].places[i]
-          assert is_delivered(entries[block], block, steps, locations, transfers, step, location, register)
+          assert is_delivered(certificate, block, steps, locations, transfers, step, location, register)
           holds_at(problem, proposal, path, step, location, register)
         }
     assert forall step in 0..steps.length() =>
       forall i in 0..steps[step].fixed.length() =>
         steps[step].fixed[i].operand.input() is Some(register) ==>
           {
-            assert delivers_inputs(entries[block], block, steps, locations, transfers, step)
+            assert delivers_inputs(certificate, block, steps, locations, transfers, step)
             let location = registers.Location.InRegister(steps[step].fixed[i].register)
-            assert is_delivered(entries[block], block, steps, locations, transfers, step, location, register)
+            assert is_delivered(certificate, block, steps, locations, transfers, step, location, register)
             holds_at(problem, proposal, path, step, location, register)
           }
   }
 }
 
-transparent proof fn supports_entry(
+fn supports(
   problem: registers.Problem,
   proposal: registers.Proposal,
-  source: UInt64,
+  certificate: claims.Certificate,
   exit: Facts,
   successor: registers.Successor,
-  entry: List[Holding],
+  location: registers.Location,
+  register: registers.VirtualRegister,
 ) -> Bool
+  requires has_shape(problem, proposal) && exit.block < problem.blocks.length()
   requires successor.block < problem.blocks.length()
   requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
-{
-  forall i in 0..entry.length() =>
-    survives_edge(problem, proposal, source, target: successor.block, entry[i].location)
-      && is_passed(
-        exit,
-        problem.blocks[successor.block].parameters,
-        successor.arguments,
-        entry[i].location,
-        entry[i].register,
-      )
-}
-
-theorem supported_entries_are_justified(
-  problem: registers.Problem,
-  proposal: registers.Proposal,
-  entries: List[List[Holding]],
-  block: UInt64,
-  exit: Facts,
-)
-  requires has_shape(problem, proposal)
-  requires entries.length() == problem.blocks.length()
-  requires block < problem.blocks.length()
   requires is_traced_after_transfers(
-    exit,
-    entries[block],
-    block,
-    problem.blocks[block].steps,
-    proposal.operands[block],
-    proposal.transfers,
-    step: problem.blocks[block].steps.length(),
+    exit, certificate, exit.block, problem.blocks[exit.block].steps, proposal.operands[exit.block], proposal.transfers,
+    step: problem.blocks[exit.block].steps.length(),
   )
-  requires forall s in 0..problem.blocks[block].successors.length() =>
-    supports_entry(
-      problem,
-      proposal,
-      source: block,
-      exit,
-      problem.blocks[block].successors[s],
-      entry: entries[problem.blocks[block].successors[s].block],
-    )
-  ensures forall s in 0..problem.blocks[block].successors.length() =>
-    forall i in 0..entries[problem.blocks[block].successors[s].block].length() =>
-      is_justified_across(
-        problem,
-        proposal,
-        entries,
-        block,
-        problem.blocks[block].successors[s],
-        entries[problem.blocks[block].successors[s].block][i],
-      )
+  ensures result ==> is_justified_across(problem, proposal, certificate, exit.block, successor, location, register)
+  cost allocations == 0
 {
-  assert forall s in 0..problem.blocks[block].successors.length() =>
-    {
-      let successor = problem.blocks[block].successors[s]
-      assert supports_entry(problem, proposal, source: block, exit, successor, entry: entries[successor.block])
-      forall i in 0..entries[successor.block].length() =>
-        is_justified_across(problem, proposal, entries, block, successor, entries[successor.block][i])
+  let parameters = problem.blocks[successor.block].parameters
+  let named = names_parameter(problem, successor.block, register)
+  let passed = match named {
+    Some(position) => successor.arguments[position]
+    None => register
+  }
+  proof {
+    assert forall i in 0..parameters.length() => parameters[i] == register ==> named == Some(i) && successor.arguments[i] == passed
+    if exit.holds(certificate, location, passed) {
+      assert is_justified(
+        trace_block(problem, proposal, exit_of(problem, exit.block), location, register: passed), certificate, exit.block, passed,
+      )
     }
+  }
+  survives_edge(problem, proposal, source: exit.block, target: successor.block, location)
+    && exit.holds(certificate, location, passed)
 }
 
-fn find_unproven(
-  problem: registers.Problem,
-  proposal: registers.Proposal,
-  entries: List[List[Holding]],
-) -> Option[Violation]
-  requires has_shape(problem, proposal)
-  requires is_placed(problem, proposal)
-  requires entries.length() == problem.blocks.length()
-  ensures result is None ==>
-    (forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, entries, block))
+type Unsupported(location: registers.Location, register: registers.VirtualRegister)
+
+transparent proof fn is_supported(
+  problem: registers.Problem, proposal: registers.Proposal, certificate: claims.Certificate, source: UInt64, successor: registers.Successor,
+  located: claim_index.LocatedClaim, number: UInt64,
+) -> Bool
+  requires has_shape(problem, proposal) && source < problem.blocks.length() && successor.block < problem.blocks.length()
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
 {
-  let Some(positions) = position_parameters(problem) else {
-    return Some(Violation.WrongShape)
-  }
-  var facts = Facts.new(problem, proposal.spill_slots.length())
-  for index in 0..problem.blocks.length()
-    invariant forall block in 0..index => is_inductive_at(problem, proposal, entries, block)
+  located.claim.covers(number) ==>
+    is_justified_across(problem, proposal, certificate, source, successor, located.location, located.claim.register)
+}
+
+fn find_unsupported_among(
+  problem: registers.Problem, proposal: registers.Proposal, certificate: claims.Certificate, exit: Facts,
+  successor: registers.Successor, listed: List[claim_index.LocatedClaim], number: UInt64,
+) -> Option[Unsupported]
+  requires has_shape(problem, proposal) && exit.block < problem.blocks.length()
+  requires successor.block < problem.blocks.length()
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
+  requires is_traced_after_transfers(
+    exit, certificate, exit.block, problem.blocks[exit.block].steps, proposal.operands[exit.block], proposal.transfers,
+    step: problem.blocks[exit.block].steps.length(),
+  )
+  ensures result is None ==>
+    (forall i in 0..listed.length() =>
+      is_supported(problem, proposal, certificate, exit.block, successor, listed[i], number))
+  cost allocations == 0
+{
+  for located in listed
+    invariant forall i in 0..visited.length() =>
+      is_supported(problem, proposal, certificate, exit.block, successor, listed[i], number)
   {
-    let block = problem.blocks[index]
-    proof {
-      assert is_block_placed(problem, proposal, index)
-      placed_blocks_have_distinct_outputs(problem, proposal, index)
-    }
-    let simulated = simulate_block(
-      mut facts,
-      entries[index],
-      index,
-      block.steps,
-      proposal.operands[index],
-      proposal.transfers,
-    )
-    if simulated is Err(violation) {
-      return Some(violation)
-    }
-    for successor in block.successors
-      invariant forall s in 0..visited.length() =>
-        supports_entry(
-          problem,
-          proposal,
-          source: index,
-          facts,
-          block.successors[s],
-          entry: entries[block.successors[s].block],
-        )
+    let (register, first, last) = located.claim
+    if first <= number && number <= last
+      && !supports(problem, proposal, certificate, exit, successor, located.location, register)
     {
-      let parameters = problem.blocks[successor.block].parameters
-      let entry = entries[successor.block]
-      let unsupported = match find_lost(problem, proposal, source: index, target: successor.block, entry) {
-        Some(lost) => Some(lost)
-        None => find_unsupported(facts, positions, entry, parameters, successor.arguments)
-      }
-      if unsupported is Some(holding) {
-        return Some(
-          Violation.WrongEntry(
-            block: successor.block,
-            predecessor: index,
-            location: holding.location,
-            expected: holding.register,
-          ),
-        )
-      }
-    }
-    proof {
-      supported_entries_are_justified(problem, proposal, entries, index, facts)
+      return Some(Unsupported(location: located.location, register))
     }
   }
   None
 }
 
-fn is_entered_empty(problem: registers.Problem, entries: List[List[Holding]]) -> Bool
-  ensures result ==> entries.length() == problem.blocks.length() && (entries.length() > 0 ==> entries[0].length() == 0)
+fn find_unsupported_start(
+  problem: registers.Problem, proposal: registers.Proposal, certificate: claims.Certificate, index: claim_index.ClaimIndex,
+  exit: Facts, successor: registers.Successor, low: UInt64, number: UInt64,
+) -> Option[Unsupported]
+  requires has_shape(problem, proposal) && exit.block < problem.blocks.length()
+  requires successor.block < problem.blocks.length() && number < index.starting.length() && low <= number
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
+  requires is_traced_after_transfers(
+    exit, certificate, exit.block, problem.blocks[exit.block].steps, proposal.operands[exit.block], proposal.transfers,
+    step: problem.blocks[exit.block].steps.length(),
+  )
+  ensures result is None ==>
+    (forall located: claim_index.LocatedClaim =>
+      index.contains(located.location, located.claim) && low <= located.claim.first ==>
+        is_supported(problem, proposal, certificate, exit.block, successor, located, number))
+  cost allocations == 0
 {
-  entries.length() == problem.blocks.length() && (entries.is_empty() || entries[0].is_empty())
+  var first = low
+  while first <= number
+    invariant low <= first && first <= number + claim_index.numbers_in_span
+    invariant forall located: claim_index.LocatedClaim =>
+      index.contains(located.location, located.claim) && low <= located.claim.first && located.claim.first < first ==>
+        is_supported(problem, proposal, certificate, exit.block, successor, located, number)
+    decreases number + 1 - first
+    cost allocations == 0
+  {
+    if first % claim_index.numbers_in_span == 0 && index.latest[first / claim_index.numbers_in_span] < number {
+      first += claim_index.numbers_in_span
+    } else {
+      let unsupported = find_unsupported_among(
+        problem, proposal, certificate, exit, successor, index.starting[first], number,
+      )
+      if unsupported is Some(_) { return unsupported }
+      first += 1
+    }
+  }
+  None
 }
 
-internal type Proposed(proposal: registers.Proposal, entries: List[List[Holding]], states: List[frame_paths.FrameState])
-
-fn has_separate_classes(problem: registers.Problem) -> Bool {
-  (problem.general & problem.floating_point) == 0
+fn find_unsupported_end(
+  problem: registers.Problem, proposal: registers.Proposal, certificate: claims.Certificate, index: claim_index.ClaimIndex,
+  exit: Facts, successor: registers.Successor, number: UInt64, end: UInt64,
+) -> Option[Unsupported]
+  requires has_shape(problem, proposal) && exit.block < problem.blocks.length()
+  requires successor.block < problem.blocks.length() && end <= index.ending.length()
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
+  requires is_traced_after_transfers(
+    exit, certificate, exit.block, problem.blocks[exit.block].steps, proposal.operands[exit.block], proposal.transfers,
+    step: problem.blocks[exit.block].steps.length(),
+  )
+  ensures result is None ==>
+    (forall located: claim_index.LocatedClaim =>
+      index.contains(located.location, located.claim) && located.claim.last < end ==>
+        is_supported(problem, proposal, certificate, exit.block, successor, located, number))
+  cost allocations == 0
+{
+  var last = number
+  while last < end
+    invariant number <= last
+    invariant forall located: claim_index.LocatedClaim =>
+      index.contains(located.location, located.claim) && located.claim.last < last ==>
+        is_supported(problem, proposal, certificate, exit.block, successor, located, number)
+    decreases if last < end { end - last } else { 0 }
+    cost allocations == 0
+  {
+    if last % claim_index.numbers_in_span == 0 && index.earliest[last / claim_index.numbers_in_span] > number {
+      last += claim_index.numbers_in_span
+    } else {
+      let unsupported = find_unsupported_among(
+        problem, proposal, certificate, exit, successor, index.ending[last], number,
+      )
+      if unsupported is Some(_) { return unsupported }
+      last += 1
+    }
+  }
+  None
 }
+
+fn find_unsupported_write(
+  problem: registers.Problem, proposal: registers.Proposal, certificate: claims.Certificate, exit: Facts, successor: registers.Successor,
+) -> Option[Unsupported]
+  requires has_shape(problem, proposal) && exit.block < problem.blocks.length()
+  requires successor.block < problem.blocks.length()
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
+  requires is_traced_after_transfers(
+    exit, certificate, exit.block, problem.blocks[exit.block].steps, proposal.operands[exit.block], proposal.transfers,
+    step: problem.blocks[exit.block].steps.length(),
+  )
+  ensures result is None ==>
+    (forall location: registers.Location =>
+      exit.has_written(location) && certificate.find(location, successor.block) is Some(register) ==>
+        is_justified_across(problem, proposal, certificate, exit.block, successor, location, register))
+  cost allocations == 0
+{
+  for index: UInt8 in 0..64
+    invariant forall location: registers.Location =>
+      location is InRegister(physical) && physical.index < index && exit.has_written(location)
+        && certificate.find(location, successor.block) is Some(register) ==>
+        is_justified_across(problem, proposal, certificate, exit.block, successor, location, register)
+  {
+    let location = registers.Location.InRegister(registers.PhysicalRegister(index))
+    if exit.has_written(location) && certificate.find(location, successor.block) is Some(register)
+      && !supports(problem, proposal, certificate, exit, successor, location, register)
+    {
+      return Some(Unsupported(location, register))
+    }
+  }
+  for slot in exit.written_slots
+    invariant forall i in 0..visited.length() =>
+      certificate.find(registers.Location.InSpillSlot(exit.written_slots[i]), successor.block) is Some(register) ==>
+        is_justified_across(
+          problem, proposal, certificate, exit.block, successor, registers.Location.InSpillSlot(exit.written_slots[i]), register,
+        )
+  {
+    let location = registers.Location.InSpillSlot(slot)
+    if certificate.find(location, successor.block) is Some(register)
+      && !supports(problem, proposal, certificate, exit, successor, location, register)
+    {
+      return Some(Unsupported(location, register))
+    }
+  }
+  proof {
+    assert forall location: registers.Location =>
+      exit.has_written(location) && location is InSpillSlot(slot) ==> is_listed(exit.written_slots, slot)
+  }
+  None
+}
+
+transparent proof fn is_introduced(problem: registers.Problem, certificate: claims.Certificate, index: claim_index.ClaimIndex, block: UInt64) -> Bool
+  requires block < problem.blocks.length() && certificate.numbering.of.length() == problem.blocks.length()
+{
+  (forall i in 0..problem.blocks[block].parameters.length() =>
+    problem.blocks[block].parameters[i].index < index.introduced.length() ==>
+      index.introduced[problem.blocks[block].parameters[i].index] >= certificate.numbering.of[block])
+    && (forall register: registers.VirtualRegister =>
+      redefines_between(problem.blocks[block].steps, start: 0, end: problem.blocks[block].steps.length(), register)
+        && register.index < index.introduced.length() ==>
+        index.introduced[register.index] > certificate.numbering.of[block])
+}
+
+fn is_claimed_too_early(index: claim_index.ClaimIndex, operand: registers.Operand, number: UInt64) -> Bool
+  ensures result
+    == (operand.output() is Some(register) && register.index < index.introduced.length() && index.introduced[register.index] <= number)
+  cost allocations == 0
+{
+  operand.output() is Some(register) && register.index < index.introduced.length() && index.introduced[register.index] <= number
+}
+
+fn find_early_claim(
+  problem: registers.Problem, certificate: claims.Certificate, index: claim_index.ClaimIndex, block: UInt64,
+) -> Option[registers.VirtualRegister]
+  requires block < problem.blocks.length() && certificate.numbering.of.length() == problem.blocks.length()
+  ensures result is None ==> is_introduced(problem, certificate, index, block)
+  cost allocations == 0
+{
+  let (parameters, steps, ..) = problem.blocks[block]
+  let number = certificate.numbering.of[block]
+  for parameter in parameters
+    invariant forall i in 0..visited.length() =>
+      parameters[i].index < index.introduced.length() ==> index.introduced[parameters[i].index] >= number
+  {
+    if parameter.index < index.introduced.length() && index.introduced[parameter.index] < number { return Some(parameter) }
+  }
+  for step in steps
+    invariant forall register: registers.VirtualRegister =>
+      redefines_between(steps, start: 0, end: visited.length(), register) && register.index < index.introduced.length() ==>
+        index.introduced[register.index] > number
+  {
+    for operand in step.registers
+      invariant forall i in 0..visited.length() => !is_claimed_too_early(index, step.registers[i], number)
+    {
+      if is_claimed_too_early(index, operand, number) { return operand.output() }
+    }
+    for fixed in step.fixed
+      invariant forall i in 0..visited.length() => !is_claimed_too_early(index, step.fixed[i].operand, number)
+    {
+      if is_claimed_too_early(index, fixed.operand, number) { return fixed.operand.output() }
+    }
+  }
+  None
+}
+
+transparent proof fn is_crossing_marked(
+  problem: registers.Problem, proposal: registers.Proposal, numbering: claims.BlockNumbers, is_crossed: List[Bool], block: UInt64,
+) -> Bool
+  requires block < problem.blocks.length() && numbering.of.length() == problem.blocks.length() && is_crossed.length() == numbering.of.length()
+{
+  (proposal.frame_of(block).at_start is Some(_) ==> is_crossed[numbering.of[block]])
+    && (proposal.frame_of(block).at_end is Some(_) ==>
+      (forall s in 0..problem.blocks[block].successors.length() =>
+        problem.blocks[block].successors[s].block < numbering.of.length() ==>
+          is_crossed[numbering.of[problem.blocks[block].successors[s].block]]))
+}
+
+theorem marked_crossings_persist(
+  problem: registers.Problem, proposal: registers.Proposal, numbering: claims.BlockNumbers, before: List[Bool], after: List[Bool], block: UInt64,
+)
+  requires block < problem.blocks.length() && numbering.of.length() == problem.blocks.length()
+  requires before.length() == numbering.of.length() && after.length() == numbering.of.length()
+  requires forall i in 0..before.length() => before[i] ==> after[i]
+  requires is_crossing_marked(problem, proposal, numbering, is_crossed: before, block)
+  ensures is_crossing_marked(problem, proposal, numbering, is_crossed: after, block)
+{
+  if proposal.frame_of(block).at_end is Some(_) {
+    assert forall s in 0..problem.blocks[block].successors.length() =>
+      problem.blocks[block].successors[s].block < numbering.of.length() ==>
+        {
+          let number = numbering.of[problem.blocks[block].successors[s].block]
+          assert before[number]
+          after[number]
+        }
+  }
+}
+
+fn mark_block_crossed(is_crossed: mut List[Bool], frame: registers.BlockFrame, block: registers.Block, numbering: claims.BlockNumbers, number: UInt64)
+  requires is_crossed.length() == numbering.of.length() && number < numbering.of.length()
+  ensures is_crossed.length() == old(is_crossed.length())
+  ensures forall i in 0..is_crossed.length() => old(is_crossed)[i] ==> is_crossed[i]
+  ensures frame.at_start is Some(_) ==> is_crossed[number]
+  ensures frame.at_end is Some(_) ==>
+    (forall s in 0..block.successors.length() =>
+      block.successors[s].block < numbering.of.length() ==> is_crossed[numbering.of[block.successors[s].block]])
+{
+  if frame.at_start is Some(_) { is_crossed[number] = true }
+  if frame.at_end is None { return }
+  for successor in block.successors
+    invariant is_crossed.length() == old(is_crossed.length())
+    invariant forall i in 0..is_crossed.length() => old(is_crossed)[i] ==> is_crossed[i]
+    invariant frame.at_start is Some(_) ==> is_crossed[number]
+    invariant forall s in 0..visited.length() =>
+      block.successors[s].block < numbering.of.length() ==> is_crossed[numbering.of[block.successors[s].block]]
+  {
+    if successor.block < numbering.of.length() { is_crossed[numbering.of[successor.block]] = true }
+  }
+}
+
+fn mark_crossed(problem: registers.Problem, proposal: registers.Proposal, numbering: claims.BlockNumbers) -> List[Bool]
+  requires numbering.of.length() == problem.blocks.length()
+  ensures result.length() == numbering.of.length()
+  ensures forall block in 0..problem.blocks.length() => is_crossing_marked(problem, proposal, numbering, is_crossed: result, block)
+{
+  let count = numbering.of.length()
+  var is_crossed: List[Bool] = List.filled(false, count)
+  for block in 0..count
+    invariant is_crossed.length() == count
+    invariant forall earlier in 0..block => is_crossing_marked(problem, proposal, numbering, is_crossed, block: earlier)
+  {
+    proof let before: List[Bool] = is_crossed
+    mark_block_crossed(mut is_crossed, proposal.frame_of(block), problem.blocks[block], numbering, number: numbering.of[block])
+    proof {
+      assert forall earlier in 0..block =>
+        {
+          marked_crossings_persist(problem, proposal, numbering, before, after: is_crossed, block: earlier)
+          is_crossing_marked(problem, proposal, numbering, is_crossed, block: earlier)
+        }
+    }
+  }
+  is_crossed
+}
+
+theorem uncrossed_claims_survive(
+  problem: registers.Problem, proposal: registers.Proposal, numbering: claims.BlockNumbers, is_crossed: List[Bool], source: UInt64, exit: Integer,
+  location: registers.Location, claim: claims.Claim,
+)
+  requires source < problem.blocks.length() && 0 <= exit && exit < problem.blocks[source].successors.length()
+  requires problem.blocks[source].successors[exit].block < problem.blocks.length()
+  requires numbering.of.length() == problem.blocks.length() && is_crossed.length() == problem.blocks.length()
+  requires is_crossing_marked(problem, proposal, numbering, is_crossed, block: source)
+  requires is_crossing_marked(problem, proposal, numbering, is_crossed, block: problem.blocks[source].successors[exit].block)
+  requires claim.covers(numbering.of[problem.blocks[source].successors[exit].block])
+  requires claim_index.is_in_frame(problem, location) ==> claim_index.is_uncrossed(is_crossed, claim)
+  ensures survives_edge(problem, proposal, source, target: problem.blocks[source].successors[exit].block, location)
+{
+  let target = problem.blocks[source].successors[exit].block
+  if claim_index.is_in_frame(problem, location) {
+    assert !is_crossed[numbering.of[target]]
+  }
+}
+
+theorem claims_that_continue_are_justified(
+  problem: registers.Problem, proposal: registers.Proposal, certificate: claims.Certificate, index: claim_index.ClaimIndex,
+  is_crossed: List[Bool], exit: Facts, successor: registers.Successor, location: registers.Location, position: Integer,
+)
+  requires certificate.slots.length() == exit.in_slots.length()
+  requires has_shape(problem, proposal) && exit.block < problem.blocks.length() && successor.block < problem.blocks.length()
+  requires exists s in 0..problem.blocks[exit.block].successors.length() => problem.blocks[exit.block].successors[s] == successor
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
+  requires certificate.numbering.of.length() == problem.blocks.length() && is_crossed.length() == problem.blocks.length()
+  requires is_crossing_marked(problem, proposal, certificate.numbering, is_crossed, block: exit.block)
+  requires is_crossing_marked(problem, proposal, certificate.numbering, is_crossed, block: successor.block)
+  requires claim_index.are_indexed(index, is_crossed, problem, location, certificate.claims_of(location))
+  requires 0 <= position && position < certificate.claims_of(location).items.length()
+  requires is_introduced(problem, certificate, index, block: successor.block)
+  requires is_traced_after_transfers(
+    exit, certificate, exit.block, problem.blocks[exit.block].steps, proposal.operands[exit.block], proposal.transfers,
+    step: problem.blocks[exit.block].steps.length(),
+  )
+  requires certificate.claims_of(location).items[position].covers(certificate.numbering.of[exit.block])
+  requires certificate.claims_of(location).items[position].covers(certificate.numbering.of[successor.block])
+  requires certificate.claims_of(location).items[position].first != certificate.numbering.of[successor.block] && !exit.has_written(location)
+  ensures is_justified_across(problem, proposal, certificate, exit.block, successor, location, certificate.claims_of(location).items[position].register)
+{
+  let claim = certificate.claims_of(location).items[position]
+  let register = claim.register
+  claim_index.indexed_claims_are_indexed(
+    index, is_crossed, problem, location, listed: certificate.claims_of(location), position,
+  )
+  assert index.contains(location, claim)
+  assert certificate.find(location, exit.block) == Some(register)
+  assert exit.holds(certificate, location, register)
+  assert forall s in 0..problem.blocks[exit.block].successors.length() =>
+    problem.blocks[exit.block].successors[s] == successor ==>
+      {
+        uncrossed_claims_survive(problem, proposal, certificate.numbering, is_crossed, source: exit.block, exit: s, location, claim)
+        survives_edge(problem, proposal, source: exit.block, target: successor.block, location)
+      }
+}
+
+fn find_unsupported(
+  problem: registers.Problem, proposal: registers.Proposal, certificate: claims.Certificate, index: claim_index.ClaimIndex,
+  proof is_crossed: List[Bool], exit: Facts, successor: registers.Successor,
+) -> Option[Unsupported]
+  requires has_shape(problem, proposal) && exit.block < problem.blocks.length()
+  requires successor.block < problem.blocks.length()
+  requires exists s in 0..problem.blocks[exit.block].successors.length() =>
+    problem.blocks[exit.block].successors[s] == successor
+  requires successor.arguments.length() == problem.blocks[successor.block].parameters.length()
+  requires certificate.numbering.of.length() == problem.blocks.length() && is_crossed.length() == problem.blocks.length()
+  requires index.starting.length() == problem.blocks.length()
+  requires forall block in 0..problem.blocks.length() =>
+    is_crossing_marked(problem, proposal, certificate.numbering, is_crossed, block) && is_introduced(problem, certificate, index, block)
+  requires forall location: registers.Location =>
+    claim_index.are_indexed(index, is_crossed, problem, location, certificate.claims_of(location))
+  requires certificate.slots.length() == exit.in_slots.length()
+  requires is_traced_after_transfers(
+    exit, certificate, exit.block, problem.blocks[exit.block].steps, proposal.operands[exit.block], proposal.transfers,
+    step: problem.blocks[exit.block].steps.length(),
+  )
+  ensures result is None ==> is_entered_as_claimed(problem, proposal, certificate, exit.block, successor)
+  cost allocations == 0
+{
+  let (source, target) = (certificate.numbering.of[exit.block], certificate.numbering.of[successor.block])
+  let low = if source < target { source + 1 } else { target }
+  let entered = find_unsupported_start(problem, proposal, certificate, index, exit, successor, low, number: target)
+  if entered is Some(_) { return entered }
+  let reentered = find_unsupported_end(problem, proposal, certificate, index, exit, successor, number: target, end: source)
+  if reentered is Some(_) { return reentered }
+  let rewritten = find_unsupported_write(problem, proposal, certificate, exit, successor)
+  if rewritten is Some(_) { return rewritten }
+  proof {
+    assert forall location: registers.Location =>
+      forall i in 0..certificate.claims_of(location).items.length() =>
+        certificate.claims_of(location).items[i].covers(target) ==>
+          {
+            let claim = certificate.claims_of(location).items[i]
+            let located = claim_index.LocatedClaim(location, claim)
+            claim_index.indexed_claims_are_indexed(
+              index, is_crossed, problem, location, listed: certificate.claims_of(location), position: i,
+            )
+            assert index.contains(location, claim)
+            assert certificate.find(location, successor.block) == Some(claim.register)
+            if claim.first >= low || claim.last < source {
+              assert is_supported(problem, proposal, certificate, exit.block, successor, located, target)
+            } else if !exit.has_written(location) {
+              claims_that_continue_are_justified(
+                problem, proposal, certificate, index, is_crossed, exit, successor, location, position: i,
+              )
+            }
+            is_justified_across(problem, proposal, certificate, exit.block, successor, location, claim.register)
+          }
+    assert forall location: registers.Location =>
+      certificate.find(location, successor.block) is Some(register) ==>
+        {
+          assert exists i in 0..certificate.claims_of(location).items.length() =>
+            certificate.claims_of(location).items[i].covers(target) && certificate.claims_of(location).items[i].register == register
+          is_justified_across(problem, proposal, certificate, exit.block, successor, location, register)
+        }
+  }
+  None
+}
+
+theorem values_are_defined_once(problem: registers.Problem, block: UInt64)
+  requires block < problem.blocks.length()
+  ensures defines_once(problem.blocks[block].steps)
+{
+  let steps = problem.blocks[block].steps
+  let definitions = problem.definitions
+  assert constraints.records_block(definitions, index: block, problem.blocks[block])
+  assert forall i in 0..steps.length() => constraints.records_step(definitions, registers.MovePoint(block, before_step: i), steps[i])
+  assert forall i in 0..steps.length() =>
+    forall register: registers.VirtualRegister =>
+      redefines(steps[i], register) ==>
+        register.index < definitions.length()
+          && definitions[register.index] == Some(constraints.Definition.AtStep(registers.MovePoint(block, before_step: i)))
+}
+
+theorem materialized_values_have_no_definition(problem: registers.Problem, proposal: registers.Proposal, block: UInt64)
+  requires has_shape(problem, proposal) && is_placed(problem, proposal) && block < problem.blocks.length()
+  ensures materializes_no_definition(proposal.transfers, problem.blocks[block].steps)
+{
+  let steps = problem.blocks[block].steps
+  assert forall i in 0..steps.length() => constraints.defines_variables(problem.constants, steps[i])
+  assert forall i in 0..steps.length() =>
+    forall register: registers.VirtualRegister => redefines(steps[i], register) ==> constraints.is_variable(problem.constants, register)
+  assert forall i in 0..proposal.transfers.items.length() =>
+    forall register: registers.VirtualRegister =>
+      materializes(proposal.transfers.items[i].transfers, register) ==>
+        {
+          assert is_insertion_placed(problem, proposal, proposal.transfers.items[i])
+          problem.is_constant(register)
+        }
+}
+
+theorem claims_follow_definitions(
+  problem: registers.Problem, certificate: claims.Certificate, index: claim_index.ClaimIndex, is_crossed: List[Bool], block: UInt64,
+)
+  requires block < problem.blocks.length() && certificate.numbering.of.length() == problem.blocks.length()
+  requires forall location: registers.Location =>
+    claim_index.are_indexed(index, is_crossed, problem, location, certificate.claims_of(location))
+  requires is_introduced(problem, certificate, index, block)
+  ensures claims_no_definition(certificate, block, problem.blocks[block].steps)
+{
+  let steps = problem.blocks[block].steps
+  assert forall location: registers.Location =>
+    forall i in 0..certificate.claims_of(location).items.length() =>
+      certificate.claims_of(location).items[i].covers(certificate.numbering.of[block]) ==>
+        {
+          let claim = certificate.claims_of(location).items[i]
+          claim_index.indexed_claims_are_indexed(
+            index, is_crossed, problem, location, listed: certificate.claims_of(location), position: i,
+          )
+          assert index.contains(location, claim)
+          !redefines_between(steps, start: 0, end: steps.length(), claim.register)
+        }
+}
+
+fn find_unproven(
+  problem: registers.Problem,
+  proposal: registers.Proposal,
+  certificate: claims.Certificate,
+) -> Option[Violation]
+  requires has_shape(problem, proposal)
+  requires is_placed(problem, proposal)
+  requires certificate.slots.length() == proposal.spill_slots.length()
+  requires certificate.numbering.of.length() == problem.blocks.length()
+  ensures result is None ==>
+    (forall block in 0..problem.blocks.length() => is_inductive_at(problem, proposal, certificate, block))
+{
+  let is_crossed = mark_crossed(problem, proposal, certificate.numbering)
+  let index = match claim_index.index_claims(problem, certificate, is_crossed) {
+    Ok(index) => own index
+    Err(register) => return Some(Violation.WrongClaim(register))
+  }
+  for block in 0..problem.blocks.length()
+    invariant forall earlier in 0..block => is_introduced(problem, certificate, index, block: earlier)
+  {
+    if find_early_claim(problem, certificate, index, block) is Some(register) { return Some(Violation.WrongClaim(register)) }
+  }
+  var facts = Facts.new(proposal.spill_slots.length())
+  for block in 0..problem.blocks.length()
+    invariant facts.precedes(block) && facts.in_slots.length() == proposal.spill_slots.length()
+    invariant forall earlier in 0..block => is_inductive_at(problem, proposal, certificate, block: earlier)
+  {
+    let (steps, successors, ..) = problem.blocks[block]
+    proof {
+      assert is_block_placed(problem, proposal, block)
+      placed_blocks_have_distinct_outputs(problem, proposal, block)
+      values_are_defined_once(problem, block)
+      materialized_values_have_no_definition(problem, proposal, block)
+      claims_follow_definitions(problem, certificate, index, is_crossed, block)
+    }
+    if simulate_block(mut facts, certificate, block, steps, proposal.operands[block], proposal.transfers) is Some(violation) {
+      return Some(own violation)
+    }
+    for successor in successors
+      invariant forall s in 0..visited.length() => is_entered_as_claimed(problem, proposal, certificate, block, successors[s])
+    {
+      let unsupported = find_unsupported(problem, proposal, certificate, index, is_crossed, facts, successor)
+      if unsupported is Some((location, register)) {
+        return Some(Violation.WrongEntry(block: successor.block, predecessor: block, location, expected: register))
+      }
+    }
+  }
+  None
+}
+
+fn is_entered_empty(certificate: claims.Certificate) -> Bool
+  ensures result ==> enters_empty(certificate)
+  cost allocations == 0
+{
+  for index: UInt8 in 0..64
+    invariant forall location: registers.Location =>
+      location is InRegister(physical) && physical.index < index ==> certificate.find(location, 0) is None
+  {
+    if certificate.find(registers.Location.InRegister(registers.PhysicalRegister(index)), 0) is Some(_) { return false }
+  }
+  for slot in 0..certificate.slots.length()
+    invariant forall location: registers.Location =>
+      (location is InSpillSlot(earlier) ==> earlier < slot) ==> certificate.find(location, 0) is None
+  {
+    if certificate.find(registers.Location.InSpillSlot(slot), 0) is Some(_) { return false }
+  }
+  true
+}
+
+internal type Proposed(proposal: registers.Proposal, certificate: claims.Certificate, states: List[frame_paths.FrameState])
+  invariant certificate.slots.length() == proposal.spill_slots.length()
 
 internal fn check(problem: registers.Problem, proposed: own Proposed) -> Result[registers.Allocation, Violation]
-  ensures result is Ok(allocation) ==> is_valid(problem, allocation.accepted())
+  views problem
+  requires proposed.certificate.numbering.of.length() == problem.blocks.length()
+  ensures result is Ok(allocation) ==> identical(allocation.problem, problem)
 {
-  let (proposal, entries, states) = own proposed
-  if !is_shaped(problem, proposal) || !is_entered_empty(problem, entries) {
+  let (proposal, certificate, states) = own proposed
+  if !is_shaped(problem, proposal) || !is_entered_empty(certificate) {
     return Err(Violation.WrongShape)
   }
   if find_misplaced(problem, proposal) is Some(violation) {
@@ -2108,17 +2538,18 @@ internal fn check(problem: registers.Problem, proposed: own Proposed) -> Result[
   if frame_paths.find_misframed(problem, proposal.frames, states) is Some(block) {
     return Err(Violation.WrongFrame(block))
   }
-  if find_unproven(problem, proposal, entries) is Some(violation) {
+  if find_unproven(problem, proposal, certificate) is Some(violation) {
     return Err(own violation)
   }
   proof {
+    frame_paths.stated_frames_hold_each_record(problem, proposal.frames, states)
     assert forall path: List[Passage] =>
       is_path(problem, path) ==>
         {
-          inductive_entries_deliver_operands(problem, proposal, entries, path)
+          inductive_entries_deliver_operands(problem, proposal, certificate, path)
           frame_paths.stated_frames_keep_the_frame(problem, proposal.frames, states, path)
           delivers_operands(problem, proposal, path) && frame_paths.keeps_frame(problem, proposal.frames, path)
         }
   }
-  Ok(registers.Allocation(own proposal))
+  Ok(registers.Allocation(problem, own proposal))
 }

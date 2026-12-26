@@ -1,0 +1,129 @@
+use compilation
+use database
+use diagnostics.locations
+use mir.signature as callable
+use packages.project
+use pipeline
+use program_closure
+use program_closure.implementations as implementations_module
+use specialization.entries
+use standard.files
+use standard.json
+use support.format
+use support.path
+use support.platform
+
+let system: platform.System = platform.System(os: platform.Os.Linux, architecture: platform.Architecture.X8664)
+
+let time_limit: UInt32 = 10000
+
+type Loaded(packages: List[project.Package], targets: List[path.Package])
+
+fn read_project(directory: files.Path) -> Result[project.Project, String]
+  uses FileRead, RunForever
+{
+  let shown = format.path(directory)
+  let found = project.discover_project(directory).map_error(fn(error) { "cannot read `${shown}`: ${format.system_error(error)}" })?
+  let Some(described) = own found else { return Err("`${shown}` holds no project") }
+  if project.has_errors(described) {
+    return Err(format.join(described.problems.map(fn(problem) { project.show_problem(problem) }), separator: "\n"))
+  }
+  Ok(own described)
+}
+
+fn load_packages(directory: files.Path, library: files.Path) -> Result[Loaded, String]
+  uses FileRead, RunForever
+{
+  var packages = own read_project(directory)?.packages
+  let targets = packages.map(fn(package) { copy package.name })
+  if !targets.contains(path.standard_package()) {
+    for package in read_project(library)?.packages {
+      mut packages.push((copy package) with (files: package.files.filter(fn(file) { !file.path.ends_with(".tests.strat") })))
+    }
+  }
+  Ok(Loaded(own packages, own targets))
+}
+
+internal type Refusal(function: String, reason: String)
+
+internal type Lowering(function_count: UInt64, refused: List[Refusal])
+
+fn describe_failure(inputs: compilation.RunInputs, failure: program_closure.Failure) -> Refusal {
+  match failure {
+    Unevaluated(constant, reason) => Refusal(function: inputs.definitions.show(constant), reason: copy reason)
+    Unrecorded(definition) => Refusal(function: inputs.definitions.show(definition), reason: "no ownership facts are recorded")
+    Refused(function, error) => Refusal(function: copy function, reason: json.encode(error).unwrap_or("the defect has no text"))
+  }
+}
+
+fn lower_entries(
+  store: mut database.Store, sources: mut locations.SourceMap, started: own entries.Entries,
+) -> Result[Lowering, String]
+  uses Environment, Panic, RunForever, Tasks
+{
+  let worker_count = Environment.platform().processor_count
+  let inputs = compilation.load_run_inputs(mut store, mut sources, started, worker_count).map_error(fn(error) { copy error.message })?
+  let dispatch = match started {
+    Program(main) => implementations_module.find_dispatch(inputs.definitions, inputs.reached, main)
+    Tests(..) => callable.Dispatch.empty()
+  }
+  let lowered = program_closure.lower(
+    inputs, start: Some(program_closure.Start(entries: own started, system)), dispatch, worker_count, generate: fn(_) { Unit },
+  )
+  Ok(Lowering(
+    function_count: lowered.functions.length(), refused: lowered.failures.map(fn(failure) { describe_failure(inputs, failure) }),
+  ))
+}
+
+internal fn lower_packages(packages: List[project.Package], targets: List[path.Package]) -> Result[Lowering, String]
+  uses Environment, Panic, RunForever, Tasks
+{
+  var store = database.Store.open_memory().map_error(fn(error) { copy error.message })?
+  var definitions, sources, session, declared = match pipeline.check_program(
+    packages, targets, mut store, prebuilt_packages: [], report_progress: fn(_) {},
+  ) {
+    Ok(program) => (own program.definitions, own program.sources, own program.session, own program.entries)
+    Err(Rejected(errors, ..)) => return Err(format.join(errors.diagnostics.map(fn(entry) { copy entry.diagnostic.message }), separator: "\n"))
+    Err(Store(error)) => return Err(copy error.message)
+  }
+  var starts: List[entries.Entries] = declared.mains.map(fn(main) { entries.Entries.Program(main) })
+  if !declared.tests.is_empty() { mut starts.push(entries.Entries.Tests(tests: copy declared.tests, time_limit)) }
+  var whole = Lowering(function_count: 0, refused: [])
+  for started in own starts {
+    let analyzed = compilation.lower_and_check(
+      mut definitions, mut sources, proves: false, run: Some(copy started), mut store, session, report_progress: fn(_) {},
+    ).map_error(fn(error) { copy error.message })?
+    if analyzed.status is Err(reported) {
+      return Err(format.join(reported.map(fn(entry) { copy entry.diagnostic.message }), separator: "\n"))
+    }
+    let (function_count, refused) = own lower_entries(mut store, mut sources, own started)?
+    whole.function_count += function_count
+    mut whole.refused.append(own refused)
+  }
+  mut whole.refused.sort_unique()
+  Ok(own whole)
+}
+
+fn main(arguments: List[String]) -> ExitCode
+  uses Console, Environment, FileRead, Panic, RunForever, Tasks
+{
+  if arguments.length() != 3 {
+    Console.print_error("usage: strat-lower PROJECT STANDARD_LIBRARY\n")
+    return ExitCode(2)
+  }
+  let outcome = match load_packages(files.Path.new(arguments[1]), library: files.Path.new(arguments[2])) {
+    Ok(loaded) => lower_packages(loaded.packages, loaded.targets)
+    Err(message) => Err(own message)
+  }
+  match outcome {
+    Err(message) => {
+      Console.print_error("error: ${message}\n")
+      ExitCode(2)
+    }
+    Ok((function_count, refused)) => {
+      for (function, reason) in refused { Console.print_line("${function}: ${reason}") }
+      Console.print_line("${function_count} functions are lowered, ${refused.length()} are refused")
+      if refused.is_empty() { ExitCode.success } else { ExitCode.failure }
+    }
+  }
+}

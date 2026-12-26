@@ -1,41 +1,110 @@
-use backend.optimization.block_copies
-use backend.optimization.innermost_loops
+use backend.optimization.loops
+use backend.optimization.passing
 use backend.ssa
-use backend.ssa.checker
-use backend.ssa.graph
+use backend.ssa.block_copies
+use backend.ssa.checking
+use backend.ssa.drafts
+use backend.ssa.operators
+use support.tables
 
-let greatest_rotated_step_count: UInt64 = 6
+let greatest_repeated_size: UInt64 = 8
 
-type RotatableLoop(header: ssa.BlockId, latch: ssa.BlockId)
-
-fn find_rotatable_loop(blocks: List[ssa.Block], flow: graph.Graph, header: ssa.BlockId) -> Option[RotatableLoop] {
-  if header.index >= flow.block_count() || flow.back_edges(header).length() != 1 { return None }
-  let latch = flow.back_edges(header).first()?.source
-  if latch == header || latch.index >= flow.block_count() { return None }
-  let entered = blocks.get(header.index)?
-  if entered.steps.length() > greatest_rotated_step_count || !entered.steps.all(fn(step) { step is Assume(..) | Trap(..) | Load(..) }) {
-    return None
-  }
-  let repeating = blocks.get(latch.index)?
-  let only_joins_paths = repeating.steps.is_empty() && flow.incoming(latch).length() != 1
-  if only_joins_paths || !(repeating.terminator is Jump(_)) { return None }
-  let _ = innermost_loops.find_header_test(entered.terminator, is_inside: fn(target) {
-    target != header && flow.loops().encloses(header, target)
-  })?
-  Some(RotatableLoop(header, latch))
+fn only_reads(function: ssa.Function, block: ssa.Block) -> Bool {
+  block.effects.all(fn(effect) {
+    function.nodes().has(effect) && (function.nodes().at(effect).operator is Assume(_) || operators.only_computes(function.nodes(), function.nodes().at(effect)))
+  })
 }
 
-internal fn rotate_loops(function: own checker.Function) -> Result[checker.Function, ssa.Violation] {
-  let blocks = function.draft().blocks
-  var rotated: List[RotatableLoop] = []
-  for index in 1..blocks.length() {
-    if find_rotatable_loop(blocks, function.graph(), header: ssa.BlockId(index)) is Some(loop) { mut rotated.push(loop) }
+fn enters_one_block_or_leaves(function: ssa.Function, loop: loops.Loop) -> Bool {
+  let targets = function.blocks().entries().get(loop.header.index).map(fn(block) { block.exit.edges.map(fn(edge) { edge.target }) }).unwrap_or([])
+  let entered = targets.filter(fn(target) { loop.contains(function, target) })
+  entered.length() < targets.length() && !entered.is_empty() && entered.all(fn(target) {
+    entered.first() == Some(target) && !(target.index < function.flow().block_count() && function.flow().loops().heads_loop(target))
+  })
+}
+
+fn find_test_to_repeat(function: ssa.Function, loop: loops.Loop) -> Option[tables.Id[ssa.Block]] {
+  let blocks = function.blocks()
+  if loop.back_edges.length() != 1 { return None }
+  let latch = loop.back_edges[0].source
+  if latch == loop.header || !blocks.has(latch) || !blocks.has(loop.header) { return None }
+  let (effects, exit, ..) = blocks.at(loop.header)
+  let edge_count = exit.edges.length()
+  if edge_count > greatest_repeated_size || effects.length() > greatest_repeated_size - edge_count { return None }
+  let only_joins_paths = blocks.at(latch).effects.is_empty() && function.flow().incoming(latch).length() != 1
+  if only_joins_paths || !(blocks.at(latch).exit.kind is Jump) { return None }
+  if only_reads(function, blocks.at(loop.header)) && enters_one_block_or_leaves(function, loop) { Some(latch) } else { None }
+}
+
+type SettledTest(block: tables.Id[ssa.Block], position: UInt64)
+
+fn compares_the_same(
+  function: ssa.Function, first: tables.Id[ssa.Node], entering: passing.Passing, second: tables.Id[ssa.Node], leaving: passing.Passing,
+) -> Bool {
+  let nodes = function.nodes()
+  if !nodes.has(first) || !nodes.has(second) { return false }
+  let (operator, operands) = nodes.at(first)
+  let (operator: other_operator, operands: other_operands) = nodes.at(second)
+  operator is Compare(_) && operator == other_operator
+    && operands.map(fn(operand) { entering.value_of(operand) }) == other_operands.map(fn(operand) { leaving.value_of(operand) })
+}
+
+fn find_settled_test(function: ssa.Function, loop: loops.Loop) -> Option[SettledTest] {
+  let blocks = function.blocks()
+  let position = loop.find_test(function, loop.header)?.leaving_position()
+  if !blocks.has(loop.header) { return None }
+  let (parameters, exit, ..) = blocks.at(loop.header)
+  let (target: outer, arguments) = exit.edges.get(position)?
+  if outer == loop.header || !blocks.has(outer) || !function.flow().loops().heads_loop(outer) { return None }
+  let (parameters: outer_parameters, effects, exit: outer_exit) = blocks.at(outer)
+  if !(outer_exit.kind is Branch) || effects.length() > greatest_repeated_size { return None }
+  if function.flow().loops().encloses(outer, outer_exit.edges.get(position)?.target) { return None }
+  let (repeated, settled) = (copy exit.operands.first()?, copy outer_exit.operands.first()?)
+  if !function.nodes().has(settled) || function.nodes().at(settled).operands.any(fn(operand) {
+    !outer_parameters.contains(operand) && function.nodes().has(operand) && loops.stands_in(function, outer, function.definition(operand))
+  }) {
+    return None
   }
-  if rotated.is_empty() { return Ok(own function) }
-  let headers = rotated.map(fn(loop) { [loop.header.index] })
-  var copies = block_copies.isolate_sets(function, headers, entrances: block_copies.Entrances.OfAdjacentSets)?
-  for set, loop in rotated.enumerate() {
-    mut copies.repeat_in(set, block: copies.locate(loop.header), source: copies.locate(loop.latch))
+  for (source, position: entered) in loop.entries {
+    let entering = passing.Passing(parameters, arguments: blocks.entries().get(source.index)?.exit.edges.get(entered)?.arguments)
+    let received = arguments.map(fn(argument) { entering.value_of(argument) })
+    let leaving = passing.Passing(parameters: outer_parameters, arguments: received)
+    if !compares_the_same(function, repeated, entering, settled, leaving) { return None }
   }
-  (own copies).finish(own function)
+  Some(SettledTest(block: outer, position))
+}
+
+type RepeatedTest(header: tables.Id[ssa.Block], latch: tables.Id[ssa.Block], settled: Option[SettledTest])
+
+fn lead_past(copies: mut block_copies.BlockCopies, header: tables.Id[ssa.Block], settled: SettledTest) {
+  let (block: outer, position) = settled
+  if !copies.draft.blocks().has(outer) { return }
+  let Some(leaving) = copy copies.draft.blocks().at(outer).exit.edges.get(position) else { return }
+  let passed = mut copies.copy_block(outer)
+  if copies.draft.blocks().has(passed) {
+    (mut copies.draft.edit_block(passed)).exit = ssa.Exit(kind: ssa.ExitKind.Jump, operands: [], edges: [own leaving])
+  }
+  if !copies.draft.blocks().has(header) { return }
+  let entered = mut copies.draft.edit_block(header)
+  if mut entered.exit.edges.get_mut(position) is Some(edge) { edge.target = passed }
+}
+
+public fn test_loops_at_their_end(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect] {
+  var repeated: List[RepeatedTest] = []
+  for loop in loops.list_loops(function) {
+    if find_test_to_repeat(function, loop) is Some(latch) {
+      mut repeated.push(RepeatedTest(header: loop.header, latch, settled: find_settled_test(function, loop)))
+    }
+  }
+  if repeated.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
+  var copies = block_copies.BlockCopies.of((own function).edit())
+  for (header, latch, ..) in repeated {
+    if !copies.draft.blocks().has(header) { continue }
+    let test = mut copies.copy_block(header)
+    if !copies.draft.blocks().has(latch) { continue }
+    let left = mut copies.draft.edit_block(latch)
+    for edge in mut left.exit.edges { edge.target = test }
+  }
+  for (header, settled, ..) in repeated { if settled is Some(test) { lead_past(mut copies, header, test) } }
+  (own copies).finish()
 }

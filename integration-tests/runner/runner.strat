@@ -16,6 +16,9 @@ use program_build
 use program_build.preparation
 use program_build.tests as test_program
 use prover.solver
+use prover.solver.fallback
+use prover.solver.native
+use prover.solver.z3
 use specialization.entries
 use standard.binary
 use standard.capabilities
@@ -59,9 +62,6 @@ type WorkerBatch(
 fn resolve_compiler_version() -> String
   uses Environment, FileRead
 {
-  if Environment.variable("STRAT_INTEGRATION_COMPILER_VERSION") is Some(written) && !written.is_empty() {
-    return own written
-  }
   match Environment.location(environment.Location.Executable) {
     Some(executable) => {
       let resolved = discovery.resolve_real_path(executable)
@@ -75,11 +75,8 @@ fn resolve_compiler_version() -> String
 }
 
 fn resolve_database_directory(standard_package: project.Package) -> files.Path
-  uses Environment, FileRead
+  uses FileRead
 {
-  if Environment.variable("STRAT_INTEGRATION_DATABASE") is Some(written) && !written.is_empty() {
-    return files.Path.new(written)
-  }
   let resolved_standard = discovery.resolve_real_path(files.Path.new(standard_package.directory))
   let project_root = if resolved_standard.file_name() == Some("standard") {
     resolved_standard.parent().unwrap_or(copy resolved_standard)
@@ -165,8 +162,8 @@ fn create_standard_archive(directory: files.Path, archive: files.Path, standard_
 fn prepare_standard() -> Result[PreparedStandard, String]
   uses Environment, FileRead, FileWrite, Panic, RunForever, capabilities.System
 {
-  if Environment.variable("STRAT_STANDARD_ARCHIVE") is Some(written) && !written.is_empty() {
-    return Ok(PreparedStandard(archive: files.Path.new(written), package: standard_sources.load_prebuilt_standard_package()?))
+  if standard_sources.locate_standard_archive()? is Some(archive) {
+    return Ok(PreparedStandard(archive: copy archive, package: standard_sources.load_prebuilt_standard_package()?))
   }
   let package = standard_sources.load_standard_package()?
   let directory = resolve_database_directory(package)
@@ -252,7 +249,7 @@ fn run_program(path: files.Path, time_limit: UInt32) -> TestOutcome
   let command = processes.Command.new(path.text().unwrap_or(""))
     .output(processes.Redirect.Capture)
     .error_output(processes.Redirect.Capture)
-  let finished = tasks.with_timeout(time.Duration.milliseconds(integers.from_integer[Int64, UInt32](time_limit)), fn() {
+  let finished = tasks.with_timeout(time.Duration.milliseconds(integers.from_integer(time_limit)), fn() {
     test_runs.start_fresh(fn() { Processes.run(command) })
   })
   let Some(outcome) = own finished else { return TestOutcome.Failed(message: "program ran past the time limit") }
@@ -287,7 +284,7 @@ fn run_build(
   store: mut database.Store,
   prepared: own preparation.Prepared,
   declared: pipeline.EntryPoints,
-  compiler: c_compiler.Compiler,
+  c_compiler: c_compiler.Compiler,
   build_profile: profile.Profile,
   program_path: files.Path,
   time_limit: UInt32,
@@ -296,7 +293,7 @@ fn run_build(
 {
   let outcome = if declared.tests.is_empty() {
     let output = program_build.Output(path: copy program_path, build_profile)
-    program_build.build_executable(mut store, own prepared, compiler, output, report_progress: fn(_) {})
+    program_build.build_executable(mut store, own prepared, c_compiler, output, report_progress: fn(_) {})
       .map(fn(_) { run_program(program_path, time_limit) })
   } else {
     let request = test_program.Request(
@@ -304,7 +301,7 @@ fn run_build(
       hash_seed: test_runs.resolve_test_seed(), build_profile, program_path: copy program_path,
     )
     test_program.run_pending(
-      mut store, own prepared, compiler, request, stored_count: 0, report_progress: fn(_) {},
+      mut store, own prepared, c_compiler, request, stored_count: 0, report_progress: fn(_) {},
     ).map(fn(records) { judge_records(records) })
   }
   (own outcome).unwrap_or_else(fn(failure) { TestOutcome.Failed(message: describe_failure(failure)) })
@@ -314,7 +311,7 @@ fn execute_compiled_test(
   store: mut database.Store,
   checked: own preparation.Checked,
   declared: pipeline.EntryPoints,
-  compiler: c_compiler.Compiler,
+  c_compiler: c_compiler.Compiler,
   foreign_builds: own List[ForeignBuild],
   time_limit: UInt32,
 ) -> TestOutcome
@@ -329,7 +326,7 @@ fn execute_compiled_test(
   }
   var failures: List[String] = []
   match preparation.prepare(
-    mut store, own checked, compiler, profile.Profile.Development, own started,
+    mut store, own checked, c_compiler, profile.Profile.Development, started,
     compiled_foreign: [], remaining_foreign: foreign_pass.Declarations.empty(), report_progress: fn(_) {},
   ) {
     Ok(shared) => {
@@ -339,7 +336,7 @@ fn execute_compiled_test(
         prepared.program.foreign_units = own foreign_units
         let program_path = directory.join(show_profile(build_profile))
         if run_build(
-          mut store, own prepared, declared, compiler, build_profile, program_path, time_limit,
+          mut store, own prepared, declared, c_compiler, build_profile, program_path, time_limit,
         ) is Failed(message) {
           mut failures.push("in the ${show_profile(build_profile)} profile: ${message}")
         }
@@ -355,7 +352,7 @@ fn evaluate_single_test(
   test_case: discovery.IntegrationTest,
   store: mut database.Store,
   standard_package: project.Package,
-  compiler: c_compiler.Compiler,
+  c_compiler: c_compiler.Compiler,
   time_limit_ms: UInt32,
 ) -> TestResult
   uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, solver.SolveProof
@@ -365,7 +362,7 @@ fn evaluate_single_test(
     test_case,
     mut store,
     standard_package,
-    compiler,
+    c_compiler,
     time_limit_ms,
   )
   let elapsed = timer.elapsed().total_microseconds()
@@ -377,7 +374,7 @@ fn run_single_test_outcome(
   test_case: discovery.IntegrationTest,
   store: mut database.Store,
   standard_package: project.Package,
-  default_compiler: c_compiler.Compiler,
+  default_c_compiler: c_compiler.Compiler,
   time_limit_ms: UInt32,
 ) -> TestOutcome
   uses Clock, Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks, solver.SolveProof
@@ -386,7 +383,7 @@ fn run_single_test_outcome(
     Ok(loaded) => own loaded
     Err(message) => return TestOutcome.Failed(own message)
   }
-  let compiler = (copy default_compiler) with (x86_64_level: x86_64_level)
+  let c_compiler = (copy default_c_compiler) with (x86_64_level: x86_64_level)
   let target_packages: List[path.Package] = case_packages.map(fn(package) { copy package.name })
   if mut store.retain_packages([path.standard_package().to_string()]) is Err(error) {
     return TestOutcome.Failed(message: "could not clear the integration database: ${error.message}")
@@ -447,7 +444,7 @@ fn run_single_test_outcome(
   }
   var foreign_builds: List[ForeignBuild] = []
   for build_profile in profiles {
-    match foreign_pass.compile(mut store, mut file_table, compiler, build_profile, foreign_declarations, earlier: []) {
+    match foreign_pass.compile(mut store, mut file_table, c_compiler, build_profile, foreign_declarations, earlier: []) {
       Ok(foreign_units) => mut foreign_builds.push(ForeignBuild(build_profile, own foreign_units))
       Err(Rejected(reported)) => return compare_reported_codes(test_case.expected_codes, reported)
       Err(Store(error)) => return TestOutcome.Failed(message: "integration database foreign code error: ${error.message}")
@@ -463,7 +460,7 @@ fn run_single_test_outcome(
       mut store,
       preparation.Checked(paths: own file_table.paths, proof_graph: own proved.proof_graph),
       declared,
-      compiler,
+      c_compiler,
       own foreign_builds,
       time_limit_ms,
     )
@@ -517,7 +514,7 @@ fn run_workers(
     return Ok([])
   }
   let standard = prepare_standard()?
-  let compiler = c_compiler.find(files.temporary_root(), requested_system: None, x86_64_level.default, touch_time: Some(Clock.now()))?
+  let c_compiler = c_compiler.find(files.temporary_root(), requested_system: None, x86_64_level.default, touch_time: Some(Clock.now()))?
   let available_workers = match requested_workers {
     Some(count) => ordering.max(count, 1)
     None => ordering.max(Environment.platform().processor_count, 1)
@@ -534,34 +531,36 @@ fn run_workers(
       Err(message) => batch.error = Some(own message)
       Ok(opened_store) => {
         var worker_store = own opened_store
-        let solver_instance = solver.create(worker_count: 1)
-        provide solver.SolveProof from solver_instance {
-          while true {
-            let claimed = next_index.update(fn(cursor: mut UInt64) {
-              if cursor < total {
-                let current = cursor
-                cursor = cursor + 1
-                Some(current)
-              } else {
-                None
+        let backup = z3.create(worker_count: 1)
+        provide solver.SolveProof from backup {
+          provide solver.SolveProof from fallback.FallbackSolver(primary: native.solve) {
+            while true {
+              let claimed = next_index.update(fn(cursor: mut UInt64) {
+                if cursor < total {
+                  let current = cursor
+                  cursor = cursor + 1
+                  Some(current)
+                } else {
+                  None
+                }
+              })
+              let Some(case_index) = claimed else {
+                break
               }
-            })
-            let Some(case_index) = claimed else {
-              break
-            }
-            if case_index < cases.length() {
-              let outcome = evaluate_single_test(
-                cases[case_index],
-                mut worker_store,
-                standard.package,
-                compiler,
-                time_limit_ms,
-              )
-              mut batch.results.push((case_index, own outcome))
+              if case_index < cases.length() {
+                let outcome = evaluate_single_test(
+                  cases[case_index],
+                  mut worker_store,
+                  standard.package,
+                  c_compiler,
+                  time_limit_ms,
+                )
+                mut batch.results.push((case_index, own outcome))
+              }
             }
           }
         }
-        solver.stop(solver_instance)
+        z3.stop(backup)
       }
     }
   }

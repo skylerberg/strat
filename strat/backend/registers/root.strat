@@ -1,8 +1,11 @@
 use backend.profile
 use backend.registers.allocation
 use backend.registers.checking
+use backend.registers.constraints
 
 public type VirtualRegister(index: UInt64)
+
+public let physical_count: UInt64 = 64
 
 public type PhysicalRegister(index: UInt8)
   invariant index < 64
@@ -23,6 +26,7 @@ public fn Operand.input(self) -> Option[VirtualRegister]
       Output(_) | EarlyOutput(_) => None
     })
   cost time O(1)
+  cost allocations == 0
 {
   match self {
     Input(register) | LateInput(register) | Tied(input: register, ..) => Some(register)
@@ -37,22 +41,11 @@ public fn Operand.output(self) -> Option[VirtualRegister]
       Input(_) | LateInput(_) => None
     })
   cost time O(1)
+  cost allocations == 0
 {
   match self {
     Output(register) | EarlyOutput(register) | Tied(output: register, ..) => Some(register)
     Input(_) | LateInput(_) => None
-  }
-}
-
-public fn Operand.rename(self, rename: fn(VirtualRegister) -> VirtualRegister) -> Operand
-  ensures self is Input(_) ==> result is Input(_)
-{
-  match self {
-    Input(register) => Operand.Input(rename(register))
-    LateInput(register) => Operand.LateInput(rename(register))
-    Output(register) => Operand.Output(rename(register))
-    EarlyOutput(register) => Operand.EarlyOutput(rename(register))
-    Tied(input, output) => Operand.Tied(input: rename(input), output: rename(output))
   }
 }
 
@@ -72,28 +65,35 @@ public type Block(
   parameters: List[VirtualRegister],
   steps: List[Step],
   successors: List[Successor],
-  region: profile.RegionId,
+  heat: profile.Heat,
 )
   invariant successors.length() > 1 ==> steps.length() > 0 && defines_nothing(steps[steps.length() - 1])
 
-public fn Block.leave(parameters: own List[VirtualRegister], steps: own List[Step], region: profile.RegionId) -> Block {
-  Block(own parameters, own steps, successors: [], region)
+public fn Block.leave(parameters: own List[VirtualRegister], steps: own List[Step], heat: profile.Heat) -> Block
+  ensures result.steps == old(steps) && result.successors.length() == 0 && result.heat == heat
+  cost allocations == 0
+{
+  Block(own parameters, own steps, successors: [], heat)
 }
 
 public fn Block.jump(
   parameters: own List[VirtualRegister],
   steps: own List[Step],
   successor: own Successor,
-  region: profile.RegionId,
-) -> Block {
-  Block(own parameters, own steps, successors: [own successor], region)
+  heat: profile.Heat,
+) -> Block
+  ensures result.steps == old(steps) && result.successors == [old(successor)] && result.heat == heat
+{
+  Block(own parameters, own steps, successors: [own successor], heat)
 }
 
 fn Reads.as_step(self) -> Step
   ensures defines_nothing(result)
+  ensures result.registers.length() == self.registers.length() && result.places.length() == self.places.length()
 {
   var registers: List[Operand] = []
   for register in self.registers
+    invariant registers.length() == visited.length()
     invariant forall i in 0..registers.length() => registers[i] is Input(_)
   {
     mut registers.push(Operand.Input(register))
@@ -105,17 +105,25 @@ public fn Block.branch(
   parameters: own List[VirtualRegister],
   steps: own List[Step],
   reads: Reads,
-  successors: own List[Successor],
-  region: profile.RegionId,
-) -> Block {
+  targets: List[UInt64],
+  heat: profile.Heat,
+) -> Block
+  ensures result.steps.length() == old(steps.length()) + 1
+  ensures forall i in 0..old(steps).length() => result.steps[i] == old(steps)[i]
+  ensures result.steps[old(steps.length())].registers.length() == reads.registers.length()
+  ensures result.steps[old(steps.length())].places.length() == reads.places.length()
+  ensures result.successors.length() == targets.length() && result.heat == heat
+  ensures forall i in 0..targets.length() => result.successors[i].block == targets[i]
+{
+  let successors = targets.map(fn(target) { Successor(block: target, arguments: []) })
   var all_steps = own steps
   mut all_steps.push(reads.as_step())
-  Block(own parameters, steps: own all_steps, own successors, region)
+  Block(own parameters, steps: own all_steps, own successors, heat)
 }
 
 public type MovePoint(block: UInt64, before_step: UInt64)
 
-public type Constant(home: MovePoint, exposes_stack: Bool)
+public type Constant(home: MovePoint, instruction_count: UInt64, exposes_stack: Bool)
 
 public type Need(needs_record: Bool, accesses_stack: Bool, exposes_stack: Bool, leaves: Bool)
 
@@ -130,14 +138,108 @@ public type Problem(
   general: UInt64,
   floating_point: UInt64,
   callee_saved: UInt64,
+  definitions: List[Option[constraints.Definition]],
 )
+  invariant constants.length() == classes.length() && needs.length() == blocks.length()
+  invariant forall i in 0..blocks.length() => blocks[i].heat.region.index < regions.regions.length()
+  invariant (general & floating_point) == 0
+  invariant forall i in 0..blocks.length() => constraints.has_whole_edges(blocks, blocks[i])
+  invariant constraints.has_no_critical_edge(blocks)
+  invariant definitions.length() == classes.length()
+  invariant forall i in 0..blocks.length() => constraints.records_block(definitions, index: i, blocks[i])
+  invariant forall i in 0..blocks.length() => constraints.receives_variables(constants, blocks[i])
+  invariant forall i in 0..blocks.length() =>
+    forall j in 0..blocks[i].steps.length() =>
+      constraints.defines_variables(constants, blocks[i].steps[j])
+        && constraints.fits(classes, constants, blocks[i].steps[j], general, floating_point)
+        && (forall k in 0..blocks[i].steps[j].fixed.length() =>
+          constraints.is_fixed_soundly(classes, blocks[i].steps[j], general, floating_point, index: k))
+
+public fn Problem.create(
+  classes: own List[RegisterClass], constants: own List[Option[Constant]], blocks: own List[Block], needs: own List[Need],
+  regions: own profile.RegionTree, general: UInt64, floating_point: UInt64, callee_saved: UInt64,
+) -> Result[Problem, constraints.Defect]
+  requires constants.length() == classes.length() && needs.length() == blocks.length()
+  requires forall i in 0..blocks.length() => blocks[i].heat.region.index < regions.regions.length()
+  ensures result is Ok(problem) ==>
+    identical(problem.classes, old(classes)) && identical(problem.constants, old(constants)) && identical(problem.blocks, old(blocks))
+      && identical(problem.needs, old(needs))
+{
+  if (general & floating_point) != 0 { return Err(constraints.Defect.SharedRegisters) }
+  for index in 0..blocks.length()
+    invariant forall i in 0..index =>
+      constraints.has_whole_edges(blocks, blocks[i]) && constraints.receives_variables(constants, blocks[i])
+    invariant forall i in 0..index =>
+      forall j in 0..blocks[i].steps.length() =>
+        constraints.defines_variables(constants, blocks[i].steps[j])
+          && constraints.fits(classes, constants, blocks[i].steps[j], general, floating_point)
+          && (forall k in 0..blocks[i].steps[j].fixed.length() =>
+            constraints.is_fixed_soundly(classes, blocks[i].steps[j], general, floating_point, index: k))
+  {
+    let steps = blocks[index].steps
+    if !constraints.has_whole_edges(blocks, blocks[index]) { return Err(constraints.Defect.WrongEdge(source: index)) }
+    if !constraints.receives_variables(constants, blocks[index]) { return Err(constraints.Defect.WrongParameter(block: index)) }
+    for before_step in 0..steps.length()
+      invariant forall j in 0..before_step =>
+        constraints.defines_variables(constants, steps[j]) && constraints.fits(classes, constants, steps[j], general, floating_point)
+          && (forall k in 0..steps[j].fixed.length() =>
+            constraints.is_fixed_soundly(classes, steps[j], general, floating_point, index: k))
+    {
+      let point = MovePoint(block: index, before_step)
+      if !constraints.defines_variables(constants, steps[before_step]) { return Err(constraints.Defect.WrongDefinition(point)) }
+      if !constraints.reads_known_values(count: classes.length(), steps[before_step]) { return Err(constraints.Defect.UnknownValue(point)) }
+      if constraints.find_unsound_fixed(classes, steps[before_step], general, floating_point) is Some(fixed) {
+        return Err(constraints.Defect.WrongFixedOperand(point, index: fixed))
+      }
+      if !constraints.fits(classes, constants, steps[before_step], general, floating_point) { return Err(constraints.Defect.UnfitStep(point)) }
+    }
+  }
+  let definitions = constraints.list_definitions(blocks, count: classes.length())?
+  if constraints.find_critical_target(blocks) is Some(target) { return Err(constraints.Defect.CriticalEdge(target)) }
+  Ok(Problem(own classes, own constants, own blocks, own needs, own regions, general, floating_point, callee_saved, own definitions))
+}
 
 public type Location =
   | InRegister(register: PhysicalRegister)
   | InSpillSlot(slot: UInt64)
 
-public type Move(source: Location, target: Location, class: RegisterClass)
-  invariant source is InRegister(_) || target is InRegister(_)
+public type Move =
+  | Between(class: RegisterClass, source: PhysicalRegister, target: PhysicalRegister)
+  | Load(class: RegisterClass, slot: UInt64, target: PhysicalRegister)
+  | Store(class: RegisterClass, source: PhysicalRegister, slot: UInt64)
+
+public fn Move.class(self) -> RegisterClass
+  ensures result == (match self { Between(class, ..) | Load(class, ..) | Store(class, ..) => class })
+  cost allocations == 0
+{
+  match self { Between(class, ..) | Load(class, ..) | Store(class, ..) => class }
+}
+
+public fn Move.source(self) -> Location
+  ensures result == (match self {
+    Between(source, ..) | Store(source, ..) => Location.InRegister(source)
+    Load(slot, ..) => Location.InSpillSlot(slot)
+  })
+  cost allocations == 0
+{
+  match self {
+    Between(source, ..) | Store(source, ..) => Location.InRegister(source)
+    Load(slot, ..) => Location.InSpillSlot(slot)
+  }
+}
+
+public fn Move.target(self) -> Location
+  ensures result == (match self {
+    Between(target, ..) | Load(target, ..) => Location.InRegister(target)
+    Store(slot, ..) => Location.InSpillSlot(slot)
+  })
+  cost allocations == 0
+{
+  match self {
+    Between(target, ..) | Load(target, ..) => Location.InRegister(target)
+    Store(slot, ..) => Location.InSpillSlot(slot)
+  }
+}
 
 public type Transfer =
   | Copy(move: Move)
@@ -155,58 +257,56 @@ public type BlockFrame(is_framed: Bool, exposes_stack: Bool, at_start: Option[Cr
 
 public let no_frame: BlockFrame = BlockFrame(is_framed: false, exposes_stack: false, at_start: None, at_end: None)
 
-public type Proposal(
+internal type Proposal(
   operands: List[List[StepLocations]],
-  transfers: List[InsertedTransfers],
+  transfers: Insertions,
   spill_slots: List[RegisterClass],
   occupied: UInt64,
   frames: List[BlockFrame],
 )
 
-internal fn Proposal.frame_of(self, block: UInt64) -> BlockFrame {
-  match self.frames.get(block) {
-    Some(frame) => frame
-    None => no_frame
-  }
-}
-
-public fn Proposal.list_saved(self, callee_saved: UInt64) -> List[PhysicalRegister] {
-  var saved: List[PhysicalRegister] = []
-  for index: UInt8 in 0..64 {
-    let register = PhysicalRegister(index)
-    if has_register(self.occupied & callee_saved, register) { mut saved.push(register) }
-  }
-  saved
+internal fn Proposal.frame_of(self, block: UInt64) -> BlockFrame
+  cost allocations == 0
+{
+  if block < self.frames.length() { self.frames[block] } else { no_frame }
 }
 
 public type Refusal =
-  | CriticalEdge(source: UInt64, target: UInt64)
-  | Overconstrained(point: MovePoint)
+  | Unplaced(point: MovePoint)
+  | Rejected(violation: String)
 
 public fn Refusal.describe(self) -> String {
   match self {
-    CriticalEdge(source, target) => "the edge from block ${source} to block ${target} is critical"
-    Overconstrained(point) =>
-      "step ${point.before_step} of block ${point.block} needs more registers than its constraints leave"
+    Unplaced(point) => "the allocator finds no register for an operand of step ${point.before_step} of block ${point.block}"
+    Rejected(violation) => "the allocator's proposal is invalid: ${violation}"
   }
 }
 
-public opaque type Allocation(proposal: Proposal)
+public opaque type Allocation(problem: view Problem, proposal: Proposal)
+  invariant checking.is_valid(problem, proposal)
 
 public fn mask_of(register: PhysicalRegister) -> UInt64
+  ensures result != 0 && result == power(2, register.index)
   cost time O(1)
   cost allocations == 0
 {
   let one: UInt64 = 1
+  proof {
+    let index = register.index
+    assert index < 64 ==> (one << index) != 0 || one != 1 by bit_vector
+  }
   one << register.index
 }
 
-public fn mask_of_registers(listed: List[PhysicalRegister]) -> UInt64 {
+public fn mask_of_registers(listed: List[PhysicalRegister]) -> UInt64
+  cost allocations == 0
+{
   listed.fold(0, fn(mask, register) { mask | mask_of(register) })
 }
 
 public fn mask_of_range(first: UInt8, end: UInt8) -> UInt64
   requires first <= end && end <= 64
+  cost allocations == 0
 {
   var mask: UInt64 = 0
   for index in first..end { mask = mask | mask_of(PhysicalRegister(index)) }
@@ -215,6 +315,7 @@ public fn mask_of_range(first: UInt8, end: UInt8) -> UInt64
 
 public fn has_register(mask: UInt64, register: PhysicalRegister) -> Bool
   ensures mask == 0 ==> !result
+  ensures result == ((mask & mask_of(register)) != 0)
   cost time O(1)
   cost allocations == 0
 {
@@ -227,6 +328,7 @@ public fn has_register(mask: UInt64, register: PhysicalRegister) -> Bool
 
 internal fn mask_of_location(location: Location) -> UInt64
   cost time O(1)
+  cost allocations == 0
 {
   match location {
     InRegister(register) => mask_of(register)
@@ -234,8 +336,13 @@ internal fn mask_of_location(location: Location) -> UInt64
   }
 }
 
-internal fn Problem.registers_of(self, class: RegisterClass) -> UInt64
+public fn Problem.registers_of(self, class: RegisterClass) -> UInt64
+  ensures result == (match class {
+    General => self.general
+    FloatingPoint => self.floating_point
+  })
   cost time O(1)
+  cost allocations == 0
 {
   match class {
     General => self.general
@@ -243,53 +350,92 @@ internal fn Problem.registers_of(self, class: RegisterClass) -> UInt64
   }
 }
 
-internal fn Problem.is_constant(self, register: VirtualRegister) -> Bool {
-  self.constants.get(register.index) is Some(Some(_))
+internal fn Problem.is_constant(self, register: VirtualRegister) -> Bool
+  ensures result == (register.index < self.constants.length() && self.constants[register.index] is Some(_))
+  cost allocations == 0
+{
+  register.index < self.constants.length() && self.constants[register.index] is Some(_)
 }
 
-internal fn Problem.materializes_stack_address(self, register: VirtualRegister) -> Bool {
-  self.constants.get(register.index) is Some(Some(constant)) && constant.exposes_stack
+internal fn Problem.defining_block(self, register: VirtualRegister) -> Option[UInt64]
+  uses Panic
+  cost allocations == 0
+{
+  match self.constants[register.index], self.definitions[register.index] {
+    Some((home, ..)), _ => Some(home.block)
+    None, Some(definition) => Some(definition.block())
+    None, None => None
+  }
+}
+
+internal fn Problem.materializes_stack_address(self, register: VirtualRegister) -> Bool
+  cost allocations == 0
+{
+  register.index < self.constants.length() && self.constants[register.index] is Some(constant) && constant.exposes_stack
 }
 
 internal fn Problem.frequency_of(self, block: UInt64) -> Float64
-  uses Panic
+  uses Panic unless block < self.blocks.length()
+  cost time O(1)
+  cost allocations == 0
 {
-  self.regions.regions[self.blocks[block].region.index].frequency
+  self.blocks[block].heat.frequency
 }
 
 internal fn is_before(first: MovePoint, second: MovePoint) -> Bool
   ensures result == (
     first.block < second.block || (first.block == second.block && first.before_step < second.before_step)
   )
+  cost allocations == 0
 {
   first.block < second.block || (first.block == second.block && first.before_step < second.before_step)
 }
 
-internal transparent proof fn has_ordered_points(transfers: List[InsertedTransfers]) -> Bool {
-  forall i in 0..transfers.length() =>
-    forall j in 0..transfers.length() => i < j ==> is_before(transfers[i].point, transfers[j].point)
+internal type Insertions(items: List[InsertedTransfers])
+  invariant forall i in 0..items.length() => forall j in 0..items.length() => i < j ==> is_before(items[i].point, items[j].point)
+
+internal fn Insertions.ends_by(self, point: MovePoint) -> Bool
+  ensures result == (forall i in 0..self.items.length() => !is_before(point, self.items[i].point))
+  cost allocations == 0
+{
+  let count = self.items.length()
+  count == 0 || !is_before(point, self.items[count - 1].point)
 }
 
-internal transparent proof fn is_cursor(transfers: List[InsertedTransfers], cursor: UInt64, point: MovePoint) -> Bool {
-  cursor <= transfers.length()
-    && (forall i in 0..cursor => is_before(transfers[i].point, point))
-    && (forall i in cursor..transfers.length() => !is_before(transfers[i].point, point))
+internal fn Insertions.append(mut self, point: MovePoint, transfers: own List[Transfer])
+  requires self.ends_by(point)
+  ensures self.ends_by(point)
+  ensures forall later: MovePoint => old(self).ends_by(later) && !is_before(later, point) ==> self.ends_by(later)
+{
+  if transfers.is_empty() { return }
+  let length = self.items.length()
+  if length > 0 && self.items[length - 1].point == point {
+    mut self.items[length - 1].transfers.append(own transfers)
+  } else {
+    mut self.items.push(InsertedTransfers(point, own transfers))
+  }
 }
 
-internal fn find_first_insertion(transfers: List[InsertedTransfers], point: MovePoint) -> UInt64
-  ensures result <= transfers.length()
-  ensures has_ordered_points(transfers) ==> is_cursor(transfers, result, point)
+internal transparent proof fn Insertions.is_cursor(self, cursor: UInt64, point: MovePoint) -> Bool {
+  cursor <= self.items.length()
+    && (forall i in 0..cursor => is_before(self.items[i].point, point))
+    && (forall i in cursor..self.items.length() => !is_before(self.items[i].point, point))
+}
+
+internal fn Insertions.find_first(self, point: MovePoint) -> UInt64
+  ensures self.is_cursor(result, point)
+  cost allocations == 0
 {
   var low: UInt64 = 0
-  var high = transfers.length()
+  var high = self.items.length()
   while low < high
-    invariant low <= high && high <= transfers.length()
-    invariant has_ordered_points(transfers) ==> (forall i in 0..low => is_before(transfers[i].point, point))
-    invariant has_ordered_points(transfers) ==>
-      (forall i in high..transfers.length() => !is_before(transfers[i].point, point))
+    invariant low <= high && high <= self.items.length()
+    invariant forall i in 0..low => is_before(self.items[i].point, point)
+    invariant forall i in high..self.items.length() => !is_before(self.items[i].point, point)
+    cost allocations == 0
   {
     let middle = low + (high - low) / 2
-    if is_before(transfers[middle].point, point) {
+    if is_before(self.items[middle].point, point) {
       low = middle + 1
     } else {
       high = middle
@@ -298,29 +444,153 @@ internal fn find_first_insertion(transfers: List[InsertedTransfers], point: Move
   low
 }
 
-public fn find_transfers(transfers: List[InsertedTransfers], point: MovePoint) -> Option[UInt64]
-  ensures result is Some(index) ==> index < transfers.length() && transfers[index].point == point
-  ensures has_ordered_points(transfers) ==>
-    (result is None ==> (forall i in 0..transfers.length() => transfers[i].point != point))
+internal fn Insertions.find(self, point: MovePoint) -> Option[UInt64]
+  ensures result is Some(index) ==> index < self.items.length() && self.items[index].point == point
+  ensures result is None ==> (forall i in 0..self.items.length() => self.items[i].point != point)
+  cost allocations == 0
 {
-  let index = find_first_insertion(transfers, point)
-  if index < transfers.length() && transfers[index].point == point { Some(index) } else { None }
+  let index = self.find_first(point)
+  if index < self.items.length() && self.items[index].point == point { Some(index) } else { None }
 }
 
-public fn Allocation.accepted(self) -> view Proposal
+public transparent proof fn is_in_class(problem: Problem, register: VirtualRegister, physical: PhysicalRegister) -> Bool {
+  register.index < problem.classes.length()
+    && has_register(problem.registers_of(problem.classes[register.index]), physical)
+}
+
+public transparent proof fn is_located(
+  problem: Problem, step: Step, locations: StepLocations, slot_count: UInt64,
+) -> Bool {
+  locations.registers.length() == step.registers.length()
+    && locations.places.length() == step.places.length()
+    && (forall i in 0..step.registers.length() =>
+      (step.registers[i].input() is Some(read) ==> is_in_class(problem, read, locations.registers[i]))
+        && (step.registers[i].output() is Some(written) ==> is_in_class(problem, written, locations.registers[i])))
+    && (forall i in 0..locations.places.length() => locations.places[i] is InSpillSlot(slot) ==> slot < slot_count)
+}
+
+public transparent proof fn is_performed(problem: Problem, transfer: Transfer, slot_count: UInt64) -> Bool {
+  match transfer {
+    Copy(Between(..)) => true
+    Copy(Load(slot, ..) | Store(slot, ..)) => slot < slot_count
+    Rematerialize(register, ..) =>
+      register.index < problem.constants.length() && problem.constants[register.index] is Some(_)
+  }
+}
+
+public transparent proof fn continues_below(block: Block, count: UInt64) -> Bool {
+  forall i in 0..block.successors.length() => block.successors[i].block < count
+}
+
+public transparent proof fn has_targets(problem: Problem) -> Bool {
+  forall i in 0..problem.blocks.length() => continues_below(problem.blocks[i], count: problem.blocks.length())
+}
+
+internal fn Allocation.accepted(self) -> view Proposal
   views self
   ensures identical(result, self.proposal)
   cost time O(1)
+  cost allocations == 0
 {
   self.proposal
 }
 
+public fn Allocation.problem(self) -> view Problem
+  views self
+  ensures identical(result, self.problem)
+  ensures has_targets(result)
+  cost time O(1)
+  cost allocations == 0
+{
+  self.problem
+}
+
+public fn Allocation.spill_slots(self) -> view List[RegisterClass]
+  views self
+  ensures identical(result, self.proposal.spill_slots)
+  cost time O(1)
+  cost allocations == 0
+{
+  self.proposal.spill_slots
+}
+
+public fn Allocation.occupied(self) -> UInt64
+  cost time O(1)
+  cost allocations == 0
+{
+  self.proposal.occupied
+}
+
+public fn Allocation.locate(self, point: MovePoint) -> view StepLocations
+  views self
+  requires point.block < self.problem().blocks.length()
+  requires point.before_step < self.problem().blocks[point.block].steps.length()
+  ensures is_located(
+    self.problem(), self.problem().blocks[point.block].steps[point.before_step], result, self.spill_slots().length(),
+  )
+  cost time O(1)
+  cost allocations == 0
+{
+  proof { checking.valid_steps_are_located(self.problem, self.proposal, point) }
+  self.proposal.operands[point.block][point.before_step]
+}
+
+public fn Allocation.frame_of(self, block: UInt64) -> BlockFrame
+  requires block < self.problem().blocks.length()
+  ensures self.problem().needs[block].needs_record ==> result.is_framed
+  cost time O(1)
+  cost allocations == 0
+{
+  proof { checking.valid_frames_hold_each_record(self.problem, self.proposal) }
+  self.proposal.frames[block]
+}
+
+public fn Allocation.insertions(self) -> view List[InsertedTransfers]
+  views self
+  ensures identical(result, self.proposal.transfers.items)
+  ensures forall i in 0..result.length() =>
+    forall j in 0..result[i].transfers.length() =>
+      is_performed(self.problem(), result[i].transfers[j], self.spill_slots().length())
+  cost time O(1)
+  cost allocations == 0
+{
+  proof { checking.valid_transfers_are_performed(self.problem, self.proposal) }
+  self.proposal.transfers.items
+}
+
+public fn Allocation.transfers_at(self, point: MovePoint) -> Option[view List[Transfer]]
+  views self
+  ensures result is Some(transfers) ==>
+    (forall i in 0..transfers.length() => is_performed(self.problem(), transfers[i], self.spill_slots().length()))
+  cost allocations == 0
+{
+  match self.proposal.transfers.find(point) {
+    Some(index) => Some(self.insertions()[index].transfers)
+    None => None
+  }
+}
+
+public fn Allocation.list_saved(self) -> List[PhysicalRegister]
+  ensures result.length() <= physical_count
+{
+  let written = self.proposal.occupied & self.problem.callee_saved
+  var saved: List[PhysicalRegister] = []
+  for index: UInt8 in 0..64
+    invariant saved.length() <= index
+  {
+    let register = PhysicalRegister(index)
+    if has_register(written, register) { mut saved.push(register) }
+  }
+  saved
+}
+
 public fn allocate(problem: Problem) -> Result[Allocation, Refusal]
+  views problem
   uses Panic
-  ensures result is Ok(allocation) ==> checking.is_valid(problem, allocation.accepted())
+  ensures result is Ok(allocation) ==> identical(allocation.problem(), problem)
 {
   match checking.check(problem, allocation.propose(problem)?) {
     Ok(allocation) => Ok(own allocation)
-    Err(violation) => Panic.crash("the register allocator breaks a constraint: ${violation.describe()}")
+    Err(violation) => Err(Refusal.Rejected(violation.describe()))
   }
 }

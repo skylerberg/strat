@@ -7,11 +7,13 @@ use support.source
 use syntax
 use type_checker
 use type_checker.inference_diagnostics as inference
+use type_checker.lending
 use type_checker.methods
 use type_checker.records
 use type_checker.refinements
 use type_checker.resolve
 use type_checker.templates
+use type_properties
 
 internal fn scalar(
   resolved: resolve.Resolved,
@@ -43,15 +45,41 @@ fn buffer(local: core.LocalId, origin: core.Origin) -> core.Place {
   core.Place(root: core.Root.Local(local, type: types.string_type(), origin), projections: [])
 }
 
-fn append(
+type Part(value: core.Expression, writer: core.SelectedMethod, origin: source.NodeId)
+
+fn Part.is_text(self) -> Bool {
+  types.strip_view(self.value.type) == types.string_type()
+}
+
+fn Part.reads_output(self) -> Bool {
+  !self.is_text() && !(types.strip_view(self.value.type) is Primitive(_))
+}
+
+fn Part.write(own self, output: core.Place, body: mut type_checker.Body) -> core.Statement
+  uses Panic
+{
+  let is_text = self.is_text()
+  let site = core.Origin.Desugared(construct: self.origin, reason: core.Desugaring.Rewrite)
+  let argument = core.Expression(
+    node: mut body.fresh_node(), origin: site, type: types.make_mut(types.string_type()),
+    kind: core.ExpressionKind.BorrowMut(copy output),
+  )
+  let arguments = if is_text { [own argument, own self.value] } else { [own self.value, own argument] }
+  let expression = core.Expression(
+    node: mut body.fresh_node(), origin: site, type: type_checker.unit_type(),
+    kind: core.ExpressionKind.Call(methods.call(own self.writer, own arguments)),
+  )
+  core.Statement(node: mut body.fresh_node(), origin: site, kind: core.StatementKind.Evaluate(own expression))
+}
+
+fn select_writer(
   callees: type_checker.Callees,
   cache: mut type_checker.Inputs,
   scope: type_checker.Scope,
-  output: core.LocalId,
   value: own core.Expression,
   origin: source.NodeId,
   body: mut type_checker.Body,
-) -> Result[core.Statement, type_checker.Failure]
+) -> Result[Part, type_checker.Failure]
   uses Panic, RunForever, type_checker.CoreInput
 {
   var value = own value
@@ -66,23 +94,174 @@ fn append(
     type = types.strip_view(value.type)
     selection = methods.select(callees, mut cache, scope, type, name, Some(receiver_mode), [parameter_mode], origin, mut body)?
   }
-  let Some((method, parameters, result)) = own selection else {
+  let Some((writer, parameters, result)) = own selection else {
     return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CannotInterpolate(origin, value_type: copy type)]))
   }
   if parameters[0] != types.string_type() || result != type_checker.unit_type() {
     return Err(type_checker.Failure.Rejected([inference.InferenceDiagnostic.CannotInterpolate(origin, value_type: copy type)]))
   }
-  let site = core.Origin.Desugared(construct: origin, reason: core.Desugaring.Rewrite)
-  let argument = core.Expression(
-    node: mut body.fresh_node(), origin: site, type: types.make_mut(types.string_type()),
-    kind: core.ExpressionKind.BorrowMut(buffer(output, site)),
+  Ok(Part(own value, own writer, origin))
+}
+
+internal fn find_template(value: syntax.Node[syntax.Expression]) -> Option[(view syntax.StringLiteral, source.NodeId)] {
+  match value.syntax {
+    Parenthesized(inner) => find_template(inner)
+    String(literal) if literal.syntax.tag is None && !literal.syntax.rest.is_empty() => Some((literal.syntax, value.id))
+    _ => None
+  }
+}
+
+fn list_parts(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  literal: syntax.StringLiteral,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[List[Part], type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let desugared = core.Origin.Desugared(construct: origin, reason: core.Desugaring.Rewrite)
+  var parts: List[Part] = []
+  if !literal.first.syntax.is_empty() {
+    let prefix = text(literal.first.syntax, desugared, mut body)
+    mut parts.push(select_writer(callees, mut cache, scope, own prefix, literal.first.id, mut body)?)
+  }
+  for item in literal.rest {
+    if find_template(item.value) is Some((nested, nested_origin)) {
+      let inner = list_parts(callees, mut cache, scope, nested, nested_origin, mut body)?
+      if inner.any(fn(part) { part.reads_output() }) {
+        let value = build_text(own inner, nested_origin, mut body)
+        mut parts.push(select_writer(callees, mut cache, scope, own value, nested_origin, mut body)?)
+      } else {
+        mut parts.append(own inner)
+      }
+    } else {
+      let value = type_checker.infer_expression(callees, mut cache, scope, item.value, None, mut body)?
+      mut parts.push(select_writer(callees, mut cache, scope, own value, item.value.id, mut body)?)
+    }
+    if !item.text.syntax.is_empty() {
+      let suffix = text(item.text.syntax, desugared, mut body)
+      mut parts.push(select_writer(callees, mut cache, scope, own suffix, item.text.id, mut body)?)
+    }
+  }
+  Ok(own parts)
+}
+
+fn bind_value(
+  value: own core.Expression,
+  name: String,
+  mutable: Bool,
+  origin: core.Origin,
+  body: mut type_checker.Body,
+) -> (core.LocalId, core.Statement)
+  uses Panic
+{
+  let type = copy value.type
+  let mode = if type is View(_) { language.Mode.Read } else { language.Mode.Own }
+  let local = mut body.locals.allocate(name, type, mode, mutable, is_proof: false)
+  let binding = core.Binding(id: local, name: None, origin)
+  let pattern = core.Pattern(
+    origin, own type, annotation: core.TypeAnnotation.Inferred,
+    kind: core.PatternKind.Bind(own binding, mode, mutable, is_proof: false),
   )
-  let arguments = if string { [own argument, own value] } else { [own value, own argument] }
-  let call = methods.call(own method, own arguments)
-  let expression = core.Expression(
-    node: mut body.fresh_node(), origin: site, type: type_checker.unit_type(), kind: core.ExpressionKind.Call(own call),
+  let statement = core.Statement(
+    node: mut body.fresh_node(), origin,
+    kind: core.StatementKind.Let(own pattern, own value, otherwise: None, is_proof: false),
   )
-  Ok(core.Statement(node: mut body.fresh_node(), origin: site, kind: core.StatementKind.Evaluate(own expression)))
+  (local, own statement)
+}
+
+fn build_text(parts: own List[Part], origin: source.NodeId, body: mut type_checker.Body) -> core.Expression
+  uses Panic
+{
+  let desugared = core.Origin.Desugared(construct: origin, reason: core.Desugaring.Rewrite)
+  let prefix: Option[view String] = match parts.first() {
+    Some((value: (kind: Literal(Text(written)), ..), ..)) => Some(written)
+    _ => None
+  }
+  let initial = text(prefix.unwrap_or(""), desugared, mut body)
+  let output, binding = bind_value(own initial, "output", mutable: true, desugared, mut body)
+  var statements = [own binding]
+  var is_written = prefix is Some(_)
+  for part in own parts {
+    if is_written {
+      is_written = false
+      continue
+    }
+    mut statements.push((own part).write(buffer(output, desugared), mut body))
+  }
+  let result = core.Expression(
+    node: mut body.fresh_node(), origin: desugared, type: types.string_type(),
+    kind: core.ExpressionKind.Move(buffer(output, desugared)),
+  )
+  core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), type: types.string_type(),
+    kind: core.ExpressionKind.Block(core.Block(own statements, value: Some(own result))),
+  )
+}
+
+fn write_parts(
+  available: view records.Records,
+  bounds: type_properties.Bounds,
+  parts: own List[Part],
+  output: core.Place,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> core.Expression
+  uses Panic
+{
+  var statements: List[core.Statement] = []
+  var writes: List[core.Statement] = []
+  for part in own parts {
+    if part.value.kind is Literal(Text(_)) {
+      mut writes.push((own part).write(output, mut body))
+      continue
+    }
+    let (value, writer, origin: part_origin) = own part
+    let type = copy value.type
+    let site = core.Origin.Desugared(construct: part_origin, reason: core.Desugaring.Rewrite)
+    let local, binding = bind_value(own value, "part", mutable: false, site, mut body)
+    mut statements.push(own binding)
+    let evaluated = type_checker.read_local(available, bounds, local, type, part_origin, mut body)
+    mut writes.push(Part(value: own evaluated, own writer, origin: part_origin).write(output, mut body))
+  }
+  mut statements.append(own writes)
+  core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), type: type_checker.unit_type(),
+    kind: core.ExpressionKind.Block(core.Block(own statements, value: None)),
+  )
+}
+
+fn is_reached_without_evaluation(place: core.Place) -> Bool {
+  place.projections.all(fn(projection) { projection.kind is Field(..) | Deref })
+}
+
+internal fn push(
+  callees: type_checker.Callees,
+  cache: mut type_checker.Inputs,
+  scope: type_checker.Scope,
+  receiver: own core.Expression,
+  literal: syntax.StringLiteral,
+  literal_origin: source.NodeId,
+  origin: source.NodeId,
+  body: mut type_checker.Body,
+) -> Result[core.Expression, type_checker.Failure]
+  uses Panic, RunForever, type_checker.CoreInput
+{
+  let parts = list_parts(callees, mut cache, scope, literal, literal_origin, mut body)?
+  if receiver.kind is BorrowMut(output) && !(scope.phase is Proof(..)) && is_reached_without_evaluation(output)
+    && !parts.any(fn(part) { part.reads_output() })
+    && lending.stay_valid(callees.records(cache), scope.bounds, body.locals, parts.map(fn(part) { part.value }), changed: output)
+  {
+    return Ok(write_parts(callees.records(cache), scope.bounds, own parts, output, origin, mut body))
+  }
+  let value = build_text(own parts, literal_origin, mut body)
+  let (value: argument, writer, ..) = own select_writer(callees, mut cache, scope, own value, literal_origin, mut body)?
+  Ok(core.Expression(
+    node: mut body.fresh_node(), origin: core.Origin.Written(node: origin), type: type_checker.unit_type(),
+    kind: core.ExpressionKind.Call(methods.call(own writer, [own receiver, own argument])),
+  ))
 }
 
 internal fn infer(
@@ -105,32 +284,6 @@ internal fn infer(
   }
   callees.require_types(mut cache, types.string_type(), origin, mut body)?
   if literal.rest.is_empty() { return Ok(text(literal.first.syntax, site, mut body)) }
-  let desugared = core.Origin.Desugared(construct: origin, reason: core.Desugaring.Rewrite)
-  let output = mut body.locals.allocate("output", types.string_type(), language.Mode.Own, mutable: true, is_proof: false)
-  let binding = core.Binding(id: output, name: None, origin: desugared)
-  let pattern = core.Pattern(
-    origin: desugared, type: types.string_type(), annotation: core.TypeAnnotation.Inferred,
-    kind: core.PatternKind.Bind(own binding, mode: language.Mode.Own, mutable: true, is_proof: false),
-  )
-  let first = text(literal.first.syntax, desugared, mut body)
-  var statements = [core.Statement(
-    node: mut body.fresh_node(), origin: desugared,
-    kind: core.StatementKind.Let(own pattern, value: own first, otherwise: None, is_proof: false),
-  )]
-  for item in literal.rest {
-    let value = type_checker.infer_expression(callees, mut cache, scope, item.value, None, mut body)?
-    mut statements.push(append(callees, mut cache, scope, output, own value, item.value.id, mut body)?)
-    if !item.text.syntax.is_empty() {
-      let suffix = text(item.text.syntax, desugared, mut body)
-      mut statements.push(append(callees, mut cache, scope, output, own suffix, item.text.id, mut body)?)
-    }
-  }
-  let result = core.Expression(
-    node: mut body.fresh_node(), origin: desugared, type: types.string_type(),
-    kind: core.ExpressionKind.Move(buffer(output, desugared)),
-  )
-  Ok(core.Expression(
-    node: mut body.fresh_node(), origin: site, type: types.string_type(),
-    kind: core.ExpressionKind.Block(core.Block(own statements, value: Some(own result))),
-  ))
+  let parts = list_parts(callees, mut cache, scope, literal, origin, mut body)?
+  Ok(build_text(own parts, origin, mut body))
 }

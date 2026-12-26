@@ -1,0 +1,588 @@
+use backend.ssa
+use backend.ssa.dominance
+use backend.ssa.graph
+use backend.ssa.loop_nests
+use standard.numbers.integers
+use standard.ordering
+use backend.symbol
+use support.tables
+
+public let iterations_per_entry: UInt64 = 10
+
+let likely_entries: Float64 = 127.0
+
+let rare_entries: Float64 = 1.0
+
+let greatest_frequency: Float64 = 1.0e64
+
+let greatest_self_calls_per_invocation: Float64 = 1.0
+
+public type Likelihood = Never | Rare | Likely
+
+fn Likelihood.weight(self) -> Float64
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Never => 0.0
+    Rare => rare_entries
+    Likely => likely_entries
+  }
+}
+
+public opaque type Frequencies(
+  of_blocks: List[Float64], of_edges: tables.Rows[ssa.Block, Float64], is_cold: List[Bool], repetition: Repetition,
+)
+  invariant of_blocks.length() == is_cold.length() && of_blocks.length() == of_edges.length()
+
+public fn Frequencies.block_count(self) -> UInt64
+  ensures result == self.of_blocks.length()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.of_blocks.length()
+}
+
+public fn Frequencies.at(self, block: tables.Id[ssa.Block]) -> Float64
+  requires block.index < self.block_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.of_blocks[block.index]
+}
+
+public fn Frequencies.at_edges(self, source: tables.Id[ssa.Block]) -> view List[Float64]
+  views self
+  requires source.index < self.block_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.of_edges[source]
+}
+
+public fn Frequencies.rounds_of(self, header: tables.Id[ssa.Block]) -> Float64
+  cost allocations == 0
+{
+  integers.to_float64(self.repetition.iterations_of(header))
+}
+
+public fn Frequencies.entries_of(self, header: tables.Id[ssa.Block]) -> Float64
+  requires header.index < self.block_count()
+  cost allocations == 0
+{
+  self.at(header) / self.rounds_of(header)
+}
+
+public fn Frequencies.entries_of_nest(self, loops: loop_nests.LoopNest, block: tables.Id[ssa.Block]) -> Float64
+  requires loops.block_count() == self.block_count() && block.index < self.block_count()
+  cost allocations == 0
+{
+  let Some(innermost) = loops.innermost_loop(block) else { return 1.0 }
+  var outermost = innermost
+  while loops.enclosing_header(outermost) is Some(outer)
+    invariant outermost.index < self.block_count()
+    decreases outermost.index
+  {
+    outermost = outer
+  }
+  if self.is_cold(outermost) { 1.0 } else { self.entries_of(outermost) }
+}
+
+public fn Frequencies.rounds_around(self, loops: loop_nests.LoopNest, block: tables.Id[ssa.Block]) -> Float64
+  cost allocations == 0
+{
+  var rounds: Float64 = 1.0
+  var inner = loops.innermost_loop(block)
+  while inner is Some(header)
+    decreases if inner is Some(entered) { entered.index + 1 } else { 0 }
+  {
+    rounds = ordering.min(rounds * self.rounds_of(header), greatest_frequency)
+    inner = loops.enclosing_header(header)
+  }
+  rounds
+}
+
+public fn Frequencies.is_cold(self, block: tables.Id[ssa.Block]) -> Bool
+  requires block.index < self.block_count()
+  cost time O(1)
+  cost allocations == 0
+{
+  self.is_cold[block.index]
+}
+
+type Division(amount: Float64, weight: Float64)
+
+fn Division.take(mut self, weight: Float64) -> Float64
+  cost time O(1)
+  cost allocations == 0
+{
+  if weight == 0.0 { return 0.0 }
+  let share = if weight >= self.weight { self.amount } else { self.amount * (weight / self.weight) }
+  self.amount -= share
+  self.weight -= weight
+  share
+}
+
+type Edge(target: UInt64, count_alike: UInt64, is_first: Bool)
+
+fn describe_edges(successors: tables.Rows[ssa.Block, UInt64]) -> tables.Rows[ssa.Block, Edge]
+  ensures result.length() == successors.length()
+{
+  var unlisted: List[UInt64] = List.filled(0, count: successors.length())
+  var listed: List[UInt64] = List.filled(0, count: successors.length())
+  var edges: tables.Rows[ssa.Block, Edge] = tables.Rows.with_capacity(successors.length())
+  for index in 0..successors.length()
+    invariant edges.length() == index
+  {
+    let targets = successors[tables.Id(index)]
+    for target in targets { if mut unlisted.get_mut(target) is Some(count) { count = integers.wrapping_add(count, 1) } }
+    for target in targets
+      invariant edges.length() == index
+    {
+      let earlier = listed.get(target).unwrap_or(0)
+      let later = unlisted.get(target).unwrap_or(1)
+      mut edges.push(Edge(target, count_alike: integers.wrapping_add(earlier, later), is_first: earlier == 0))
+      if mut listed.get_mut(target) is Some(count) { count = integers.wrapping_add(count, 1) }
+      if mut unlisted.get_mut(target) is Some(count) { count = integers.wrapping_subtract(count, 1) }
+    }
+    for target in targets { if mut listed.get_mut(target) is Some(count) { count = 0 } }
+    mut edges.end_row()
+  }
+  own edges
+}
+
+fn count_forward_entries(edges: tables.Rows[ssa.Block, Edge]) -> List[UInt64]
+  ensures result.length() == edges.length()
+{
+  var entries: List[UInt64] = List.filled(0, edges.length())
+  for index in 0..edges.length()
+    invariant entries.length() == edges.length()
+  {
+    for (target, is_first, ..) in edges[tables.Id(index)]
+      invariant entries.length() == edges.length()
+    {
+      if is_first && target > index && target < entries.length() { entries[target] = integers.wrapping_add(entries[target], 1) }
+    }
+  }
+  own entries
+}
+
+fn record_leaving(
+  likeliest_exits: mut List[Option[Likelihood]], loops: loop_nests.LoopNest, block: tables.Id[ssa.Block], target: UInt64, offered: Likelihood,
+)
+  ensures likeliest_exits.length() == old(likeliest_exits.length())
+{
+  let staying = loops.loop_of_edge(block, tables.Id(target))
+  var left = loops.innermost_loop(block)
+  for _ in 0..likeliest_exits.length()
+    invariant likeliest_exits.length() == old(likeliest_exits.length())
+  {
+    let Some(header) = left else { return }
+    if left == staying { return }
+    if mut likeliest_exits.get_mut(header.index) is Some(known) { known = Some(ordering.max(known.unwrap_or(offered), offered)) }
+    left = loops.enclosing_header(header)
+  }
+}
+
+fn spread_likelihoods(
+  successors: tables.Rows[ssa.Block, UInt64], entries: List[UInt64], loops: loop_nests.LoopNest, stated: own List[Likelihood],
+) -> List[Likelihood]
+  requires stated.length() == successors.length()
+  ensures result.length() == successors.length()
+{
+  var likelihoods = own stated
+  var likeliest_exits: List[Option[Likelihood]] = List.filled(None, count: successors.length())
+  for distance in 1..successors.length() + 1
+    invariant likelihoods.length() == successors.length() && likeliest_exits.length() == successors.length()
+  {
+    let index = successors.length() - distance
+    let block: tables.Id[ssa.Block] = tables.Id(index)
+    for target in successors[block]
+      invariant likeliest_exits.length() == successors.length()
+    {
+      let offered = if target > index { likelihoods.get(target).unwrap_or(Likelihood.Likely) } else { Likelihood.Likely }
+      record_leaving(mut likeliest_exits, loops, block, target, offered)
+    }
+    if loops.heads_loop(block) {
+      likelihoods[index] = if likeliest_exits[index] is Some(Never) { Likelihood.Never } else { Likelihood.Likely }
+      continue
+    }
+    let leads_on = successors[tables.Id(index)].any(fn(target) {
+      target > index && entries.get(target) == Some(1) && !(likelihoods.get(target) is Some(Never))
+    })
+    if leads_on && likelihoods[index] is Rare { likelihoods[index] = Likelihood.Likely }
+    let enclosing = loops.enclosing_header(block)
+    var likeliest: Option[Likelihood] = None
+    for target in successors[tables.Id(index)] {
+      if loops.loop_of_edge(block, tables.Id(target)) != enclosing { continue }
+      let offered = if target > index { likelihoods.get(target).unwrap_or(Likelihood.Likely) } else { Likelihood.Likely }
+      likeliest = Some(ordering.max(likeliest.unwrap_or(offered), offered))
+    }
+    if likeliest is Some(best) { likelihoods[index] = ordering.min(likelihoods[index], best) }
+  }
+  own likelihoods
+}
+
+type EndCount(of_closed_ways: Float64, of_open_ways: Float64)
+
+fn EndCount.total(self) -> Float64
+  cost time O(1)
+  cost allocations == 0
+{
+  self.of_closed_ways + self.of_open_ways
+}
+
+fn add_way(counts: mut List[EndCount], block: UInt64, ends: Float64, is_closed: Bool)
+  ensures counts.length() == old(counts.length())
+{
+  if mut counts.get_mut(block) is Some(count) {
+    if is_closed {
+      count.of_closed_ways += ends
+    } else {
+      count.of_open_ways = ordering.max(count.of_open_ways, ends)
+    }
+  }
+}
+
+type Ends(behind_blocks: List[EndCount], behind_loops: List[EndCount])
+
+fn Ends.behind_edge(self, loops: loop_nests.LoopNest, source: UInt64, target: UInt64) -> Float64
+  cost allocations == 0
+{
+  if target <= source { return 1.0 }
+  let is_loop = loops.heads_loop(tables.Id(target))
+  if is_loop && target < self.behind_loops.length() {
+    self.behind_loops[target].total()
+  } else if !is_loop && target < self.behind_blocks.length() {
+    self.behind_blocks[target].total()
+  } else {
+    0.0
+  }
+}
+
+fn Ends.weigh_edge(self, loops: loop_nests.LoopNest, source: UInt64, target: UInt64) -> Float64
+  cost allocations == 0
+{
+  ordering.max(self.behind_edge(loops, source, target), 1.0)
+}
+
+fn find_left_loop(loops: loop_nests.LoopNest, block: tables.Id[ssa.Block], enclosing: Option[tables.Id[ssa.Block]]) -> Option[tables.Id[ssa.Block]]
+  ensures result is Some(header) ==> header.index <= block.index
+{
+  var left = loops.innermost_loop(block)?
+  while loops.enclosing_header(left) is Some(outer) && Some(outer) != enclosing
+    invariant left.index <= block.index
+    decreases left.index
+  {
+    left = outer
+  }
+  Some(left)
+}
+
+fn count_ends(
+  successors: tables.Rows[ssa.Block, UInt64], edges: tables.Rows[ssa.Block, Edge], entries: List[UInt64], loops: loop_nests.LoopNest,
+  dominators: List[UInt64], likelihoods: List[Likelihood],
+) -> Ends
+  requires dominators.length() == successors.length() && edges.length() == successors.length()
+{
+  let count = successors.length()
+  let is_closed = dominance.list_closed_ways(parents: dominators, successors, may_repeat: true)
+  let nothing = EndCount(of_closed_ways: 0.0, of_open_ways: 0.0)
+  var ends = Ends(behind_blocks: List.filled(nothing, count), behind_loops: List.filled(nothing, count))
+  for distance in 1..count + 1 {
+    let index = count - distance
+    if !(likelihoods.get(index) is Some(Likely)) { continue }
+    let block: tables.Id[ssa.Block] = tables.Id(index)
+    let innermost = loops.innermost_loop(block)
+    if edges[block].is_empty() { add_way(mut ends.behind_blocks, index, ends: 1.0, is_closed: true) }
+    for (target, is_first, ..) in edges[block] {
+      if !is_first { continue }
+      let behind = ends.behind_edge(loops, source: index, target)
+      let is_alone = target > index && entries.get(target) == Some(1) && is_closed.get(target) == Some(true)
+      let enclosing = loops.loop_of_edge(block, tables.Id(target))
+      if enclosing == innermost {
+        add_way(mut ends.behind_blocks, index, behind, is_alone)
+      } else if find_left_loop(loops, block, enclosing) is Some(left) {
+        add_way(mut ends.behind_loops, left.index, behind, is_alone)
+      }
+    }
+  }
+  own ends
+}
+
+type LoopExit(source: tables.Id[ssa.Block], position: UInt64, target: UInt64, ends: Float64, weight: Float64, likelihood: Likelihood, is_cold: Bool)
+
+type OpenLoop(header: tables.Id[ssa.Block], entries: Float64, exits: List[LoopExit])
+
+fn add_exit(open: mut List[OpenLoop], exit: LoopExit)
+  ensures open.length() == old(open.length())
+{
+  if !open.is_empty() && !(exit.likelihood is Never) { mut open[open.length() - 1].exits.push(exit) }
+}
+
+type Flow(entries: List[Float64], is_entered: List[Bool], of_edges: tables.Rows[ssa.Block, Float64])
+
+fn Flow.follow(mut self, source: tables.Id[ssa.Block], position: UInt64, share: Float64)
+  ensures self.of_edges.length() == old(self.of_edges.length())
+  cost allocations == 0
+{
+  if source.index < self.of_edges.length() && position < self.of_edges.at(source).length() {
+    let frequency = mut self.of_edges.at_mut(source, position)
+    frequency = share
+  }
+}
+
+fn Flow.enter(mut self, target: UInt64, share: Float64, is_cold: Bool)
+  ensures self.of_edges.length() == old(self.of_edges.length())
+  cost allocations == 0
+{
+  if mut self.entries.get_mut(target) is Some(entries) { mut entries += share }
+  if !is_cold && mut self.is_entered.get_mut(target) is Some(is_entered) { is_entered = true }
+}
+
+fn Flow.pass(
+  mut self, source: tables.Id[ssa.Block], position: UInt64, target: UInt64, share: Float64, is_repeated: Bool, is_cold: Bool,
+)
+  ensures self.of_edges.length() == old(self.of_edges.length())
+  cost allocations == 0
+{
+  mut self.follow(source, position, share)
+  if !is_repeated { mut self.enter(target, share, is_cold) }
+}
+
+fn Flow.leave_loop(
+  mut self, loops: loop_nests.LoopNest, left: own OpenLoop, open: mut List[OpenLoop],
+)
+  ensures open.length() == old(open.length()) && self.of_edges.length() == old(self.of_edges.length())
+{
+  let (header, entries, exits) = own left
+  let enclosing = loops.enclosing_header(header)
+  let stays = fn(exit: LoopExit) { loops.loop_of_edge(header, tables.Id(exit.target)) == enclosing }
+  var likeliest = Likelihood.Rare
+  var all: Float64 = 0.0
+  var staying: Float64 = 0.0
+  for exit in exits {
+    all += exit.weight
+    if stays(exit) {
+      staying += exit.weight
+      likeliest = ordering.max(likeliest, exit.likelihood)
+    }
+  }
+  var division = Division(amount: entries, weight: staying)
+  for exit in own exits
+    invariant open.length() == old(open.length()) && self.of_edges.length() == old(self.of_edges.length())
+  {
+    if stays(exit) {
+      let share = mut division.take(exit.weight)
+      mut self.pass(
+        exit.source, exit.position, exit.target, share, is_repeated: exit.target <= header.index,
+        is_cold: exit.is_cold || exit.likelihood < likeliest,
+      )
+    } else {
+      let weight = if all == 0.0 { 0.0 } else { entries * likely_entries * exit.ends * (exit.weight / all) }
+      add_exit(mut open, exit with (weight: weight))
+    }
+  }
+}
+
+fn Flow.leave_block(
+  mut self, loops: loop_nests.LoopNest, edges: List[Edge], likelihoods: List[Likelihood], ends: Ends, block: tables.Id[ssa.Block],
+  frequency: Float64, is_cold: Bool, open: mut List[OpenLoop],
+)
+  ensures self.of_edges.length() == old(self.of_edges.length())
+{
+  let innermost = loops.innermost_loop(block)
+  let likelihood_of = fn(target: UInt64) { likelihoods.get(target).unwrap_or(Likelihood.Likely) }
+  var likeliest = Likelihood.Never
+  for (target, ..) in edges {
+    if loops.loop_of_edge(block, tables.Id(target)) == innermost { likeliest = ordering.max(likeliest, likelihood_of(target)) }
+  }
+  let weigh = fn(edge: Edge) {
+    let weight = if likeliest is Never { 1.0 } else {
+      likelihood_of(edge.target).weight() * ends.weigh_edge(loops, source: block.index, edge.target)
+    }
+    weight / integers.to_float64(edge.count_alike)
+  }
+  var total: Float64 = 0.0
+  for edge in edges {
+    if loops.loop_of_edge(block, tables.Id(edge.target)) == innermost { total += weigh(edge) }
+  }
+  var division = Division(amount: frequency, weight: total)
+  proof let row_count = self.of_edges.length()
+  for position, edge in edges.enumerate()
+    invariant self.of_edges.length() == row_count
+  {
+    let target = edge.target
+    let likelihood = likelihood_of(target)
+    if loops.loop_of_edge(block, tables.Id(target)) == innermost {
+      let share = mut division.take(weigh(edge))
+      mut self.pass(block, position, target, share, is_repeated: target <= block.index, is_cold: is_cold || likelihood < likeliest)
+    } else {
+      let behind = ends.weigh_edge(loops, source: block.index, target)
+      let weight = frequency * likelihood.weight() * behind / integers.to_float64(edge.count_alike)
+      add_exit(mut open, LoopExit(source: block, position, target, ends: behind, weight, likelihood, is_cold))
+    }
+  }
+}
+
+type Repetition(is_recursive: List[Bool], iterations: UInt64)
+
+fn Repetition.iterations_of(self, header: tables.Id[ssa.Block]) -> UInt64
+  cost allocations == 0
+{
+  if self.is_recursive.get(header.index) == Some(true) { self.iterations } else { iterations_per_entry }
+}
+
+fn list_unused(edges: tables.Rows[ssa.Block, Edge]) -> tables.Rows[ssa.Block, Float64]
+  ensures result.length() == edges.length()
+{
+  var unused: tables.Rows[ssa.Block, Float64] = tables.Rows.empty()
+  for index in 0..edges.length()
+    invariant unused.length() == index
+  {
+    for _ in edges[tables.Id(index)]
+      invariant unused.length() == index
+    {
+      mut unused.push(0.0)
+    }
+    mut unused.end_row()
+  }
+  own unused
+}
+
+fn measure_flow(
+  edges: tables.Rows[ssa.Block, Edge], loops: loop_nests.LoopNest, likelihoods: List[Likelihood], ends: Ends,
+  repetition: own Repetition,
+) -> Frequencies
+  requires loops.block_count() == edges.length()
+  ensures result.block_count() == edges.length()
+{
+  let count = edges.length()
+  var flow = Flow(entries: List.filled(0.0, count), is_entered: List.filled(false, count), of_edges: list_unused(edges))
+  mut flow.enter(0, share: 1.0, is_cold: false)
+  var of_blocks: List[Float64] = List.filled(0.0, count)
+  var is_cold: List[Bool] = List.filled(true, count)
+  var open: List[OpenLoop] = []
+  for index in loops.list_loops_together()
+    invariant of_blocks.length() == count && is_cold.length() == count && flow.of_edges.length() == count
+  {
+    let block: tables.Id[ssa.Block] = tables.Id(index)
+    while open.last() is Some(innermost) && Some(innermost.header) != loops.enclosing_header(block)
+      invariant of_blocks.length() == count && is_cold.length() == count && flow.of_edges.length() == count
+      decreases open.length()
+    {
+      if mut open.try_pop() is Some(left) { mut flow.leave_loop(loops, own left, mut open) }
+    }
+    let entries = flow.entries.get(index).unwrap_or(0.0)
+    let is_unlikely = flow.is_entered.get(index) != Some(true)
+    var frequency = entries
+    if loops.heads_loop(block) {
+      mut open.push(OpenLoop(header: block, entries, exits: []))
+      frequency = ordering.min(entries * integers.to_float64(repetition.iterations_of(block)), greatest_frequency)
+    }
+    of_blocks[index] = frequency
+    is_cold[index] = is_unlikely
+    mut flow.leave_block(loops, edges[block], likelihoods, ends, block, frequency, is_cold: is_unlikely, mut open)
+  }
+  while mut open.try_pop() is Some(left)
+    invariant of_blocks.length() == count && is_cold.length() == count && flow.of_edges.length() == count
+    decreases open.length()
+  {
+    mut flow.leave_loop(loops, own left, mut open)
+  }
+  Frequencies(own of_blocks, of_edges: own flow.of_edges, own is_cold, own repetition)
+}
+
+fn find_recursive_loops(loops: loop_nests.LoopNest, self_calls: List[UInt64]) -> List[Bool] {
+  var is_recursive: List[Bool] = List.filled(false, count: loops.block_count())
+  for index, count in self_calls.enumerate() {
+    if count == 0 { continue }
+    for header in loops.list_headers(tables.Id(index)) {
+      if mut is_recursive.get_mut(header.index) is Some(flag) { flag = true }
+    }
+  }
+  own is_recursive
+}
+
+fn Frequencies.total_of(self, self_calls: List[UInt64]) -> Float64
+  requires self_calls.length() == self.block_count()
+  cost allocations == 0
+{
+  var total: Float64 = 0.0
+  for frequency, count in self.of_blocks.zip(self_calls) { total += frequency * integers.to_float64(count) }
+  total
+}
+
+fn measure_recursion(
+  successors: tables.Rows[ssa.Block, UInt64], loops: loop_nests.LoopNest, dominators: List[UInt64],
+  stated: own List[Likelihood], self_calls: List[UInt64],
+) -> Frequencies
+  requires dominators.length() == successors.length()
+  requires stated.length() == successors.length() && loops.block_count() == successors.length()
+  requires self_calls.length() == successors.length()
+  ensures result.block_count() == successors.length()
+{
+  let edges = describe_edges(successors)
+  let entries = count_forward_entries(edges)
+  let likelihoods = spread_likelihoods(successors, entries, loops, own stated)
+  let ends = count_ends(successors, edges, entries, loops, dominators, likelihoods)
+  let is_recursive = find_recursive_loops(loops, self_calls)
+  let measure = fn(iterations: UInt64) { measure_flow(edges, loops, likelihoods, ends, Repetition(is_recursive: copy is_recursive, iterations)) }
+  var known = measure(iterations_per_entry)
+  if !is_recursive.contains(true) || known.total_of(self_calls) <= greatest_self_calls_per_invocation { return own known }
+  known = measure(1)
+  var fewest: UInt64 = 1
+  var too_many = iterations_per_entry
+  while fewest + 1 < too_many
+    invariant known.block_count() == successors.length() && 1 <= fewest && fewest < too_many && too_many <= iterations_per_entry
+    decreases too_many - fewest
+  {
+    let middle = fewest + (too_many - fewest) / 2
+    let tried = measure(middle)
+    if tried.total_of(self_calls) > greatest_self_calls_per_invocation {
+      too_many = middle
+    } else {
+      fewest = middle
+      known = own tried
+    }
+  }
+  own known
+}
+
+public fn judge(ends_in_crash: Bool, calls_cold_code: Bool) -> Likelihood
+  cost time O(1)
+  cost allocations == 0
+{
+  if ends_in_crash { Likelihood.Never } else if calls_cold_code { Likelihood.Rare } else { Likelihood.Likely }
+}
+
+type Statements(likelihoods: List[Likelihood], self_calls: List[UInt64])
+
+fn list_statements(function: ssa.Function, own_symbol: symbol.Symbol) -> Statements
+  ensures result.likelihoods.length() == function.blocks().length() && result.self_calls.length() == function.blocks().length()
+{
+  let blocks = function.blocks().entries()
+  var likelihoods: List[Likelihood] = List.with_capacity(blocks.length())
+  var self_calls: List[UInt64] = List.with_capacity(blocks.length())
+  for block in blocks
+    invariant likelihoods.length() == visited.length() && self_calls.length() == visited.length()
+  {
+    var calls_cold_code = block.exit.kind is TailCall(callee, ..) && callee.signature().convention() is Cold
+    var count: UInt64 = 0
+    for callee in function.list_called(block) {
+      calls_cold_code = calls_cold_code || callee.signature().convention() is Cold
+      if callee.defined_symbol() == Some(own_symbol) { count = integers.wrapping_add(count, 1) }
+    }
+    mut likelihoods.push(judge(ends_in_crash: block.exit.kind is Unreachable, calls_cold_code))
+    mut self_calls.push(count)
+  }
+  Statements(own likelihoods, own self_calls)
+}
+
+public fn measure_blocks(function: ssa.Function, own_symbol: symbol.Symbol) -> Frequencies
+  ensures result.block_count() == function.blocks().length()
+{
+  let flow = function.flow()
+  let (likelihoods, self_calls) = own list_statements(function, own_symbol)
+  measure_recursion(flow.successors(), flow.loops(), flow.dominators().tree.parents, stated: own likelihoods, self_calls)
+}

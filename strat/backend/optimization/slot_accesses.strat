@@ -1,0 +1,137 @@
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.exposure
+use standard.numbers.integers
+use support.tables
+
+public type Place(slot: tables.Id[ssa.Slot], offset: UInt64)
+
+public type Cell(place: Place, type: scalar.Scalar)
+
+public type CopyEnd =
+  | OfSlot(place: Place)
+  | AtAddress(address: tables.Id[ssa.Node])
+
+public fn CopyEnd.place(self) -> Option[Place]
+  cost allocations == 0
+{
+  if self is OfSlot(place) { Some(place) } else { None }
+}
+
+public type SlotCopy(target: CopyEnd, source: CopyEnd, count: UInt64)
+
+public type Borrow(slot: tables.Id[ssa.Slot], is_read: Bool, is_changed: Bool)
+
+public type SlotAccess =
+  | Reads(part: Cell)
+  | Writes(part: Cell, value: tables.Id[ssa.Node])
+  | Copies(copied: SlotCopy)
+  | Begins(slot: tables.Id[ssa.Slot])
+  | Claims(slot: tables.Id[ssa.Slot])
+  | Borrows(borrows: List[Borrow])
+  | Unclear(slots: List[tables.Id[ssa.Slot]])
+
+public fn Place.displaced(self, distance: UInt64) -> Place
+  cost allocations == 0
+{
+  Place(slot: self.slot, offset: integers.wrapping_add(self.offset, distance))
+}
+
+type Addressed(slots: tables.Table[ssa.Node, Option[tables.Id[ssa.Slot]]])
+
+fn Addressed.slot_of(self, address: tables.Id[ssa.Node]) -> Option[tables.Id[ssa.Slot]] {
+  if self.slots.has(address) { copy self.slots.at(address) } else { None }
+}
+
+fn Addressed.list_slots(self, operands: List[tables.Id[ssa.Node]]) -> List[tables.Id[ssa.Slot]] {
+  operands.filter_map(fn(operand) { self.slot_of(operand) })
+}
+
+fn find_place(function: ssa.Function, address: tables.Id[ssa.Node], count: UInt64) -> Option[Place] {
+  if !function.nodes().has(address) { return None }
+  let (object, element, offset) = function.describe_address(address)
+  let Slot(slot) = object else { return None }
+  if element is Some(_) || !function.slots().has(slot) { return None }
+  let bytes = function.slots().at(slot).bytes
+  if offset <= bytes && count <= bytes - offset { Some(Place(slot, offset)) } else { None }
+}
+
+fn describe_end(function: ssa.Function, addressed: Addressed, address: tables.Id[ssa.Node], count: UInt64) -> Option[CopyEnd] {
+  if addressed.slot_of(address) is None { return Some(CopyEnd.AtAddress(address)) }
+  Some(CopyEnd.OfSlot(find_place(function, address, count)?))
+}
+
+fn describe_copy(function: ssa.Function, addressed: Addressed, operands: List[tables.Id[ssa.Node]]) -> Option[SlotCopy] {
+  let size = copy operands.get(2)?
+  if !function.nodes().has(size) { return None }
+  let Constant(bits: count, ..) = function.nodes().at(size).operator else { return None }
+  let target = describe_end(function, addressed, copy operands.get(0)?, count)?
+  let source = describe_end(function, addressed, copy operands.get(1)?, count)?
+  let is_within_slot = target is OfSlot(first) && source is OfSlot(second) && first.slot == second.slot
+  if is_within_slot { None } else { Some(SlotCopy(own target, own source, count)) }
+}
+
+fn creates_all(function: ssa.Function, described: signature.Signature, position: UInt64, address: tables.Id[ssa.Node]) -> Bool {
+  let Some((slot, offset)) = find_place(function, address, count: 0) else { return false }
+  let is_only_created = described.effects().all(fn(effect) {
+    effect.access is Create || !(effect.place.root is Parameter(index) && index == position)
+  })
+  is_only_created && offset == 0 && function.slots().has(slot) && described.effects().any(fn(effect) {
+    effect.place.addressed_parameter() == Some(position) && described.addressed_range(effect) is Some(range)
+      && range.offset == 0 && range.length >= function.slots().at(slot).bytes
+  })
+}
+
+fn describe_borrows(function: ssa.Function, addressed: Addressed, callee: ssa.Callee, operands: List[tables.Id[ssa.Node]]) -> List[Borrow] {
+  let described = callee.signature()
+  var borrows: List[Borrow] = []
+  for position, operand in operands.enumerate() {
+    let Some(slot) = addressed.slot_of(operand) else { continue }
+    let is_read = described.names_parameter(position) && !creates_all(function, described, position, address: operand)
+    let is_changed = described.use_of_argument(position) is Changed | Freed
+    if borrows.find_index(fn(borrow) { borrow.slot == slot }) is Some(earlier) && mut borrows.get_mut(earlier) is Some(joined) {
+      joined = Borrow(slot, is_read: joined.is_read || is_read, is_changed: joined.is_changed || is_changed)
+    } else {
+      mut borrows.push(Borrow(slot, is_read, is_changed))
+    }
+  }
+  own borrows
+}
+
+fn describe_access(function: ssa.Function, addressed: Addressed, effect: tables.Id[ssa.Node]) -> Option[SlotAccess] {
+  if !function.nodes().has(effect) { return None }
+  let (operator, operands) = function.nodes().at(effect)
+  if operator is Begin(slot) { return Some(SlotAccess.Begins(slot)) }
+  let slots = addressed.list_slots(operands)
+  if slots.is_empty() { return None }
+  let described = match operator {
+    Load(loaded) => find_place(function, copy operands.first()?, count: loaded.scalar().bytes()).map(fn(place) { SlotAccess.Reads(Cell(place, type: loaded.scalar())) })
+    Store(type) => {
+      let value = copy operands.get(1)?
+      find_place(function, copy operands.first()?, count: type.bytes()).map(fn(place) { SlotAccess.Writes(part: Cell(place, type), value) })
+    }
+    Copy => describe_copy(function, addressed, operands).map(fn(copied) { SlotAccess.Copies(copy copied) })
+    Assume(_) => Some(SlotAccess.Claims(copy slots.first()?))
+    Call(callee, ..) => Some(SlotAccess.Borrows(describe_borrows(function, addressed, callee, operands)))
+    _ => None
+  }
+  Some(own described.unwrap_or(SlotAccess.Unclear(own slots)))
+}
+
+public fn describe_accesses(function: ssa.Function) -> tables.Table[ssa.Node, Option[SlotAccess]]
+  ensures result.length() == function.nodes().length()
+{
+  let addressed = Addressed(slots: exposure.find_addressed_slots(function))
+  var accesses: tables.Table[ssa.Node, Option[SlotAccess]] = tables.Table.filled(None, count: function.nodes().length())
+  for block in function.blocks().entries()
+    invariant accesses.length() == function.nodes().length()
+  {
+    for effect in block.effects
+      invariant accesses.length() == function.nodes().length()
+    {
+      if accesses.has(effect) { mut accesses.set(effect, describe_access(function, addressed, effect)) }
+    }
+  }
+  own accesses
+}

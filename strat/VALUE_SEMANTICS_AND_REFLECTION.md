@@ -55,14 +55,9 @@ changes a binding must invalidate it.
 Equality, ordering, and hashing follow from the runtime fields of a type,
 opaque or not. No type declares an algorithm of its own. A type whose fields
 do not represent its value uniquely has a named method for the comparison of
-values, such as `Decimal.is_same_number`. The guide lists these types.
-
-Map is the exception, because its fields hold the insertion order and the
-buckets. The language defines equality of two maps as the same keys with equal
-values. The compiler writes the comparison as a loop over the entries of one
-map that looks up each key in the other with the hash that the entry stores.
-A set is a record of one map, so its equality follows. The prover reads the
-equality of two maps and of two sets as the equality of their models.
+values, such as `Decimal.is_same_number`. `Map` and `Set` do not implement
+`Comparable`, and provide `Map.has_equal_entries` and
+`Set.has_same_elements` instead. The guide lists these types.
 
 A storage of bytes is compared in one call and hashed in words of eight
 bytes, for every type that holds one.

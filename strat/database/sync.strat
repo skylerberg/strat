@@ -7,7 +7,7 @@ use kv
 use standard.binary
 
 fn is_same_declaration(stored: identity.DefinitionId, written: identity.DefinitionId) -> Bool {
-  stored == written || (written is Function(_) && stored is ImplementationMethod(_) | Helper(_))
+  stored == written
 }
 
 fn differs_in_signature(stored: tables.DeclarationRow, file_id: identity.FileId, written: database.DeclarationInput) -> Bool {
@@ -22,7 +22,7 @@ fn delete_declaration(row: tables.DeclarationRow) -> Result[Unit, kv.Error]
   graph.remove_definition(id)?
   tables.delete_listing(row)?
   let key = tables.definition_key(id)
-  for table in [tables.declarations, tables.positions, tables.core, tables.analysis, tables.proofs] {
+  for table in [tables.declarations, tables.positions, tables.core, tables.ownership_facts, tables.evaluations, tables.proofs] {
     let _ = kv.Write.delete(table, key)?
   }
   tables.delete_prefix(tables.test_results, prefix: key)?
@@ -34,7 +34,8 @@ fn delete_file(package: UInt64, file: identity.FileId) -> Result[Unit, kv.Error]
   uses kv.Read, kv.Write
 {
   let key = tables.package_file_key(package, file)
-  if tables.read_row[tables.FileRow](tables.files, key)? is Some(stored) {
+  let file_row: Option[tables.FileRow] = tables.read_row(tables.files, key)?
+  if file_row is Some(stored) {
     for module in stored.imports {
       let _ = kv.Write.delete(tables.importers, key: tables.importer_key(module, file))?
     }
@@ -179,10 +180,6 @@ fn write_declarations(
             Some(row) => copy row.interface_hash
             None => None
           },
-          run_sites_hash: match previous {
-            Some(row) => copy row.run_sites_hash
-            None => None
-          },
           stage: tables.Stage.Declared,
         ))?
       }
@@ -200,9 +197,8 @@ internal fn sync_files(updates: List[database.PackageUpdate]) -> Result[Unit, kv
   let removed = Set.from_elements(changes.removed.map(fn(row) { row.definition_id.stable_key() }))
   let roots = find_invalid_roots(changes)?
   if !roots.is_empty() {
-    var effects = invalidation.find_declaration_users(removed, removed: true)?
-    invalidation.merge_effects(mut effects, invalidation.find_signature_users(roots)?)
-    invalidation.invalidate_users(removed, effects)?
+    invalidation.require_check(invalidation.list_signature_users(roots)?)?
+    invalidation.discard_results(changed: removed, changed_interfaces: removed)?
   }
   for row in changes.removed { delete_declaration(row)? }
   for update in updates {
@@ -212,7 +208,8 @@ internal fn sync_files(updates: List[database.PackageUpdate]) -> Result[Unit, kv
   write_declarations(updates, stored)?
   for update in updates {
     let key = tables.package_key(update.package_id)
-    let Some(stored_package) = tables.read_row[tables.PackageRow](tables.packages, key)? else {
+    let package_row: Option[tables.PackageRow] = tables.read_row(tables.packages, key)?
+    let Some(stored_package) = own package_row else {
       return Err(tables.corrupt("no package for the files of ${update.package_id}"))
     }
     var package = own stored_package
@@ -228,7 +225,8 @@ internal fn read_packages(ids: List[UInt64]) -> Result[Map[UInt64, tables.Packag
 {
   var rows: Map[UInt64, tables.PackageRow] = Map.with_capacity(ids.length())
   for id in ids {
-    if own tables.read_row[tables.PackageRow](tables.packages, key: tables.package_key(id))? is Some(row) { mut rows.insert(id, own row) }
+    let package_row: Option[tables.PackageRow] = tables.read_row(tables.packages, key: tables.package_key(id))?
+    if own package_row is Some(row) { mut rows.insert(id, own row) }
   }
   Ok(own rows)
 }
@@ -236,7 +234,14 @@ internal fn read_packages(ids: List[UInt64]) -> Result[Map[UInt64, tables.Packag
 internal type Accepted(row: tables.PackageRow, target: Option[database.PackageSource])
 
 fn is_at(row: tables.PackageRow, target: database.PackageSource) -> Bool {
-  row.source_hash == Some(copy target.source_hash) && row.dependencies == link_dependencies(target.dependencies)
+  row.source_hash == Some(copy target.source_hash) && row.dependencies.has_equal_entries(link_dependencies(target.dependencies))
+}
+
+fn same_package_row(first: tables.PackageRow, second: tables.PackageRow) -> Bool {
+  first.name == second.name
+    && first.history_hash == second.history_hash
+    && first.source_hash == second.source_hash
+    && first.dependencies.has_equal_entries(second.dependencies)
 }
 
 internal fn accept(row: own tables.PackageRow, target: database.PackageSource) -> Accepted {
@@ -245,14 +250,15 @@ internal fn accept(row: own tables.PackageRow, target: database.PackageSource) -
 }
 
 fn Accepted.includes(self, row: tables.PackageRow) -> Bool {
-  row == self.row || (self.target is Some(target) && is_at(row, target))
+  same_package_row(row, self.row) || (self.target is Some(target) && is_at(row, target))
 }
 
 internal fn is_synced(accepted: Map[UInt64, Accepted]) -> Result[Bool, kv.Error]
   uses kv.Read
 {
   for id, expected in accepted {
-    if !(tables.read_row[tables.PackageRow](tables.packages, key: tables.package_key(id))? is Some(stored) && expected.includes(stored)) {
+    let package_row: Option[tables.PackageRow] = tables.read_row(tables.packages, key: tables.package_key(id))?
+    if !(package_row is Some(stored) && expected.includes(stored)) {
       return Ok(false)
     }
   }
@@ -272,7 +278,8 @@ fn list_stored_packages() -> Result[Map[UInt64, tables.PackageRow], kv.Error]
   uses kv.Read
 {
   var stored: Map[UInt64, tables.PackageRow] = [:]
-  for entry in tables.list_rows[tables.PackageRow](tables.packages, prefix: [])? {
+  let package_rows: List[(List[UInt8], tables.PackageRow)] = tables.list_rows(tables.packages, prefix: [])?
+  for entry in own package_rows {
     let _, row = own entry
     mut stored.insert(tables.package_id(row.name), value: own row)
   }
@@ -339,7 +346,7 @@ internal fn sync_packages(packages: List[database.PackageSource]) -> Result[List
     let id = tables.package_id(package.name)
     let dependencies = link_dependencies(package.dependencies)
     let history_hash: List[UInt8] = match stored.get(id) {
-      Some(previous) if previous.dependencies == dependencies => {
+      Some(previous) if previous.dependencies.has_equal_entries(dependencies) => {
         mut results.push(database.PackageSyncResult(package_id: id, is_current: previous.source_hash == Some(copy package.source_hash)))
         continue
       }
@@ -359,7 +366,7 @@ internal fn sync_packages(packages: List[database.PackageSource]) -> Result[List
     let id, changed = entry
     let users = find_users_of_packages(find_dependent_packages(stored, id), changed)?
     if !users.is_empty() {
-      invalidation.invalidate_users([], invalidation.find_signature_users(users)?)?
+      invalidation.require_check(invalidation.list_signature_users(users)?)?
     }
   }
   Ok(own results)
@@ -371,10 +378,11 @@ internal fn compare_packages(packages: List[database.PackageSource]) -> Result[O
   var results: List[database.PackageSyncResult] = []
   for package in packages {
     let id = tables.package_id(package.name)
-    let Some(stored) = tables.read_row[tables.PackageRow](tables.packages, key: tables.package_key(id))? else {
+    let package_row: Option[tables.PackageRow] = tables.read_row(tables.packages, key: tables.package_key(id))?
+    let Some(stored) = own package_row else {
       return Ok(None)
     }
-    if stored.dependencies != link_dependencies(package.dependencies) { return Ok(None) }
+    if !stored.dependencies.has_equal_entries(link_dependencies(package.dependencies)) { return Ok(None) }
     mut results.push(database.PackageSyncResult(package_id: id, is_current: stored.source_hash == Some(copy package.source_hash)))
   }
   Ok(Some(own results))
@@ -399,7 +407,8 @@ internal fn list_files(package: UInt64) -> Result[List[(identity.FileId, tables.
   uses kv.Read
 {
   var listed: List[(identity.FileId, tables.FileRow)] = []
-  for entry in tables.list_rows[tables.FileRow](tables.files, prefix: tables.package_key(package))? {
+  let file_rows: List[(List[UInt8], tables.FileRow)] = tables.list_rows(tables.files, prefix: tables.package_key(package))?
+  for entry in own file_rows {
     let key, row = own entry
     let high, low = tables.read_pair(key, offset: 8)?
     mut listed.push((identity.FileId(high, low), own row))

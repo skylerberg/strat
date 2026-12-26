@@ -8,6 +8,7 @@ use compilation.proof_database
 use compilation.prover_pass
 use core
 use core.identity
+use core.walk
 use database
 use diagnostics.front_diagnostics
 use diagnostics.locations
@@ -32,13 +33,6 @@ use standard_library.well_known
 use support.diagnostic
 use workspace
 
-fn list_analysis_roots() -> List[identity.DefinitionId] {
-  var roots = operations.runtime_methods()
-  mut roots.push(identity.DefinitionId.Function(identity.make_well_known_key(well_known.Item.ShowValue)))
-  mut roots.push(identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.Ordering)))
-  own roots
-}
-
 fn list_prover_roots() -> List[identity.DefinitionId] {
   var roots: List[identity.DefinitionId] = [
     identity.DefinitionId.Type(identity.make_well_known_key(well_known.Item.Sequence)),
@@ -59,7 +53,7 @@ fn list_prover_roots() -> List[identity.DefinitionId] {
     identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.FiniteMapGet)),
     identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.FiniteMapSize)),
   ]
-  mut roots.append(operations.runtime_methods())
+  mut roots.append(builder.list_implicit_references())
   for operation in intrinsic.operations() {
     if identity.find_intrinsic_contract(operation) is Some(key) { mut roots.push(identity.DefinitionId.Function(key)) }
   }
@@ -91,7 +85,9 @@ public fn prepare_inputs(
 ) -> Result[List[identity.DefinitionId], kv.Error]
   uses Panic, RunForever
 {
-  let required = list_required(mut store, roots, compiled)?
+  var lowered = mut store.declared_ids(builder.list_implicit_references())?
+  mut lowered.append_items(roots)
+  let required = list_required(mut store, lowered, compiled)?
   workspace.load_required(mut store, mut definitions, required)?
   Ok(list_loaded(definitions, required))
 }
@@ -172,16 +168,42 @@ public type RunInputs(
   recorded_ownership: Map[identity.DefinitionId, List[UInt8]],
 )
 
+public fn list_member_tests(group: core.Definition.TestGroup) -> List[identity.DefinitionId.Test] {
+  var members: List[identity.DefinitionId.Test] = []
+  walk.walk_body(walk.Reach.Run, fn(part) modifies members {
+    if part is Statement((kind: RunTest(test), ..)) { mut members.push(test) }
+  }, group)
+  own members
+}
+
+fn order_tests(definitions: core.Program, tests: List[identity.DefinitionId.Test]) -> List[identity.DefinitionId.Test] {
+  var ordered: List[identity.DefinitionId.Test] = []
+  for test in tests {
+    if ordered.contains(test) { continue }
+    if definitions.tests.get(test) is Some((membership: Grouped(group), ..)) && definitions.test_groups.get(group) is Some(setup) {
+      for member in list_member_tests(setup) { if tests.contains(member) { mut ordered.push(member) } }
+    } else {
+      mut ordered.push(test)
+    }
+  }
+  own ordered
+}
+
+public fn order_entries(definitions: core.Program, started: entries.Entries) -> entries.Entries {
+  match started {
+    Program(_) => copy started
+    Tests(tests, time_limit) => entries.Entries.Tests(tests: order_tests(definitions, tests), time_limit)
+  }
+}
+
 fn is_generic(definitions: core.Program, definition: core.Definition) -> Bool {
   let is_owner_generic = match definition {
-    Function(kind: Static(owner) | Method(owner, ..), ..) =>
+    Function(kind: Static(owner) | Method(owner, ..) | CapabilityMethod(owner, ..), ..) =>
       definitions.types.get(owner) is Some((generics, ..)) && !generics.parameters.is_empty()
-    ImplementationMethod(owner, ..) | Helper(owner, ..) =>
-      definitions.implementations.get(owner) is Some((generics, ..)) && !generics.parameters.is_empty()
     _ => false
   }
   is_owner_generic || match definition {
-    Type(generics, ..) | Function(generics, ..) | ImplementationMethod(generics, ..) | Helper(generics, ..) =>
+    Type(generics, ..) | Function(generics, ..) =>
       !generics.parameters.is_empty()
     _ => false
   }
@@ -275,7 +297,8 @@ public fn Evaluations.load(
 {
   var restored: Map[prover.Evaluation, evaluator.Evaluation] = [:]
   for row in mut store.list_clean_evaluations_for_ids(owners)? {
-    let Ok(stored) = binary.decode[evaluation_pass.StoredEvaluations](row.blob) else {
+    let decoded: Result[evaluation_pass.StoredEvaluations, binary.DecodeError] = binary.decode(row.blob)
+    let Ok(stored) = own decoded else {
       return Err(database.corrupt("Invalid stored evaluations for ${row.definition_id.stable_key().to_string()}"))
     }
     for entry in own stored.entries {
@@ -363,27 +386,15 @@ public fn lower_and_check(
   if run is Some(started) { mut optional.append(program_roots.list_standard_definitions(started)) }
   var roots = mut store.declared_ids(optional)?
   if run is Some(started) { mut roots.append(started.list_definitions()) }
-  let work = mut store.pending_analysis(session.active_package_ids, session.checked_package_ids, roots)?
-  var unchecked = own work.checked
-  if !work.external.is_empty() {
-    mut roots.append(own work.roots)
-    mut roots.append_items(unchecked)
-    let required = Set.from_elements(mut store.list_requirements(roots.map(fn(id) { id.stable_key() }), compiled: [])?)
-    var external = work.external.filter_map(fn(id) { if required.contains(id.stable_key()) { Some(id) } else { None } })
-    mut external.sort()
-    mut unchecked.append(own external)
-  }
-  let unchecked_ids = own unchecked
+  let library_packages = session.active_package_ids.filter(fn(id) { !session.checked_package_ids.contains(id) })
+  let unchecked_ids = mut store.list_unanalyzed(session.checked_package_ids, library_packages, roots, proves)?
   if unchecked_ids.is_empty() {
     report_progress(workspace.Progress.Step(activity: "checking ownership", completed: 0, total: 0, stored: None))
     report_progress(workspace.Progress.StageEnded)
     return Ok(Analyzed(status: Ok(Unit), evaluations: Evaluations.empty()))
   }
 
-  let analysis_roots = mut store.declared_ids(list_analysis_roots())?
-  var required = copy unchecked_ids
-  mut required.append(own analysis_roots)
-  let _ = prepare_inputs(mut store, mut core_definitions, required, compiled: [])?
+  let _ = prepare_inputs(mut store, mut core_definitions, unchecked_ids, compiled: [])?
   workspace.load_diagnostic_sources(mut store, mut file_table, core_definitions, unchecked_ids)?
 
   if instantiation_pass.check_instantiation_cycles(
@@ -402,7 +413,6 @@ public fn lower_and_check(
   mut reported.append(own evaluation_findings)
   mir_database.persist_analysis(
     mut store,
-    core_definitions,
     definition_ids: unchecked_ids,
     own ownership_facts,
     failed: failed,
@@ -440,7 +450,6 @@ internal fn expand_evaluated(
 )
   uses Panic, RunForever
 {
-  let implementations = callee.ImplementationMethods.index(definitions)
   var frontier = copy seeds
   while !frontier.is_empty() {
     var instances: List[specialization.Instance] = []
@@ -455,7 +464,7 @@ internal fn expand_evaluated(
       if mir_table.find_code(instance.definition) is Some((reflects: true, ..)) {
         expand_instance(definitions, mut mir_table, instance)
       }
-      mut frontier.append(callee.list_evaluated_references(definitions, implementations, mir_table, instance))
+      mut frontier.append(callee.list_evaluated_references(definitions, mir_table, instance))
     }
   }
 }
@@ -618,7 +627,8 @@ public fn prove(
 }
 
 fn decode_facts(row: database.StageBlob) -> Result[(identity.DefinitionId, mir.OwnershipFacts), kv.Error] {
-  let Ok(facts) = binary.decode[mir.OwnershipFacts](row.blob) else {
+  let decoded: Result[mir.OwnershipFacts, binary.DecodeError] = binary.decode(row.blob)
+  let Ok(facts) = own decoded else {
     return Err(database.corrupt("Invalid stored ownership facts for ${row.definition_id.stable_key().to_string()}"))
   }
   Ok((row.definition_id, own facts))

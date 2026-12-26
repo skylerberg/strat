@@ -1,53 +1,35 @@
 use backend.arm64.address_plans
 use backend.arm64.conventions
-use backend.arm64.demands
+use backend.arm64.immediates
 use backend.arm64.machine
-use backend.arm64.rematerializable
-use backend.arm64.value_definitions
-use backend.meaning
+use backend.arm64.operands as operands_module
 use backend.object
 use backend.registers
-use backend.routines
 use backend.scalar
 use backend.selection.calls
-use backend.signature
+use backend.selection.computations
+use backend.selection.demand
+use backend.selection.passing
+use backend.selection.thread_epochs
 use backend.ssa
-use backend.ssa.lowered_forms
+use backend.ssa.frame_size
+use backend.ssa.sites
 use backend.symbol
 use standard.numbers.integers
 use support.platform
+use support.tables
 
-fn call(
-  callee: own calls.Callee, fixed: List[registers.FixedOperand], clobbers: UInt64,
-) -> machine.Instruction {
-  match own callee {
-    Known(referent) => machine.Instruction(
-      operands: [],
-      fixed: copy fixed,
-      clobbers,
-      stack: machine.StackUse.Unused,
-      words: [
-        machine.Word(
-          bits: machine.branch_with_link,
-          fields: [],
-          reference: Some(machine.WordReference(field: object.Field.Arm64Branch26, target: own referent, addend: 0)),
-        ),
-      ],
-    )
-    Pointer(address) => machine.Instruction(
-      operands: [machine.reads(address, machine.first_field).operand],
-      fixed: copy fixed,
-      clobbers,
-      stack: machine.StackUse.Unused,
-      words: [
-        machine.Word(
-          bits: machine.branch_with_link_to_register,
-          fields: [machine.RegisterField(operand: 0, shift: machine.first_field)],
-          reference: None,
-        ),
-      ],
+fn call(callee: calls.Callee, fixed: own List[registers.FixedOperand], clobbers: UInt64) -> machine.Instruction {
+  let called = match callee {
+    Known(callee: referent) => {
+      let reference = machine.WordReference(field: object.Field.Arm64Branch26, target: copy referent, addend: 0)
+      machine.describe([], [machine.Word(bits: machine.branch_with_link, fields: [], reference: Some(own reference))])
+    }
+    Pointer(address) => machine.encode_parts(
+      machine.branch_with_link_to_register, [machine.reads(address, machine.first_field)], reference: None,
     )
   }
+  (own called) with (own fixed, clobbers)
 }
 
 fn move_register(
@@ -56,43 +38,39 @@ fn move_register(
   source: registers.VirtualRegister,
 ) -> machine.Instruction {
   match class {
-    General => demands.copy_register(destination, source)
+    General => operands_module.copy_register(destination, source)
     FloatingPoint => machine.binary(machine.vector_or, destination, first: source, second: source)
   }
 }
 
 fn select_area_address(
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
+  demand: mut demand.Demand, code: mut List[machine.Instruction],
   type: scalar.Scalar,
   area: calls.Area,
   offset: UInt64,
 ) -> machine.Address
-  requires offset <= ssa.greatest_stack_bytes
+  requires offset <= frame_size.greatest_stack_bytes
 {
   let (base, start): (machine.Base, UInt64) = match area {
     Incoming => (machine.Base.FramePointer, machine.frame_record_bytes)
     Outgoing => (machine.Base.StackPointer, 0)
   }
-  demands.displace(
-    mut supply,
-    mut code,
+  address_plans.displace(
+    mut demand, mut code,
     base,
-    displacement: integers.from_integer[Int64, UInt64](start + offset),
+    displacement: integers.from_integer(start + offset),
     bytes: type.bytes(),
   )
 }
 
-fn select_moves(supply: mut machine.RegisterSupply, code: mut List[machine.Instruction], moves: List[calls.Move]) {
+fn select_moves(demand: mut demand.Demand, code: mut List[machine.Instruction], moves: List[calls.Move]) {
   for move in moves {
     match move {
       Copy(class, source, target) => mut code.push(move_register(class, destination: target, source))
-      LoadInteger(bits, target) => rematerializable.emit_constant(
-        mut supply, mut code, destination: target, words: machine.materialize_integer(bits),
-      )
-      ZeroExtend(width, source, target) => mut code.push(demands.zero_extend(width, destination: target, source))
+      LoadInteger(bits, target) => mut code.push(immediates.load_words(target, machine.materialize_integer(bits)))
+      ZeroExtend(width, source, target) => mut code.push(operands_module.zero_extend(width, destination: target, source))
       Store(type, value, area, offset) => {
-        let address = select_area_address(mut supply, mut code, type, area, offset)
+        let address = select_area_address(mut demand, mut code, type, area, offset)
         let source: Option[registers.VirtualRegister] = match value {
           IntegerZero => None
           Held(register) => Some(register)
@@ -100,113 +78,11 @@ fn select_moves(supply: mut machine.RegisterSupply, code: mut List[machine.Instr
         mut code.push(address_plans.store(type, source, address))
       }
       Load(type, area, offset, target) => {
-        let address = select_area_address(mut supply, mut code, type, area, offset)
+        let address = select_area_address(mut demand, mut code, type, area, offset)
         mut code.push(address_plans.load(type, destination: target, address))
       }
     }
   }
-}
-
-fn pass_values(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  passed: List[ssa.ValueId],
-  assignment: calls.Assignment,
-) -> List[calls.PassedValue]
-  requires passed.length() == assignment.places.length()
-  requires ssa.all_below(passed, count: values.count())
-  ensures result.length() == passed.length()
-{
-  var used: List[calls.PassedValue] = []
-  for value, place in passed.zip(assignment.places)
-    invariant used.length() == visited.length()
-  {
-    mut used.push(
-      if place.location is OnStack(_) && values.integer_constant(value) == Some(0) {
-        calls.PassedValue.IntegerZero
-      } else {
-        calls.PassedValue.Held(demands.use_value(values, mut supply, mut code, value))
-      },
-    )
-  }
-  used
-}
-
-fn select_call(
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  callee: own calls.Callee,
-  convention: calls.Convention,
-  layout: calls.Layout,
-  arguments: List[calls.PassedValue],
-  results: List[Option[registers.VirtualRegister]],
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-)
-  requires arguments.length() == layout.arguments.places.length() && results.length() == layout.results.places.length()
-{
-  let selected = convention.call(
-    callee, layout, arguments, results, callee_clobbers, add_register: fn(class) modifies supply { mut supply.add(class) },
-  )
-  select_moves(mut supply, mut code, selected.before)
-  mut code.push(call(own callee, selected.operands, selected.clobbers))
-  select_moves(mut supply, mut code, selected.after)
-}
-
-internal fn call_buffer_routine(
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  routine: symbol.Symbol,
-  arguments: List[registers.VirtualRegister],
-  results: List[registers.VirtualRegister],
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-)
-  requires arguments.length() <= 2 && results.length() <= 1
-{
-  proof {
-    assert conventions.native.arguments.general.length() == 8 by evaluation
-    assert conventions.native.results.general.length() == 4 by evaluation
-  }
-  let layout = conventions.native.lay_out_in_registers(meaning.word, arguments.length(), results.length())
-  select_call(
-    mut supply,
-    mut code,
-    calls.Callee.Known(symbol.Referent.Defined(routine)),
-    conventions.native,
-    layout,
-    arguments.map(fn(register) { calls.PassedValue.Held(register) }),
-    results.map(fn(register) { Some(register) }),
-    callee_clobbers,
-  )
-}
-
-internal fn call_library(
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  function: own symbol.Import,
-  type: scalar.Scalar,
-  arguments: List[registers.VirtualRegister],
-  results: List[registers.VirtualRegister],
-)
-  requires arguments.length() <= 3 && results.length() <= 1
-{
-  proof {
-    assert conventions.foreign_on_linux.arguments.general.length() == 8 by evaluation
-    assert conventions.foreign_on_linux.arguments.floating_point.length() == 8 by evaluation
-    assert conventions.foreign_on_linux.results.general.length() == 2 by evaluation
-    assert conventions.foreign_on_linux.results.floating_point.length() == 4 by evaluation
-  }
-  let layout = conventions.foreign_on_linux.lay_out_in_registers(type, arguments.length(), results.length())
-  select_call(
-    mut supply,
-    mut code,
-    calls.Callee.Known(symbol.Referent.Imported(own function)),
-    conventions.foreign_on_linux,
-    layout,
-    arguments.map(fn(register) { calls.PassedValue.Held(register) }),
-    results.map(fn(register) { Some(register) }),
-    callee_clobbers: [:],
-  )
 }
 
 let read_writable_thread_register: UInt32 = 0xD53B_D040
@@ -216,234 +92,127 @@ let read_only_thread_register: UInt32 = 0xD53B_D060
 let clear_processor_bits: UInt32 = 0x927D_F000
 
 fn read_thread_pointer(
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
+  demand: mut demand.Demand, code: mut List[machine.Instruction],
   system: platform.Os,
   destination: registers.VirtualRegister,
 ) {
   match system {
     Linux => mut code.push(machine.encode_parts(read_writable_thread_register, [machine.writes(destination)], reference: None))
     Macos => {
-      let tagged = mut supply.add_general()
+      let tagged = operands_module.add_general(mut demand)
       mut code.push(machine.encode_parts(read_only_thread_register, [machine.writes(tagged)], reference: None))
       mut code.push(machine.unary(clear_processor_bits, destination, source: tagged))
     }
   }
 }
 
-fn refer_to(function: signature.Function) -> symbol.Referent {
-  match function {
-    Defined(symbol: defined, ..) => symbol.Referent.Defined(defined)
-    Imported(symbol: imported, ..) => symbol.Referent.Imported(copy imported)
-  }
+fn push_call(demand: mut demand.Demand, code: mut List[machine.Instruction], planned: own passing.PlannedCall) {
+  let (callee, call: described, sites: call_sites) = own planned
+  select_moves(mut demand, mut code, described.before)
+  mut code.push(call(callee, fixed: copy described.operands, described.clobbers) with (own call_sites))
+  select_moves(mut demand, mut code, described.after)
 }
 
-fn use_callee(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  header: ssa.Header,
-  callee: ssa.Callee,
-) -> calls.Callee
-  requires header.knows(callee) && ssa.callee_refers_below(callee, count: values.count())
-{
-  match callee {
-    Declared(function) => calls.Callee.Known(refer_to(header.function(function)))
-    Address(address, ..) => calls.Callee.Pointer(demands.use_value(values, mut supply, mut code, value: address))
-  }
-}
-
-fn list_demanded(
-  values: value_definitions.Values, supply: machine.RegisterSupply, defined: List[ssa.ValueId],
-) -> List[Option[registers.VirtualRegister]]
-  requires ssa.all_below(defined, count: values.count())
-  ensures result.length() == defined.length()
-{
-  defined.map(fn(value) {
-    if supply.demanded.contains(value) { Some(demands.value_register(values, value)) } else { None }
-  })
-}
-
-internal fn select_ssa_call(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  system: platform.Os,
-  header: ssa.Header,
-  layouts: calls.CallLayouts,
-  callee: ssa.Callee,
-  arguments: List[ssa.ValueId],
-  results: List[ssa.ValueId],
-  callee_clobbers: Map[symbol.Symbol, UInt64],
+internal fn call_library(
+  demand: mut demand.Demand, code: mut List[machine.Instruction], function: own symbol.Import, type: scalar.Scalar,
+  arguments: List[registers.VirtualRegister], results: List[registers.VirtualRegister],
 )
-  requires lowered_forms.call_is_declared(
-    header, callee, argument_count: arguments.length(), result_count: results.length(),
-  )
-  requires layouts.describe(header) && ssa.callee_refers_below(callee, count: values.count())
-  requires ssa.all_below(arguments, count: values.count())
-  requires ssa.all_below(results, count: values.count())
+  requires arguments.length() <= 3 && results.length() <= 1
 {
-  if header.find_defined(callee) == Some(symbol.Symbol.Machine(symbol.MachineRoutine.ReadThreadPointer))
-    && results.first() is Some(output)
-  {
-    read_thread_pointer(mut supply, mut code, system, destination: demands.value_register(values, output))
-    return
+  proof {
+    assert conventions.foreign_on_linux.arguments.general.length() == 8 by evaluation
+    assert conventions.foreign_on_linux.arguments.floating_point.length() == 8 by evaluation
+    assert conventions.foreign_on_linux.results.general.length() == 2 by evaluation
+    assert conventions.foreign_on_linux.results.floating_point.length() == 4 by evaluation
   }
-  let described = header.signature(callee)
-  let convention = conventions.convention_of(described, system)
-  let layout = layouts.of(callee, header)
-  let copies_static_values = supply.copies_static_values
-  supply.copies_static_values = copies_static_values || described.convention() is Cold
-  let passed = pass_values(values, mut supply, mut code, arguments, layout.arguments)
-  supply.copies_static_values = copies_static_values
-  let target = use_callee(values, mut supply, mut code, header, callee)
-  let demanded = list_demanded(values, supply, results)
-  select_call(mut supply, mut code, own target, convention, layout, passed, demanded, callee_clobbers)
+  let planned = passing.plan_library_call(mut demand, conventions.foreign_on_linux, own function, type, arguments, results)
+  push_call(mut demand, mut code, own planned)
 }
 
-internal fn select_parameters(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  system: platform.Os,
-  described: signature.Signature,
-  layout: calls.Layout,
-  parameters: List[ssa.ValueId],
+internal fn receive_arguments(
+  computations: computations.Computations, demand: mut demand.Demand, system: platform.Os, layout: calls.Layout,
 ) -> List[machine.Instruction]
-  requires parameters.length() == layout.arguments.places.length()
-  requires ssa.all_below(parameters, count: values.count())
+  uses Panic
+  requires layout.arguments.places.length() == computations.function().signature().parameters().length()
 {
-  let targets = list_demanded(values, supply, parameters)
-  let received = conventions.convention_of(described, system).receive_parameters(
-    layout, targets, add_register: fn(class) modifies supply { mut supply.add(class) },
-  )
+  let received = passing.receive_arguments(computations, mut demand, conventions.conventions_on(system), layout)
   var code: List[machine.Instruction] = []
-  if !received.operands.is_empty() {
-    mut code.push(
-      machine.Instruction(
-        operands: [], fixed: copy received.operands, clobbers: 0, words: [], stack: machine.StackUse.Unused,
-      ),
-    )
-  }
-  select_moves(mut supply, mut code, received.moves)
+  if !received.operands.is_empty() { mut code.push(machine.describe([], []) with (fixed: copy received.operands)) }
+  select_moves(mut demand, mut code, received.moves)
   own code
 }
 
-fn return_values(
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  convention: calls.Convention,
-  layout: calls.Layout,
-  passed: List[calls.PassedValue],
-) -> machine.Exit
-  requires passed.length() == layout.results.places.length()
+internal fn select_call(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], system: platform.Os, node: tables.Id[ssa.Node],
+  callee: ssa.Callee, site: Option[tables.Id[sites.Site]], callee_clobbers: Map[symbol.Symbol, UInt64],
+)
+  uses Panic
 {
-  let returned = convention.pass_results(
-    layout, passed, add_register: fn(class) modifies supply { mut supply.add(class) },
+  if thread_epochs.reads_thread_pointer(point.node(node)) {
+    let results = passing.define_results(point, mut demand, count: 1)
+    if results[0] is Some(destination) { read_thread_pointer(mut demand, mut code, system, destination) }
+    return
+  }
+  let is_cold = callee.signature().convention() is Cold
+  let planned = passing.plan_call(
+    point, mut demand, conventions.conventions_on(system), call: node, callee, site, callee_clobbers,
+    use_value: fn(value, demanded: mut demand.Demand) modifies code {
+      operands_module.use_beside_cold_code(point, mut demanded, mut code, value, is_cold)
+    },
   )
-  select_moves(mut supply, mut code, returned.moves)
+  push_call(mut demand, mut code, own planned)
+}
+
+fn leave_with(demand: mut demand.Demand, code: mut List[machine.Instruction], returned: calls.Transfer) -> machine.Exit {
+  select_moves(mut demand, mut code, returned.moves)
   machine.Exit.Leave(copy returned.operands)
 }
 
 internal fn select_return(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  convention: calls.Convention,
-  layout: calls.Layout,
-  returned: List[ssa.ValueId],
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], system: platform.Os, layout: calls.Layout,
+  values: List[tables.Id[ssa.Node]],
 ) -> machine.Exit
-  requires returned.length() == layout.results.places.length()
-  requires ssa.all_below(returned, count: values.count())
+  uses Panic
 {
-  let passed = pass_values(values, mut supply, mut code, returned, layout.results)
-  return_values(mut supply, mut code, convention, layout, passed)
-}
-
-fn jump_to(
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  callee: own calls.Callee,
-  convention: calls.Convention,
-  layout: calls.Layout,
-  arguments: List[calls.PassedValue],
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> machine.Exit
-  requires arguments.length() == layout.arguments.places.length()
-{
-  let transfer = convention.tail_call(
-    callee, layout, arguments, callee_clobbers, add_register: fn(class) modifies supply { mut supply.add(class) },
+  let returned = passing.plan_return(
+    point, mut demand, conventions.conventions_on(system), layout, values,
+    use_value: fn(value, demanded: mut demand.Demand) modifies code { operands_module.use_value(point, mut demanded, mut code, value) },
   )
-  select_moves(mut supply, mut code, transfer.before)
-  var operands = copy transfer.operands
-  let target = match own callee {
-    Known(referent) => machine.TailCallTarget.Symbol(own referent)
-    Pointer(register) => {
-      mut operands.push(machine.fixed_input(register, conventions.tail_call_register))
-      machine.TailCallTarget.Indirect
-    }
-  }
-  machine.Exit.TailCall(own target, own operands, clobbers: transfer.clobbers)
-}
-
-internal fn select_tail_free(
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  address: registers.VirtualRegister,
-  bytes: registers.VirtualRegister,
-  callee_clobbers: Map[symbol.Symbol, UInt64],
-) -> machine.Exit {
-  proof {
-    assert conventions.native.arguments.general.length() == 8 by evaluation
-  }
-  let layout = conventions.native.lay_out_in_registers(meaning.word, argument_count: 2, result_count: 0)
-  let callee = calls.Callee.Known(symbol.Referent.Defined(routines.free_buffer))
-  let passed = [calls.PassedValue.Held(address), calls.PassedValue.Held(bytes)]
-  jump_to(mut supply, mut code, own callee, conventions.native, layout, passed, callee_clobbers)
+  leave_with(mut demand, mut code, returned)
 }
 
 internal fn select_tail_call(
-  values: value_definitions.Values,
-  supply: mut machine.RegisterSupply,
-  code: mut List[machine.Instruction],
-  system: platform.Os,
-  header: ssa.Header,
-  layout: calls.Layout,
-  layouts: calls.CallLayouts,
-  callee: ssa.Callee,
-  arguments: List[ssa.ValueId],
-  callee_clobbers: Map[symbol.Symbol, UInt64],
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], system: platform.Os, layout: calls.Layout,
+  callee: ssa.Callee, values: List[tables.Id[ssa.Node]], callee_clobbers: Map[symbol.Symbol, UInt64],
 ) -> machine.Exit
-  requires lowered_forms.call_is_declared(
-    header, callee, argument_count: arguments.length(), result_count: layout.results.places.length(),
-  )
-  requires layouts.describe(header) && ssa.callee_refers_below(callee, count: values.count())
-  requires ssa.all_below(arguments, count: values.count())
+  uses Panic
 {
-  let described = header.signature(callee)
-  let convention = conventions.convention_of(described, system)
-  let callee_layout = layouts.of(callee, header)
-  let passed = pass_values(values, mut supply, mut code, arguments, callee_layout.arguments)
-  let own_convention = conventions.convention_of(header.function.signature, system)
-  let target = use_callee(values, mut supply, mut code, header, callee)
-  if !own_convention.can_jump_to(layout, convention, callee_layout) {
-    var results: List[registers.VirtualRegister] = []
-    for place in callee_layout.results.places
-      invariant results.length() == visited.length()
-    {
-      mut results.push(mut supply.add(calls.class_of(place.type)))
+  let is_cold = callee.signature().convention() is Cold
+  let departure = passing.plan_tail_call(
+    point, mut demand, conventions.conventions_on(system), layout, callee, values, callee_clobbers,
+    use_value: fn(value, demanded: mut demand.Demand) modifies code {
+      operands_module.use_beside_cold_code(point, mut demanded, mut code, value, is_cold)
+    },
+  )
+  match own departure {
+    Jumps(callee: called, transfer) => {
+      select_moves(mut demand, mut code, transfer.before)
+      var fixed = copy transfer.operands
+      let target = match called {
+        Known(callee: referent) => machine.TailCallTarget.Symbol(copy referent)
+        Pointer(register) => {
+          mut fixed.push(machine.fixed_input(register, conventions.tail_call_register))
+          machine.TailCallTarget.Indirect
+        }
+      }
+      machine.Exit.TailCall(own target, operands: own fixed, clobbers: transfer.clobbers)
     }
-    select_call(
-      mut supply,
-      mut code,
-      own target,
-      convention,
-      callee_layout,
-      passed,
-      results: results.map(fn(register) { Some(register) }),
-      callee_clobbers,
-    )
-    let returned = results.map(fn(register) { calls.PassedValue.Held(register) })
-    return return_values(mut supply, mut code, own_convention, layout, returned)
+    Returns(call: planned, returned) => {
+      push_call(mut demand, mut code, own planned)
+      match returned {
+        Some(results) => leave_with(mut demand, mut code, results)
+        None => machine.Exit.Stop(traps: false)
+      }
+    }
   }
-  jump_to(mut supply, mut code, own target, convention, callee_layout, passed, callee_clobbers)
 }

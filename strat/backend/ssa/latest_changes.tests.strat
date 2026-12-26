@@ -1,0 +1,415 @@
+use backend.meaning
+use backend.scalar
+use backend.signature
+use backend.ssa
+use backend.ssa.exposure
+use backend.ssa.memory
+use backend.ssa.sites
+use backend.symbol
+use support.tables
+
+let word: scalar.Scalar = meaning.word
+let pointer: scalar.Scalar = scalar.Scalar.Pointer
+
+fn ids[Of](indices: List[UInt64]) -> List[tables.Id[Of]] { indices.map(fn(index) { tables.Id(index) }) }
+
+fn node(operator: own ssa.Operator, operands: List[UInt64]) -> ssa.Node { ssa.Node(own operator, operands: ids(operands)) }
+
+fn load(address: UInt64) -> ssa.Node { node(ssa.Operator.Load(ssa.Loaded.weakest(word)), [address]) }
+
+fn load_outward(address: UInt64) -> ssa.Node { node(ssa.Operator.Load(ssa.Loaded.Outward), [address]) }
+
+fn store(address: UInt64) -> ssa.Node { node(ssa.Operator.Store(word), [address, 2]) }
+
+fn field(address: UInt64, offset: Int64) -> ssa.Node { node(ssa.Operator.FieldAddress(offset), [address]) }
+
+fn element(address: UInt64, index: UInt64) -> ssa.Node { node(ssa.Operator.ElementAddress(stride: 8), [address, index]) }
+
+fn add_one(value: UInt64) -> ssa.Node {
+  node(ssa.Operator.Binary(meaning.Binary.OnIntegers(operator: meaning.IntegerBinary.Add, width: scalar.Width.Bits64)), [value, 4])
+}
+
+fn block(parameters: List[UInt64], effects: List[UInt64], kind: own ssa.ExitKind, operands: List[UInt64], edges: List[(UInt64, List[UInt64])]) -> ssa.Block {
+  ssa.Block(parameters: ids(parameters), effects: ids(effects), exit: ssa.Exit(
+    own kind, operands: ids(operands), edges: edges.map(fn((target, arguments)) { ssa.Edge(target: tables.Id(target), arguments: ids(arguments)) }),
+  ))
+}
+
+fn jump(effects: List[UInt64], target: UInt64) -> ssa.Block { block([], effects, ssa.ExitKind.Jump, [], [(target, [])]) }
+
+fn branch(effects: List[UInt64], yes: UInt64, no: UInt64) -> ssa.Block { block([], effects, ssa.ExitKind.Branch, [3], [(yes, []), (no, [])]) }
+
+fn end(effects: List[UInt64]) -> ssa.Block { block([], effects, ssa.ExitKind.Return, [], []) }
+
+type ReadValue(node: UInt64, type: scalar.Scalar)
+
+fn read_without_effect(values: List[ReadValue]) -> ssa.Node {
+  let outcome = signature.Outcome.Returns([])
+  let described = signature.Signature.create(signature.Convention.Native, values.map(fn(value) { value.type }), outcome)
+  let reader = signature.Function.Defined(symbol: symbol.Symbol.Item(high: 0, low: 9), signature: own described)
+  node(ssa.Operator.Call(callee: ssa.Callee.Named(own reader), site: None), values.map(fn(value) { value.node }))
+}
+
+fn normalize_with_readers(
+  described: signature.Signature, slots: List[ssa.Slot], nodes: List[ssa.Node], blocks: List[ssa.Block],
+) -> ssa.Function
+  uses Panic
+{
+  let find_type = fn(index: UInt64) {
+    match nodes[index].operator {
+      Argument(type, ..) | Constant(type, ..) => Some(type)
+      Load(loaded) => Some(loaded.scalar())
+      FieldAddress(_) => Some(pointer)
+      _ => None
+    }
+  }
+  var all = copy nodes
+  var read_blocks: List[ssa.Block] = []
+  for number, listed in blocks.enumerate() {
+    let defined_everywhere = if number == 0 {
+      List.generate(nodes.length(), fn(index) { index }).filter(fn(index) {
+        let (operator, operands) = nodes[index]
+        operator is Argument(..) | Constant(..) || (operator is FieldAddress(_) && nodes[operands[0].index].operator is Argument(..))
+      })
+    } else {
+      []
+    }
+    let loaded = listed.effects.map(fn(effect) { effect.index }).filter(fn(index) { nodes[index].operator is Load(..) })
+    let values = [defined_everywhere, loaded].flat_map(fn(indices) { copy indices }).filter_map(fn(index) {
+      find_type(index).map(fn(type) { ReadValue(node: index, type) })
+    })
+    var with_reader = copy listed
+    if !values.is_empty() {
+      mut with_reader.effects.push(tables.Id(all.length()))
+      mut all.push(read_without_effect(values))
+    }
+    mut read_blocks.push(own with_reader)
+  }
+  ssa.Function.normalize(ssa.UncheckedFunction(
+    signature: copy described, slots: tables.Table.from(copy slots), sites: sites.Sites.empty(), nodes: tables.Table.from(own all),
+    blocks: tables.Table.from(own read_blocks),
+  )).expect("the function is well formed")
+}
+
+fn define(nodes: List[ssa.Node], blocks: List[ssa.Block]) -> ssa.Function
+  uses Panic
+{
+  define_with(slots: [], nodes, blocks)
+}
+
+fn define_with(slots: List[ssa.Slot], nodes: List[ssa.Node], blocks: List[ssa.Block]) -> ssa.Function
+  uses Panic
+{
+  let types = [pointer, pointer, word, meaning.truth]
+  var all: List[ssa.Node] = []
+  for position, type in types.enumerate() { mut all.push(node(ssa.Operator.Argument(position, type), [])) }
+  mut all.push(node(ssa.Operator.Constant(type: word, bits: 1), []))
+  mut all.append(copy nodes)
+  let described = signature.Signature.create(signature.Convention.Native, types, signature.Outcome.Returns([]))
+  normalize_with_readers(described, slots, all, blocks)
+}
+
+fn find_change_seen_by(function: ssa.Function, load: UInt64) -> Change
+  uses Panic
+{
+  let effect: tables.Id[ssa.Node] = tables.Id(load)
+  if !function.nodes().has(effect) { Panic.crash("the load is missing") }
+  let changes = find_latest_changes(function, exposure.Exposures.of(function), counts: fn(kind) { !(kind is Read) })
+  let area = copy memory.list_accesses(function, effect)[0].area
+  changes.before(effect, area).expect("the load stands in the function")
+}
+
+fn by(effect: UInt64) -> Change { Change.By(tables.Id(effect)) }
+
+test "a load sees the latest store that may meet its bytes" uses Panic {
+  let nodes = [store(0), field(0, 8), store(6), load(0)]
+  assert find_change_seen_by(define(nodes, [end([5, 7, 8])]), 8) == by(5)
+  assert find_change_seen_by(define([store(0), store(1), load(0)], [end([5, 6, 7])]), 7) == by(6)
+}
+
+test "a load sees no store of a branch that it is not in" uses Panic {
+  let blocks = [branch([5], 1, 2), end([6]), end([7])]
+  assert find_change_seen_by(define([store(0), store(0), load(0)], blocks), 7) == by(5)
+}
+
+test "a load behind two branches sees their meeting only if one of them may change its bytes" uses Panic {
+  let blocks = [branch([5], 1, 2), jump([7], 3), jump([], 3), end([8])]
+  assert find_change_seen_by(define([store(0), field(0, 8), store(0), load(0)], blocks), 8) == Change.WherePathsMeet(tables.Id(3))
+  assert find_change_seen_by(define([store(0), field(0, 8), store(6), load(0)], blocks), 8) == by(5)
+}
+
+test "a change inside a nested branch reaches the outer meeting" uses Panic {
+  let blocks = [branch([], 1, 5), branch([], 2, 3), jump([5], 4), jump([], 4), jump([], 6), jump([], 6), end([6])]
+  assert find_change_seen_by(define([store(0), load(0)], blocks), 6) == Change.WherePathsMeet(tables.Id(6))
+}
+
+test "a load in a loop sees the stores of the round before" uses Panic {
+  let blocks = [jump([], 1), branch([5, 6], 1, 2), end([])]
+  assert find_change_seen_by(define([load(0), store(0)], blocks), 5) == Change.WherePathsMeet(tables.Id(1))
+}
+
+test "an element of this round is not told apart from one of the round before by its index" uses Panic {
+  let nodes = [node(ssa.Operator.Parameter(word), []), element(0, 5), field(6, 8), store(7), load(6), add_one(5)]
+  let blocks = [
+    block([], [], ssa.ExitKind.Jump, [], [(1, [2])]), block([5], [9, 8], ssa.ExitKind.Branch, [3], [(1, [10]), (2, [])]), end([]),
+  ]
+  assert find_change_seen_by(define(nodes, blocks), 9) == Change.WherePathsMeet(tables.Id(1))
+}
+
+test "a store to the memory that a list owns does not change the list" uses Panic {
+  let nodes = [load_outward(0), element(5, 2), store(6), field(0, 8), load(8)]
+  let blocks = [jump([], 1), branch([5, 9, 7], 1, 2), end([])]
+  assert find_change_seen_by(define(nodes, blocks), 9) == Change.AtStart
+}
+
+test "a store through a loaded pointer does not reach a slot that nobody else knows" uses Panic {
+  let share = fn(stores_address: Bool) {
+    let shared: List[ssa.Node] = if stores_address { [node(ssa.Operator.Store(pointer), [1, 6])] } else { [store(1)] }
+    let nodes = [
+      node(ssa.Operator.Begin(tables.Id(0)), []), node(ssa.Operator.SlotAddress(tables.Id(0)), []), store(6),
+      copy shared[0], node(ssa.Operator.Load(ssa.Loaded.weakest(pointer)), [0]), store(9), load(6),
+    ]
+    define_with(slots: [ssa.Slot(bytes: 8, alignment: 8)], nodes, [end([5, 7, 8, 9, 10, 11])])
+  }
+  assert find_change_seen_by(share(true), 11) == by(10)
+  assert find_change_seen_by(share(false), 11) == by(7)
+}
+
+test "a load behind a pointer that was replaced is of another buffer" uses Panic {
+  let nodes = [load_outward(0), load(5), node(ssa.Operator.Store(pointer), [0, 1]), load_outward(0), load(8)]
+  let function = define(nodes, [end([5, 6, 7, 8, 9])])
+  let addresses: List[tables.Id[ssa.Node]] = [tables.Id(5), tables.Id(8)]
+  let objects = addresses.map(fn(address) {
+    if function.nodes().has(address) { function.describe_address(address).object } else { memory.Object.Outside }
+  })
+  assert objects[0] != objects[1]
+}
+
+test "a store through a loaded pointer does not reach an allocation that nobody else knows" uses Panic {
+  let allocated = node(ssa.Operator.Allocate(None), [4])
+  let nodes = [own allocated, store(5), node(ssa.Operator.Load(ssa.Loaded.weakest(pointer)), [0]), store(7), load(5)]
+  assert find_change_seen_by(define(nodes, [end([5, 6, 7, 8, 9])]), 9) == by(6)
+}
+
+fn declare_effect(described: mut signature.Signature, parameter: UInt64, path: List[signature.PathStep], extent: signature.Extent, access: signature.Access)
+  uses Panic
+{
+  let place = signature.Place(root: signature.Root.Parameter(parameter), path: copy path, extent)
+  if !signature.permits(place, access)
+    || !signature.is_bounded(place, described.parameters().length(), signature.result_count(described.outcome()))
+  {
+    Panic.crash("the effect is wrong")
+  }
+  mut described.add_effect(signature.Effect(own place, access))
+}
+
+fn change_beneath(changes_second: Bool) -> signature.Signature
+  uses Panic
+{
+  var described = signature.Signature.create(signature.Convention.Native, [pointer, pointer], signature.Outcome.Returns([]))
+  let contents = [signature.PathStep.Elements, signature.PathStep.Pointee]
+  declare_effect(mut described, parameter: 0, path: contents, signature.Extent.Reachable, signature.Access.FreePart)
+  if changes_second { declare_effect(mut described, parameter: 1, path: [], signature.Extent.Exact, signature.Access.Write) }
+  described
+}
+
+fn call(described: signature.Signature, passed: List[UInt64]) -> ssa.Node {
+  let callee = signature.Function.Defined(symbol: symbol.Symbol.Item(high: 0, low: 1), signature: copy described)
+  node(ssa.Operator.Call(callee: ssa.Callee.Named(own callee), site: None), passed)
+}
+
+test "a call changes only the bytes of its argument that the signature names" uses Panic {
+  var described = signature.Signature.create(signature.Convention.Native, [pointer, pointer], signature.Outcome.Returns([]))
+  let second_word = [signature.PathStep.Bytes(offset: 8, length: 8)]
+  declare_effect(mut described, parameter: 0, path: second_word, signature.Extent.Exact, signature.Access.Write)
+  let function = define([call(described, [0, 1]), load(0), field(0, 8), load(7)], [end([5, 6, 8])])
+  assert find_change_seen_by(function, 6) == Change.AtStart && find_change_seen_by(function, 8) == by(5)
+}
+
+fn call_in_loop(stored_address: Bool, called: ssa.Node, read: List[ssa.Node]) -> ssa.Function
+  uses Panic
+{
+  let shared = if stored_address { node(ssa.Operator.Store(pointer), [1, 6]) } else { store(1) }
+  var nodes = [
+    node(ssa.Operator.Begin(tables.Id(0)), []), node(ssa.Operator.SlotAddress(tables.Id(0)), []), node(ssa.Operator.Store(pointer), [6, 0]),
+    own shared, copy called,
+  ]
+  mut nodes.append_items(read)
+  let effects = List.generate(read.length(), fn(position) { position + 10 })
+  var round: List[UInt64] = [9]
+  mut round.append_items(effects)
+  define_with(
+    slots: [ssa.Slot(bytes: 8, alignment: 8)], nodes, [jump([5, 7, 8], 1), branch(round, 1, 2), end([])],
+  )
+}
+
+let reads_record: List[ssa.Node] = [load(6)]
+
+test "a call that changes memory behind the pointers of a record leaves the record as it is" uses Panic {
+  let function = call_in_loop(stored_address: false, call(change_beneath(changes_second: false), [6, 1]), reads_record)
+  assert find_change_seen_by(function, 10) == by(7)
+}
+
+test "a call may change a record behind a pointer if the address of the record is stored" uses Panic {
+  let function = call_in_loop(stored_address: true, call(change_beneath(changes_second: false), [6, 1]), reads_record)
+  assert find_change_seen_by(function, 10) == by(9)
+}
+
+test "a call may change a record that it receives as a second argument as well" uses Panic {
+  let function = call_in_loop(stored_address: false, call(change_beneath(changes_second: true), [6, 6]), reads_record)
+  assert find_change_seen_by(function, 10) == by(9)
+}
+
+test "a call may change the buffer that a record owns behind its pointer" uses Panic {
+  let function = call_in_loop(stored_address: false, call(change_beneath(changes_second: false), [6, 1]), [load_outward(6), load(10)])
+  assert find_change_seen_by(function, 10) == by(7)
+  assert !(find_change_seen_by(function, 11) is AtStart) && find_change_seen_by(function, 11) != by(7)
+}
+
+test "a call that follows the pointers of a record reads the record" uses Panic {
+  let function = call_in_loop(stored_address: false, call(change_beneath(changes_second: false), [6, 1]), reads_record)
+  let called: tables.Id[ssa.Node] = tables.Id(9)
+  if !function.nodes().has(called) { Panic.crash("the call is missing") }
+  let record = memory.Area.Part(memory.Object.Slot(tables.Id(0)))
+  assert memory.list_accesses(function, called).contains(memory.Access(kind: memory.AccessKind.Read, area: own record))
+}
+
+fn change_lent_slot(lent: UInt64) -> ssa.Function
+  uses Panic
+{
+  var described = signature.Signature.create(signature.Convention.Native, [pointer, pointer], signature.Outcome.Returns([]))
+  declare_effect(mut described, parameter: 0, path: [signature.PathStep.Elements], signature.Extent.Reachable, signature.Access.Write)
+  let slots = List.filled(ssa.Slot(bytes: 8, alignment: 8), count: 2)
+  let nodes = [
+    node(ssa.Operator.Begin(tables.Id(0)), []), node(ssa.Operator.Begin(tables.Id(1)), []), node(ssa.Operator.SlotAddress(tables.Id(0)), []),
+    node(ssa.Operator.SlotAddress(tables.Id(1)), []), store(8), call(described, [lent, 1]), load(8), load(7),
+  ]
+  define_with(slots, nodes, [end([5, 6, 9, 10, 11, 12])])
+}
+
+test "a call changes all that a lent slot reaches, and no other slot that nobody else knows" uses Panic {
+  assert find_change_seen_by(change_lent_slot(lent: 7), 11) == by(9)
+  assert find_change_seen_by(change_lent_slot(lent: 8), 11) == by(10)
+}
+
+fn describe_parameters(effects: List[(UInt64, List[signature.PathStep], signature.Extent, signature.Access)], aliased: Option[UInt64]) -> signature.Signature
+  uses Panic
+{
+  var described = signature.Signature.create(signature.Convention.Native, [pointer, pointer], signature.Outcome.Returns([]))
+  for (parameter, path, extent, access) in effects { declare_effect(mut described, parameter, path, extent, access) }
+  if aliased is Some(parameter) {
+    let place = signature.Place(root: signature.Root.Parameter(parameter), path: [], extent: signature.Extent.Reachable)
+    if !signature.is_bounded(place, described.parameters().length(), result_count: 0)
+      || !signature.is_bounded(signature.external_memory, described.parameters().length(), result_count: 0)
+    {
+      Panic.crash("the alias is wrong")
+    }
+    mut described.add_entry_alias(signature.Alias(first: own place, second: copy signature.external_memory))
+  }
+  described
+}
+
+let reads_first: (UInt64, List[signature.PathStep], signature.Extent, signature.Access) = (0, [], signature.Extent.Exact, signature.Access.Read)
+let changes_captured: (UInt64, List[signature.PathStep], signature.Extent, signature.Access) = (
+  0, [signature.PathStep.Elements, signature.PathStep.Pointee], signature.Extent.Reachable, signature.Access.FreePart,
+)
+
+fn read_after(described: signature.Signature, effects: List[ssa.Node]) -> Change
+  uses Panic
+{
+  var nodes = [node(ssa.Operator.Argument(position: 0, type: pointer), []), node(ssa.Operator.Argument(position: 1, type: pointer), []),
+    node(ssa.Operator.Constant(type: word, bits: 1), [])]
+  mut nodes.append_items(effects)
+  let last = nodes.length() - 1
+  let function = normalize_with_readers(described, slots: [], nodes, [end(List.generate(effects.length(), fn(index) { index + 3 }))])
+  find_change_seen_by(function, last)
+}
+
+let write_through_other: List[ssa.Node] = [store(1), load(0)]
+
+test "a parameter that is only read keeps its bytes when another pointer is written" uses Panic {
+  assert read_after(describe_parameters([reads_first], aliased: None), write_through_other) == Change.AtStart
+}
+
+test "a parameter that the function changes as well may change through another pointer" uses Panic {
+  let changes: (UInt64, List[signature.PathStep], signature.Extent, signature.Access) = (0, [signature.PathStep.Bytes(offset: 0, length: 8)], signature.Extent.Exact, signature.Access.Write)
+  assert read_after(describe_parameters([reads_first, changes], aliased: None), write_through_other) == by(3)
+}
+
+test "a parameter of which nothing is declared may change through another pointer" uses Panic {
+  assert read_after(describe_parameters([], aliased: None), write_through_other) == by(3)
+}
+
+test "a parameter that shares memory with something else may change through another pointer" uses Panic {
+  assert read_after(describe_parameters([reads_first], aliased: Some(0)), write_through_other) == by(3)
+}
+
+test "a call changes what a record that is only read points to, and not the record" uses Panic {
+  let described = describe_parameters([reads_first, changes_captured], aliased: None)
+  let calls = call(change_beneath(changes_second: false), [0, 1])
+  let captured = node(ssa.Operator.Load(ssa.Loaded.Address), [0])
+  assert read_after(described, [copy captured, copy calls, load(3)]) == by(4)
+  assert read_after(described, [own captured, own calls, load(0)]) == Change.AtStart
+}
+
+test "a call changes what it reaches from a record that is only read" uses Panic {
+  let reaches: (UInt64, List[signature.PathStep], signature.Extent, signature.Access) = (
+    0, [signature.PathStep.Elements], signature.Extent.Reachable, signature.Access.Write,
+  )
+  let captured = node(ssa.Operator.Load(ssa.Loaded.Address), [0])
+  let calls = call(describe_parameters([reaches], aliased: None), [0, 1])
+  let described = describe_parameters([reads_first, changes_captured], aliased: None)
+  assert read_after(described, [own captured, own calls, load(3)]) == by(4)
+}
+
+test "a call that writes all that a lent slot reaches changes the buffer that the slot holds" uses Panic {
+  let writes = describe_parameters([(0, [], signature.Extent.Reachable, signature.Access.Write)], aliased: None)
+  let nodes = [
+    node(ssa.Operator.Begin(tables.Id(0)), []), node(ssa.Operator.SlotAddress(tables.Id(0)), []), node(ssa.Operator.Store(pointer), [6, 0]),
+    load_outward(6), store(8), call(writes, [6, 1]), load(8),
+  ]
+  let function = define_with(slots: [ssa.Slot(bytes: 8, alignment: 8)], nodes, [end([5, 7, 8, 9, 10, 11])])
+  assert find_change_seen_by(function, 11) == by(10)
+}
+
+fn change_after_moving(moves: List[ssa.Node], effects: List[UInt64]) -> Change
+  uses Panic
+{
+  var nodes = [load_outward(0), field(5, 8), load_outward(6), field(7, 8)]
+  mut nodes.append_items(moves)
+  let link = nodes.length() + 5
+  mut nodes.append_items([load_outward(8), store(link), load(5)])
+  var listed: List[UInt64] = [5, 7]
+  mut listed.append_items(effects)
+  mut listed.append_items([link, link + 1, link + 2])
+  find_change_seen_by(define(nodes, [end(listed)]), link + 2)
+}
+
+test "a node that is stored beneath its successor is changed through the successor" uses Panic {
+  assert change_after_moving([node(ssa.Operator.Store(pointer), [8, 5])], [9]) == by(11)
+}
+
+test "a node whose address is copied beneath its successor is changed through the successor" uses Panic {
+  let moves = [node(ssa.Operator.Constant(type: word, bits: 8), []), node(ssa.Operator.Copy, [8, 0, 9])]
+  assert change_after_moving(moves, [10]) == by(12)
+}
+
+test "two buffers of one holder are not told apart, because the holder may have swapped them" uses Panic {
+  let nodes = [load_outward(0), field(0, 8), load_outward(6), store(7), load(5)]
+  assert find_change_seen_by(define(nodes, [end([5, 7, 8, 9])]), 9) == by(8)
+}
+
+test "a store two steps beneath an argument that is stored nowhere does not change the argument" uses Panic {
+  let nodes = [load_outward(0), load_outward(5), store(6), load(0)]
+  assert find_change_seen_by(define(nodes, [end([5, 6, 7, 8])]), 8) == Change.AtStart
+}
+
+test "a store two steps beneath an argument that is stored may change the argument" uses Panic {
+  let nodes = [load_outward(0), node(ssa.Operator.Store(pointer), [5, 0]), load_outward(5), store(7), load(0)]
+  assert find_change_seen_by(define(nodes, [end([5, 6, 7, 8, 9])]), 9) == by(8)
+}
+
+test "a store through a loaded pointer does not change the buffer that the pointer was loaded from, even if that buffer is stored" uses Panic {
+  let nodes = [load_outward(0), field(0, 64), node(ssa.Operator.Store(pointer), [6, 5]), load_outward(5), store(8), load(5)]
+  assert find_change_seen_by(define(nodes, [end([5, 7, 8, 9, 10])]), 10) == Change.AtStart
+}

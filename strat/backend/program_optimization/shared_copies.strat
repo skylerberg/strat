@@ -1,0 +1,500 @@
+use backend.program_optimization
+use backend.program_optimization.arguments as argument_facts
+use backend.program_optimization.binding
+use backend.program_optimization.direct_calls
+use backend.program_optimization.malformed
+use backend.program_optimization.price
+use backend.program_optimization.times
+use backend.routines
+use backend.ssa
+use backend.ssa.bills
+use backend.ssa.checking
+use backend.ssa.copy_price
+use backend.ssa.frequencies
+use backend.ssa.known_values
+use backend.symbol
+use schedule
+use standard.ordering
+use support.tables
+
+fn name_defect(
+  source: program_optimization.Source, checked: own Result[ssa.Function, checking.Defect],
+) -> Result[ssa.Function, malformed.MalformedFunction] {
+  malformed.in_function(source, malformed.at_step(malformed.Step.ShareCopies, own checked))
+}
+
+type Passed =
+  | Known(value: known_values.Known)
+  | Received(parameter: UInt64)
+  | Computed
+
+type Call(node: tables.Id[ssa.Node], callee: symbol.Symbol, place: Option[price.Place], arguments: List[Passed])
+
+type Member(definition: program_optimization.Definition, bill: bills.Bill, calls: List[Call])
+
+type Position(function: symbol.Symbol, parameter: UInt64)
+
+fn describe_passed(function: ssa.Function, node: tables.Id[ssa.Node], value: own known_values.Known) -> Passed {
+  if value is Number(_) | Static(..) | Record(..) { return Passed.Known(own value) }
+  if function.nodes().has(node) && function.nodes().at(node).operator is Argument(position, ..) { Passed.Received(position) } else { Passed.Computed }
+}
+
+fn Member.read(
+  definition: own program_optimization.Definition, own_symbol: symbol.Symbol, arguments: List[known_values.Known], records: mut known_values.Records,
+) -> Member
+  uses Panic
+{
+  let function = definition.function
+  let bill = bills.draw_up(function, frequencies.measure_blocks(function, own_symbol))
+  let known = if arguments.is_empty() {
+    copy bill.evaluated.values
+  } else {
+    known_values.evaluate(function, bill.prices.defined_in, arguments, records).values
+  }
+  let slots = argument_facts.describe_slots(function, bill, known, mut records)
+  let measured = times.measure_times(bill, function, time_of: fn(_) { 0.0 })
+  var calls: List[Call] = []
+  for (call, callee, block) in direct_calls.list_calls(function) {
+    let operands = function.nodes().entries()[call.index].operands
+    let arguments = operands.map(fn(operand) {
+      let value = match slots.describe(known[operand.index]) {
+        Record(record, offset, ..) if !records.is_empty(record) => known_values.Known.Record(record, offset, is_private: false)
+        Record(..) => known_values.Known.Varying
+        other => copy other
+      }
+      describe_passed(function, operand, own value)
+    })
+    let place = measured.find_place(bill, function, block)
+    mut calls.push(Call(node: call, callee, place, own arguments))
+  }
+  Member(own definition, own bill, own calls)
+}
+
+type Common =
+  | Unseen
+  | Same(value: known_values.Known)
+  | Several
+
+fn Common.meet(self, other: Common) -> Common {
+  match self, other {
+    Unseen, _ => copy other
+    _, Unseen => copy self
+    Same(first), Same(second) if first == second => copy self
+    _, _ => Common.Several
+  }
+}
+
+type CommonArguments(by_position: Map[Position, Common], forwards: Map[Position, List[Position]])
+
+fn CommonArguments.include(mut self, position: Position, argument: Common) -> Bool {
+  let Some(present) = mut self.by_position.get_mut(position) else { return false }
+  let joined = present.meet(argument)
+  if joined == present { return false }
+  present = own joined
+  true
+}
+
+fn CommonArguments.include_call(mut self, caller: symbol.Symbol, call: Call) {
+  for parameter, argument in call.arguments.enumerate() {
+    let target = Position(function: call.callee, parameter)
+    match argument {
+      Known(value) => { let _ = mut self.include(target, Common.Same(copy value)) }
+      Received(received) if self.by_position.contains(Position(function: caller, parameter: received)) =>
+        mut self.forwards.get_or_insert(Position(function: caller, parameter: received), default: []).push(target)
+      Received(_) | Computed => { let _ = mut self.include(target, Common.Several) }
+    }
+  }
+}
+
+fn CommonArguments.include_tail_calls(mut self, caller: ssa.Function) {
+  for (exit, ..) in caller.blocks().entries() {
+    let TailCall(callee, ..) = exit.kind else { continue }
+    let Some(called) = callee.defined_symbol() else { continue }
+    for parameter in 0..exit.operands.length() { let _ = mut self.include(Position(function: called, parameter), Common.Several) }
+  }
+}
+
+fn CommonArguments.propagate(mut self)
+  uses RunForever
+{
+  var pending: List[Position] = []
+  for source in self.forwards.keys() { mut pending.push(source) }
+  while mut pending.try_pop() is Some(source) {
+    let passed = (copy self.by_position.get(source)).unwrap_or(Common.Several)
+    for target in (copy self.forwards.get(source)).unwrap_or([]) { if mut self.include(target, passed) { mut pending.push(target) } }
+  }
+}
+
+fn list_received(count: UInt64, find: fn(UInt64) -> Option[known_values.Known]) -> List[known_values.Known] {
+  List.generate(count, fn(parameter) { find(parameter).unwrap_or(known_values.Known.Varying) })
+}
+
+fn can_bind(function: ssa.Function, demand: price.Demand) -> Bool
+  cost allocations == 0
+{
+  !demand.is_retained && function.signature().convention() is Native | Cold
+}
+
+fn find_common_arguments(members: Map[symbol.Symbol, Member], demands: Map[symbol.Symbol, price.Demand]) -> CommonArguments
+  uses RunForever
+{
+  var common = CommonArguments(by_position: [:], forwards: [:])
+  for function, (definition: (function: body, ..), ..) in members {
+    if demands.get(function) is Some(demand) && can_bind(body, demand) {
+      for parameter in 0..body.signature().parameters().length() { mut common.by_position.insert(Position(function, parameter), Common.Unseen) }
+    }
+  }
+  for caller, (definition: (function: body, ..), calls, ..) in members {
+    for call in calls { mut common.include_call(caller, call) }
+    mut common.include_tail_calls(body)
+  }
+  mut common.propagate()
+  own common
+}
+
+fn Passed.rename(own self, names: List[tables.Id[known_values.Record]]) -> Passed
+  uses Panic
+{
+  match own self {
+    Known(value: Record(record, offset, is_private)) => Passed.Known(known_values.Known.Record(record: names[record.index], offset, is_private))
+    other => own other
+  }
+}
+
+type Reading(member: Member, records: known_values.Records)
+
+fn Reading.join(own self, records: mut known_values.Records) -> Member
+  uses Panic
+{
+  let (member, records: own_records) = own self
+  let names = mut records.include(own own_records)
+  if names.is_empty() { return own member }
+  let (definition, bill, calls) = own member
+  var renamed: List[Call] = List.with_capacity(calls.length())
+  for (node, callee, place, arguments) in own calls {
+    var passed: List[Passed] = List.with_capacity(arguments.length())
+    for argument in own arguments { mut passed.push((own argument).rename(names)) }
+    mut renamed.push(Call(node, callee, own place, arguments: own passed))
+  }
+  Member(own definition, own bill, calls: own renamed)
+}
+
+type Unclean(name: symbol.Symbol, source: program_optimization.Source, function: ssa.Function)
+
+type Cleaned(name: symbol.Symbol, outcome: Result[Reading, malformed.MalformedFunction])
+
+fn clean_all(
+  members: mut Map[symbol.Symbol, Member], records: mut known_values.Records, unclean: own List[Unclean], worker_count: UInt64,
+  clean: (fn(symbol.Symbol, own program_optimization.Source, own ssa.Function) -> Result[program_optimization.Definition, malformed.MalformedFunction] uses Panic),
+) -> Result[Unit, malformed.MalformedFunction]
+  uses Panic, RunForever, Tasks
+{
+  let outcomes = schedule.run_each(
+    own unclean, worker_count, weigh: fn(waiting) { waiting.function.nodes().length() },
+    work: fn(waiting) {
+      let (name, source, function) = own waiting
+      Cleaned(name, outcome: clean(name, own source, own function).map(fn(definition) {
+        var own_records = known_values.Records.empty()
+        let member = Member.read(own definition, name, arguments: [], mut own_records)
+        Reading(own member, records: own own_records)
+      }))
+    },
+  )
+  for (name, outcome) in own outcomes {
+    let reading = own outcome?
+    mut members.insert(name, (own reading).join(mut records))
+  }
+  Ok(Unit)
+}
+
+fn list_bound(
+  members: Map[symbol.Symbol, Member], common: CommonArguments, records: known_values.Records,
+) -> Result[List[Unclean], malformed.MalformedFunction]
+  uses Panic
+{
+  var bound: List[Unclean] = []
+  for name, member in members {
+    let arguments = list_received(member.definition.function.signature().parameters().length(), fn(parameter) {
+      if common.by_position.get(Position(function: name, parameter)) is Some(Same(value)) { Some(copy value) } else { None }
+    })
+    if arguments.all(fn(argument) { argument is Varying }) { continue }
+    let function = name_defect(member.definition.source, binding.bind(copy member.definition.function, arguments, records))?
+    mut bound.push(Unclean(name, source: copy member.definition.source, own function))
+  }
+  Ok(own bound)
+}
+
+type Benefit(saved_steps: Float64, bytes: Float64, rounds_around: Float64)
+
+let no_benefit: Benefit = Benefit(saved_steps: 0.0, bytes: 0.0, rounds_around: 1.0)
+
+fn Benefit.gain(self) -> Float64
+  cost allocations == 0
+{
+  self.saved_steps * self.rounds_around
+}
+
+type Forward(source: Position, target: Position, rounds_around: Float64)
+
+type Benefits(within: Map[Position, Benefit], beneath: Map[Position, Benefit])
+
+fn benefit_of(benefits: Map[Position, Benefit], position: Position) -> Benefit
+  cost allocations == 0
+{
+  if benefits.get(position) is Some(benefit) { benefit } else { no_benefit }
+}
+
+fn Benefits.offer(mut self, forward: Forward, bytes_of_target: Float64) -> Bool {
+  let (within, beneath) = (benefit_of(self.within, forward.target), benefit_of(self.beneath, forward.target))
+  let received = if beneath.gain() > within.gain() { beneath } else { within }
+  if received.gain() <= 0.0 { return false }
+  let bytes_of_copy = if forward.source.function == forward.target.function { 0.0 } else { bytes_of_target }
+  let offered = Benefit(
+    saved_steps: received.saved_steps, bytes: bytes_of_copy + beneath.bytes, rounds_around: ordering.max(received.rounds_around, forward.rounds_around),
+  )
+  if offered.gain() <= benefit_of(self.beneath, forward.source).gain() { return false }
+  mut self.beneath.insert(forward.source, offered)
+  true
+}
+
+fn list_forwards(members: Map[symbol.Symbol, Member]) -> List[Forward] {
+  var forwards: List[Forward] = []
+  for caller, (calls, ..) in members {
+    for (callee, place, arguments, ..) in calls {
+      let Some((rounds_around, ..)) = place else { continue }
+      for parameter, argument in arguments.enumerate() {
+        if argument is Received(received) {
+          mut forwards.push(Forward(
+            source: Position(function: caller, parameter: received), target: Position(function: callee, parameter),
+            rounds_around: if callee == caller { 1.0 } else { rounds_around },
+          ))
+        }
+      }
+    }
+  }
+  own forwards
+}
+
+fn list_constant_positions(members: Map[symbol.Symbol, Member], forwards: List[Forward]) -> List[Position]
+  uses RunForever
+{
+  var targets: Map[Position, List[Position]] = [:]
+  for (source, target, ..) in forwards { mut targets.get_or_insert(source, default: []).push(target) }
+  var pending: List[Position] = []
+  for _, (calls, ..) in members {
+    for (callee, arguments, ..) in calls {
+      for parameter, argument in arguments.enumerate() { if argument is Known(_) { mut pending.push(Position(function: callee, parameter)) } }
+    }
+  }
+  var reached: Set[Position] = []
+  var listed: List[Position] = []
+  while mut pending.try_pop() is Some(position) {
+    if !mut reached.insert_new(position) { continue }
+    mut listed.push(position)
+    if targets.get(position) is Some(passed) { mut pending.append_items(passed) }
+  }
+  own listed
+}
+
+fn find_benefits(members: Map[symbol.Symbol, Member], records: known_values.Records) -> Benefits
+  uses Panic, RunForever
+{
+  let forwards = list_forwards(members)
+  var by_target: Map[Position, List[Forward]] = [:]
+  for forward in forwards { mut by_target.get_or_insert(forward.target, default: []).push(forward) }
+  var benefits = Benefits(within: [:], beneath: [:])
+  var pending: List[Position] = []
+  for position in list_constant_positions(members, forwards) {
+    let Some((definition: (function, ..), bill, ..)) = members.get(position.function) else { continue }
+    let arguments = list_received(function.signature().parameters().length(), fn(parameter) {
+      if parameter == position.parameter { Some(known_values.Known.Constant) } else { None }
+    })
+    let (bytes, saved_steps) = bill.estimate(function, arguments, records)
+    if saved_steps > 0.0 {
+      mut benefits.within.insert(position, Benefit(saved_steps, bytes, rounds_around: 1.0))
+      mut pending.push(position)
+    }
+  }
+  while mut pending.try_pop() is Some(target) {
+    let bytes = members[target.function].bill.bytes
+    for forward in by_target.get(target).unwrap_or([]) { if mut benefits.offer(forward, bytes) { mut pending.push(forward.source) } }
+  }
+  own benefits
+}
+
+type Target(arguments: List[known_values.Known], function: symbol.Symbol)
+
+fn Target.count_bound(self) -> UInt64 { self.arguments.count_where(fn(argument) { !(argument is Varying) }) }
+
+fn Target.serves(self, call: Call) -> Bool {
+  self.arguments.length() == call.arguments.length() && self.arguments.zip(call.arguments).all(fn((bound, passed)) {
+    bound is Varying || (passed is Known(value) && value == bound)
+  })
+}
+
+type Key(original: symbol.Symbol, arguments: List[known_values.Known])
+
+type Family(targets: List[Target], growth: Float64)
+
+type Binding(key: Key, bytes: Float64, bytes_beneath: Float64, saved_steps: Float64)
+
+fn Binding.copied(self) -> price.Copy
+  cost allocations == 0
+{
+  price.Copy.beside_original(bytes: self.bytes + self.bytes_beneath, saved_steps: self.saved_steps)
+}
+
+fn Benefits.describe_binding(self, key: own Key, original: Member, records: known_values.Records) -> Binding
+  uses Panic
+{
+  var (bytes, saved_steps) = original.bill.estimate(original.definition.function, key.arguments, records)
+  var bytes_beneath: Float64 = 0.0
+  for parameter, argument in key.arguments.enumerate() {
+    if argument is Varying { continue }
+    let beneath = benefit_of(self.beneath, Position(function: key.original, parameter))
+    saved_steps += beneath.gain()
+    bytes_beneath = ordering.max(bytes_beneath, beneath.bytes)
+  }
+  Binding(own key, bytes, bytes_beneath, saved_steps)
+}
+
+fn pays_when_busiest(copied: price.Copy) -> Bool
+  cost allocations == 0
+{
+  copied.measure_surplus(copied.measure_worth(price.busiest)) is Some(_)
+}
+
+fn Benefits.choose_binding(self, passed: own Key, original: Member, records: known_values.Records) -> Binding
+  uses Panic
+{
+  let count = passed.arguments.length()
+  var bound = self.describe_binding(own passed, original, records)
+  for parameter in 0..count {
+    if bound.key.arguments.get(parameter) is Some(Varying) | None { continue }
+    let arguments = list_received(count, fn(other) { if other == parameter { None } else { copy bound.key.arguments.get(other) } })
+    let without = self.describe_binding(Key(original: bound.key.original, own arguments), original, records)
+    let for_argument = price.Copy.beside_original(bytes: bound.bytes + bound.bytes_beneath, saved_steps: bound.saved_steps - without.saved_steps)
+    if !pays_when_busiest(for_argument) && pays_when_busiest(without.copied()) { bound = own without }
+  }
+  own bound
+}
+
+type Copies(
+  benefits: Benefits, families: Map[symbol.Symbol, Family], bindings: Map[Key, Binding], worths: Map[Key, Float64], created: Set[Key],
+)
+
+fn Copies.request(mut self, call: Call, original: Member, records: known_values.Records) -> Option[Target]
+  uses Panic
+{
+  let place = call.place?
+  let arguments = list_received(call.arguments.length(), fn(parameter) {
+    let position = Position(function: call.callee, parameter)
+    let has_benefit = self.benefits.within.contains(position) || self.benefits.beneath.contains(position)
+    if has_benefit && call.arguments.get(parameter) is Some(Known(value)) { Some(copy value) } else { None }
+  })
+  if arguments.all(fn(argument) { argument is Varying }) { return None }
+  let passed = Key(original: call.callee, own arguments)
+  if !self.bindings.contains(passed) {
+    let chosen = self.benefits.choose_binding(copy passed, original, records)
+    mut self.bindings.insert(copy passed, own chosen)
+  }
+  let binding = copy self.bindings[passed]
+  let copied = binding.copied()
+  let (key, bytes, ..) = own binding
+  if self.created.contains(key) { return None }
+  let worth = mut self.worths.get_or_insert(copy key, default: 0.0)
+  worth += copied.measure_worth(place)
+  let family = mut self.families.get_or_insert(call.callee, default: Family(targets: [], growth: 0.0))
+  let grown = family.growth + bytes
+  if grown > copy_price.limit_growth(original.bill.bytes) || copied.measure_surplus(worth) is None { return None }
+  let target = Target(arguments: copy key.arguments, function: symbol.derive_symbol("specialize", call.callee, offset: family.targets.length()))
+  mut family.targets.push(copy target)
+  family.growth = grown
+  mut self.created.insert(own key)
+  Some(own target)
+}
+
+type Waiting(name: symbol.Symbol, member: Member)
+
+fn copy_callees(
+  caller: Member, originals: Map[symbol.Symbol, Member], copies: mut Copies, records: mut known_values.Records,
+  clean: (fn(symbol.Symbol, own program_optimization.Source, own ssa.Function) -> Result[program_optimization.Definition, malformed.MalformedFunction] uses Panic),
+) -> Result[List[Waiting], malformed.MalformedFunction]
+  uses Panic
+{
+  var created: List[Waiting] = []
+  for call in caller.calls {
+    let Some(original) = originals.get(call.callee) else { continue }
+    if routines.is_buffer_routine(call.callee) { continue }
+    let Some((arguments, function: name)) = mut copies.request(call, original, records) else { continue }
+    let function = name_defect(original.definition.source, binding.bind(copy original.definition.function, arguments, records))?
+    let copied = clean(name, copy original.definition.source, own function)?
+    mut created.push(Waiting(name, member: Member.read(own copied, name, arguments, mut records)))
+  }
+  Ok(own created)
+}
+
+fn retarget_calls(
+  member: own Member, families: Map[symbol.Symbol, List[Target]],
+) -> Result[program_optimization.Definition, malformed.MalformedFunction] {
+  let (definition, calls, ..) = own member
+  var targets: Map[tables.Id[ssa.Node], symbol.Symbol] = [:]
+  for call in calls {
+    if families.get(call.callee) is Some(listed) && listed.find(fn(target) { target.serves(call) }) is Some(target) {
+      mut targets.insert(call.node, target.function)
+    }
+  }
+  if targets.is_empty() { return Ok(own definition) }
+  let (source, function, ..) = own definition
+  var draft = (own function).edit()
+  for call, target in targets {
+    if draft.nodes().has(call) { mut draft.restate(call, direct_calls.call_instead(draft.nodes().at(call), target)) }
+  }
+  let changed = name_defect(source, (own draft).finish().map(fn(finished) { (own finished).into_function() }))?
+  Ok(program_optimization.Definition.of(own source, own changed))
+}
+
+type Retargeted(name: symbol.Symbol, outcome: Result[program_optimization.Definition, malformed.MalformedFunction])
+
+public fn share_copies(
+  functions: own Map[symbol.Symbol, program_optimization.Definition], demands: Map[symbol.Symbol, price.Demand], worker_count: UInt64,
+  clean: (fn(symbol.Symbol, own program_optimization.Source, own ssa.Function) -> Result[program_optimization.Definition, malformed.MalformedFunction] uses Panic),
+) -> Result[Map[symbol.Symbol, program_optimization.Definition], malformed.MalformedFunction]
+  uses Panic, RunForever, Tasks
+{
+  var unclean: List[Unclean] = List.with_capacity(functions.length())
+  for (name, (source, function, ..)) in own functions { mut unclean.push(Unclean(name, own source, own function)) }
+  var records = known_values.Records.empty()
+  var members: Map[symbol.Symbol, Member] = Map.with_capacity(unclean.length())
+  clean_all(mut members, mut records, own unclean, worker_count, clean)?
+  let bound = list_bound(members, find_common_arguments(members, demands), records)?
+  clean_all(mut members, mut records, own bound, worker_count, clean)?
+  var copies = Copies(benefits: find_benefits(members, records), families: [:], bindings: [:], worths: [:], created: [])
+  var created: List[Waiting] = []
+  for _, caller in members { mut created.append(own copy_callees(caller, members, mut copies, mut records, clean)?) }
+  var position: UInt64 = 0
+  while position < created.length() {
+    let further = copy_callees(created[position].member, members, mut copies, mut records, clean)?
+    mut created.append(own further)
+    position += 1
+  }
+  var families: Map[symbol.Symbol, List[Target]] = Map.with_capacity(copies.families.length())
+  for (callee, (targets, ..)) in own copies.families {
+    var ordered = own targets
+    mut ordered.sort_by_key_stable(fn(target) { UInt64.maximum - target.count_bound() })
+    mut families.insert(callee, own ordered)
+  }
+  var waiting: List[Waiting] = List.with_capacity(members.length() + created.length())
+  for (name, member) in own members { mut waiting.push(Waiting(name, own member)) }
+  mut waiting.append(own created)
+  let outcomes = schedule.run_each(
+    own waiting, worker_count, weigh: fn(caller) { caller.member.calls.length() + 1 },
+    work: fn(caller) {
+      let (name, member) = own caller
+      Retargeted(name, outcome: retarget_calls(own member, families))
+    },
+  )
+  var retargeted: Map[symbol.Symbol, program_optimization.Definition] = Map.with_capacity(outcomes.length())
+  for (name, outcome) in own outcomes { mut retargeted.insert(name, own outcome?) }
+  Ok(own retargeted)
+}

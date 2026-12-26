@@ -1,0 +1,270 @@
+use core
+use core.identity
+use core.types
+use mir.mir
+use mir.signature
+use specialization
+use support.language
+
+let panic_capability: types.Capability = types.Capability.Builtin(language.BuiltinCapability.Panic)
+
+public type Reception(received: List[types.Capability], withheld: List[types.Capability])
+
+fn list_capabilities(uses: types.CapabilitySet) -> List[types.Capability] {
+  uses.members.map(fn(requirement) { copy requirement.capability })
+}
+
+public fn Reception.of_instance(definitions: core.Program, instance: specialization.Instance) -> Reception
+  uses Panic
+{
+  var received = list_capabilities(instance.list_received_uses(definitions))
+  if signature.find_implemented(definitions, instance) is Some(provision) {
+    for capability in identity.list_protocol(provision.capability) { mut received.push(types.Capability.Named(capability)) }
+  }
+  Reception(own received, withheld: copy instance.withheld)
+}
+
+type Provision(capabilities: List[types.Capability], enclosing: Option[UInt64])
+
+type Visible(reception: view Reception, provisions: List[Provision], innermost: Option[UInt64])
+
+fn Visible.holds(self, capability: types.Capability) -> Bool
+  uses Panic, RunForever
+{
+  var next = self.innermost
+  while next is Some(index) {
+    if self.provisions[index].capabilities.contains(capability) { return true }
+    next = self.provisions[index].enclosing
+  }
+  self.reception.received.contains(capability)
+}
+
+fn Visible.is_withheld(self, capability: types.Capability) -> Bool
+  uses Panic, RunForever
+{
+  self.reception.withheld.contains(capability) && !self.holds(capability)
+}
+
+fn Visible.withholds_tasks(self) -> Bool
+  uses Panic, RunForever
+{
+  self.reception.withheld.any(fn(capability) { capability.is_tasks() && !self.holds(capability) })
+}
+
+fn Visible.needs_withheld(self, uses: types.CapabilitySet) -> Bool
+  uses Panic, RunForever
+{
+  uses.members.any(fn(requirement) { requirement.condition is Always && self.is_withheld(requirement.capability) })
+}
+
+fn Visible.list_withheld(self, uses: types.CapabilitySet) -> List[types.Capability]
+  uses Panic, RunForever
+{
+  uses.members.filter_map(fn(requirement) {
+    if requirement.condition is UnlessValues && !self.holds(requirement.capability) {
+      Some(copy requirement.capability)
+    } else {
+      None
+    }
+  })
+}
+
+fn Visible.start_provide(mut self, provided: List[mir.Provided]) {
+  let capabilities = provided.flat_map(fn(provider) {
+    provider.provides.map(fn(provision) { types.Capability.Named(provision.capability) })
+  })
+  let index = self.provisions.length()
+  mut self.provisions.push(Provision(own capabilities, enclosing: self.innermost))
+  self.innermost = Some(index)
+}
+
+fn Visible.end_provide(mut self)
+  uses Panic
+{
+  let index = self.innermost.expect("a provision ends outside of its scope")
+  self.innermost = self.provisions[index].enclosing
+}
+
+type Reachability = Reachable | Unreachable
+
+fn Visible.settle_callee(self, callee: mut mir.Callee) -> Reachability
+  uses Panic, RunForever
+  ensures identical(callee.target, old(callee.target))
+{
+  if self.needs_withheld(callee.uses) { return Reachability.Unreachable }
+  callee.withheld = self.list_withheld(callee.uses)
+  Reachability.Reachable
+}
+
+fn Visible.settle_statement(
+  mut self, definitions: core.Program, statement: mut mir.Statement[mir.Executable],
+) -> Reachability
+  uses Panic, RunForever
+{
+  match mut statement.kind {
+    Run(Call(call, ..)) => return self.settle_callee(mut call.callee)
+    Run(ProvideStart(provided, ..)) => {
+      for provider in provided {
+        for provision in provider.provides {
+          if self.needs_withheld(signature.list_captured(definitions, provision)) {
+            return Reachability.Unreachable
+          }
+        }
+      }
+      mut self.start_provide(provided)
+    }
+    Run(ProvideEnd) => mut self.end_provide()
+    _ => {}
+  }
+  Reachability.Reachable
+}
+
+fn Visible.settle_terminator(self, terminator: mut mir.Terminator) -> Reachability
+  uses Panic, RunForever
+{
+  match mut terminator {
+    For(head) => {
+      if head.loop.schedule is Concurrent(..) && self.withholds_tasks() { return Reachability.Unreachable }
+      if mut head.iteration is Pull(next, ..) { return self.settle_callee(mut next) }
+    }
+    Fork(..) => if self.withholds_tasks() { return Reachability.Unreachable }
+    _ => {}
+  }
+  Reachability.Reachable
+}
+
+fn find_place(operand: view mir.Operand) -> Option[view mir.Place] {
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => Some(place)
+    Immediate(..) => None
+  }
+}
+
+fn list_read_places(statement: mir.Statement[mir.Executable]) -> List[mir.Place] {
+  var operands: List[view mir.Operand] = []
+  match statement.kind {
+    Run(Call(call, ..)) => {
+      if call.callee.target is Indirect(function) { mut operands.push(function) }
+      for argument in call.arguments { if !argument.is_proof { mut operands.push(argument.value) } }
+    }
+    Run(ProvideStart(provided, ..)) => for provider in provided { mut operands.push(provider.value) }
+    _ => {}
+  }
+  operands.filter_map(fn(operand) { find_place(operand).map(fn(place) { copy place }) })
+}
+
+fn stop_before(block: mut mir.BasicBlock[mir.Executable], step: UInt64)
+  requires step < block.statements.length()
+{
+  let origin = block.statements[step].origin
+  let read = list_read_places(block.statements[step])
+  mut block.statements.truncate(step)
+  mut block.statements.push(mir.Statement(kind: mir.StatementKind.Added(mir.Executable.Locate(own read)), origin))
+}
+
+fn always_completes(statement: mir.Statement[mir.Executable]) -> Bool {
+  match statement.kind {
+    Run(Assert(..)) => false
+    Run(Call(call, ..)) => call.callee.uses.members.all(fn(requirement) {
+      call.callee.withheld.contains(requirement.capability)
+    })
+    _ => true
+  }
+}
+
+fn stop(block: mut mir.BasicBlock[mir.Executable], can_panic: Bool) -> Bool {
+  while !can_panic && block.statements.last() is Some(statement) && always_completes(statement)
+    decreases block.statements.length()
+  {
+    let _ = mut block.statements.pop()
+  }
+  block.points = []
+  block.terminator = mir.Terminator.Unreachable
+  block.statements.is_empty()
+}
+
+fn only_leads_to(block: mir.BasicBlock[mir.Executable], unreachable_blocks: List[Bool]) -> Bool {
+  if !(block.terminator is Goto(_) | Branch(..) | Switch(_) | SwitchValue(_)) { return false }
+  var is_unreachable = true
+  block.terminator.visit_direct_successors(fn(target) modifies is_unreachable {
+    is_unreachable = is_unreachable && unreachable_blocks.get(target) == Some(true)
+  })
+  is_unreachable
+}
+
+type Arrival = Unreached | Reached(innermost: Option[UInt64])
+
+fn settle_blocks(
+  definitions: core.Program, blocks: mut List[mir.BasicBlock[mir.Executable]], reception: Reception,
+) -> Bool
+  uses Panic, RunForever
+{
+  var visible = Visible(reception, provisions: [], innermost: None)
+  var arrivals: List[Arrival] = List.filled(Arrival.Unreached, count: blocks.length())
+  arrivals[mir.entry_block] = Arrival.Reached(innermost: None)
+  var is_stopped: List[Bool] = List.filled(false, count: blocks.length())
+  for index in 0..blocks.length() {
+    let Reached(entered) = arrivals[index] else { continue }
+    visible.innermost = entered
+    var reached: UInt64 = 0
+    while reached < blocks[index].statements.length() {
+      if mut visible.settle_statement(definitions, mut blocks[index].statements[reached]) is Unreachable { break }
+      reached += 1
+    }
+    if reached < blocks[index].statements.length() {
+      stop_before(mut blocks[index], reached)
+      is_stopped[index] = true
+    } else if visible.settle_terminator(mut blocks[index].terminator) is Unreachable {
+      is_stopped[index] = true
+    } else {
+      let innermost = visible.innermost
+      blocks[index].terminator.visit_direct_successors(fn(target) modifies arrivals {
+        arrivals[target] = Arrival.Reached(innermost)
+      })
+    }
+  }
+  if !is_stopped.contains(true) { return false }
+  let can_panic = reception.received.contains(panic_capability)
+  var unreachable_blocks: List[Bool] = List.filled(false, count: blocks.length())
+  for distance in 1..=blocks.length() {
+    let index = blocks.length() - distance
+    if is_stopped[index] || (!can_panic && only_leads_to(blocks[index], unreachable_blocks)) {
+      unreachable_blocks[index] = stop(mut blocks[index], can_panic)
+    }
+  }
+  true
+}
+
+fn settle_body(
+  definitions: core.Program, body: own mir.Body[mir.Executable], reception: Reception,
+) -> mir.Body[mir.Executable]
+  uses Panic, RunForever
+{
+  var (parameters, locals, blocks) = own body
+  if settle_blocks(definitions, mut blocks, reception) {
+    var stopped: List[Option[mir.BasicBlock[mir.Executable]]] = List.with_capacity(blocks.length())
+    for block in own blocks { mut stopped.push(Some(own block)) }
+    blocks = mir.canonicalize(own stopped)
+  }
+  mir.Body.from_fields(own parameters, own locals, own blocks).unwrap_or_else(
+    fn(message) { Panic.crash("compiler bug in MIR: ${message}") },
+  )
+}
+
+internal fn settle_graph(
+  definitions: core.Program, graph: own mir.Graph[mir.Executable], reception: Reception,
+) -> mir.Graph[mir.Executable]
+  uses Panic, RunForever
+{
+  let (root, lambdas) = own graph
+  var settled: List[mir.LambdaBody[mir.Executable]] = List.with_capacity(lambdas.length())
+  for lambda in own lambdas {
+    let (body, captures, function_type) = own lambda
+    let entered = Reception(received: list_capabilities(function_type.effects.capabilities), withheld: [])
+    mut settled.push(
+      mir.LambdaBody.from_fields(settle_body(definitions, own body, entered), own captures, own function_type)
+        .unwrap_or_else(fn(message) { Panic.crash("compiler bug in MIR: ${message}") }),
+    )
+  }
+  mir.Graph(root: settle_body(definitions, own root, reception), lambdas: own settled)
+}

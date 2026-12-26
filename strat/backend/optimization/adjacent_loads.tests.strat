@@ -1,0 +1,189 @@
+use backend.interpreter
+use backend.interpreter.objects
+use backend.interpreter.values
+use backend.meaning
+use backend.optimization.loop_programs
+use backend.optimization.own_objects
+use backend.scalar
+use backend.ssa
+use support.tables
+
+let bytes_of_memory: List[UInt8] = [
+  0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+type Piece(offset: Int64, shift: UInt64)
+
+type Between = Nothing | Store(offset: Int64) | Branch
+
+let wide: scalar.Width = scalar.Width.Bits64
+let half: scalar.Width = scalar.Width.Bits32
+let byte: scalar.Width = scalar.Width.Bits8
+
+fn load_piece(draft: mut ssa.UncheckedFunction, piece: Piece, width: scalar.Width) -> tables.Id[ssa.Node] {
+  let base = loop_programs.target(mut draft)
+  let address = if piece.offset == 0 { base } else { loop_programs.field(mut draft, base, piece.offset) }
+  mut draft.compute(ssa.Operator.Load(ssa.Loaded.weakest(scalar.Scalar.Integer(width))), [address])
+}
+
+fn place_piece(draft: mut ssa.UncheckedFunction, loaded: tables.Id[ssa.Node], piece: Piece, width: scalar.Width, swap_count: UInt64) -> tables.Id[ssa.Node] {
+  var ordered = loaded
+  for _ in 0..swap_count {
+    let swap = meaning.Unary.OnInteger(operator: meaning.IntegerUnary.SwapBytes, width)
+    ordered = mut draft.compute(ssa.Operator.Unary(swap), [ordered])
+  }
+  let extended = mut draft.compute(ssa.Operator.Convert(meaning.Conversion.ZeroExtend(source: width, target: wide)), [ordered])
+  loop_programs.combine(mut draft, meaning.IntegerBinary.ShiftLeft, extended, loop_programs.number(mut draft, piece.shift))
+}
+
+fn read_pieces(pieces: List[Piece], width: scalar.Width, swap_count: UInt64, between: Between) -> ssa.Function
+  uses Panic
+{
+  var draft = loop_programs.start(1)
+  let base = loop_programs.target(mut draft)
+  let argument = loop_programs.argument(mut draft, 0)
+  var joined = loop_programs.number(mut draft, 0)
+  var effects: List[tables.Id[ssa.Node]] = []
+  for index, piece in pieces.enumerate() {
+    if index + 1 == pieces.length() {
+      if between is Store(offset) {
+        mut effects.push(loop_programs.store(mut draft, loop_programs.field(mut draft, base, offset), argument))
+      } else if between is Branch {
+        let is_zero = loop_programs.compare(mut draft, meaning.IntegerComparison.Equal, joined, loop_programs.number(mut draft, 0))
+        loop_programs.add_block(mut draft, [], effects, loop_programs.branch(is_zero, yes: 1, no: 2))
+        loop_programs.add_block(mut draft, [], [], loop_programs.give(argument))
+        mut effects.clear()
+      }
+    }
+    let loaded = load_piece(mut draft, piece, width)
+    mut effects.push(loaded)
+    joined = loop_programs.combine(mut draft, meaning.IntegerBinary.Or, joined, place_piece(mut draft, loaded, piece, width, swap_count))
+  }
+  loop_programs.add_block(mut draft, [], effects, loop_programs.give(joined))
+  loop_programs.close(own draft)
+}
+
+fn returned_by(function: ssa.Function) -> Option[UInt64]
+  uses Panic
+{
+  var program = interpreter.Program.empty()
+  mut program.add(loop_programs.entry, copy function)
+  var memory = objects.Memory.empty()
+  let start = (mut memory.allocate(16)).expect("the bytes fit")
+  (mut memory.write(start, bytes_of_memory)).expect("the bytes are live")
+  let arguments: List[UInt64] = [start.address, 0]
+  let run = interpreter.run(
+    program, fn(_, _, _) { Ok(interpreter.Answer.Stopped) }, own memory, loop_programs.entry, arguments.map(values.word), step_limit: 100,
+  )
+  match run.ending {
+    Returned(results) if results.first() is Some(Word(pointer)) => Some(pointer.address)
+    _ => None
+  }
+}
+
+type Outcome(load_counts: List[UInt64], word: Option[UInt64])
+
+fn join(pieces: List[Piece], width: scalar.Width, swap_count: UInt64, between: Between) -> Outcome
+  uses Panic
+{
+  let function = read_pieces(pieces, width, swap_count, between)
+  let joined = loop_programs.change(function, join_adjacent_loads)
+  if returned_by(joined) != returned_by(function) { Panic.crash("the joined load reads other bytes") }
+  let load_counts = joined.blocks().entries().map(fn(block) {
+    block.effects.count_where(fn(effect) { joined.nodes().has(effect) && joined.nodes().at(effect).operator is Load(..) })
+  })
+  Outcome(own load_counts, word: returned_by(joined))
+}
+
+let bytes_from_the_greatest: List[Piece] = [
+  Piece(offset: 0, shift: 24), Piece(offset: 1, shift: 16), Piece(offset: 2, shift: 8), Piece(offset: 3, shift: 0),
+]
+
+let greatest_half_first: List[Piece] = [Piece(offset: 0, shift: 32), Piece(offset: 4, shift: 0)]
+
+test "bytes joined from the least are one load" uses Panic {
+  let bytes = List.generate(8, fn(index) { Piece(offset: index.to_signed_bits(), shift: 8 * index) })
+  assert join(bytes, byte, swap_count: 0, Between.Nothing) == Outcome(load_counts: [1], word: Some(0x8877_6655_4433_2211))
+}
+
+test "bytes joined from the greatest are one load with swapped bytes" uses Panic {
+  assert join(bytes_from_the_greatest, byte, swap_count: 0, Between.Nothing) == Outcome(load_counts: [1], word: Some(0x1122_3344))
+}
+
+test "swapped halves joined from the greatest are one load" uses Panic {
+  assert join(greatest_half_first, half, swap_count: 1, Between.Nothing) == Outcome(load_counts: [1], word: Some(0x1122_3344_5566_7788))
+}
+
+test "halves whose bytes are swapped twice keep the order of their bytes" uses Panic {
+  assert join(greatest_half_first, half, swap_count: 2, Between.Nothing) == Outcome(load_counts: [2], word: Some(0x4433_2211_8877_6655))
+  let least_first = [Piece(offset: 0, shift: 0), Piece(offset: 4, shift: 32)]
+  assert join(least_first, half, swap_count: 2, Between.Nothing) == Outcome(load_counts: [1], word: Some(0x8877_6655_4433_2211))
+}
+
+test "swapped halves joined from the least stay two loads" uses Panic {
+  let least_first = [Piece(offset: 0, shift: 0), Piece(offset: 4, shift: 32)]
+  assert join(least_first, half, swap_count: 1, Between.Nothing).load_counts == [2]
+}
+
+test "bytes with a gap between them stay apart" uses Panic {
+  let apart = [Piece(offset: 0, shift: 0), Piece(offset: 2, shift: 8), Piece(offset: 4, shift: 16), Piece(offset: 6, shift: 24)]
+  assert join(apart, byte, swap_count: 0, Between.Nothing) == Outcome(load_counts: [4], word: Some(0x7755_3311))
+}
+
+test "adjacent bytes that do not meet in the word stay apart" uses Panic {
+  let apart = [Piece(offset: 0, shift: 0), Piece(offset: 1, shift: 16)]
+  assert join(apart, byte, swap_count: 0, Between.Nothing) == Outcome(load_counts: [2], word: Some(0x22_0011))
+}
+
+test "bytes read before and after a write of them stay apart" uses Panic {
+  assert join(bytes_from_the_greatest, byte, swap_count: 0, Between.Store(offset: 0)).load_counts == [4]
+}
+
+test "a write of other bytes does not keep loads apart" uses Panic {
+  assert join(bytes_from_the_greatest, byte, swap_count: 0, Between.Store(offset: 8)).load_counts == [1]
+}
+
+test "a joined load stands where the last byte is read" uses Panic {
+  assert join(bytes_from_the_greatest, byte, swap_count: 0, Between.Branch) == Outcome(load_counts: [3, 0, 1], word: Some(0x1122_3344))
+  let from_the_least = List.generate(4, fn(index) { Piece(offset: index.to_signed_bits(), shift: 8 * index) })
+  assert join(from_the_least, byte, swap_count: 0, Between.Branch) == Outcome(load_counts: [2, 0, 1], word: Some(0x4433_2211))
+}
+
+type Apart = OtherObject | OtherIndex | PartOfHalf
+
+fn join_apart(apart: Apart) -> UInt64
+  uses Panic
+{
+  var draft = loop_programs.start(1)
+  let base = loop_programs.target(mut draft)
+  let other = match apart {
+    OtherObject => own_objects.add_slot(mut draft, 8)
+    OtherIndex => loop_programs.element(mut draft, base, loop_programs.argument(mut draft, 0))
+    PartOfHalf => base
+  }
+  let first = Piece(offset: 0, shift: 0)
+  let second = if apart is PartOfHalf { Piece(offset: 2, shift: 8) } else { Piece(offset: 1, shift: 8) }
+  let width = if apart is PartOfHalf { scalar.Width.Bits16 } else { byte }
+  let next = loop_programs.field(mut draft, other, second.offset)
+  var loads: List[tables.Id[ssa.Node]] = []
+  var word = loop_programs.number(mut draft, 0)
+  for (address, piece) in [(base, first), (next, second)] {
+    let loaded = mut draft.compute(ssa.Operator.Load(ssa.Loaded.weakest(scalar.Scalar.Integer(width))), [address])
+    let lowest = if apart is PartOfHalf {
+      mut draft.compute(ssa.Operator.Convert(meaning.Conversion.TruncateInteger(source: width, target: byte)), [loaded])
+    } else {
+      loaded
+    }
+    mut loads.push(loaded)
+    word = loop_programs.combine(mut draft, meaning.IntegerBinary.Or, word, place_piece(mut draft, lowest, piece, byte, swap_count: 0))
+  }
+  loop_programs.add_block(mut draft, [], loads, loop_programs.give(word))
+  let joined = loop_programs.change(loop_programs.close(own draft), join_adjacent_loads)
+  own_objects.count(joined, fn(operator) { operator is Load(..) })
+}
+
+test "bytes of two objects stay apart" uses Panic { assert join_apart(Apart.OtherObject) == 2 }
+
+test "bytes at different indices stay apart" uses Panic { assert join_apart(Apart.OtherIndex) == 2 }
+
+test "the low bytes of two adjacent halves stay apart" uses Panic { assert join_apart(Apart.PartOfHalf) == 2 }

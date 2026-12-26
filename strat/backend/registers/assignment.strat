@@ -12,7 +12,7 @@ use backend.registers.valuation
 use standard.collections
 use standard.ordering
 
-internal type Candidate(frequency: Float64, has_hint: Bool, length: UInt64, piece: UInt64)
+internal type Candidate(frequency: Float64, has_hint: Bool, length: UInt64, first: UInt64, piece: UInt64)
 
 internal type Reach(opened: UInt64, has_whole_frame: Bool)
 
@@ -26,30 +26,7 @@ internal type Assignment(
 
 let most_occupied_intervals: UInt64 = 32
 
-fn count_reservations(bundles: coalescing.Bundles, bundle: UInt64, extent: layout.Extent, register: UInt64) -> UInt64
-  uses Panic
-{
-  var count: UInt64 = 0
-  let cells = bundles.reserved_cells.at(register)
-  for span in valuation.select_spans(bundles.spans.at(bundle), extent) {
-    let (first, last) = valuation.clip(span, extent)
-    count += groups.select(cells, is_before: fn(cell) { cell < first }, is_at_most: fn(cell) { cell <= last }).length()
-  }
-  count
-}
-
-fn list_owned(bundles: coalescing.Bundles, bundle: UInt64, extent: layout.Extent) -> view List[ranges.Reservation]
-  uses Panic
-  views bundles
-{
-  groups.select(
-    bundles.reservations.at(bundle),
-    is_before: fn(reservation) { reservation.cell < extent.first },
-    is_at_most: fn(reservation) { reservation.cell <= extent.last },
-  )
-}
-
-fn find_blocked(
+internal fn find_blocked(
   bundles: coalescing.Bundles,
   tree: intervals.IntervalTree,
   bundle: UInt64,
@@ -60,14 +37,16 @@ fn find_blocked(
   var occupied: UInt64 = 0
   var reserved: UInt64 = 0
   for span in valuation.select_spans(bundles.spans.at(bundle), extent) {
-    let blocked = tree.query(valuation.clip(span, extent))
+    let Some(part) = valuation.clip(span, extent) else { continue }
+    let blocked = tree.query(part)
     occupied = occupied | blocked.occupied
     reserved = reserved | blocked.reserved
   }
   if reserved != 0 {
-    let owned = list_owned(bundles, bundle, extent)
-    var contested = owned.fold[UInt64](
-      0,
+    let owned = valuation.list_owned(bundles, bundle, extent)
+    let empty_mask: UInt64 = 0
+    var contested = owned.fold(
+      empty_mask,
       fn(mask, reservation) { mask | registers.mask_of(reservation.physical) },
     ) & reserved
     while contested != 0
@@ -76,7 +55,7 @@ fn find_blocked(
       let register = masks.first_register(contested)
       contested = masks.without_first(contested)
       let own_count = owned.count_where(fn(reservation) { reservation.physical == register })
-      if count_reservations(bundles, bundle, extent, masks.number_of(register)) == own_count {
+      if valuation.count_reservations(bundles, bundle, extent, masks.number_of(register)) == own_count {
         reserved = reserved & ~registers.mask_of(register)
       }
     }
@@ -92,6 +71,7 @@ fn Reach.registers_within(
   extent: layout.Extent,
 ) -> UInt64
   uses Panic
+  cost allocations == 0
 {
   let is_framed = self.has_whole_frame || !arranged.is_frameless(extent.first)
   let saved = if is_framed { self.opened } else { 0 }
@@ -100,28 +80,33 @@ fn Reach.registers_within(
 
 type Choice(register: registers.PhysicalRegister, score: Float64)
 
+fn improve_choice(best: Option[Choice], candidates: UInt64, scores: List[Float64]) -> Option[Choice]
+  uses Panic
+  cost allocations == 0
+{
+  var improved = best
+  var remaining = candidates
+  while remaining != 0
+    decreases remaining
+  {
+    let register = masks.first_register(remaining)
+    remaining = masks.without_first(remaining)
+    let score = scores[masks.number_of(register)]
+    let is_better = match improved {
+      Some(chosen) => score > chosen.score
+      None => true
+    }
+    if is_better { improved = Some(Choice(register, score)) }
+  }
+  improved
+}
+
 fn choose_register(available: UInt64, preferred: UInt64, scores: List[Float64]) -> Option[Choice]
   uses Panic
+  cost allocations == 0
 {
-  var best: Option[Choice] = None
-  for candidates in [available & preferred, available & ~preferred] {
-    var remaining = candidates
-    while remaining != 0
-      decreases remaining
-    {
-      let register = masks.first_register(remaining)
-      remaining = masks.without_first(remaining)
-      let score = scores[masks.number_of(register)]
-      let is_better = match best {
-        Some(chosen) => score > chosen.score
-        None => true
-      }
-      if is_better {
-        best = Some(Choice(register, score))
-      }
-    }
-  }
-  best
+  let best_preferred = improve_choice(None, candidates: available & preferred, scores)
+  improve_choice(best_preferred, candidates: available & ~preferred, scores)
 }
 
 fn list_hints(
@@ -161,13 +146,32 @@ internal fn Assignment.register_at(self, bundle: UInt64, cell: UInt64) -> Option
   self.pieces.items[owner].register()
 }
 
+fn defines_value(bundles: coalescing.Bundles, piece: pieces.Piece) -> Bool
+  uses Panic
+  cost allocations == 0
+{
+  valuation.list_accesses(bundles, piece.bundle, piece.extent).any(fn(access) { access.is_definition })
+}
+
+internal fn Assignment.is_held_in_memory(self, bundles: coalescing.Bundles, piece: pieces.Piece) -> Bool
+  uses Panic
+{
+  !defines_value(bundles, piece)
+    && piece.boundaries.any(fn(boundary) { boundary.direction is Enters })
+    && piece.boundaries.all(fn(boundary) {
+      boundary.direction is Leaves || self.register_at(piece.bundle, boundary.cell) is None
+    })
+}
+
 type Stretch(bundle: UInt64, extent: layout.Extent, boundaries: view List[pieces.Boundary])
 
-fn Assignment.score_registers(self, bundles: coalescing.Bundles, stretch: Stretch) -> List[Float64]
+let register_count: UInt64 = registers.physical_count
+
+fn Assignment.score_registers(self, bundles: coalescing.Bundles, stretch: Stretch) -> Array[Float64, register_count]
   uses Panic
 {
   let (bundle, extent, boundaries) = stretch
-  var scores: List[Float64] = List.filled(0.0, count: masks.physical_count)
+  var scores: Array[Float64, register_count] = Array.filled(0.0)
   for hint in list_hints(bundles, bundle, extent) {
     scores[masks.number_of(hint.physical)] += hint.weight
   }
@@ -176,12 +180,64 @@ fn Assignment.score_registers(self, bundles: coalescing.Bundles, stretch: Stretc
       scores[masks.number_of(register)] += weight
     }
   }
-  for (cell, weight, ..) in boundaries {
+  for (cell, crossing, ..) in boundaries {
     if self.register_at(bundle, cell) is Some(register) {
-      scores[masks.number_of(register)] += weight
+      scores[masks.number_of(register)] += crossing.instruction
     }
   }
   scores
+}
+
+internal fn Assignment.registers_beside(
+  self,
+  problem: registers.Problem,
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  piece: pieces.Piece,
+  register: registers.PhysicalRegister,
+) -> UInt64
+  uses Panic
+{
+  let (bundle, extent, ..) = piece
+  let blocked = find_blocked(bundles, self.tree, bundle, extent)
+  let usable = self.reach.registers_within(problem, arranged, bundles.classes[bundle], extent)
+  (usable & ~(blocked.occupied | blocked.reserved)) | registers.mask_of(register)
+}
+
+internal type Relocation(register: registers.PhysicalRegister, loss: Float64)
+
+internal fn Assignment.choose_beside(
+  self,
+  bundles: coalescing.Bundles,
+  piece: pieces.Piece,
+  register: registers.PhysicalRegister,
+  available: UInt64,
+) -> Relocation
+  uses Panic
+{
+  let (bundle, extent, boundaries, ..) = piece
+  let scores = self.score_registers(bundles, Stretch(bundle, extent, boundaries))
+  match choose_register(available, preferred: registers.mask_of(register), scores[..]) {
+    Some(choice) => Relocation(register: choice.register, loss: scores[masks.number_of(register)] - choice.score)
+    None => Relocation(register, loss: 0.0)
+  }
+}
+
+internal fn Assignment.lengthen(
+  mut self,
+  bundles: coalescing.Bundles,
+  index: UInt64,
+  from: registers.PhysicalRegister,
+  to: registers.PhysicalRegister,
+  last: UInt64,
+)
+  uses Panic
+  requires index < self.pieces.items.length() && self.pieces.items[index].extent.last <= last
+  requires self.pieces.items[index].state is Placed(_)
+{
+  mut self.vacate(bundles, index, from)
+  mut self.pieces.lengthen(index, to, last)
+  mut self.occupy(bundles, index, to)
 }
 
 fn Assignment.choose_for(
@@ -202,27 +258,28 @@ fn Assignment.choose_for(
   }
   let crosses_reservation = (blocked.reserved & problem.registers_of(class) & ~problem.callee_saved) != 0
   let preferred = if crosses_reservation { problem.callee_saved } else { ~problem.callee_saved }
-  choose_register(available, preferred, scores: self.score_registers(bundles, stretch))
+  let scores = self.score_registers(bundles, stretch)
+  choose_register(available, preferred, scores[..])
 }
 
-fn list_remainders(extent: layout.Extent, absence: layout.Extent) -> List[layout.Extent]
+fn list_gaps(extent: layout.Extent, absences: List[pieces.Absence]) -> List[layout.Extent]
   uses Panic
 {
-  var remainders: List[layout.Extent] = []
-  if extent.first < absence.first {
-    mut remainders.push(extent with (last: absence.first - 1))
+  var gaps: List[layout.Extent] = []
+  var start = extent.first
+  for (section, ..) in absences {
+    if section.first > start && layout.Extent.between(start, last: section.first - 1) is Some(gap) { mut gaps.push(gap) }
+    start = section.last + 1
   }
-  if absence.last < extent.last {
-    mut remainders.push(extent with (first: absence.last + 1))
-  }
-  remainders
+  if layout.Extent.between(start, extent.last) is Some(gap) { mut gaps.push(gap) }
+  gaps
 }
 
-type Departure(piece: UInt64, absence: Option[layout.Extent])
+type Departure(piece: UInt64, absence: Option[pieces.Absence])
 
 type Harm(weight: pieces.Weight, price: Float64)
 
-let no_harm: Harm = Harm(weight: pieces.Weight(cells_of_access: 0, density: 0.0), price: 0.0)
+let no_harm: Harm = Harm(weight: pieces.Weight(cells_of_operand: 0, density: 0.0), price: 0.0)
 
 type Displacement(register: registers.PhysicalRegister, departures: List[Departure], harm: Harm)
 
@@ -238,7 +295,8 @@ fn Assignment.list_occupants(
   let mask = registers.mask_of(register)
   var occupants: List[UInt64] = []
   for span in valuation.select_spans(bundles.spans.at(bundle), extent) {
-    self.tree.append_overlapping(valuation.clip(span, extent), mask, limit: most_occupied_intervals, mut occupants)
+    let Some(part) = valuation.clip(span, extent) else { continue }
+    self.tree.append_overlapping(part, mask, limit: most_occupied_intervals, mut occupants)
     if occupants.length() > most_occupied_intervals {
       return None
     }
@@ -246,6 +304,13 @@ fn Assignment.list_occupants(
   mut occupants.sort()
   mut occupants.deduplicate()
   Some(own occupants)
+}
+
+fn is_used_in(arranged: layout.Layout, bundles: coalescing.Bundles, piece: pieces.Piece, section: UInt64) -> Bool
+  uses Panic
+{
+  arranged.extent_of(section) is Some(whole) && piece.extent.intersect(whole) is Some(part)
+    && !valuation.list_accesses(bundles, piece.bundle, part).is_empty()
 }
 
 fn find_unused_section(
@@ -256,10 +321,9 @@ fn find_unused_section(
 ) -> Option[UInt64]
   uses Panic
 {
-  let (bundle, extent, ..) = occupant
   var unused: Option[UInt64] = None
   var next = Some(innermost)
-  while next is Some(section) && valuation.list_accesses(bundles, bundle, extent.intersect(arranged.extent_of(section))).is_empty()
+  while next is Some(section) && !is_used_in(arranged, bundles, occupant, section)
     decreases match next {
       Some(section) => section + 1
       None => 0
@@ -281,20 +345,21 @@ fn Displacement.add(
 )
   uses Panic
 {
-  let (bundle, weight, benefit, ..) = occupant
+  let bundle = occupant.bundle
+  let benefit = occupant.benefit()
   let Some(unused) = find_unused_section(arranged, bundles, occupant, innermost: section) else {
-    self.harm.weight = ordering.max(self.harm.weight, weight)
+    self.harm.weight = ordering.max(self.harm.weight, occupant.weight())
     mut self.departures.push(Departure(piece: index, absence: None))
     return
   }
-  let price = prices.cost_of_absence(
-    entering: arranged.boundaries.entering[unused],
-    leaving: arranged.boundaries.leaving[unused],
-    is_constant: bundles.constants[bundle],
-  )
-  self.harm.price += ordering.min(price, benefit)
+  let origin = bundles.origins[bundle]
+  let price = origin.price_crossing(arranged.boundaries.entering[unused], prices.Direction.Leaves)
+    + origin.price_crossing(arranged.boundaries.leaving[unused], prices.Direction.Enters)
+  let Some(section) = arranged.extent_of(unused) else { Panic.crash("piece ${index} occupies an empty section") }
+  let loss = price - occupant.departures.price_within(occupant.departures.find_enclosed(section))
+  self.harm.price += ordering.min(loss, benefit)
   mut self.departures.push(
-    Departure(piece: index, absence: if price < benefit { Some(arranged.extent_of(unused)) } else { None }),
+    Departure(piece: index, absence: if loss < benefit { Some(pieces.Absence(section, price)) } else { None }),
   )
 }
 
@@ -307,10 +372,11 @@ fn Assignment.find_displacement(
 ) -> Option[Displacement]
   uses Panic
 {
-  let (bundle, extent, weight, benefit, is_access, chances, ..) = piece
+  let (bundle, extent, kind, ..) = piece
+  let is_operand = piece.is_operand()
   let blocked = find_blocked(bundles, self.tree, bundle, extent)
   let section = arranged.section_around(extent)
-  let greatest_weight = if is_access || chances == pieces.most_chances { weight } else { no_harm.weight }
+  let greatest_weight = if is_operand || kind is Stretch(chances: pieces.most_chances, ..) { piece.weight() } else { no_harm.weight }
   var best: Option[Displacement] = None
   var remaining = candidates & ~blocked.reserved
   while remaining != 0
@@ -327,7 +393,7 @@ fn Assignment.find_displacement(
       mut displacement.add(arranged, bundles, self.pieces.items[occupant], index: occupant, section)
     }
     let (weight: heaviest, price) = displacement.harm
-    let is_allowed = (heaviest == no_harm.weight || heaviest < greatest_weight) && (is_access || price < benefit)
+    let is_allowed = (heaviest == no_harm.weight || heaviest < greatest_weight) && (is_operand || price < valuation.benefit_in(bundles, piece, register))
     let is_better = match best {
       Some(chosen) => displacement.harm < chosen.harm
       None => true
@@ -352,10 +418,12 @@ fn Assignment.divide_further(
   arranged: layout.Layout,
   bundles: coalescing.Bundles,
   piece: pieces.Piece,
+  height: UInt64,
+  chances: UInt64,
 ) -> List[layout.Extent]
   uses Panic
 {
-  let (bundle, extent, height, benefit, chances, ..) = piece
+  let (bundle, extent, ..) = piece
   let accesses = valuation.list_accesses(bundles, bundle, extent)
   if chances == 0 {
     return valuation.list_operands(accesses)
@@ -364,15 +432,20 @@ fn Assignment.divide_further(
     let boundary = arranged.sections[arranged.section_around(extent)].first_nested
     return division.divide_at_sections(arranged, accesses, extent, boundary)
   }
-  if benefit <= 0.0 {
-    return valuation.list_operands(accesses)
-  }
   let spans = bundles.spans.at(bundle)
   let Some(trimmed) = division.trim(arranged, spans, accesses, extent) else {
     return []
   }
   if trimmed != extent {
     return [trimmed]
+  }
+  if !valuation.pays(bundles, piece) {
+    let spans_blocks = arranged.position_of(extent.first) != arranged.position_of(extent.last)
+    return if spans_blocks {
+      division.divide_at_blocks(arranged, spans, accesses, extent)
+    } else {
+      valuation.list_operands(accesses)
+    }
   }
   let usable = self.reach.registers_within(problem, arranged, bundles.classes[bundle], extent)
   division.divide_at_conflicts(arranged, spans, accesses, extent, find_available: fn(run) {
@@ -389,17 +462,18 @@ fn Assignment.decide(
   piece: pieces.Piece,
 ) -> Decision
   uses Panic
-  ensures result is Place(_) | Displace(_) ==> piece.is_access || piece.chances > 0
-  ensures result is Wait ==> piece.chances > 0
-  ensures result is Divide(_) ==> !piece.is_access
+  ensures result is Place(_) | Displace(_) ==> piece.kind.may_have_register()
+  ensures result is Wait ==> piece.kind.may_wait()
+  ensures result is Divide(_) ==> piece.kind is Stretch(..)
 {
-  let (bundle, extent, is_access, chances, benefit, boundaries, ..) = piece
-  if !is_access && (chances == 0 || benefit <= 0.0) {
-    return Decision.Divide(parts: self.divide_further(problem, arranged, bundles, piece))
+  let (bundle, extent, kind, boundaries, ..) = piece
+  if kind is Stretch(height, chances) && (chances == 0 || !valuation.pays(bundles, piece)) {
+    return Decision.Divide(parts: self.divide_further(problem, arranged, bundles, piece, height, chances))
   }
+  let is_operand = piece.is_operand()
   let choice = self.choose_for(problem, arranged, bundles, Stretch(bundle, extent, boundaries))
   for boundary in [arranged.start_of_framed(), arranged.start_of_cold()] {
-    if !is_access && extent.first < boundary && boundary <= extent.last {
+    if !is_operand && extent.first < boundary && boundary <= extent.last {
       let front = extent with (last: boundary - 1)
       let front_choice = self.choose_for(problem, arranged, bundles, Stretch(bundle, extent: front, boundaries: []))
       if front_choice is Some(better) && !(choice is Some(whole) && whole.score >= better.score) {
@@ -409,6 +483,9 @@ fn Assignment.decide(
     }
   }
   if choice is Some(chosen) {
+    if !is_operand && !valuation.pays_in(bundles, piece, chosen.register) {
+      return Decision.Divide(parts: valuation.list_operands(valuation.list_accesses(bundles, bundle, extent)))
+    }
     return Decision.Place(chosen.register)
   }
   let class = bundles.classes[bundle]
@@ -416,14 +493,16 @@ fn Assignment.decide(
   if self.find_displacement(arranged, bundles, piece, candidates: usable) is Some(displacement) {
     return Decision.Displace(own displacement)
   }
-  let is_worth_waiting = if is_access { chances > 0 } else { chances > 1 }
+  let is_worth_waiting = match kind {
+    Operand(may_wait) => may_wait
+    Stretch(chances, ..) => chances > 1
+  }
   if is_worth_waiting && (problem.registers_of(class) & problem.callee_saved & ~usable) != 0 {
     return Decision.Wait
   }
-  if is_access {
-    Decision.Refuse
-  } else {
-    Decision.Divide(parts: self.divide_further(problem, arranged, bundles, piece))
+  match kind {
+    Operand(_) => Decision.Refuse
+    Stretch(height, chances) => Decision.Divide(parts: self.divide_further(problem, arranged, bundles, piece, height, chances))
   }
 }
 
@@ -441,6 +520,7 @@ fn Assignment.enqueue(mut self, bundles: coalescing.Bundles, index: UInt64)
       frequency,
       has_hint: !list_hints(bundles, bundle, extent).is_empty(),
       length: extent.last - extent.first + 1,
+      first: extent.first,
       piece: index,
     ),
   )
@@ -452,7 +532,20 @@ fn Assignment.occupy(mut self, bundles: coalescing.Bundles, index: UInt64, regis
 {
   let (bundle, extent, ..) = self.pieces.items[index]
   for span in valuation.select_spans(bundles.spans.at(bundle), extent) {
-    mut self.tree.insert(valuation.clip(span, extent), mask: registers.mask_of(register), piece: index)
+    let Some(part) = valuation.clip(span, extent) else { continue }
+    mut self.tree.insert(part, mask: registers.mask_of(register), piece: index)
+  }
+}
+
+fn Assignment.vacate_gap(
+  mut self, spans: List[ranges.Span], index: UInt64, register: registers.PhysicalRegister, gap: layout.Extent,
+)
+  uses Panic
+  modifies self.tree
+{
+  for span in valuation.select_spans(spans, gap) {
+    let Some(part) = valuation.clip(span, gap) else { continue }
+    mut self.tree.remove(part, mask: registers.mask_of(register), piece: index)
   }
 }
 
@@ -460,19 +553,48 @@ fn Assignment.vacate(mut self, bundles: coalescing.Bundles, index: UInt64, regis
   uses Panic
   modifies self.tree
 {
-  let (bundle, extent, ..) = self.pieces.items[index]
-  for span in valuation.select_spans(bundles.spans.at(bundle), extent) {
-    mut self.tree.remove(valuation.clip(span, extent), mask: registers.mask_of(register), piece: index)
+  let (bundle, extent, departures, ..) = self.pieces.items[index]
+  let spans = bundles.spans.at(bundle)
+  if departures.absences.is_empty() {
+    mut self.vacate_gap(spans, index, register, gap: extent)
+    return
   }
+  for gap in list_gaps(extent, departures.absences) { mut self.vacate_gap(spans, index, register, gap) }
+}
+
+fn Assignment.vacate_section(
+  mut self,
+  spans: List[ranges.Span],
+  index: UInt64,
+  register: registers.PhysicalRegister,
+  gap: layout.Extent,
+  section: layout.Extent,
+) -> UInt64
+  uses Panic
+  modifies self.tree
+{
+  let mask = registers.mask_of(register)
+  let Some(vacated) = gap.intersect(section) else { return 0 }
+  var cells: UInt64 = 0
+  for span in valuation.select_spans(spans, vacated) {
+    let Some(held) = valuation.clip(span, gap) else { continue }
+    mut self.tree.remove(held, mask, piece: index)
+    if held.first < vacated.first && layout.Extent.between(held.first, last: vacated.first - 1) is Some(before) {
+      mut self.tree.insert(before, mask, piece: index)
+    }
+    if layout.Extent.between(vacated.last + 1, held.last) is Some(after) { mut self.tree.insert(after, mask, piece: index) }
+    if held.intersect(vacated) is Some(lost) { cells += lost.last - lost.first + 1 }
+  }
+  cells
 }
 
 fn Assignment.place(mut self, bundles: coalescing.Bundles, index: UInt64, register: registers.PhysicalRegister)
   uses Panic
   requires index < self.pieces.items.length()
   requires self.pieces.items[index].state is Queued
-  requires self.pieces.items[index].is_access || self.pieces.items[index].chances > 0
+  requires self.pieces.items[index].kind.may_have_register()
   ensures self.pieces.effort < old(self.pieces.effort)
-  ensures old(self.pieces.items)[index].is_access && pieces.is_long(old(self.pieces.items)[index].extent) ==>
+  ensures old(self.pieces.items)[index].kind is Operand(_) && pieces.is_long(old(self.pieces.items)[index].extent) ==>
     self.pieces.effort + 6 <= old(self.pieces.effort)
 {
   mut self.occupy(bundles, index, register)
@@ -480,55 +602,87 @@ fn Assignment.place(mut self, bundles: coalescing.Bundles, index: UInt64, regist
 }
 
 fn Assignment.leave_section(
-  mut self,
-  arranged: layout.Layout,
-  bundles: coalescing.Bundles,
-  index: UInt64,
-  register: registers.PhysicalRegister,
-  absence: layout.Extent,
+  mut self, bundles: coalescing.Bundles, index: UInt64, register: registers.PhysicalRegister, absence: pieces.Absence,
 )
   uses Panic
   requires index < self.pieces.items.length()
-  requires self.pieces.items[index].state is Placed(_) && !self.pieces.items[index].is_access
-  ensures self.pieces.items.length() >= old(self.pieces.items.length())
+  requires self.pieces.items[index].state is Placed(_) && self.pieces.items[index].kind is Stretch(..)
+  ensures self.pieces.items.length() == old(self.pieces.items.length())
   ensures forall i in 0..old(self.pieces.items.length()) => i != index ==> self.pieces.items[i] == old(self.pieces.items)[i]
   ensures self.pieces.effort < old(self.pieces.effort)
 {
-  let (bundle, extent, chances, ..) = self.pieces.items[index]
-  var parts: List[pieces.Piece] = []
-  for part in list_remainders(extent, absence) {
-    if valuation.list_accesses(bundles, bundle, part).is_empty() {
-      continue
-    }
-    let Some(piece) = valuation.make_piece(arranged, bundles, bundle, part, chances) else {
-      continue
-    }
-    let is_worth_its_register = piece.is_access || piece.benefit > 0.0
-    mut parts.push(
-      if is_worth_its_register {
-        (own piece) with (state: pieces.State.Placed(register))
-      } else {
-        (own piece) with (chances: chances - 1)
-      },
-    )
+  let (section, price) = absence
+  let (bundle, extent, ..) = self.pieces.items[index]
+  let (benefit, cells) = self.pieces.items[index].appraised()
+  let departures = self.pieces.items[index].departures
+  let enclosed = departures.find_enclosed(section)
+  let (first, end) = enclosed
+  let refund = departures.price_within(enclosed)
+  let start = if first == 0 { extent.first } else { departures.absences[first - 1].section.last + 1 }
+  let stop = if departures.absences.get(end) is Some(next) { next.section.first - 1 } else { extent.last }
+  let Some(around) = layout.Extent.between(start, stop) else { Panic.crash("piece ${index} left a section twice") }
+  let gaps = list_gaps(around, departures.absences[first..ordering.max(first, end)])
+  var vacated: UInt64 = 0
+  for gap in gaps {
+    vacated += mut self.vacate_section(bundles.spans.at(bundle), index, register, gap, section)
   }
+  if vacated >= cells { Panic.crash("piece ${index} left all its cells") }
+  let appraisal = pieces.Appraisal(benefit: benefit + refund - price, cells: cells - vacated)
+  mut self.pieces.depart(index, absence, enclosed, appraisal)
+}
+
+fn Assignment.list_parts(
+  self,
+  arranged: layout.Layout,
+  bundles: coalescing.Bundles,
+  bundle: UInt64,
+  gap: layout.Extent,
+  chances: UInt64,
+  register: registers.PhysicalRegister,
+) -> List[pieces.Piece]
+  uses Panic
+  requires chances > 0
+{
+  let accesses = valuation.list_accesses(bundles, bundle, gap)
+  if accesses.is_empty() { return [] }
+  let Some(whole) = valuation.make_piece(arranged, bundles, bundle, gap, chances) else { return [] }
+  let appraisal = valuation.appraise(
+    arranged, bundles, whole, is_in_register: fn(cell) { self.register_at(bundle, cell) is Some(_) },
+  )
+  let part = (own whole) with (appraisal: Some(appraisal))
+  if part.is_operand() || valuation.pays_in(bundles, part, register) {
+    return [(own part) with (state: pieces.State.Placed(register))]
+  }
+  var operands: List[pieces.Piece] = []
+  for extent in valuation.list_operands(accesses) {
+    if valuation.make_piece(arranged, bundles, bundle, extent, chances) is Some(operand) {
+      mut operands.push((own operand) with (state: pieces.State.Placed(register)))
+    }
+  }
+  operands
+}
+
+fn Assignment.split(mut self, arranged: layout.Layout, bundles: coalescing.Bundles, index: UInt64)
+  uses Panic
+  requires index < self.pieces.items.length()
+{
+  let (bundle, extent, kind, state, departures, ..) = self.pieces.items[index]
+  let Placed(register) = state else { return }
+  let Stretch(chances, ..) = kind else { return }
+  if departures.absences.is_empty() { return }
+  var parts: List[pieces.Piece] = []
+  for gap in list_gaps(extent, departures.absences) {
+    mut parts.append(self.list_parts(arranged, bundles, bundle, gap, chances, register))
+  }
+  mut self.vacate(bundles, index, register)
+  mut self.pieces.rejoin(index)
   let first = self.pieces.items.length()
   mut self.pieces.divide(index, own parts)
-  proof let effort: Integer = self.pieces.effort
-  for part in first..self.pieces.items.length()
-    invariant self.pieces.effort == effort
-  {
-    if self.pieces.items[part].state is Placed(_) {
-      mut self.occupy(bundles, index: part, register)
-    } else {
-      mut self.enqueue(bundles, index: part)
-    }
-  }
+  for part in first..self.pieces.items.length() { mut self.occupy(bundles, index: part, register) }
 }
 
 fn Assignment.displace(
   mut self,
-  arranged: layout.Layout,
   bundles: coalescing.Bundles,
   index: UInt64,
   displacement: Displacement,
@@ -536,34 +690,34 @@ fn Assignment.displace(
   uses Panic
   requires index < self.pieces.items.length()
   requires self.pieces.items[index].state is Queued
-  requires self.pieces.items[index].is_access || self.pieces.items[index].chances > 0
+  requires self.pieces.items[index].kind.may_have_register()
   ensures self.pieces.effort < old(self.pieces.effort)
 {
-  let (is_access, extent, ..) = self.pieces.items[index]
-  let displaceable_accesses: UInt64 = if is_access && extent.first < extent.last { 2 } else { 0 }
-  var displaced_accesses: UInt64 = 0
+  let extent = self.pieces.items[index].extent
+  let displaceable_operands: UInt64 = if self.pieces.items[index].is_operand() && extent.first < extent.last { 2 } else { 0 }
+  var displaced_operands: UInt64 = 0
   let (register, departures, ..) = displacement
   proof let before: Integer = self.pieces.effort
   for (piece: occupant, absence) in departures
-    invariant displaced_accesses <= displaceable_accesses
-    invariant self.pieces.effort <= before + 2 * displaced_accesses
+    invariant displaced_operands <= displaceable_operands
+    invariant self.pieces.effort <= before + 2 * displaced_operands
     invariant index < self.pieces.items.length() && self.pieces.items[index] == old(self.pieces.items)[index]
   {
     if occupant >= self.pieces.items.length() || !(self.pieces.items[occupant].state is Placed(_)) {
       Panic.crash("piece ${occupant} occupies a register that it does not have")
     }
-    let is_operand = self.pieces.items[occupant].is_access
+    let is_operand = self.pieces.items[occupant].is_operand()
     if is_operand {
       let (first, last) = self.pieces.items[occupant].extent
-      if displaced_accesses == displaceable_accesses || first < last {
+      if displaced_operands == displaceable_operands || first < last {
         Panic.crash("piece ${index} displaces the operand in piece ${occupant}")
       }
-      displaced_accesses += 1
+      displaced_operands += 1
     }
-    mut self.vacate(bundles, occupant, register)
-    if absence is Some(section) && !is_operand {
-      mut self.leave_section(arranged, bundles, occupant, register, absence: section)
+    if absence is Some(left) && !is_operand {
+      mut self.leave_section(bundles, occupant, register, absence: left)
     } else {
+      mut self.vacate(bundles, occupant, register)
       mut self.pieces.displace(occupant)
       mut self.enqueue(bundles, occupant)
     }
@@ -580,10 +734,11 @@ fn Assignment.divide(
 )
   uses Panic
   requires index < self.pieces.items.length()
-  requires self.pieces.items[index].state is Queued && !self.pieces.items[index].is_access
+  requires self.pieces.items[index].state is Queued && self.pieces.items[index].kind is Stretch(..)
   ensures self.pieces.effort < old(self.pieces.effort)
 {
-  let (bundle, height, chances, ..) = self.pieces.items[index]
+  let (bundle, kind, ..) = self.pieces.items[index]
+  let Stretch(height, chances) = kind else { unreachable }
   var parts: List[pieces.Piece] = []
   for extent in extents {
     let part_chances = if arranged.height_of(extent) < height { pieces.most_chances } else { chances }
@@ -602,7 +757,7 @@ fn Assignment.divide(
   }
 }
 
-fn locate_access(arranged: layout.Layout, extent: layout.Extent) -> registers.MovePoint
+fn locate_operand(arranged: layout.Layout, extent: layout.Extent) -> registers.MovePoint
   uses Panic
 {
   let block = arranged.block_at(extent.first)
@@ -620,23 +775,28 @@ fn Assignment.settle_piece(
   requires index < self.pieces.items.length() && self.pieces.items[index].state is Queued
   ensures result is Ok(_) ==> self.pieces.effort < old(self.pieces.effort)
 {
+  let piece = self.pieces.items[index]
+  let appraisal = valuation.appraise(
+    arranged, bundles, piece, is_in_register: fn(cell) { self.register_at(piece.bundle, cell) is Some(_) },
+  )
+  mut self.pieces.appraise(index, appraisal)
   let decision = self.decide(problem, arranged, bundles, self.pieces.items[index])
   match decision {
     Place(register) => mut self.place(bundles, index, register)
-    Displace(displacement) => mut self.displace(arranged, bundles, index, displacement)
+    Displace(displacement) => mut self.displace(bundles, index, displacement)
     Wait => {
       mut self.pieces.wait(index)
       mut self.waiting.push(index)
     }
     Divide(parts) => mut self.divide(arranged, bundles, index, extents: parts)
     Refuse => {
-      return Err(registers.Refusal.Overconstrained(locate_access(arranged, self.pieces.items[index].extent)))
+      return Err(registers.Refusal.Unplaced(locate_operand(arranged, self.pieces.items[index].extent)))
     }
   }
   Ok(Unit)
 }
 
-type Filling(chosen: List[UInt64], benefit: Float64, holds_access: Bool, is_frameless: Bool)
+type Filling(chosen: List[UInt64], benefit: Float64, holds_operand: Bool, is_frameless: Bool)
 
 fn Assignment.fill_register(
   mut self,
@@ -650,23 +810,25 @@ fn Assignment.fill_register(
   modifies self.tree
 {
   let mask = registers.mask_of(register)
-  var filling = Filling(chosen: [], benefit: 0.0, holds_access: false, is_frameless: false)
+  var filling = Filling(chosen: [], benefit: 0.0, holds_operand: false, is_frameless: false)
   for index in candidates {
-    let (bundle, extent, is_access, benefit, ..) = self.pieces.items[index]
+    let (bundle, extent, ..) = self.pieces.items[index]
     let is_frameless = !self.reach.has_whole_frame && arranged.is_frameless(extent.first)
     if (is_frameless && !may_extend_frame) || (find_blocked(bundles, self.tree, bundle, extent).occupied & mask) != 0 {
       continue
     }
     mut self.occupy(bundles, index, register)
     mut filling.chosen.push(index)
-    filling.benefit += benefit
-    filling.holds_access = filling.holds_access || is_access
+    filling.benefit += valuation.benefit_in(bundles, self.pieces.items[index], register)
+    filling.holds_operand = filling.holds_operand || self.pieces.items[index].is_operand()
     filling.is_frameless = filling.is_frameless || is_frameless
   }
   filling
 }
 
-fn Reach.price_of(self, arranged: layout.Layout, filling: Filling) -> Float64 {
+fn Reach.price_of(self, arranged: layout.Layout, filling: Filling) -> Float64
+  cost allocations == 0
+{
   if filling.is_frameless {
     prices.cost_of_saving(arranged.whole_cost) + prices.cost_of_frame(arranged.whole_cost)
   } else if self.has_whole_frame {
@@ -690,7 +852,7 @@ fn Assignment.open_register(
 {
   let filling = mut self.fill_register(arranged, bundles, candidates, register, may_extend_frame)
   let pays = !filling.chosen.is_empty()
-    && (filling.holds_access || filling.benefit >= self.reach.price_of(arranged, filling))
+    && (filling.holds_operand || filling.benefit >= self.reach.price_of(arranged, filling))
   if pays {
     self.reach = Reach(
       opened: self.reach.opened | registers.mask_of(register),
@@ -751,9 +913,9 @@ fn Assignment.open_registers(mut self, problem: registers.Problem, arranged: lay
   for index in candidates
     invariant self.pieces.effort <= effort && (has_settled ==> self.pieces.effort < effort)
   {
-    let (state, is_access, extent, ..) = self.pieces.items[index]
+    let (state, extent, ..) = self.pieces.items[index]
     if state is Waiting {
-      if is_access && arranged.is_frameless(extent.first) {
+      if self.pieces.items[index].is_operand() && arranged.is_frameless(extent.first) {
         self.reach.has_whole_frame = true
       }
       mut self.pieces.refuse(index)
@@ -766,10 +928,13 @@ fn Assignment.open_registers(mut self, problem: registers.Problem, arranged: lay
   }
 }
 
-type Claim(holds_access: Bool, benefit: Float64)
+type Claim(holds_operand: Bool, benefit: Float64)
 
-fn rank_candidate(piece: pieces.Piece) -> Claim {
-  Claim(holds_access: piece.is_access, benefit: piece.benefit)
+fn rank_candidate(piece: pieces.Piece) -> Claim
+  uses Panic
+  cost allocations == 0
+{
+  Claim(holds_operand: piece.is_operand(), benefit: piece.benefit())
 }
 
 internal fn assign(
@@ -779,7 +944,8 @@ internal fn assign(
 ) -> Result[Assignment, registers.Refusal]
   uses Panic
 {
-  let opened = bundles.reserved.fold[UInt64](0, fn(opened, mask) { opened | mask }) & problem.callee_saved
+  let empty_mask: UInt64 = 0
+  let opened = bundles.reserved.fold(empty_mask, fn(opened, mask) { opened | mask }) & problem.callee_saved
   var assigned = Assignment(
     tree: intervals.IntervalTree.build(bundles.reserved),
     pieces: pieces.Pieces.empty(),
@@ -789,8 +955,9 @@ internal fn assign(
   )
   for bundle in 0..bundles.classes.length() {
     let spans = bundles.spans.at(bundle)
-    if spans.first() is Some(earliest) && spans.last() is Some(latest) {
-      let extent = layout.Extent(first: earliest.first, last: latest.last)
+    if spans.first() is Some(earliest) && spans.last() is Some(latest)
+      && layout.Extent.between(earliest.first, latest.last) is Some(extent)
+    {
       let Some(piece) = valuation.make_piece(arranged, bundles, bundle, extent, pieces.most_chances) else {
         continue
       }
@@ -814,6 +981,9 @@ internal fn assign(
     } else {
       mut assigned.open_registers(problem, arranged, bundles)
     }
+  }
+  for index in 0..assigned.pieces.items.length() {
+    if index < assigned.pieces.items.length() { mut assigned.split(arranged, bundles, index) }
   }
   Ok(own assigned)
 }
