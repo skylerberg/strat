@@ -1,0 +1,82 @@
+use core.identity
+use database
+use kv
+use packages.project
+use schedule
+use standard.environment
+use standard.files
+use standard.system
+use standard.tasks
+use support.path
+
+foreign fn source_revision(path: List[UInt8], revision: mut List[UInt8])
+  can system.foreign_io
+
+type Input(package: UInt64, index: UInt64, file: Option[identity.FileId], disk: files.Path)
+
+fn revision_of(path: files.Path) -> Option[List[UInt8]] can system.foreign_io {
+  var bytes = copy path.bytes()
+  if bytes.contains(0) { return None }
+  mut bytes.push(0)
+  var revision: List[UInt8] = List.with_capacity(56)
+  source_revision(bytes, mut revision)
+  if revision.is_empty() { None } else { Some(own revision) }
+}
+
+fn read(
+  disk: files.Path, revision: own Option[List[UInt8]], stored: Option[view database.FileRevision],
+) -> Result[project.FileContent, kv.Error] can files.Read {
+  if stored is Some(previous) && revision == previous.revision && revision is Some(stamp) {
+    return Ok(project.FileContent.Stored(hash: copy previous.hash, revision: copy stamp))
+  }
+  let bytes = files.read(disk).map_error(fn(error) { kv.Error.from_system(error, path: disk) })?
+  Ok(project.FileContent.loaded(own bytes, own revision))
+}
+
+internal fn load(
+  store: mut database.Store, packages: mut List[project.Package], active: Set[path.Package],
+) -> Result[Unit, kv.Error]
+  can environment.Read, files.Read, panic, run_forever, tasks.Run, system.foreign_io
+{
+  var inputs: List[Input] = []
+  var ids: List[UInt64] = []
+  for package_index, package in packages.enumerate() {
+    if !active.contains(package.name) { continue }
+    if !package.files.is_empty() { mut ids.push(database.package_id(package.name.to_string())) }
+    for index, file in package.files.enumerate() {
+      if file.content is OnDisk(disk) {
+        mut inputs.push(Input(package: package_index, index, file: Some(identity.make_file_id(file.file)), disk: copy disk))
+      }
+    }
+    for index, file in package.c_files.enumerate() {
+      if file.content is OnDisk(disk) {
+        mut inputs.push(Input(package: package_index, index, file: None, disk: copy disk))
+      }
+    }
+  }
+  let revisions = mut store.file_revisions(ids)?
+  let results = schedule.run_each(
+    own inputs, worker_count: environment.platform().processor_count, weigh: fn(_) { 1 },
+    work: fn(input) {
+      let content = match input.file {
+        Some(file) => read(input.disk, revision_of(input.disk), revisions.get(file))
+        None => read(input.disk, revision: None, stored: None)
+      }
+      (own input, own content)
+    },
+  )
+  var verified: List[database.VerifiedFile] = []
+  for (input, result) in own results {
+    let content = own result?
+    if input.file is Some(file) {
+      if content is Bytes(hash, revision: Some(revision), ..) && revisions.get(file) is Some(previous) && previous.hash == hash {
+        let package = database.package_id(packages[input.package].name.to_string())
+        mut verified.push(database.VerifiedFile(package, file, hash: copy hash, revision: copy revision))
+      }
+      packages[input.package].files[input.index].content = own content
+    } else {
+      packages[input.package].c_files[input.index].content = own content
+    }
+  }
+  mut store.refresh_revisions(verified)
+}

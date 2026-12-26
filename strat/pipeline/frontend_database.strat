@@ -8,9 +8,7 @@ use packages.project
 use parser
 use pipeline
 use pipeline.declaration_database
-use pipeline.frontend
 use standard.binary
-use standard.graph
 use standard.hex
 use standard.numbers.integers
 use standard.ordering
@@ -32,6 +30,7 @@ type ProjectFileEntry(
   canonical_path: String,
   module: String,
   source_hash: List[UInt8],
+  revision: Option[List[UInt8]],
 )
 
 internal type Prepared(
@@ -120,19 +119,16 @@ fn decode_package_file(
 {
   match package_file.content {
     Bytes(bytes, ..) => Ok(source.Source.decode(package_file.path, bytes))
-    Cached(..) => {
-      let rows = mut store.read_file_sources([file_id])?
-      for row in own rows {
-        if row.file_id == file_id {
-          return Ok(source.Source.create(package_file.path, text: own row.source))
-        }
-      }
-      Err(database.corrupt("Missing stored source for ${package_file.path}"))
+    Stored(hash, ..) => {
+      let package = database.package_id(package_file.file.module_path.package.to_string())
+      let text = mut store.read_cached_source(package, file_id, expected_hash: hash)?
+      Ok(source.Source.create(package_file.path, own text))
     }
+    OnDisk(_) => panic("source has not been loaded")
   }
 }
 
-fn compute_package_source_hash(files: List[ProjectFileEntry], package: project.Package) -> List[UInt8] {
+fn compute_package_source_hash(files: List[ProjectFileEntry], package: project.Package) -> List[UInt8] can panic {
   var encoder = binary.Encoder.new()
   mut encoder.variable_uint64(files.length())
   for file in files {
@@ -168,11 +164,12 @@ fn collect_package_sources(
   prebuilt_packages: Set[path.Package],
   paths: mut Map[identity.FileId, String],
 ) -> (Map[path.Package, PackageFiles], List[database.PackageSource])
+  can panic
 {
   var package_sources: List[database.PackageSource] = List.with_capacity(ordered_indices.length())
   var package_files: Map[path.Package, PackageFiles] = Map.with_capacity(ordered_indices.length())
   for index in ordered_indices {
-    let Some(package) = all_packages.get(index) else { continue }
+    let package = all_packages[index]
     if prebuilt_packages.contains(package.name) && !targets.contains(package.name) { continue }
     let entries = collect_project_file_entries(package, mut paths)
     let source_hash = compute_package_source_hash(entries, package)
@@ -186,7 +183,7 @@ fn collect_package_sources(
   (own package_files, own package_sources)
 }
 
-fn collect_project_file_entries(package: project.Package, paths: mut Map[identity.FileId, String]) -> List[ProjectFileEntry] {
+fn collect_project_file_entries(package: project.Package, paths: mut Map[identity.FileId, String]) -> List[ProjectFileEntry] can panic {
   var entries: List[ProjectFileEntry] = List.with_capacity(package.files.length())
   for package_file in package.files {
     let file_id = identity.make_file_id(package_file.file)
@@ -197,6 +194,11 @@ fn collect_project_file_entries(package: project.Package, paths: mut Map[identit
         canonical_path: "${package_file.file.to_string()}",
         module: "${package_file.file.module_path.to_string()}",
         source_hash: package_file.content.hash_bytes(),
+        revision: match package_file.content {
+          Bytes(revision, ..) => copy revision
+          Stored(revision, ..) => Some(copy revision)
+          OnDisk(_) => panic("source has not been loaded")
+        },
       ),
     )
   }
@@ -364,7 +366,7 @@ fn build_package_file_inputs(
         imports: imports.map(fn(entry) { identity.module_file_id(entry.module_path, is_test: false) }),
         module: copy entry.module,
         path: copy entry.canonical_path,
-        source_hash: copy entry.source_hash,
+        source_hash: copy entry.source_hash, revision: copy entry.revision,
         source: copy program_file.file_source.text,
         source_index: binary.encode(index),
         declarations: own declaration_inputs,
@@ -474,26 +476,17 @@ type ParsedPackage(
 
 internal fn prepare_and_sync_frontend(
   all_packages: List[project.Package],
-  target_packages: List[path.Package],
+  selection: own pipeline.PackageSelection,
   store: mut database.Store,
   prebuilt_packages: Set[path.Package],
 ) -> Result[Prepared, pipeline.Failure]
   can panic, run_forever
 {
-  let package_graph = frontend.make_package_graph(all_packages)
-  let checked_packages = graph.Graph.from_successors(package_graph.dependencies_by_package).reachable(target_packages)
-  var reported_packages: Set[path.Package] = Set.with_capacity(checked_packages.length())
-  for checked_package in checked_packages {
-    for visible_package in visibility.list_visible_packages(package_graph, checked_package) {
-      mut reported_packages.insert(copy visible_package)
-    }
-  }
+  let (package_graph, checked_packages, active, targets) = own selection
   var package_indices: Map[path.Package, UInt64] = Map.with_capacity(all_packages.length())
-  var synced_packages: Set[path.Package] = Set.with_capacity(all_packages.length())
   for index, package in all_packages.enumerate() {
-    if reported_packages.contains(package.name) {
+    if active.contains(package.name) {
       mut package_indices.insert(copy package.name, value: index)
-      mut synced_packages.insert(copy package.name)
     }
   }
   let components = project.dependency_components(all_packages, include_tests: true)
@@ -529,9 +522,8 @@ internal fn prepare_and_sync_frontend(
   var parsed_files_count: UInt64 = 0
   var stored_files_count: UInt64 = 0
 
-  workspace.report_stage(workspace.Stage.HashSources)
   let package_files, package_sources = collect_package_sources(
-    package_graph, all_packages, ordered_indices, target_packages, prebuilt_packages, mut file_table.sources.paths,
+    package_graph, all_packages, ordered_indices, targets, prebuilt_packages, mut file_table.sources.paths,
   )
   workspace.report_stage(workspace.Stage.SyncPackages)
   let synced = mut store.sync_packages(package_sources).map_error(fn(error) { pipeline.Failure.Store(own error) })?
@@ -584,15 +576,14 @@ internal fn prepare_and_sync_frontend(
     Ok(modules) => own modules
     Err(error) => return Err(pipeline.Failure.Store(own error))
   }
-  for index in ordered_indices {
-    let Some(package) = all_packages.get(index) else { continue }
-    for package_file in package.files {
-      if !warm { mut symbol_table.add_module(copy package_file.file.module_path) }
+  if !warm {
+    for index in ordered_indices {
+      for file in all_packages[index].files { mut symbol_table.add_module(copy file.file.module_path) }
     }
   }
   var parsed_packages: List[ParsedPackage] = []
   for index in ordered_indices {
-    let Some(package) = all_packages.get(index) else { continue }
+    let package = all_packages[index]
     let package_id = database.package_id(package.name.to_string())
     mut session.package_ids.insert(copy package.name, value: package_id)
     mut session.active_package_ids.push(package_id)
@@ -753,7 +744,7 @@ internal fn prepare_and_sync_frontend(
     ).map_error(fn(error) { pipeline.Failure.Store(own error) })?
   }
   workspace.report_stage(workspace.Stage.CheckPackageGrants)
-  let invalid = find_invalid_grants(mut store, package_graph, all_packages, synced_packages)
+  let invalid = find_invalid_grants(mut store, package_graph, all_packages, active)
     .map_error(fn(error) { pipeline.Failure.Store(own error) })?
   if !invalid.is_empty() {
     return Err(pipeline.Failure.InvalidGrants(problems: own invalid))
