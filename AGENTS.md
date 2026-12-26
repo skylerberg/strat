@@ -343,6 +343,37 @@ an hour it evicts the least recently used objects beyond the cache's
 capacity, and it never evicts an object used within the last hour. It also
 removes the directory of a compilation that was interrupted.
 
+## The native solver
+
+`STRAT_SOLVER` selects what proves a query:
+
+- `native-fast`, the default, runs the solver of `prover.solver.native` first and
+  sends the queries that it does not decide to Z3. It refutes a query only with a
+  counterexample that evaluates every fact of the query to true and its goal to
+  false.
+- `native` sends no query to Z3, so its diagnostics show what the native solver
+  cannot prove.
+- `z3` sends each query to Z3.
+- `differential` runs both on each query, and fails when one proves a query
+  that the other falsifies. With `STRAT_SOLVER_STATS`, it writes the answers and
+  times of each instead of the census below. Run it on a change to the native
+  solver, with an empty `STRAT_DATABASE`.
+
+A query that the native solver proves and Z3 leaves undecided is not an error,
+but it can be a sign of an unsound proof. Look at each one.
+
+## Solver statistics
+
+`STRAT_SOLVER_STATS=<path>` makes a command that proves write a census of the
+queries that reached the solver. The file holds tab-separated rows, one for
+each combination of query kind, budget, outcome, and theory fragments. A row
+sums the sizes of its queries and the time spent on them. `repeated` counts
+queries whose rendered text occurred earlier in the run. `render_us` is the
+time of one rendering to SMT-LIB, measured apart from `solve_us`.
+
+A query reaches the solver only when its definition has no stored proof, so set
+`STRAT_DATABASE` to an empty directory to measure a whole package.
+
 ## God objects
 
 God objects like `Context`, `State`, or `Environment` destroy encapsulation by

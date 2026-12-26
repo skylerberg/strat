@@ -1,0 +1,136 @@
+use prover.logic
+use prover.solver
+use prover.solver.differential
+use prover.solver.fallback
+use prover.solver.native
+use prover.solver.telemetry
+use prover.solver.z3
+use standard.environment
+use standard.files
+use standard.processes
+use standard.streams
+use standard.tasks
+use standard.time
+use support.format
+
+let solver_variable: String = "STRAT_SOLVER"
+let statistics_variable: String = "STRAT_SOLVER_STATS"
+
+type Selection =
+  | Z3
+  | Native
+  | NativeFast(combined: fallback.FallbackSolver)
+  | Differential(combined: differential.DifferentialSolver)
+
+type Statistics(path: String, observer: telemetry.TelemetrySolver)
+
+internal type ProofBackend(z3: z3.Z3Solver, selection: Selection, statistics: Option[Statistics])
+
+type Strategy = Z3 | Native | NativeFast | Differential
+
+fn parse_strategy(name: String) -> Result[Strategy, String] {
+  match name {
+    "" | "native-fast" => Ok(Strategy.NativeFast)
+    "native" => Ok(Strategy.Native)
+    "z3" => Ok(Strategy.Z3)
+    "differential" => Ok(Strategy.Differential)
+    other => Err("${solver_variable} is `${other}`, but the solvers are `native-fast`, `native`, `z3`, and `differential`")
+  }
+}
+
+fn create_selection(strategy: Strategy, worker_count: UInt64) -> Selection {
+  match strategy {
+    Z3 => Selection.Z3
+    Native => Selection.Native
+    NativeFast => Selection.NativeFast(combined: fallback.FallbackSolver(primary: native.solve))
+    Differential => Selection.Differential(
+      combined: differential.DifferentialSolver.create(native.solve, worker_count),
+    )
+  }
+}
+
+internal fn ProofBackend.create() -> Result[ProofBackend, String]
+  can environment.Read
+{
+  let worker_count = environment.platform().processor_count
+  let strategy = parse_strategy(environment.variable(solver_variable).unwrap_or(""))?
+  let statistics = match environment.variable(statistics_variable) {
+    Some(path) if !path.is_empty() =>
+      Some(Statistics(path: copy path, observer: telemetry.TelemetrySolver.create(worker_count)))
+    _ => None
+  }
+  Ok(ProofBackend(
+    z3: z3.create(worker_count),
+    selection: create_selection(strategy, worker_count),
+    own statistics,
+  ))
+}
+
+fn Selection.solve(self, arena: logic.Arena, request: solver.Request) -> Result[solver.Answer, String]
+  can time.Clock, panic, run_forever, tasks.Run, solver.SolveProof
+{
+  match self {
+    Z3 => solver.solve(arena, request)
+    Native => native.solve(arena, request)
+    NativeFast(combined) => provide solver.SolveProof from combined { solver.solve(arena, request) }
+    Differential(combined) => provide solver.SolveProof from combined { solver.solve(arena, request) }
+  }
+}
+
+type SelectedSolver(selection: view Selection)
+
+capability fn SelectedSolver.solve(self, arena: logic.Arena, request: solver.Request) -> Result[solver.Answer, String]
+  implements solver.solve
+  can time.Clock, panic, run_forever, tasks.Run, solver.SolveProof
+{
+  self.selection.solve(arena, request)
+}
+
+capability fn SelectedSolver.worker_count(self) -> UInt64
+  implements solver.worker_count
+  can solver.worker_count
+{
+  solver.worker_count()
+}
+
+capability fn ProofBackend.solve(self, arena: logic.Arena, request: solver.Request) -> Result[solver.Answer, String]
+  implements solver.solve
+  can time.Clock, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  provide solver.SolveProof from self.z3 {
+    provide solver.SolveProof from SelectedSolver(selection: self.selection) {
+      match self.statistics {
+        Some(statistics) => provide solver.SolveProof from statistics.observer {
+          solver.solve(arena, request)
+        }
+        None => solver.solve(arena, request)
+      }
+    }
+  }
+}
+
+capability fn ProofBackend.worker_count(self) -> UInt64
+  implements solver.worker_count
+  can streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  provide solver.SolveProof from self.z3 { solver.worker_count() }
+}
+
+fn ProofBackend.report(self, statistics: Statistics) -> String
+  can panic, tasks.Run
+{
+  match self.selection {
+    Z3 | Native | NativeFast(_) => statistics.observer.report()
+    Differential(combined) => combined.report()
+  }
+}
+
+internal fn ProofBackend.stop(self) -> Result[Unit, String]
+  can files.Write, streams.Handles, panic, tasks.Run
+{
+  z3.stop(self.z3)
+  let Some(statistics) = self.statistics else { return Ok(Unit) }
+  files.write_text(files.Path.new(statistics.path), contents: self.report(statistics)).map_error(fn(error) {
+    "cannot write the solver statistics to `${statistics.path}`: ${format.system_error(error)}"
+  })
+}
