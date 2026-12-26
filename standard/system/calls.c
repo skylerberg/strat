@@ -65,19 +65,6 @@ int32_t read_bytes_at(int32_t number, strat_uint8_buffer *buffer, uint64_t limit
   return record_read(buffer, pread(number, buffer->data + buffer->length, limit, offset));
 }
 
-static int32_t record_write(uint64_t *written, ssize_t count) {
-  *written = count < 0 ? 0 : (uint64_t)count;
-  return error_of(count);
-}
-
-int32_t write_bytes(int32_t number, strat_uint8_list bytes, uint64_t *written) {
-  return record_write(written, write(number, bytes.data, bytes.length));
-}
-
-int32_t write_bytes_at(int32_t number, strat_uint8_list bytes, int64_t offset, uint64_t *written) {
-  return record_write(written, pwrite(number, bytes.data, bytes.length, offset));
-}
-
 int32_t move_position(int32_t number, int64_t offset, int32_t origin, int64_t *position) {
   static const int origins[] = { SEEK_SET, SEEK_CUR, SEEK_END };
   *position = lseek(number, offset, origins[origin]);
