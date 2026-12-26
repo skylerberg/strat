@@ -2,23 +2,24 @@
 
 Build a Strat library for the browser with `strat build --target wasm32-browser`.
 JavaScript owns the event loop. It instantiates the library once and calls
-Strat functions synchronously from event handlers. Each instance owns its
+Strat functions from event handlers. Calls that can suspend return Promises. Each instance owns its
 linear memory, allocator, hash seeds and runtime state.
 
-The first release supports a complete application of this form. For example,
+A synchronous library can run without JavaScript Promise Integration. For example,
 a page passes a byte array to a Strat image filter and displays the returned
 bytes. JavaScript handles file selection, rendering and cancellation between
 calls. An application can instantiate the same module in a worker for long
 computations.
 
-The first implementation milestone is smaller. A page builds and loads a
-library without `main`, calls one scalar export twice and checks both results.
-Add the browser CI job with that milestone. Deliver the release after phases
-1 through 4. The test runner and asynchronous APIs can follow independently.
+The [browser guide](../README.md#browser-libraries) covers deployment and
+the supported API. The implementation includes the four phases below,
+the Node test runner, application callbacks, timers, bounded Fetch and
+cooperative tasks. The final sections describe the runtime decisions
+for those extensions.
 
 ## Public interface
 
-A package lists its browser entry points in `strat.toml`. This proposed
+A package lists its browser entry points in `strat.toml`. This
 manifest builds a library with one browser export.
 
 ```toml
@@ -33,7 +34,7 @@ exports = ["invert"]
 Each name denotes a public function in the root module. The JavaScript name
 is the Strat name. The browser build requires a nonempty list. Reject
 duplicates, missing or private definitions, reserved runtime names and
-unsupported signatures at build time. Reserve `then` because the loader
+unsupported signatures at build time. Reserve `main` for commands and `then` because the loader
 returns the API through a Promise. A browser build runs no `main`. Other
 targets retain their existing entry points.
 
@@ -260,8 +261,8 @@ approval. Do not introduce a parallel foreign interface.
 | Environment | Report `Other` and `WebAssembly32`. Use one processor, an empty host name and process identifier zero, as on WASI. Return an optional time zone when available. |
 
 Refuse calls that have no implementation on this target, including
-blocking input, processes, signals, raw sockets, native filesystem access,
-sleep and task scheduling. Use `SystemError.Unsupported` only where the
+blocking input, processes, signals, raw sockets, native filesystem access
+and main-thread holds. Use `SystemError.Unsupported` only where the
 API admits that result and availability depends on the host. Never silently
 grant access to browser storage, credentials or the DOM.
 
@@ -284,13 +285,11 @@ reentrancy and calls after failure. Verify that a rejected argument leaves
 the instance usable. Test that a failure in one instance leaves a second
 instance usable. Keep WASI command and test coverage throughout.
 
-After the first release, add `strat test --target wasm32-browser`. Reuse the `test_runs` binary
-protocol and test discovery. Give Node a reactor entry point for running
-a test group in a fresh instance. Preserve group setup, reporting, failure
-isolation and time limits. Enforce time limits outside the executing
-instance so a synchronous loop cannot block the timeout. Select the runner by target in place of the current
-`is_wasi` flag. Until this runner exists, diagnose the unsupported
-command explicitly.
+`strat test --target wasm32-browser` reuses the `test_runs` binary
+protocol and test discovery. Each Node worker instantiates a fresh
+reactor for each member, runs its group setup and checks that the count
+of live allocations returns to its initial value. The parent process
+enforces time limits even when a synchronous loop blocks the worker.
 
 Maintain manual benchmarks under `tools/`. Measure a scalar export, the
 image filter and a panic-capable function in both profiles. Record raw and
@@ -306,31 +305,91 @@ affects initial memory independently of download size. Revisit the default
 only after measuring representative stack use. Use benchmark results to
 set budgets before changing the default or introducing a zero-copy ABI.
 
-## Later work
+## Application callbacks
 
-1. **Application capabilities.** Start with one synchronous consumer such
-   as submitting a batch of drawing commands. Use Strat's existing
-   capability declarations, providers and grants. Derive required imports
-   and their types from the linked program. Reject missing bindings before
-   initialization. Reserve the runtime namespace. Pass only copied values
-   to application callbacks. State which host promises must be trusted and
-   validate returned values before Strat relies on them.
-2. **Suspension.** Keep JS-driven events as the portable baseline. Trial
-   JavaScript Promise Integration with one timer. Track suspension through
-   direct calls, indirect calls and capability dispatch. Wrap only affected
-   imports and exports. Keep the instance busy until the Promise settles.
-   Distinguish expected operation errors from escaping rejections. Reject
-   unsupported hosts at instantiation when the module requires suspension.
-   Test overlapping calls, rejection and resumption before adding more APIs.
-3. **HTTP.** Prototype Fetch as an explicit capability. Define origin,
-   credential, redirect, cancellation and response size policies. Enforce
-   byte limits while reading. Compare the behavior with
-   `standard.http.ClientOptions` before sharing the client interface.
-   Reject unsupported trust anchors, identities, proxy settings and other
-   options the browser cannot honor.
-4. **Concurrency.** Require a program that needs multiple active Strat
-   tasks before selecting a scheduler or a continuation representation.
-   Specify ownership across suspension, cancellation, fairness, task-local
-   storage and backtraces first. JSPI alone does not implement
-   `concurrent`. A CPS transformation would require its own design and
-   performance evaluation.
+An application import is a `foreign nonblocking` declaration from
+`"strat_application"`. A package must declare foreign code and the call
+must use `system.foreign_io`. The parser and checker use the existing
+foreign binding. Its source string distinguishes the application from the
+reserved `strat_browser` runtime module. Both use the existing library
+calling convention. The application ABI adds an explicit length to each
+borrowed byte list. The loader copies it before invoking the callback.
+
+The import and export names in the raw module include the result and
+parameter types. A stale loader cannot pass bytes to an adapter that now
+expects a string. The linker lists only retained imports. The loader
+validates the application's required functions before initialization.
+The declaration generator uses the same names to type the second argument
+to `instantiate`. The host must honor Strat's capability semantics.
+Imports cannot declare postconditions or receive references to mutable
+Strat storage.
+
+## Suspension and Fetch
+
+The linker constructs a reverse call graph after folding. Direct call
+relocations identify callees. An indirect call may reach any retained
+table entry with its Wasm function type. Reachability from the suspending
+imports determines which exports require `WebAssembly.promising` and a
+Promise return type. This conservative analysis can also mark a call that
+never suspends in a particular execution.
+
+The loader checks for JSPI before instantiating a suspending module.
+The invocation guard covers the interval from argument validation through
+Promise settlement and result transfer. Rejection through Wasm invalidates
+the instance. A normal operation error returns to Strat as a value.
+
+`standard.browser.fetch` exposes the browser's same-origin GET operation.
+It omits credentials and referrer information, forbids redirects and
+counts decoded bytes as each chunk arrives. A timeout or cancellation
+aborts the request. Each task owns its received chunks until Strat allocates
+the exact length and copies the body. No typed memory view survives an
+await. The API has no TLS identity, proxy, cookie jar or custom trust
+anchor options. `standard.http.Client` continues to require sockets.
+
+## Cooperative tasks
+
+The motivating program joins two Fetch requests and consumes both
+responses in Strat. The browser check runs this workload on a local
+HTTP server. A second workload sends a value over a zero-capacity channel
+while a sibling waits for it. Running each branch to completion in order
+would deadlock.
+
+The existing task lowering outlines the branches and captures their
+environments. A browser task group queues those closures. On suspension
+the scheduler saves the shadow stack pointer, lower bound and frame
+pointer. JSPI holds the Wasm activation. Only one task runs Wasm at a time.
+The scheduler restores the next task's globals before resolving its
+suspending import. A child receives a separate stack from the instance
+allocator when first scheduled. The scheduler frees it after the child
+returns. A group joins only after all children finish. The parent keeps
+its frames live throughout the join.
+
+The ready queue runs in FIFO order. A wait records a wake ticket. A wake
+invalidates earlier tickets and schedules one waiter or all waiters for
+that key. A task can yield explicitly to the browser event loop. A group
+cancellation wakes channel waiters and cancels pending timers and Fetch
+requests, including those of nested groups. A task that holds a lock
+releases it before its caller resumes. An empty ready queue with no
+outstanding host events and a blocked root signals deadlock. Failure
+abandons the instance and aborts outstanding host operations.
+
+A worker can host a whole instance. Tasks within one instance do not
+execute on parallel threads. The scheduler relies on JSPI for suspension
+and has no CPS fallback. An application that needs to run on an engine
+without JSPI can drive a synchronous instance from JavaScript events.
+
+## Reproducing the checks
+
+Build the [checkout compiler](../README.md#building-the-compiler).
+Put Node and `tsc` on `PATH`. Set `CHROME` to the Chrome or Chromium
+executable if the system default is unavailable.
+
+```sh
+node tools/wasm-check/browser.mjs _build/toolchain/bin/strat
+node tools/wasm-check/benchmark.mjs _build/toolchain/bin/strat
+```
+
+The benchmark compares a scalar export with the same library plus one
+operation. Sizes are bytes. Timings use the local JS engine. The bulk
+workload inverts 32 one-MiB byte arrays. Initial and peak memory are in
+64 KiB pages. Run it by hand when evaluating ABI or allocator changes.

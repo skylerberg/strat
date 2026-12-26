@@ -45,7 +45,33 @@ public fn download(url: String, limit: UInt32) -> List[UInt8] can browser.fetch 
 foreign nonblocking fn draw(bytes: List[UInt8]) -> UInt32 from "strat_application"
   can system.foreign_io
 
-public fn paint(bytes: List[UInt8]) -> UInt32 can system.foreign_io { draw(bytes) }
+public capability fn submit(bytes: List[UInt8]) -> UInt32
+
+type Canvas()
+
+capability fn Canvas.submit(self, bytes: List[UInt8]) -> UInt32
+  implements submit
+  can system.foreign_io
+{
+  draw(bytes)
+}
+
+public fn paint(bytes: List[UInt8]) -> UInt32 can system.foreign_io {
+  provide submit from Canvas() { submit(bytes) }
+}
+
+foreign nonblocking fn sample() -> UInt32 from "strat_application"
+  can system.foreign_io
+
+public fn probe(x: UInt32) -> UInt32 can system.foreign_io, panic {
+  let value = sample()
+  if x == 0 { panic("empty") }
+  value
+}
+
+public fn yield_task() can tasks.Run { tasks.suspend() }
+
+public fn unbound(bytes: List[UInt8]) -> UInt32 can submit { submit(bytes) }
 public fn unsupported() -> Bool can network.resolve {
   network.resolve("localhost") is Ok(_)
 }
@@ -103,6 +129,31 @@ exports = ${JSON.stringify(names)}
 function compile(...flags) {
   execFileSync(compiler, [...build, ...flags], { stdio: ['ignore', 'pipe', 'inherit'] })
   return new WebAssembly.Module(readFileSync(file('app.wasm')))
+}
+
+function checkStack() {
+  select(['probe', 'yield_task'])
+  const module = compile('--dev')
+  const host = Object.fromEntries(WebAssembly.Module.imports(module).map(({ name }) =>
+    [name, () => { throw new Error('Unexpected call to ' + name) }]))
+  let lowest
+  const application = {
+    'sample:UInt32'() {
+      lowest = instance.stack_pointer.value
+      return 1
+    }
+  }
+  const instance = new WebAssembly.Instance(module, { strat_browser: host, strat_application: application }).exports
+  instance._initialize()
+  const probe = instance['probe:UInt32:UInt32']
+  const top = instance.stack_pointer.value
+  assert.equal(probe(1), 1)
+  assert(lowest < top)
+  assert.equal(instance.stack_pointer.value, top)
+  instance.stack_limit.value = lowest
+  assert.equal(probe(1), 1)
+  instance.stack_limit.value = lowest + 1
+  assert.throws(() => probe(1), WebAssembly.RuntimeError)
 }
 
 function refuse(name, reason, status = 2) {
@@ -243,9 +294,16 @@ try {
     const bytes: Uint8Array = api.invert(new Uint8Array())
     const word: bigint = api.wide(3n)
   `)
-  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022', file('consumer.mts')])
   select(['identity', 'paint', 'pause', 'download', 'parallel', 'nested', 'rendezvous', 'blocked', 'crash'])
   execFileSync(compiler, [...build, '-o', file('async.wasm')])
+  writeFileSync(file('application.mts'), `
+    import { instantiate } from './async.mjs'
+    const api = await instantiate(new ArrayBuffer(0), { draw(bytes) { return bytes.length } })
+    const pending: Promise<Uint8Array> = api.download('/data', 1000)
+    const pixel: number = api.paint(new Uint8Array())
+  `)
+  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022',
+    file('consumer.mts'), file('application.mts')], { stdio: 'inherit' })
   const asyncModule = new WebAssembly.Module(readFileSync(file('async.wasm')))
   const asyncLibrary = await import(pathToFileURL(file('async.mjs')))
   if (WebAssembly.Suspending && WebAssembly.promising) {
@@ -273,6 +331,7 @@ try {
     await assert.rejects(asyncLibrary.instantiate(asyncModule), /JSPI/)
   }
   await chromium()
+  checkStack()
   writeFileSync(file('root.tests.strat'), `
 test "failure" can panic { fail() }
 test group "isolation" {
@@ -289,6 +348,7 @@ test group "isolation" {
   refuse('guarded', /caller evidence/)
   refuse('missing', /unknown browser export/)
   refuse('hidden', /public monomorphic/)
+  refuse('unbound', /no provider for/, 1)
   refuse('unsupported', /app\.unsupported ->/, 1)
   refuse('then', /reserved browser export/)
 } finally {
