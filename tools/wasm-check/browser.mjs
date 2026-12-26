@@ -136,43 +136,52 @@ public fn boom() can panic {
     return spawnSync('which', [candidate]).status === 0
   })
   if (chrome) {
+    let finishBrowser
+    const browserResult = new Promise(resolve => { finishBrowser = resolve })
     const server = http.createServer((req, res) => {
       if (req.url === '/image.wasm') {
         res.writeHead(200, { 'content-type': 'application/wasm' })
         res.end(rel.wasmBytes)
       } else if (req.url === '/image.mjs') {
-        res.writeHead(200, { 'content-type': 'text/javascript' })
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
         res.end(readFileSync(rel.mjsPath))
+      } else if (req.url.startsWith('/done')) {
+        res.writeHead(204)
+        res.end()
+        finishBrowser(new URL(req.url, 'http://127.0.0.1').searchParams)
       } else {
-        res.writeHead(200, { 'content-type': 'text/html' })
-        res.end(`<!doctype html><script type="module">
-          import { instantiate } from '/image.mjs';
-          const api = await instantiate(await fetch('/image.wasm'));
-          const ok = api.add(19, 23) === 42
-            && api.invert(new Uint8Array([0, 255])).join(',') === '255,0'
-            && api.echo_text('\\uFEFFhi🚀') === '\\uFEFFhi🚀'
-            && api.services() === true;
-          document.title = ok ? 'BROWSER_WASM_OK' : 'BROWSER_WASM_FAIL';
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><meta charset="utf-8"><script type="module">
+          try {
+            const { instantiate } = await import('/image.mjs');
+            const api = await instantiate(await fetch('/image.wasm'));
+            const ok = api.add(19, 23) === 42
+              && api.invert(new Uint8Array([0, 255])).join(',') === '255,0'
+              && api.echo_text('\\uFEFFhi🚀') === '\\uFEFFhi🚀'
+              && api.services() === true;
+            await fetch('/done?ok=' + (ok ? '1' : '0'));
+          } catch (error) {
+            await fetch('/done?err=' + encodeURIComponent(error && error.stack ? error.stack : String(error)));
+          }
         </script>`)
       }
     })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const { port } = server.address()
+    const child = spawn(chrome, [
+      '--headless=new', '--no-sandbox', '--disable-gpu', '--virtual-time-budget=10000', `http://127.0.0.1:${port}/`,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] })
+    let chromeErr = ''
+    child.stderr.on('data', chunk => { chromeErr += chunk })
     try {
-      const { status, stdout, stderr } = await new Promise((resolve, reject) => {
-        const child = spawn(chrome, [
-          '--headless=new', '--no-sandbox', '--disable-gpu', '--dump-dom', `http://127.0.0.1:${port}/`,
-        ], { stdio: ['ignore', 'pipe', 'pipe'] })
-        let out = ''
-        let err = ''
-        child.stdout.on('data', chunk => { out += chunk })
-        child.stderr.on('data', chunk => { err += chunk })
-        child.on('error', reject)
-        child.on('close', code => resolve({ status: code, stdout: out, stderr: err }))
-      })
-      assert.equal(status, 0, stderr)
-      assert.match(stdout, /<title>BROWSER_WASM_OK<\/title>/, stdout)
+      const params = await Promise.race([
+        browserResult,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Chrome timed out: ' + chromeErr)), 20000)),
+      ])
+      assert.equal(params.get('err'), null, params.get('err') || '')
+      assert.equal(params.get('ok'), '1', 'browser test returned ok=' + params.get('ok'))
     } finally {
+      child.kill('SIGKILL')
       server.close()
     }
   }
