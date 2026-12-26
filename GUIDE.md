@@ -1789,12 +1789,13 @@ bound says which elements have it: integers wrap, unsigned integers shift, and
 floats add and multiply. A comparison returns a `simd.Mask128[Element]`, which
 holds a `Bool` for each lane. `bits` returns the mask as an integer with the
 first lane in the lowest bit, and `select` takes each lane from one of two
-vectors.
+vectors. `lane(index)` reads one lane of a vector.
 
-Lanes of floats compare as IEEE 754 does, so a NaN is neither equal to a number
-nor less than one. `minimum` returns the lane of `other` where it is less than
-the lane of `self`, and `maximum` returns it where the lane of `self` is less.
-Each returns the lane of `self` otherwise: beside a NaN, and between two zeros.
+`compare_ieee_equal` and `compare_ieee_less` compare lanes of floats as IEEE 754
+does, so a NaN is neither equal to a number nor less than one. `minimum` returns
+the lane of `other` where it is less than the lane of `self`, and `maximum`
+returns it where the lane of `self` is less. Each returns the lane of `self`
+otherwise: beside a NaN, and between two zeros.
 
 ```strat
 use standard.simd
