@@ -48,14 +48,35 @@ a word of the root group, which the loop tests in each round. A task that
 wants the thread writes its own address into that word and suspends. The
 main thread leaves its loop, resumes the task, and stays with it.
 
+The main thread resumes the task only once its state is `parked`. The request
+is visible before the task has suspended, and until then the task still runs on
+the thread that it asks from. Without this wait, two threads would run one task
+on one stack. No test covers the rule: the window is a few steps wide, and the
+native tests pass without the wait. An exhaustive model with sequential
+consistency found the error. It runs a root task that joins, two tasks that ask
+at once, and a waker, on two and three threads. It covers the hand-over, a held
+wait with and without cancellation, the way out, and the end of the root.
+
 When the holder suspends, the main thread keeps the holder's state at
 `parking` and sleeps on a condition of its own. The state means that a wake
 need not enqueue the task, because the thread that suspended it will resume
 it. The holder therefore never enters the queue of ready tasks, and its wake
 does not wait behind them.
 
-The main thread counts as blocked for the whole hold, so the pool supplies
-another worker for it.
+### The number of running tasks
+
+The main thread counts as blocked during a hold, so the pool runs as many other
+tasks as it has workers, and the holder runs beside them. With `STRAT_WORKERS=1`,
+one other task runs beside the holder.
+
+A foreign function that blocks the holder for long counts the thread a second
+time, as it does for every task. One more task runs until the function returns.
+The limit of blocked threads is therefore one higher than the number of
+threads.
+
+The count begins with the request, not with the hold. A task makes its request
+once no other task holds the thread. Until the main thread has finished what it
+runs, the program may therefore run one task more than it has workers.
 
 ## The cost
 

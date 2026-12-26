@@ -2048,6 +2048,8 @@ test "a window draws each event until it closes" can panic, run_forever {
 - No other task runs on the main thread during a hold. Branches of a
   `concurrent` block inside it run on other threads, so they must not call
   functions that need the main thread. The compiler does not check this.
+- A hold takes no thread from the other tasks: as many of them run at once as
+  without it, and the holder runs beside them.
 - A task can ask at any time. It waits until the task that runs on the main
   thread suspends, and until another holder is done.
 - A branch that calls `main_thread.hold` while its parent holds the main thread
