@@ -8,6 +8,7 @@ use backend.ssa.exposure
 use backend.ssa.graph
 use backend.ssa.latest_changes
 use backend.ssa.memory
+use backend.ssa.moved_objects
 use backend.ssa.stretches
 use standard.ordering
 use support.tables
@@ -18,7 +19,7 @@ type Touch(node: tables.Id[ssa.Node], at: definitions.Point, access: memory.Acce
 
 type SlotReader(node: tables.Id[ssa.Node], at: definitions.Point)
 
-type SlotUses(touches: List[Touch], readers: List[SlotReader], claims: List[tables.Id[ssa.Node]])
+type SlotUses(touches: List[Touch], readers: List[SlotReader])
 
 fn list_slot_uses(function: ssa.Function) -> Map[tables.Id[ssa.Slot], SlotUses] {
   let addressed = exposure.find_addressed_slots(function)
@@ -30,13 +31,14 @@ fn list_slot_uses(function: ssa.Function) -> Map[tables.Id[ssa.Slot], SlotUses] 
       let (operator, operands) = function.nodes().at(node)
       for operand in operands {
         let Some(slot) = (if addressed.has(operand) { copy addressed.at(operand) } else { None }) else { continue }
-        let used = mut uses_of.get_or_insert(slot, SlotUses(touches: [], readers: [], claims: []))
-        if operator is Assume(_) { mut used.claims.push(node) } else { mut used.readers.push(SlotReader(node, at)) }
+        if operator is Assume(_) { continue }
+        let used = mut uses_of.get_or_insert(slot, SlotUses(touches: [], readers: []))
+        mut used.readers.push(SlotReader(node, at))
       }
       for access in memory.list_accesses(function, node) {
         if access.kind is Begin | End && operands.is_empty() { continue }
         if access.area.object().slot() is Some(slot) {
-          let used = mut uses_of.get_or_insert(slot, SlotUses(touches: [], readers: [], claims: []))
+          let used = mut uses_of.get_or_insert(slot, SlotUses(touches: [], readers: []))
           mut used.touches.push(Touch(node, at, access: copy access))
         }
       }
@@ -110,7 +112,7 @@ fn SlotCopy.has_reserved_target(self, function: ssa.Function) -> Bool {
   slots.has(target) && self.count <= slots.at(target).bytes && self.written.offset <= slots.at(target).bytes - self.count
 }
 
-fn leaves_target_alone(
+fn has_target_alive_and_unchanged_since(
   function: ssa.Function, touched: latest_changes.LatestChanges, copied: SlotCopy, first: definitions.Point,
 ) -> Bool {
   let target = memory.Area.Bytes(address: copy copied.written, count: copied.count)
@@ -146,7 +148,7 @@ fn can_build_in_target(
   }
   let flow = function.flow()
   let Some(first) = find_first_touch(function, touches.map(fn(touch) { touch.at }), copied.at) else { return false }
-  if !leaves_target_alone(function, touched, copied, first) || !copied.has_aligned_target(function) { return false }
+  if !has_target_alive_and_unchanged_since(function, touched, copied, first) || !copied.has_aligned_target(function) { return false }
   let Some(stretch) = stretches.find_closed_stretch(function, flow, first, last: copied.at) else { return false }
   function.nodes().has(copied.target) && function.definition(copied.target).reaches(flow, stretch.first)
     && used.readers.all(fn((node, ..)) { node == copied.node || (function.nodes().has(node) && stretch.contains(function.definition(node))) })
@@ -154,65 +156,41 @@ fn can_build_in_target(
     && (copied.has_reserved_target(function) || stretch.always_ends(function, flow))
 }
 
-type Building(copied: SlotCopy, claims: List[tables.Id[ssa.Node]])
-
 fn is_left_to_joining(function: ssa.Function, exposures: exposure.Exposures, copied: tables.Id[ssa.Node]) -> Bool {
   slot_joining.find_whole_copy(function, copied) is Some((target, source)) && slot_joining.is_private(exposures, target)
     && slot_joining.is_private(exposures, source)
 }
 
-fn find_buildings(function: ssa.Function) -> List[Building]
+fn find_buildings(function: ssa.Function) -> moved_objects.Moves
   can panic
 {
   let uses_of = list_slot_uses(function)
   let beginnings = list_beginnings(function)
   let exposures = exposure.Exposures.of(function)
   let touched = latest_changes.find_latest_changes(function, copy exposures, counts: fn(_) { true })
-  var involved: Set[memory.Object] = []
-  var buildings: List[Building] = []
+  var moves = moved_objects.Moves.none()
   for index in 0..function.slots().length() {
     let slot: tables.Id[ssa.Slot] = tables.Id(index)
     let Some(used) = uses_of.get(slot) else { continue }
-    if !exposures.of_slots.has(slot) || exposures.of_slots.at(slot) is Known || involved.contains(memory.Root.Slot(slot).whole()) { continue }
+    if !exposures.of_slots.has(slot) || exposures.of_slots.at(slot) is Known { continue }
     let begins = beginnings.get(slot).unwrap_or([])
     for reader in used.readers {
       let Some(copied) = describe_copy(function, reader) else { continue }
-      if copied.slot != slot || is_left_to_joining(function, exposures, copied.node) || involved.contains(copied.written.object) || !can_build_in_target(function, touched, copied, used, begins) { continue }
-      mut involved.insert(memory.Root.Slot(slot).whole())
-      if copied.written.object.slot() is Some(_) { mut involved.insert(copy copied.written.object) }
-      mut buildings.push(Building(own copied, claims: copy used.claims))
-      break
+      if copied.slot != slot || is_left_to_joining(function, exposures, copied.node) || !can_build_in_target(function, touched, copied, used, begins) { continue }
+      if function.nodes().has(copied.target) && mut moves.add_within(function, memory.Root.Slot(slot), outliving: copied.target) { break }
     }
   }
-  own buildings
-}
-
-fn build_once(function: own ssa.Function, buildings: List[Building]) -> Result[drafts.Edited, checking.Defect] {
-  var targets: Map[tables.Id[ssa.Slot], tables.Id[ssa.Node]] = [:]
-  var removed: Set[tables.Id[ssa.Node]] = []
-  for (copied, claims) in buildings {
-    mut targets.insert(copied.slot, copied.target)
-    mut removed.insert(copied.node)
-    for claim in claims { mut removed.insert(claim) }
-  }
-  var draft = (own function).edit()
-  mut draft.remove_effects(removed)
-  let count = draft.nodes().length()
-  for position in 0..count
-    invariant draft.nodes().length() == count
-  {
-    let node = draft.nodes().key(position)
-    if draft.nodes().at(node).operator is SlotAddress(slot) && targets.get(slot) is Some(target) { mut draft.replace(node, copy target) }
-  }
-  (own draft).finish()
+  own moves
 }
 
 public fn build_in_target(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
   copy_removal.repeat_while_copies_decrease(own function, fn(current) {
-    let buildings = find_buildings(current)
-    if buildings.is_empty() { return Ok(drafts.Edited.Unchanged(own current)) }
-    build_once(own current, buildings)
+    let moves = find_buildings(current)
+    if moves.is_empty() { return Ok(drafts.Edited.Unchanged(own current)) }
+    var draft = (own current).edit()
+    moves.apply(mut draft)
+    (own draft).finish()
   })
 }
