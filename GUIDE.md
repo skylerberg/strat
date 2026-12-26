@@ -1687,6 +1687,11 @@ Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`,
 `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
 
+The bound `simd.Lane` of `standard.simd` holds for the ten fixed-width numeric
+types, `Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, and `Float64`. Each of the
+four numeric bounds implies `simd.Lane`. `sizeof` accepts a type parameter
+with any of the five.
+
 The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
 
 Reflection visits the runtime fields of opaque types across package boundaries.
