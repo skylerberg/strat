@@ -35,28 +35,29 @@ static int signal_reader = -1, signal_writer = -1, poller = -1;
 static int timer = -1;
 #endif
 
-#define LOCK(name) \
-  static pthread_mutex_t name##_mutex = PTHREAD_MUTEX_INITIALIZER; \
-  bool lock_##name(void) { return pthread_mutex_lock(&name##_mutex) == 0; } \
-  bool unlock_##name(void) { return pthread_mutex_unlock(&name##_mutex) == 0; }
-#define CONDITION(name) \
-  static pthread_cond_t name##_condition = PTHREAD_COND_INITIALIZER; \
-  bool signal_##name(void) { return pthread_cond_signal(&name##_condition) == 0; } \
-  bool await_##name(void) { return pthread_cond_wait(&name##_condition, &name##_mutex) == 0; }
+static pthread_mutex_t preparation = PTHREAD_MUTEX_INITIALIZER;
 
-LOCK(pool)
-LOCK(monitor)
-LOCK(main_thread)
-LOCK(interrupter)
-LOCK(timers)
-LOCK(poller)
-LOCK(signals)
-LOCK(preparation)
-CONDITION(pool)
-CONDITION(monitor)
-CONDITION(main_thread)
+void lock_preparation(void) {
+  if (pthread_mutex_lock(&preparation) != 0) abort();
+}
 
-bool broadcast_pool(void) { return pthread_cond_broadcast(&pool_condition) == 0; }
+void unlock_preparation(void) {
+  if (pthread_mutex_unlock(&preparation) != 0) abort();
+}
+
+static pthread_cond_t conditions[] = { PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER };
+
+void signal_condition(uint64_t condition) {
+  if (pthread_cond_signal(&conditions[condition]) != 0) abort();
+}
+
+void broadcast_condition(uint64_t condition) {
+  if (pthread_cond_broadcast(&conditions[condition]) != 0) abort();
+}
+
+void await_condition(uint64_t condition, uint64_t mutex) {
+  if (pthread_cond_wait(&conditions[condition], (pthread_mutex_t *)(uintptr_t)mutex) != 0) abort();
+}
 
 static void create_caller_key(void) {
   if (pthread_key_create(&caller_key, NULL) != 0) abort();
