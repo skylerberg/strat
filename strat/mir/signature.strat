@@ -4,6 +4,7 @@ use core.types
 use mir.callee
 use mir.mir
 use specialization
+use standard_library.well_known
 use support.language
 use type_properties
 use type_properties.program_types
@@ -184,8 +185,8 @@ public fn find_called(program: core.Program, call: mir.Call) -> Option[Signature
 {
   match call.callee.target {
     Function(callee, instantiation) => Some(of_instance(program, specialization.instantiate(definition: callee, arguments: copy instantiation)))
-    CapabilityMethod(operation, instantiation) =>
-      Some(of_instance(program, specialization.instantiate(definition: operation, arguments: copy instantiation)))
+    Capability(capability, instantiation) =>
+      Some(of_instance(program, specialization.instantiate(definition: capability, arguments: copy instantiation)))
     Indirect(function) => {
       let Function(type) = types.strip_wrappers(mir.extract_operand_type(function)) else { return None }
       Some(of_function(program, type))
@@ -223,7 +224,7 @@ public fn of_function(program: core.Program, function: types.FunctionType) -> Si
   let described = Signature(
     parameters: copy function.parameters,
     output: copy function.result,
-    uses: copy function.effects.uses,
+    uses: copy function.effects.capabilities,
     views: list_viewed(function.effects.views, has_receiver: false),
     may_change_receiver: false,
     changed_in_elements: list_changed_in_elements(function.effects.modifies, has_receiver: false, function.parameters),
@@ -251,14 +252,12 @@ fn describe(program: core.Program, definition: identity.DefinitionId, instance: 
     mut parameters.push(types.ParameterType(mode: receiver.mode, type: copy receiver.type, is_proof: false))
   }
   match item {
-    Function(parameters: inputs, result, effects, ..) | ImplementationMethod(parameters: inputs, result, effects, ..)
-    | Helper(parameters: inputs, result, effects, ..) | Operation(parameters: inputs, result, effects, ..) => {
+    Function(parameters: inputs, result, effects, ..)
+    | Capability(body: Callable(parameters: inputs, result, effects, ..), ..) => {
       for input in inputs { mut parameters.push(copy input.type) }
-      let views: view Option[List[types.Viewed]] = if item is ImplementationMethod(operation, ..) && effects.views is None {
-        program.operations[operation].effects.views
-      } else { effects.views }
-      let may_change_receiver = has_receiver && item is ImplementationMethod(owner, ..) | Helper(owner, ..)
-        && program.implementations[owner].receiver is Mutable(_)
+      let views = effects.views
+      let may_change_receiver = item is Function(kind: CapabilityMethod(receiver, implemented, ..), ..)
+        && (receiver.mode is Mut || identity.list_protocol(implemented).length() > 1)
       let returnable = list_returnable(program, instance, parameters, result, views)
       let lent_headers = if returnable.is_empty() { [] } else {
         list_headers(
@@ -273,7 +272,7 @@ fn describe(program: core.Program, definition: identity.DefinitionId, instance: 
       parameters: [copy runner.type], output: types.Type.Primitive(language.Primitive.Unit), own uses, views: Some([]),
       lent_headers: [], may_change_receiver: false, changed_in_elements: [],
     )
-    Test(..) => Signature(
+    Test(..) | TestGroup(..) => Signature(
       parameters: [], output: types.Type.Primitive(language.Primitive.Unit), own uses, views: Some([]), lent_headers: [],
       may_change_receiver: false, changed_in_elements: [],
     )
@@ -307,86 +306,155 @@ public fn of_instance(program: core.Program, instance: specialization.Instance) 
   (own instantiated).lend_header_storage()
 }
 
-public fn find_implemented(definitions: core.Program, instance: specialization.Instance) -> Option[mir.Provision]
+public fn find_implemented(definitions: core.Program, instance: specialization.Instance) -> Option[mir.Provision] {
+  let method = instance.definition
+  if !(method is Function(_)) { return None }
+  let Some((kind: CapabilityMethod(implemented, ..), ..)) = definitions.functions.get(method) else { return None }
+  Some(mir.Provision(capability: implemented, method, substitution: copy instance.arguments))
+}
+
+public fn find_receiver_provision(definitions: core.Program, provision: mir.Provision) -> SlotProvision
   uses Panic
 {
-  let method = instance.definition
-  if !(method is ImplementationMethod(_)) { return None }
-  let implementation = definitions.implementation_methods.get(method)?.owner
-  Some(mir.Provision(
-    capability: definitions.implementations[implementation].capability, implementation,
-    substitution: copy instance.arguments,
-  ))
+  let slot = Slot.of(provision.capability)
+  let capabilities = slot.list_methods()
+  if capabilities.length() == 1 { return SlotProvision(slot, methods: [copy provision]) }
+  let CapabilityMethod(owner: provider, ..) = definitions.functions[provision.method].kind else {
+    Panic.crash("a provider binds a function that implements no capability")
+  }
+  var methods: List[mir.Provision] = []
+  for method, function in definitions.functions {
+    if function.kind is CapabilityMethod(owner, implemented, ..) && owner == provider && capabilities.contains(implemented) {
+      mut methods.push(mir.Provision(capability: implemented, method, substitution: copy provision.substitution))
+    }
+  }
+  mut methods.sort_by_key(fn(method) { method.capability })
+  SlotProvision(slot, own methods)
 }
 
-public fn list_caller_capabilities(
-  program: core.Program, method: identity.DefinitionId.ImplementationMethod,
-) -> List[identity.DefinitionId.Capability]
-  uses Panic, RunForever
+public fn list_captured(definitions: core.Program, provision: mir.Provision) -> types.CapabilitySet
+  uses Panic
 {
-  let captured = program.implementations[program.implementation_methods[method].owner].uses.members
-  signature(program, method).uses.members.filter_map(fn(requirement) {
-    let Named(capability) = requirement.capability else { return None }
-    if captured.any(fn(entry) { entry.capability == requirement.capability }) { None } else { Some(capability) }
-  })
+  let supplied = callee.effects(definitions.capabilities[provision.capability]).capabilities
+  let needed = definitions.functions[provision.method].effects.capabilities
+  types.substitute_capabilities(provision.substitution, needed.beyond(supplied))
 }
 
-public opaque type Implementations(provisions: Map[identity.DefinitionId.Capability, Option[mir.Provision]])
+public type Slot(representative: identity.DefinitionId.Capability)
 
-public fn Implementations.empty() -> Implementations {
-  Implementations(provisions: [:])
+public fn Slot.of(capability: identity.DefinitionId.Capability) -> Slot
+  uses Panic
+{
+  Slot(representative: identity.list_protocol(capability)[0])
 }
 
-public fn Implementations.include(mut self, provision: mir.Provision) {
-  let is_only = match self.provisions.get(provision.capability) {
+public let tasks_slot: Slot = Slot(
+  representative: identity.DefinitionId.Capability(
+    identity.make_well_known_key(well_known.Item.Tasks(well_known.TaskOperation.Open)),
+  ),
+)
+
+public fn Slot.list_methods(self) -> List[identity.DefinitionId.Capability] { identity.list_protocol(self.representative) }
+
+public fn method_index(capability: identity.DefinitionId.Capability) -> UInt64
+  uses Panic
+{
+  identity.list_protocol(capability).index_of(capability).expect("a capability is absent from its slot")
+}
+
+public fn list_slots(uses: types.CapabilitySet) -> List[Slot]
+  uses Panic
+{
+  var slots: List[Slot] = []
+  for requirement in uses.members {
+    if requirement.capability is Named(capability) {
+      let slot = Slot.of(capability)
+      if !slots.contains(slot) { mut slots.push(slot) }
+    }
+  }
+  mut slots.sort()
+  own slots
+}
+
+public type SlotProvision(slot: Slot, methods: List[mir.Provision])
+
+public fn group_by_slot(provisions: List[mir.Provision]) -> List[SlotProvision]
+  uses Panic
+{
+  var groups: List[SlotProvision] = []
+  for provision in provisions {
+    let slot = Slot.of(provision.capability)
+    match groups.find_index(fn(group) { group.slot == slot }) {
+      Some(index) => mut groups[index].methods.push(copy provision)
+      None => mut groups.push(SlotProvision(slot, methods: [copy provision]))
+    }
+  }
+  for group in mut groups { mut group.methods.sort_by_key(fn(method) { method.capability }) }
+  own groups
+}
+
+public fn SlotProvision.list_captured_slots(self, definitions: core.Program) -> List[Slot]
+  uses Panic
+{
+  var members: List[types.Requirement] = []
+  for provision in self.methods { mut members.append_items(list_captured(definitions, provision).members) }
+  list_slots(types.capability_set(members))
+}
+
+public fn SlotProvision.find_method(self, capability: identity.DefinitionId.Capability) -> Option[view mir.Provision]
+  views self
+{
+  self.methods.find(fn(provision) { provision.capability == capability })
+}
+
+public opaque type Dispatch(provisions: Map[Slot, Option[SlotProvision]])
+
+public fn Dispatch.empty() -> Dispatch {
+  Dispatch(provisions: [:])
+}
+
+public fn Dispatch.include(mut self, provision: SlotProvision) {
+  let is_only = match self.provisions.get(provision.slot) {
     Some(earlier) => earlier == Some(copy provision)
     None => true
   }
-  mut self.provisions.insert(provision.capability, if is_only { Some(copy provision) } else { None })
+  mut self.provisions.insert(provision.slot, if is_only { Some(copy provision) } else { None })
 }
 
-public fn Implementations.exclude(mut self, capability: identity.DefinitionId.Capability) {
-  mut self.provisions.insert(capability, None)
+public fn Dispatch.exclude(mut self, slot: Slot) {
+  mut self.provisions.insert(slot, None)
 }
 
-public opaque type Dispatch(
-  operations: Map[identity.DefinitionId, List[identity.DefinitionId.Operation]],
-  methods: Map[(identity.DefinitionId.Implementation, identity.DefinitionId.Operation), identity.DefinitionId.ImplementationMethod],
-  implementations: Implementations,
-)
-
-public fn Dispatch.create(program: core.Program, implementations: own Implementations) -> Dispatch {
-  var operations: Map[identity.DefinitionId, List[identity.DefinitionId.Operation]] = [:]
-  for id, operation in program.operations {
-    if operation.phase is Runtime { mut operations.get_or_insert(operation.owner, default: []).push(id) }
-  }
-  mut operations.update_values(fn(entries: mut List[identity.DefinitionId.Operation]) { mut entries.sort() })
-  Dispatch(own operations, methods: program.implementation_index(), own implementations)
+public fn Dispatch.find_only(self, slot: Slot) -> Option[SlotProvision] {
+  copy self.provisions.get(slot)?
 }
 
-public fn Dispatch.slot(self, owner: identity.DefinitionId, operation: identity.DefinitionId.Operation) -> UInt64
+public fn find_default_method(definitions: core.Program, capability: identity.DefinitionId.Capability) -> Option[mir.Provision] {
+  let Some((body: Callable(default_provider: Stateless(method) | Constructed(method, ..), ..), ..)) =
+    definitions.capabilities.get(capability) else { return None }
+  Some(mir.Provision(capability, method, substitution: []))
+}
+
+public fn find_default_provision(definitions: core.Program, slot: Slot) -> Option[SlotProvision]
   uses Panic
 {
-  self.operations[owner].find_index(fn(id) { id == operation }).expect("Missing capability operation")
+  let methods = slot.list_methods().filter_map(fn(capability) { find_default_method(definitions, capability) })
+  Some(group_by_slot(methods).first()?).map(fn(provision) { copy provision })
 }
 
-public fn Dispatch.list_operations(self, owner: identity.DefinitionId) -> List[identity.DefinitionId.Operation] {
-  match self.operations.get(owner) {
-    Some(operations) => copy operations
-    None => []
-  }
-}
-
-public fn Dispatch.find_method(
-  self, implementation: identity.DefinitionId.Implementation, operation: identity.DefinitionId.Operation,
-) -> identity.DefinitionId.ImplementationMethod
-  uses Panic
+public fn list_default_provisions(definitions: core.Program, uses: types.CapabilitySet) -> List[SlotProvision]
+  uses Panic, RunForever
 {
-  self.methods.get((implementation, operation)).expect("an implementation lacks an operation of its capability")
-}
-
-public fn Dispatch.find_only_implementation(self, capability: identity.DefinitionId.Capability) -> Option[mir.Provision] {
-  copy self.implementations.provisions.get(capability)?
+  var provisions: List[SlotProvision] = []
+  var visited: Set[Slot] = []
+  var pending = list_slots(uses)
+  while mut pending.try_pop() is Some(slot) {
+    if !mut visited.insert_new(slot) { continue }
+    let Some(provision) = find_default_provision(definitions, slot) else { continue }
+    mut pending.append(provision.list_captured_slots(definitions))
+    mut provisions.push(own provision)
+  }
+  own provisions
 }
 
 public fn test_providers(program: core.Program, test: identity.DefinitionId) -> List[identity.DefinitionId.TestProvider] {
@@ -394,22 +462,4 @@ public fn test_providers(program: core.Program, test: identity.DefinitionId) -> 
     Some(Test(providers, ..)) => copy providers
     _ => []
   }
-}
-
-public fn list_system_providers(program: core.Program, uses: types.CapabilitySet) -> List[core.SystemProvider]
-  uses RunForever
-{
-  var providers: List[core.SystemProvider] = []
-  var visited: Set[identity.DefinitionId.Capability] = []
-  var pending = copy uses.members
-  while mut pending.try_pop() is Some(requirement) {
-    if requirement.capability is Named(capability) && mut visited.insert_new(capability)
-      && program.capabilities.get(capability) is Some((system_provider: Some(provider), ..))
-      && program.implementations.get(provider.implementation) is Some(implementation)
-    {
-      mut providers.push(copy provider)
-      mut pending.append_items(implementation.uses.members)
-    }
-  }
-  own providers
 }

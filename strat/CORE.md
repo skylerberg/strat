@@ -73,17 +73,17 @@ corresponding table. Use the existing stable key as the payload of each variant.
 The sketch omits unrelated definition kinds.
 
 ```text
-DefinitionId = Type(key) | Function(key) | Capability(key) | Operation(key)
+DefinitionId = Type(key) | Function(key) | Capability(key) | CapabilitySet(key)
 
 Program(
   types: Map[DefinitionId.Type, Definition.Type],
   functions: Map[DefinitionId.Function, Definition.Function],
   capabilities: Map[DefinitionId.Capability, Definition.Capability],
-  operations: Map[DefinitionId.Operation, Definition.Operation],
+  capability_sets: Map[DefinitionId.CapabilitySet, Definition.CapabilitySet],
 )
 ```
 
-An operation's owner has type `DefinitionId.Capability`. A dependency
+A capability method's kind holds a `DefinitionId.Capability`. A dependency
 edge can accept the full sum. Keep each definition in exactly one map.
 A general lookup dispatches on the ID. A typed lookup already knows
 the table and result type. Check the kind against the declaration when
@@ -106,8 +106,8 @@ definition kind requires a decision about its lowering.
 Distinguish kind from membership. An ID of the correct kind can be
 absent in a selective load. Require the batch to contain the references
 a pass will follow. A [map lookup](../standard/map.strat) can rely on
-a proof of membership. Check separately that an implementation method
-targets an operation of the capability it implements. Typed keys alone
+a proof of membership. Check separately that a capability method matches
+the signature of the capability it implements. Typed keys alone
 cannot establish either property.
 
 The [database](database/schema.strat) currently stores a declaration
@@ -115,8 +115,8 @@ kind alongside the stable key. [Declaration kinds](support/language.strat)
 distinguish functions from methods but group several kinds of methods
 together. A Core ID identifies the table containing a definition.
 For example, a free function and an ordinary method both have
-`DefinitionId.Function`. A capability operation has
-`DefinitionId.Operation`. Preserve the source distinction during
+`DefinitionId.Function`. So does a method that implements a capability.
+Preserve the source distinction during
 resolution and derive the Core ID from the resolved declaration.
 
 ### Membership in a selective load
@@ -448,7 +448,7 @@ from a leading comparison or resolve a cursor's `remaining()` call.
 Dependency traversal visits the stored expressions, including the call.
 
 The [prover](prover/lowering/verify_loops.strat) checks written measures
-even where `RunForever` is permitted. It uses a default measure only
+even where `run_forever` is permitted. It uses a default measure only
 where termination is required. The prover handles conditional permission
 and proves progress. Ownership checks remain in the ownership pass.
 
@@ -539,14 +539,14 @@ Represent dispatch explicitly.
 ```text
 Callee =
   | Direct(target, substitution)
-  | Capability(operation, substitution)
+  | Capability(capability, substitution)
   | Indirect(expression)
 ```
 
 A direct call identifies a statically selected callable definition.
 Restrict its target to the ID variants that support direct calls,
 including theorems in proof contexts. A capability call identifies the
-operation by `DefinitionId.Operation`. The active provider supplies its
+callee by `DefinitionId.Capability`. The active provider supplies its
 implementation. An indirect call evaluates a function value. Keep
 dispatch slots in lowering.
 
@@ -678,22 +678,21 @@ Leave surface syntax to the intrinsic migration. The module name
 
 ## Definitions
 
-Give functions, theorems and test providers distinct variants of
+Give functions, theorems and test groups distinct variants of
 `Definition`. Each has its own identity and source origin. The following
 sketch shows the information specific to each [declaration](syntax/root.strat).
 
 ```text
 Function(kind, generics, parameters, result, effects, contract, body)
 Theorem(generics, parameters, contract, body)
-TestProvider(provided, runner, uses, body)
+TestGroup(capabilities, body)
 ```
 
 A theorem introduces parameters and proof obligations. Its body proves
-the contract. Only a function has a `FunctionKind`. A test provider
-introduces a runner binding and supplies a nonempty set of capabilities.
-Preserve the runner's checked type, including the capabilities it forwards.
-A consumer can call the runner without reconstructing the [synthetic
-function signature](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/type_checker/elaborator.strat) used today.
+the contract. Only a function has a `FunctionKind`. A test group owns a
+block that sets up its member tests. A `RunTest` statement marks the place
+of each member in that block. Each member is a `Test` definition with its
+own body, so an edit of one member leaves the others unchanged.
 
 ### Functions
 
@@ -735,10 +734,10 @@ Canonicalize the sets of modified and viewed paths once. Preserve the
 distinction between an omitted `views` clause and `views nothing`.
 
 An inferred function type should preserve value conditions on capabilities.
-If `divide` declares `uses Panic unless y != 0`, then after
+If `divide` declares `can panic unless y != 0`, then after
 `let f = divide` the prover should be able to discharge the requirement
 at `f(x, y)` by proving `y != 0`. A caller whose only guarantee is an
-explicit function type with unconditional `uses Panic` must allow for
+explicit function type with unconditional `can panic` must allow for
 that effect.
 
 An inferred alias preserves conditional capabilities. Check both
@@ -866,23 +865,19 @@ a concatenated parameter list or an `owner_arity` split.
 
 ### Capabilities and implementations
 
-Use a flat [Core program](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/core/program.strat). Keep the nesting in
-[syntax](syntax/root.strat) and express ownership in Core with references
-between definitions. Each of the following has its own `DefinitionId`.
+Use a flat [Core program](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/core/program.strat). Each of the following
+has its own `DefinitionId`.
 
 | Definition | Information it owns |
 |---|---|
-| Capability | Its declaration and any system provider |
-| Capability operation | Its capability, parameters, result, effects and contract |
-| Capability implementation | The capability, implementing type, bounds and effects |
-| Implementation method | Its implementation, corresponding operation, contract substitution and body |
-| Helper | Its implementation and ordinary function declaration and body |
+| Capability | Its parameters, result, effects, contract and default provider, or that it is a marker |
+| Capability set | The atomic capabilities that it expands to |
+| Capability method | An ordinary function declaration and body, its receiver, and the capability it implements |
 
-The [existing identity scheme](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/core/identity.strat) can derive a member's
-ID from its owner and name. The result is a single key. A call identifies
-its operation directly. The [backend](mir/signature.strat)
-can assign dispatch slots when it needs a layout. Changing declaration
-order must never redirect a stored call to another operation.
+A capability is atomic, so a call identifies its callee with one key. The
+[backend](mir/signature.strat) can assign dispatch slots when it needs a
+layout. Changing declaration order must never redirect a stored call to
+another capability.
 
 State the lookup guarantee over references in a checked program. Each
 definition reference must resolve to exactly one definition of the
@@ -890,21 +885,15 @@ expected kind. A partial load must include the targets a pass requires
 before it runs. An arbitrary ID or a reference to an unloaded body cannot
 justify a total lookup in a partial map.
 
-Store the owner ID on each member. Derive the reverse index from these
-references. [Implementation validation](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/type_checker/validation.strat)
-and [monitor checks](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/type_checker/infer/capabilities.strat) need the
-complete set of operations. An index over only the loaded definitions
-cannot establish completeness. Include the membership query in the
-batch budget and track changes to the set, including new members.
+A provider needs the method of its type that implements each capability it
+supplies. Query the methods of the type, record the selected method in the
+binding and depend on it. An added method cannot change an accepted binding,
+because a type implements each capability at most once.
 
-Check that each implementation provides exactly one method per required
-operation and that the operation belongs to the implemented capability.
-Keep helper methods outside that correspondence. Distinguish ownership
-from dependency edges.
-The [prover](prover/call_edges.strat) can depend on one operation's
-contract. Editing an implementation body should preserve proofs that
-depend only on the unchanged contract. Adding a required operation must
-recheck every affected implementation.
+The [prover](prover/call_edges.strat) can depend on one capability's
+contract. Editing the body of a capability method should preserve proofs that
+depend only on the unchanged contract. An edit of a capability set must
+recheck every declaration that names the set, including a grant.
 
 ## Holes and mathematical collections
 

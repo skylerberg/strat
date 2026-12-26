@@ -1,0 +1,316 @@
+use core
+use core.identity
+use core.types
+use core.walk
+use declarations.names
+use support.path
+use syntax
+use type_checker
+use type_checker.interface_diagnostics as interface
+use type_checker.parsed
+use type_checker.records
+use type_checker.requirements
+use type_checker.resolve
+
+type Expansion(
+  finished: Map[identity.DefinitionId.CapabilitySet, List[identity.DefinitionId.Capability]],
+  entered: Set[identity.DefinitionId.CapabilitySet],
+)
+
+fn list_written_members(
+  id: identity.DefinitionId.CapabilitySet, definition: syntax.Definition, resolved: resolve.Resolved,
+) -> Result[List[identity.DefinitionId.Capability | identity.DefinitionId.CapabilitySet], type_checker.Failure] {
+  var members: List[identity.DefinitionId.Capability | identity.DefinitionId.CapabilitySet] = []
+  match definition {
+    CapabilitySet(members: written, ..) => for entry in written {
+      match resolved.find_target(entry.syntax.name) {
+        Some(Definition(definition, ..)) if definition is Capability(_) | CapabilitySet(_) => mut members.push(definition)
+        _ => return Err(requirements.not_a_capability(resolved, entry))
+      }
+    }
+    Capability(methods, ..) => for method in methods {
+      let name = parsed.extract_signature_name(method.syntax).syntax.text
+      mut members.push(identity.DefinitionId.Capability(identity.member_key(id.stable_key(), name)))
+    }
+    _ => return Err(type_checker.Failure.MissingInput)
+  }
+  Ok(own members)
+}
+
+fn Expansion.expand(
+  mut self,
+  id: identity.DefinitionId.CapabilitySet,
+  files: parsed.Files,
+  resolutions: resolve.ResolutionTable,
+  inputs: mut type_checker.Inputs,
+) -> Result[List[identity.DefinitionId.Capability], type_checker.CheckFailure]
+  uses RunForever, type_checker.CoreInput
+{
+  if self.finished.get(id) is Some(members) { return Ok(copy members) }
+  var atoms: List[identity.DefinitionId.Capability] = []
+  if resolutions.find(id) is Some(resolution) && files.find_definition(id) is Some(definition) {
+    if !mut self.entered.insert_new(id) {
+      return Err(type_checker.CheckFailure(id, reason: type_checker.Failure.InvalidDeclaration(
+        interface.InterfaceDiagnostic.CyclicCapabilitySet,
+      )))
+    }
+    let written = match list_written_members(id, definition.syntax, resolution.resolved) {
+      Ok(members) => own members
+      Err(reason) => return Err(type_checker.CheckFailure(id, own reason))
+    }
+    for member in written {
+      match member {
+        Capability(key) => mut atoms.push(identity.DefinitionId.Capability(key))
+        CapabilitySet(key) =>
+          mut atoms.append(mut self.expand(identity.DefinitionId.CapabilitySet(key), files, resolutions, mut inputs)?)
+      }
+    }
+  } else {
+    if (mut inputs.load(id.stable_key())) is Err(_) {
+      return Err(type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput))
+    }
+    let Some(set) = inputs.program.capability_sets.get(id) else {
+      return Err(type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput))
+    }
+    atoms = copy set.members
+  }
+  mut atoms.sort_unique()
+  for atom in atoms {
+    if !resolutions.contains(atom) && (mut inputs.load(atom.stable_key())) is Err(_) {
+      return Err(type_checker.CheckFailure(id, reason: type_checker.Failure.MissingInput))
+    }
+  }
+  mut self.finished.insert(id, copy atoms)
+  Ok(own atoms)
+}
+
+internal fn expand_sets(
+  pending: List[identity.DefinitionId],
+  declarations: names.DeclarationTable,
+  files: parsed.Files,
+  resolutions: mut resolve.ResolutionTable,
+  inputs: mut type_checker.Inputs,
+) -> Result[Unit, List[type_checker.CheckFailure]]
+  uses RunForever, type_checker.CoreInput
+{
+  var expansion = Expansion(finished: [:], entered: [])
+  var failures: List[type_checker.CheckFailure] = []
+  for id in resolutions.list_capability_sets(pending) {
+    expansion.entered = []
+    if mut expansion.expand(id, files, resolutions, mut inputs) is Err(failure) { mut failures.push(own failure) }
+  }
+  if !failures.is_empty() { return Err(own failures) }
+  mut resolutions.expand_capability_sets(pending, expansion.finished)
+  for id in pending {
+    if id is CapabilitySet(_) && expansion.finished.get(id) is Some(members) && !members.is_empty()
+      && declarations.find_declaration(id) is Some(declaration)
+    {
+      mut inputs.program.insert(core.Definition.CapabilitySet(
+        header: records.typed_header(id, declaration.header), members: copy members,
+      ))
+    }
+  }
+  Ok(Unit)
+}
+
+fn list_renamed(name: String) -> List[String] {
+  match name {
+    "crash" => ["panic"]
+    "open" => ["open_read", "open_write"]
+    "wait" => ["wait_signal"]
+    _ => []
+  }
+}
+
+internal fn last_name(item: path.ItemPath) -> Option[String] {
+  if item is Top(name, ..) | Member(name, ..) { Some(copy name) } else { None }
+}
+
+fn show_atom(
+  declarations: names.DeclarationTable, program: core.Program, id: identity.DefinitionId.Capability,
+) -> Option[String] {
+  last_name(declarations.find_path(id).or(program.find_path(id))?)
+}
+
+internal fn find_member(
+  show_name: fn(identity.DefinitionId.Capability) -> Option[String],
+  members: List[identity.DefinitionId.Capability],
+  name: String,
+) -> Option[identity.DefinitionId.Capability] {
+  var candidates = [copy name]
+  mut candidates.append(list_renamed(name))
+  for candidate in candidates {
+    for id in members {
+      if show_name(id) == Some(copy candidate) { return Some(id) }
+    }
+  }
+  None
+}
+
+type ImplementedSet(definition: identity.DefinitionId, members: List[identity.DefinitionId.Capability])
+
+fn find_implemented_set(
+  container: identity.DefinitionId.Implementation,
+  files: parsed.Files,
+  resolutions: resolve.ResolutionTable,
+  inputs: mut type_checker.Inputs,
+) -> Result[ImplementedSet, type_checker.Failure]
+  uses RunForever, type_checker.CoreInput
+{
+  if files.find_definition(container) is Some((syntax: CapabilityImpl(capability, ..), ..)) && resolutions.find(container) is Some(resolution) {
+    return match resolution.resolved.find_target(capability.syntax.name) {
+      Some(CapabilitySet(definition, members)) => Ok(ImplementedSet(definition, members: copy members))
+      Some(Definition(definition, ..)) if definition is Capability(_) => Ok(ImplementedSet(definition, members: [definition]))
+      _ => Err(requirements.not_a_capability(resolution.resolved, capability))
+    }
+  }
+  let Some(implementation) = inputs.program.implementations.get(container) else { return Err(type_checker.Failure.MissingInput) }
+  let implemented = implementation.implemented
+  let members: List[identity.DefinitionId.Capability] = match implemented {
+    Capability(key) => [identity.DefinitionId.Capability(key)]
+    CapabilitySet(key) => {
+      if (mut inputs.load(key)) is Err(_) { return Err(type_checker.Failure.MissingInput) }
+      let Some(set) = inputs.program.capability_sets.get(identity.DefinitionId.CapabilitySet(key)) else {
+        return Err(type_checker.Failure.MissingInput)
+      }
+      copy set.members
+    }
+  }
+  for member in members {
+    if !resolutions.contains(member) && (mut inputs.load(member.stable_key())) is Err(_) { return Err(type_checker.Failure.MissingInput) }
+  }
+  Ok(ImplementedSet(definition: implemented, own members))
+}
+
+fn read_implemented(
+  declaration: names.Declaration,
+  definition: syntax.Node[syntax.Definition],
+  declarations: names.DeclarationTable,
+  resolutions: resolve.ResolutionTable,
+  files: parsed.Files,
+  inputs: mut type_checker.Inputs,
+  selections: mut Map[identity.DefinitionId, type_checker.Selections],
+) -> Result[Option[identity.DefinitionId.Capability], type_checker.Failure]
+  uses RunForever, type_checker.CoreInput
+{
+  let implemented = match definition.syntax {
+    CapabilityMethod(implemented, ..) => {
+      let Some(resolution) = resolutions.find(declaration.header.id) else { return Err(type_checker.Failure.MissingInput) }
+      let Some(Definition(definition: target, ..)) = resolution.resolved.find_target(implemented.syntax.name) else {
+        return Err(requirements.not_a_capability(resolution.resolved, implemented))
+      }
+      if !(target is Capability(_)) { return Err(requirements.not_a_capability(resolution.resolved, implemented)) }
+      if identity.find_builtin_capability(target.stable_key()) is Some(builtin) {
+        return Err(type_checker.Failure.InvalidDeclaration(interface.InterfaceDiagnostic.ImplementsBuiltInCapability(
+          origin: implemented.id, builtin_capability: builtin,
+        )))
+      }
+      return Ok(Some(target))
+    }
+    Function(definition: (signature, ..), ..) => signature
+    _ => return Ok(None)
+  }
+  let Some(container) = declaration.container else { return Ok(None) }
+  if !(container is Implementation(_)) { return Ok(None) }
+  let set = find_implemented_set(container, files, resolutions, mut inputs)?
+  let Some(selected) = mut selections.take(declaration.header.id) else { return Err(type_checker.Failure.MissingInput) }
+  var extended = own selected
+  mut extended.insert(resolve.DefinitionPart.Signature, set.definition)
+  let name = parsed.extract_signature_name(implemented).syntax.text
+  let operation = find_member(fn(id) { show_atom(declarations, inputs.program, id) }, set.members, name)
+  if operation is Some(capability) { mut extended.insert(resolve.DefinitionPart.Signature, capability) }
+  mut selections.insert(declaration.header.id, own extended)
+  Ok(operation)
+}
+
+internal fn list_implemented(
+  ids: Set[identity.DefinitionId],
+  declarations: names.DeclarationTable,
+  files: parsed.Files,
+  resolutions: resolve.ResolutionTable,
+  inputs: mut type_checker.Inputs,
+  selections: mut Map[identity.DefinitionId, type_checker.Selections],
+) -> Result[Map[identity.DefinitionId.Function, identity.DefinitionId.Capability], List[type_checker.CheckFailure]]
+  uses RunForever, type_checker.CoreInput
+{
+  var implemented: Map[identity.DefinitionId.Function, identity.DefinitionId.Capability] = [:]
+  var failures: List[type_checker.CheckFailure] = []
+  for id in ids {
+    if !(id is Function(_)) { continue }
+    let outcome = match declarations.find_declaration(id), files.find_definition(id) {
+      Some(declaration), Some(definition) =>
+        read_implemented(declaration, definition, declarations, resolutions, files, mut inputs, mut selections)
+      _, _ => Err(type_checker.Failure.MissingInput)
+    }
+    match own outcome {
+      Ok(Some(capability)) => mut implemented.insert(id, capability)
+      Ok(None) => {}
+      Err(reason) => mut failures.push(type_checker.CheckFailure(id, own reason))
+    }
+  }
+  if failures.is_empty() { Ok(own implemented) } else { Err(own failures) }
+}
+
+fn find_test(
+  test: identity.DefinitionId.Test,
+  implemented: Map[identity.DefinitionId.Function, identity.DefinitionId.Capability],
+  provided: List[types.Requirement],
+  part: walk.Part,
+) -> Option[List[types.Requirement]]
+  uses RunForever
+{
+  var available: Option[List[types.Requirement]] = None
+  match part {
+    Statement(statement) => {
+      if statement.kind is RunTest(id) && id == test { return Some(copy provided) }
+      walk.walk_statement_children(walk.Reach.Run, fn(child) modifies available {
+        if available is None { available = find_test(test, implemented, provided, child) }
+      }, statement)
+    }
+    Expression(expression) => {
+      var inner = if expression.kind is Lambda(..) && expression.type is Function(function) {
+        copy function.effects.capabilities.members
+      } else { copy provided }
+      if expression.kind is Provide(providers, ..) {
+        for provider in providers {
+          for binding in provider.provides {
+            if implemented.get(binding.method) is Some(capability) {
+              mut inner.push(types.Requirement(capability: types.Capability.Named(capability), condition: types.Condition.Always))
+            }
+          }
+        }
+      }
+      walk.walk_expression_children(walk.Reach.Run, fn(child) modifies available {
+        if available is None { available = find_test(test, implemented, inner, child) }
+      }, expression)
+    }
+    _ => {}
+  }
+  own available
+}
+
+internal fn list_bound_methods(group: core.Definition.TestGroup) -> List[identity.DefinitionId.Function] {
+  var methods: List[identity.DefinitionId.Function] = []
+  walk.walk_block(walk.Reach.Run, fn(part) modifies methods {
+    if part is Expression((kind: Provide(providers, ..), ..)) {
+      for provider in providers {
+        for binding in provider.provides { mut methods.push(binding.method) }
+      }
+    }
+  }, group.body)
+  own methods
+}
+
+internal fn list_available_to_test(
+  group: core.Definition.TestGroup,
+  test: identity.DefinitionId.Test,
+  implemented: Map[identity.DefinitionId.Function, identity.DefinitionId.Capability],
+) -> Option[types.CapabilitySet]
+  uses RunForever
+{
+  var available: Option[List[types.Requirement]] = None
+  walk.walk_block_children(walk.Reach.Run, fn(part) modifies available {
+    if available is None { available = find_test(test, implemented, group.capabilities.members, part) }
+  }, group.body)
+  Some(types.capability_set(available?))
+}
