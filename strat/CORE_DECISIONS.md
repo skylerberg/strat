@@ -165,6 +165,7 @@ A break must allow a second loop to resume from the advanced cursor.
 |---|---|
 | `Read`, `Move`, `BorrowMut` | How this occurrence uses storage |
 | `Copy` | An explicit copy with its cost and possible retained views |
+| `ToOnce` | Convert a repeatable function to an affine value while retaining its dependencies. |
 | `Widen` | A checked change to a sum, a larger variant union or the base of a refinement |
 | `Refine` | Construction of a named refinement and the obligation of its invariants. The type checker decides variant membership from the control flow, so no conversion restricts the variants of a sum |
 | `ToView` | A view of an existing place or a materialized value |
