@@ -120,8 +120,11 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 ### Variables, constants, and naming
 
 - `let` binds an immutable variable; `var` binds a mutable variable.
-- Values, functions, fields, and modules use `lower_snake_case`; types,
-  variants, bounds, and capabilities use `UpperCamelCase`.
+- Values, functions, fields, and modules use lowercase identifiers
+  (`[a-z][a-z0-9_]*`). Use `lower_snake_case` by convention. Consecutive
+  and trailing underscores are valid, as in `user__name` and `match_`.
+- Types, variants, bounds, and capabilities use `UpperCamelCase`
+  (`[A-Z][a-zA-Z0-9]*`).
 - A local binding shadows an earlier binding of the same name until the
   end of its scope. In `let x = f(x)`, the argument refers to the previous
   `x`. Each parameter list, pattern, or set of concurrent branches must
@@ -540,7 +543,7 @@ test "moving out of places and scrutinees" {
 
 ## 3. Types, Invariants, and Pattern Matching
 
-### Records and tuple types
+### Records and tuples
 
 - **Records** have named fields. Construct a record by labeling every field in
   any order (`Rectangle(width: 30, height: 50)`); field expressions evaluate in
@@ -552,12 +555,19 @@ test "moving out of places and scrutinees" {
 - **Type constants and defaults:** a type can own named constants such as
   `Config.quiet`, or a conventional `default()` constructor (combine with
   `with`, as in `Config.default() with (verbose: true)`).
-- **Tuple types** (`tuple type`) fix field order. They construct like calls
-  (fields in declaration order, with optional matching labels) and destructure
-  positionally (`let low, high = span` or `let (low, high) = span`) or by name
-  when labels or `..` are present. Naming a positional binding after a field at
-  the wrong position (`let end, start = span`) is a compile error. Map entries,
-  `enumerate`, and `zip` yield tuple types.
+- **Tuples** group values by position. A pair such as `(2, true)` has
+  type `(Int64, Bool)`. Both `let number, flag = pair` and
+  `let (number, flag) = pair` bind the components in order. Use `_` to
+  discard a component. A parenthesized pattern on a record selects fields
+  by name.
+
+To migrate a `tuple type` declaration with named fields or an invariant,
+remove `tuple` and label the arguments and patterns. For positional data,
+replace `core.Pair[A, B]`, `core.Indexed[B]` and `map.Entry[A, B]` with
+`(A, B)`, `(UInt64, B)` and `(A, B)` respectively. Check the order of
+same-typed components. A tuple has no field names to check for swaps.
+Reflection sees a tuple as `Tuple`. A tree encoder writes it as a list,
+which can change the format of stored data.
 
 ### Type invariants
 
@@ -579,7 +589,7 @@ let Config.quiet: Config = Config(retries: 0, verbose: false)
 
 type UserId(number: UInt64)
 
-tuple type Span(start: UInt64, end: UInt64)
+type Span(start: UInt64, end: UInt64)
   invariant start <= end
 
 type Percent(value: UInt8)
@@ -594,17 +604,17 @@ fn Percent.complement(self) -> Percent {
 }
 
 fn width(span: Span) -> UInt64 {
-  let low, high = span
+  let (start: low, end: high) = span
   high - low
 }
 
-test "records, tuple types, and invariants" {
+test "records and invariants" {
   let frame = Rectangle(width: 30, height: 50)
   assert (frame with (width: 60)) == Rectangle(height: 50, width: 60)
   assert (Config.default() with (verbose: true)) == Config(retries: 3, verbose: true)
   assert Config.quiet.retries == 0
   assert UserId(7) == UserId(number: 7)
-  assert width(Span(2, 7)) == 5
+  assert width(Span(start: 2, end: 7)) == 5
   assert Percent.new(30).map(fn(p) { p.complement().value }) == Some(70)
   assert Percent.new(130).is_none()
 }
@@ -695,7 +705,8 @@ test "sum types and Option" {
 | `400..=499` | Inclusive integer or character range |
 | `301 \| 302` | Either pattern (both branches must bind the same names, with the same types, and with the same modes unless the type is `Plain`) |
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
-| `(x, y)` / `low, high` | Record fields by name, or tuple type fields by position (`(low: a, ..)` by name) |
+| `(x, y)` | Record fields by name or tuple elements by position |
+| `low, high` | Tuple elements by position in a binding or loop |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
 | `pattern if cond` | Pattern when guard holds |
 
@@ -1445,7 +1456,9 @@ writes records only if `main` provides the sink:
   implementations in the file that declares the type. Methods on variants
   and refinements belong to the carrier's file. A separate file can declare
   a refinement, but only the carrier's file can add methods.
-- **Imports (`use`)** apply to one file. `use geometry.measure` introduces
+- **Imports (`use`)** can appear anywhere at the top level and apply to the
+  entire file. `strat-format` groups imports before the definitions in their
+  original order. `use geometry.measure` introduces
   `measure` as a module name. `use geometry.measure as distance` introduces
   `distance` instead. In `distance.manhattan()`, the import takes precedence
   over a module-level value named `distance`. A bare `distance()` still calls
@@ -1471,7 +1484,7 @@ Public signatures cannot mention private or internal types.
 ### Packages, capability grants, and projects
 
 A package manifest (`strat.toml`) declares the package name (one or more
-`lower_snake_case` parts joined by `.`, such as `app` or `acme.geometry`),
+lowercase identifiers joined by `.`, such as `app` or `acme.geometry`),
 language version, and dependency capability grants:
 
 ```toml
@@ -1527,7 +1540,7 @@ panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 | `for item in own items` | Moves elements out of the list |
 | `for item in make_items()` | Evaluates the call once and reads each element as in `for item in items` |
 | `for item in own make_items()` | Moves elements out of the returned list |
-| `for index, item in items.enumerate()` | Index and view (tuple type) |
+| `for index, item in items.enumerate()` | Tuple of index and view |
 | `for item in items.reversed()` | Reverse order |
 
 A temporary list lives until the loop exits. A view into its storage cannot
@@ -1645,8 +1658,10 @@ test "tagged templates" {
   requires proof of membership, and `get` returns `Option[view Value]`.
 - **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
   returns `mut Value`, and `update` mutates an entry through a callback.
-- **Iteration:** `for key, value in map` unpacks `map.Entry` tuple types;
-  `keys()` and `values()` iterate one side.
+- **Iteration** over a `Map` or `SortedMap` yields `(Key, Value)` pairs.
+  `for key, value in map` borrows the entries. `for key, value in own map`
+  consumes them. The first binding always receives the key, even if
+  named `value`. Use `keys()` or `values()` to iterate one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
   is expected. `Map` and `Set` do not implement `Comparable`;
   compare two `Map`s with `has_equal_entries` and two `Set`s with
