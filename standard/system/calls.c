@@ -128,15 +128,19 @@ int32_t read_kind(struct stat *status) {
   return S_ISREG(status->st_mode) ? 0 : S_ISDIR(status->st_mode) ? 1 : S_ISLNK(status->st_mode) ? 2 : 3;
 }
 
+uint64_t read_device(struct stat *status) { return (uint64_t)status->st_dev; }
+
+uint64_t read_inode(struct stat *status) { return (uint64_t)status->st_ino; }
+
 uint64_t read_length(struct stat *status) { return (uint64_t)status->st_size; }
 
 uint32_t read_mode(struct stat *status) { return status->st_mode & 07777; }
 
 bool read_time(struct stat *status, int32_t moment, int64_t *seconds, int64_t *nanoseconds) {
 #ifdef __APPLE__
-  struct timespec moments[] = { status->st_mtimespec, status->st_atimespec, status->st_birthtimespec };
+  struct timespec moments[] = { status->st_mtimespec, status->st_atimespec, status->st_ctimespec, status->st_birthtimespec };
 #else
-  struct timespec moments[] = { status->st_mtim, status->st_atim };
+  struct timespec moments[] = { status->st_mtim, status->st_atim, status->st_ctim };
 #endif
   if ((size_t)moment >= sizeof moments / sizeof *moments) return false;
   *seconds = moments[moment].tv_sec;
