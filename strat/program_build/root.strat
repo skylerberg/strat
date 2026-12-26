@@ -1,7 +1,6 @@
 use backend.build
 use backend.c_objects.contents
 use backend.c_objects.resolution
-use backend.callables
 use backend.generation
 use backend.generation.stored_code
 use backend.linker
@@ -21,7 +20,6 @@ use core
 use core.identity
 use database
 use diagnostics.locations
-use foreign.adapters
 use foreign.c_compiler
 use foreign.object_errors
 use foreign.shared_libraries
@@ -36,7 +34,6 @@ use program_closure.instance_facts
 use program_closure.refusals
 use program_closure.runtime_routines
 use schedule
-use specialization
 use specialization.entries
 use standard.binary
 use standard.environment
@@ -228,28 +225,24 @@ fn list_distinct(origins: Map[symbol.Symbol, program_closure.Origin], linked: Li
 }
 
 fn check_lowering(
-  definitions: core.Program, failures: List[program_closure.Failure], uncompiled: mut Map[symbol.Symbol, String],
-) -> Result[Unit, preparation.Failure]
+  definitions: core.Program, failures: List[program_closure.Failure],
+) -> Result[Set[identity.DefinitionId], preparation.Failure]
   can panic
 {
   var messages: List[String] = []
+  var unavailable: Set[identity.DefinitionId] = []
   for failure in failures {
     match failure {
       Unevaluated(constant, reason) =>
         mut messages.push("failed to evaluate constant `${definitions.show(constant)}`: ${reason}")
       Unrecorded(definition) =>
         return Err(preparation.Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
-      Unavailable(function, system) => {
-        let message = "`${definitions.show(function)}` requires a library unavailable on ${system.name()}"
-        match system {
-          Wasi => mut uncompiled.insert(callables.instance_symbol(specialization.root(function)), own message)
-          Posix(_) => mut messages.push(own message)
-        }
-      }
+      Unavailable(function, system: Wasi) => mut unavailable.insert(function)
+      Unavailable(function, system) => mut messages.push("`${definitions.show(function)}` requires a library unavailable on ${system.name()}")
       Refused(function, error) => mut messages.push("compiler bug: the body of `${function}` is invalid: ${json.encode(error).expect("a defect holds only identifiers")}")
     }
   }
-  if messages.is_empty() { return Ok(Unit) }
+  if messages.is_empty() { return Ok(own unavailable) }
   mut messages.sort_unique()
   Err(preparation.Failure.FailedBuild(format.join(messages, separator: "\n")))
 }
@@ -260,34 +253,7 @@ type LoweredBuild[Code: Storable](
   origins: Map[symbol.Symbol, program_closure.Origin],
   directories: Map[String, object.SearchDirectory],
   unresolved: Unresolved,
-  uncompiled: Map[symbol.Symbol, String],
 )
-
-fn refuse_uncompiled(
-  definitions: core.Program, files: locations.SourceMap, facts: List[instance_facts.InstanceFacts], started: entries.Entries, system: system.System,
-) -> Map[symbol.Symbol, String]
-  can panic, run_forever
-{
-  var refused: Map[symbol.Symbol, String] = [:]
-  let Program(main) = started else { return own refused }
-  if !(system is Wasi) { return own refused }
-  let functions = adapters.list_functions(definitions)
-  let listed = refusals.refuse_foreign(definitions, files, facts, main, functions.map(fn(function) { function.definition }))
-  for refusal in listed {
-    let Some(function) = functions.find(fn(function) { refusal.way.last() == Some(function.definition) }) else { continue }
-    mut refused.insert(symbol.c_symbol(adapters.make_c_name(function)), refusal.describe(definitions))
-  }
-  own refused
-}
-
-fn describe_link_failure(
-  error: build.BuildError, unresolved: Unresolved, uncompiled: Map[symbol.Symbol, String],
-) -> preparation.Failure {
-  if error is FailedLink(Undefined(symbol: target, ..)) && uncompiled.get(target) is Some(refusal) {
-    return preparation.Failure.Refused([copy refusal])
-  }
-  preparation.Failure.FailedBuild(describe_build_error(error, unresolved))
-}
 
 fn refuse_unshippable(
   store: mut database.Store,
@@ -295,6 +261,7 @@ fn refuse_unshippable(
   files: locations.SourceMap,
   proof_graph: compilation.ProofGraph,
   facts: List[instance_facts.InstanceFacts],
+  unavailable: Set[identity.DefinitionId],
   started: entries.Entries,
   system: system.System,
   build_profile: profile.Profile,
@@ -304,7 +271,7 @@ fn refuse_unshippable(
   let Program(main) = started else { return Ok(Unit) }
   let has_tasks = runtime_routines.has_tasks(system)
   if has_tasks && !(build_profile is Release) { return Ok(Unit) }
-  let refused = refusals.list_refusals(definitions, files, proof_graph, facts, main, is_refused: fn(unshippable) {
+  let refused = refusals.list_refusals(definitions, files, proof_graph, facts, main, unavailable, is_refused: fn(unshippable) {
     if unshippable is Task { !has_tasks } else { build_profile is Release }
   })
   if refused.is_empty() { return Ok(Unit) }
@@ -336,9 +303,11 @@ fn lower_loaded[Code: Storable, capability Finding](
   let (functions, origins, fragments: static_data, facts, c_functions, failures) = own program_closure.lower(
     inputs, Some(copy start), target.system, dispatch, worker_count: environment.platform().processor_count, generate,
   )
-  refuse_unshippable(mut store, definitions, files, proof_graph, facts, start.entries, target.system, build_profile)?
-  var uncompiled = refuse_uncompiled(definitions, files, facts, start.entries, target.system)
-  check_lowering(definitions, failures, mut uncompiled)?
+  var unavailable = check_lowering(definitions, failures)?
+  if target.system is Wasi {
+    for function in c_functions { mut unavailable.insert(function) }
+  }
+  refuse_unshippable(mut store, definitions, files, proof_graph, facts, unavailable, start.entries, target.system, build_profile)?
   let foreign_code = preparation.compile_foreign(
     mut store, mut files, find_compiler, target, build_profile, remaining_foreign, c_functions, own compiled_foreign,
   )?
@@ -353,7 +322,7 @@ fn lower_loaded[Code: Storable, capability Finding](
   for _, fragment in own static_data { mut defined.define(own fragment).map_error(contradict)? }
   let entry = runtime_routines.find_start(start.entries, target.system)
   let linking = linker.Input(definitions: own defined, entry, own distinct, system: target.system, files: [], frames: [:])
-  Ok(LoweredBuild(own functions, own linking, own origins, own directories, own unresolved, own uncompiled))
+  Ok(LoweredBuild(own functions, own linking, own origins, own directories, own unresolved))
 }
 
 type StoredKey(owner: identity.StableKey, function: symbol.Symbol)
@@ -512,10 +481,10 @@ public fn build_executable[capability Finding](
   let (path, build_profile) = output
   let (program: loaded, files: known_files, proof_graph) = own prepared
   var files = own known_files
-  let (code, linking, origins, directories, unresolved, uncompiled) = match build_profile {
+  let (code, linking, origins, directories, unresolved) = match build_profile {
     Release => {
       workspace.report_stage(workspace.Stage.LowerSsa)
-      let (functions, linking, origins, directories, unresolved, uncompiled) = own lower_loaded(
+      let (functions, linking, origins, directories, unresolved) = own lower_loaded(
         mut store, own loaded, mut files, find_compiler, proof_graph, target, build_profile, generate: define_function,
       )?
       let program = program_optimization.LiveProgram.of(own functions, linking.definitions, roots: [linking.entry])
@@ -526,14 +495,14 @@ public fn build_executable[capability Finding](
       workspace.report_stage(workspace.Stage.EmitCode)
       let generated = generation.emit_program(target, own optimized, known, worker_count)
         .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
-      (own generated, own linking, own origins, own directories, own unresolved, own uncompiled)
+      (own generated, own linking, own origins, own directories, own unresolved)
     }
     Development => {
       workspace.report_stage(workspace.Stage.LoadObjects)
       let stored = load_stored_code(mut store, loaded.inputs.reached.map(fn(id) { id.stable_key() }))
         .map_error(fn(error) { preparation.Failure.Store(own error) })?
       workspace.report_stage(workspace.Stage.CompileFunctions)
-      let (functions, linking, origins, directories, unresolved, uncompiled) = own lower_loaded(
+      let (functions, linking, origins, directories, unresolved) = own lower_loaded(
         mut store, own loaded, mut files, find_compiler, proof_graph, target, build_profile,
         generate: fn(lowered) {
           let (symbol, owner) = (lowered.symbol, lowered.origin.provenance.definition().stable_key())
@@ -546,7 +515,7 @@ public fn build_executable[capability Finding](
       let generated = store_compiled(mut store, own functions, own stored, worker_count)
         .map_error(fn(error) { preparation.Failure.Store(own error) })?
         .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
-      (own generated, own linking, own origins, own directories, own unresolved, own uncompiled)
+      (own generated, own linking, own origins, own directories, own unresolved)
     }
   }
   workspace.report_stage(workspace.Stage.BuildTraces)
@@ -558,6 +527,6 @@ public fn build_executable[capability Finding](
     .map_error(fn(duplicate) { preparation.Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
   workspace.report_stage(workspace.Stage.Link)
   build.link_executable(path, target.container, target.facts.code_unit_bytes, own unlinked, directories)
-    .map_error(fn(error) { describe_link_failure(error, unresolved, uncompiled) })?
+    .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
   Ok(Unit)
 }
