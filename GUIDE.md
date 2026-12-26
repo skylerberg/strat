@@ -1448,7 +1448,9 @@ writes records only if `main` provides the sink:
   implementations in the file that declares the type. Methods on variants
   and refinements belong to the carrier's file. A separate file can declare
   a refinement, but only the carrier's file can add methods.
-- **Imports (`use`)** apply to one file. `use geometry.measure` introduces
+- **Imports (`use`)** can appear anywhere at the top level and apply to the
+  entire file. `strat-format` groups imports before the definitions in their
+  original order. `use geometry.measure` introduces
   `measure` as a module name. `use geometry.measure as distance` introduces
   `distance` instead. In `distance.manhattan()`, the import takes precedence
   over a module-level value named `distance`. A bare `distance()` still calls
