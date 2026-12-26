@@ -1,0 +1,228 @@
+use standard.core
+use standard.environment
+use standard.files
+use standard.http
+use standard.json
+use standard.network
+use standard.numbers.integers
+use standard.ordering
+use standard.random
+use standard.streams
+use standard.tasks
+use standard.time
+use standard.url
+use standard.x509
+use support.format
+
+public let default_endpoint: String = "https://api.typesafe.ai/v1/systemone"
+
+let key_variable: String = "TYPESAFE_API_KEY"
+let max_attempts: UInt64 = 5
+
+fn strip_quotes(text: String) -> String {
+  if text.length() >= 2 {
+    if (text.starts_with("\"") && text.ends_with("\"")) || (text.starts_with("'") && text.ends_with("'")) {
+      return copy text.substring(1, to: text.length() - 1)
+    }
+  }
+  copy text
+}
+
+public fn parse_api_key_from_env_text(text: String) -> Option[String] {
+  for line in text.lines() {
+    if line.split_once("=") is Some((first: name, second: value)) {
+      if name.trim() == key_variable {
+        let cleaned = strip_quotes(copy value.trim())
+        if !cleaned.is_empty() {
+          return Some(own cleaned)
+        }
+      }
+    }
+  }
+  None
+}
+
+public fn read_api_key(environment_file: files.Path) -> Result[String, String]
+  can environment.Variables, files.Read
+{
+  if environment.variable(key_variable) is Some(key) && !key.is_empty() {
+    return Ok(own key)
+  }
+  if files.read_text(environment_file) is Ok(text) {
+    if parse_api_key_from_env_text(text) is Some(key) {
+      return Ok(own key)
+    }
+  }
+  Err("set ${key_variable}, or write ${key_variable}=... in ${environment_file}")
+}
+
+fn is_retryable_status(code: UInt16) -> Bool {
+  code == 429 || code == 529
+}
+
+public fn retry_delay(retry_after: Option[view String], attempt: UInt64) -> Duration {
+  if retry_after is Some(header) {
+    if Float64.parse(copy header.trim()) is Ok(seconds) && seconds >= 0.0 {
+      if Duration.from_seconds(seconds) is Some(duration) {
+        return duration
+      }
+    }
+  }
+  var seconds: Int64 = 1
+  var step: UInt64 = 0
+  while step < attempt && seconds < 60
+    invariant seconds >= 1 && seconds <= 120
+  {
+    seconds = seconds * 2
+    step += 1
+  }
+  Duration.seconds(seconds)
+}
+
+public fn send(
+  client: mut http.Client,
+  endpoint: url.Url,
+  api_key: String,
+  request: json.Value,
+) -> Result[json.Value, String]
+  can network.Client, streams.Handles, tasks.Run, random.next, time.Clock, panic, run_forever
+{
+  var headers = http.Headers.new()
+  mut headers.add("Authorization", value: "Bearer ${api_key}")
+  mut headers.add("Content-Type", value: "application/json")
+  let body = copy request.to_text().bytes()
+  var attempt: UInt64 = 1
+  while attempt <= max_attempts {
+    match mut client.send(http.Method.Post, url: endpoint, headers: headers, body: body) {
+      Ok(response) => {
+        let code = response.status.code
+        let text = match response.text_body() {
+          Ok(content) => own content
+          Err(_) => ""
+        }
+        if code >= 200 && code < 300 {
+          return match json.parse(text) {
+            Ok(parsed) => Ok(own parsed)
+            Err(error) => Err("invalid JSON from Jev: ${error}")
+          }
+        }
+        if !is_retryable_status(code) || attempt == max_attempts {
+          return Err("Jev answered ${code}: ${text}")
+        }
+        time.sleep(retry_delay(response.headers.get("retry-after"), attempt))
+      }
+      Err(error) => {
+        if attempt == max_attempts {
+          return Err("cannot reach ${endpoint}: ${error}")
+        }
+        time.sleep(retry_delay(None, attempt))
+      }
+    }
+    attempt += 1
+  }
+  Err("cannot reach ${endpoint}")
+}
+
+public fn send_all(
+  endpoint_text: String,
+  api_key: String,
+  requests: List[json.Value],
+  concurrency: UInt64,
+) -> Result[List[json.Value], String]
+  can network.Client, streams.Handles, tasks.Run, files.Read, random.next, time.Clock, panic, run_forever
+{
+  let endpoint = match url.parse(endpoint_text) {
+    Ok(parsed) => own parsed
+    Err(_) => return Err("invalid endpoint URL: ${endpoint_text}")
+  }
+  if requests.is_empty() {
+    return Ok([])
+  }
+  let roots = match x509.TrustAnchors.System.certificates() {
+    Ok(certificates) => own certificates
+    Err(error) => return Err("cannot load system root certificates: ${error}")
+  }
+  let permits = if concurrency == 0 { 1 } else { concurrency }
+  let limiter = tasks.Limiter.new(permits)
+  var initial_slots: List[Option[Result[json.Value, String]]] = []
+  for _ in 0..requests.length() {
+    mut initial_slots.push(None)
+  }
+  let results_cell = tasks.Cell[List[Option[Result[json.Value, String]]]].new(own initial_slots)
+  let shared_roots = tasks.Shared[List[x509.Certificate]].new(own roots)
+  let shared_requests = tasks.Shared[List[json.Value]].new(copy requests)
+  let shared_endpoint = tasks.Shared[url.Url].new(own endpoint)
+  let shared_key = tasks.Shared[String].new(copy api_key)
+
+  concurrent for index in 0..requests.length() {
+    let _ = limiter.hold(fn() {
+      let default_options = http.ClientOptions.default()
+      let options = http.ClientOptions(
+        timeout: Some(Duration.seconds(60)),
+        limits: copy default_options.limits,
+        roots: x509.TrustAnchors.Certificates(certificates: copy shared_roots.value()),
+        idle_connections: 1,
+        redirects: default_options.redirects,
+        retry: copy default_options.retry,
+        stores_cookies: false,
+        proxy: copy default_options.proxy,
+        identity: None,
+      )
+      var client = http.Client.new(options)
+      let outcome = send(mut client, endpoint: shared_endpoint.value(), api_key: shared_key.value(), request: shared_requests.value()[index])
+      results_cell.update(fn(slots) {
+        if index < slots.length() {
+          slots[index] = Some(copy outcome)
+        }
+      })
+    })
+  }
+
+  var responses: List[json.Value] = []
+  let collected = results_cell.read(fn(slots) { copy slots })
+  for slot in collected {
+    match slot {
+      Some(Ok(value)) => mut responses.push(copy value)
+      Some(Err(message)) => return Err(copy message)
+      None => return Err("request was cancelled before completing")
+    }
+  }
+  Ok(own responses)
+}
+
+public fn read_probabilities(response: json.Value, questions: List[String]) -> Result[Map[String, Float64], String] {
+  let Some(answers) = response.get("answers") else {
+    return Err("Jev response is missing answers")
+  }
+  var missing: List[String] = []
+  var probabilities: Map[String, Float64] = [:]
+  for name in questions {
+    match answers.get(name) {
+      Some(entry) => match entry.get("noul") {
+        Some(value) => match value.as_float64() {
+          Some(probability) => mut probabilities.insert(copy name, probability)
+          None => return Err("Jev answer for ${name} has non-numeric noul")
+        }
+        None => mut missing.push(copy name)
+      }
+      None => mut missing.push(copy name)
+    }
+  }
+  if !missing.is_empty() {
+    mut missing.sort_by_stable(fn(left, right) { ordering.compare(left, right) })
+    return Err("Jev left questions unanswered: ${format.join(missing, separator: ", ")}")
+  }
+  Ok(own probabilities)
+}
+
+public fn read_input_tokens(response: json.Value) -> UInt64 {
+  if response.get("usage") is Some(usage) && usage.get("input_tokens") is Some(tokens) {
+    if tokens.as_int64() is Some(count) {
+      let converted: Result[UInt64, core.ConversionError] = integers.try_from_integer(count)
+      if converted is Ok(unsigned) {
+        return unsigned
+      }
+    }
+  }
+  0
+}
