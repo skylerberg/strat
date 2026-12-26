@@ -87,8 +87,8 @@ A program that never holds the thread executes the same instructions as
 before when it enqueues, takes, suspends or resumes a task, and when it
 wakes a parked one. Two places differ:
 
-- A wake that finds its task still suspending calls a C function that
-  compares two words. Before, it did nothing.
+- A wake that finds its task still suspending compares the task with the one
+  that holds the thread. Before, it did nothing.
 - The end of the program compares the root's request with one constant.
 
 The loop that serves a holder is installed by the first hold, so a program
