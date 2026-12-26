@@ -72,9 +72,10 @@ find "$include" -name '*.h' -exec grep -l -E 'XNU_PLATFORM_|KERNEL|PRIVATE|DRIVE
     cp "$work/resolved.h" "$header"
   done
 
-for unit in "$root"/standard/system/*.c "$root"/strat/kv_stores/*.c; do
-  "$clang" --target=arm64-apple-macos12 -nostdlibinc -isystem "$include" -M -MG "$unit"
-done | tr -d '\\' | tr ' ' '\n' | sort -u > "$work/dependencies"
+find "$root/standard/system" "$root/strat/kv_stores" "$root/tools/strat-declarations/headers.h" -name '*.c' -o -name headers.h |
+  while IFS= read -r unit; do
+    "$clang" --target=arm64-apple-macos12 -nostdlibinc -isystem "$include" -x c -M -MG "$unit"
+  done | tr -d '\\' | tr ' ' '\n' | sort -u > "$work/dependencies"
 
 missing=$(grep '\.h$' "$work/dependencies" | grep -v -e '^/' -e '\.strat\.h$' || true)
 if [ -n "$missing" ]; then
