@@ -24,6 +24,8 @@ export async function checkWeb(api, root, check) {
   }
   const first = await drop()
   check(String(await api.file_bytes(first)) === '1,2,255', 'bounded file bytes')
+  check(String(await api.file_slice(first)) === '0,2,255', 'append a file slice to a prefix')
+  const preview = await api.preview(first)
   check(await drop() !== first && !(await api.file_bytes(first)).length, 'expired file reference')
   let clipboard = ''
   let stops = 0
@@ -53,7 +55,9 @@ export async function checkWeb(api, root, check) {
     check(stops === 2 && !video.srcObject, 'release late camera')
     devices.getUserMedia = async () => stream
     check(await api.capture(), 'restart capture')
+    check((await fetch(preview)).ok, 'opened file survives a new drop')
     api.stop()
+    check(await fetch(preview).then(() => false, () => true), 'unmount revokes file URL')
     check(stops === 3 && !video.srcObject, 'unmount stops camera')
   } finally {
     delete navigator.clipboard

@@ -1,3 +1,5 @@
+import { checkPolling, checkWaits, checkSocketEnd } from './subscription-check.mjs'
+import { checkBlobUrls, checkDownloads } from './file-check.mjs'
 import { checkStreams } from './stream-check.mjs'
 import { checkWeb } from './web-check.mjs'
 import * as sync from './sync.mjs'
@@ -18,12 +20,14 @@ async function until(condition, message) {
 export async function checkPlatform() {
   const root = document.createElement('main')
   document.body.append(root)
+  await checkPolling(sync, root, check, until)
   let key
   const app = await sync.instantiate(await fetch('./sync.wasm'), {
     root, storageNamespace: 'tests', onEvents() { key = app.poll() }
   })
   localStorage.setItem('unrelated', 'keep')
   check(app.storage() && localStorage.getItem('unrelated') === 'keep', 'storage namespace')
+  checkBlobUrls(app, check)
   check(app.render(), 'synchronous render')
   for (const args of [['script', 'title', ''], ['iframe', 'srcdoc', ''], ['div', 'onclick', ''],
     ['a', 'href', 'java\nscript:alert(1)'], ['div', 'style', ''], ['div', 'oNcLiCk', ''], ['x-component', 'id', 'test'], ['img', 'src', '/x']]) {
@@ -70,6 +74,11 @@ export async function checkPlatform() {
     WebAssembly.Instance = Original
   }
   const baseline = raw.strat_live_blocks()
+  await checkWaits(api, root, check)
+  await checkSocketEnd(api, check)
+  check(raw.strat_live_blocks() === baseline, 'subscription allocations')
+  await checkDownloads(api, check)
+  check(raw.strat_live_blocks() === baseline, 'download allocations')
   await checkStreams(api, check)
   check(raw.strat_live_blocks() === baseline, 'stream allocations')
   await checkWeb(api, root, check)

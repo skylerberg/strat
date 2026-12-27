@@ -994,8 +994,9 @@ test "tagged templates" {
 - **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
   returns `mut Value`, and `update` mutates an entry through a callback.
 - **Iteration** over a `Map` or `SortedMap` yields `(Key, Value)` pairs:
-  `for (key, value) in map` borrows entries, `for (key, value) in own map`
-  consumes them, and `keys()` or `values()` iterates one side.
+  `for (key, value) in map` (or `map.entries()` on a `Map`) borrows entries,
+  `for (key, value) in own map` consumes them, and `keys()` or `values()`
+  iterates one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
   is expected. `Map` and `Set` do not implement `Comparable`;
   compare two `Map`s with `has_equal_entries` and two `Set`s with

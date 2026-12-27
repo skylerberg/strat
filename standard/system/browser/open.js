@@ -3,7 +3,7 @@
     try { request = httpRequest(address, length, content, size) }
     catch { return invalid }
     const task = active
-    const entry = { idle, reading: false }
+    const entry = { idle, reading: false, ioError: -11 }
     const body = entry.body = fetchBody(bounded ? BigInt.asUintN(64, limit) : undefined,
       deadline ? total : undefined, () => clearTail(entry))
     const id = bodies.add(entry)

@@ -24,7 +24,7 @@
       }
       return supply(task, [chunk.subarray(0, count)])
     } catch (error) {
-      const code = fetchFailure(entry.body, error)
+      const code = entry.body.failure ?? (typeof error === 'number' ? error : entry.ioError)
       bodies.close(id, code)
       return code
     } finally {

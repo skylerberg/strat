@@ -250,7 +250,7 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   `browser.try_next_event` until it returns `Ok(None)`. Choose one consumer.
   Each queue admits one waiter. Modifier bits represent Shift, Control,
   Alt and Meta from low to high. The queue coalesces adjacent pointer
-  moves, scrolls and resizes for the same listener. It reports `Overflow`
+  moves, scrolls and resizes for the same listener, target and pointer. It reports `Overflow`
   after 256 entries or 1 MiB. Remount to resynchronize. Unmounting wakes
   a pending event wait with `Closed`.
 - `browser.next_frame` suspends until the next animation frame and returns
@@ -261,9 +261,12 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   The browser controls header visibility. Request metadata and response
   headers each have a 64 KiB limit. The caller limits the response body.
 - `browser.Navigation` reads the current URL and manages same-origin
-  history entries. `next_change` subscribes on its first call and queues
-  browser history and fragment changes. Read `current` after a push or
-  replacement.
+  history entries. The first `next_change()` or `try_next_change()`
+  subscribes to browser history and fragment changes. Read `current`
+  after a push or replacement. `stop_changes()` releases the listeners
+  and wakes a pending wait with `Closed`. A later call starts a fresh
+  queue. Grant `browser.HistoryChanges` to poll, wait and unsubscribe
+  without granting history writes.
 - `browser.Storage` needs a nonempty `storageNamespace` in the factory
   options. Keys and clear operations apply only to this namespace in the
   selected local or session area. The prefix separates applications that
@@ -278,6 +281,43 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   are bounded. An incoming overflow closes the connection. On outgoing
   overflow the caller can retry later. Instance teardown closes remaining
   connections.
+
+#### Element observations
+
+Grant individual observation capabilities or the `browser.Observations`
+group. Each registration targets a mounted element and returns a
+`browser.Subscription`. An instance supports 256 live subscriptions.
+
+- `observe_resize(node, box)` reports the content rectangle and a list of
+  inline and block sizes for the requested box. Choose `Content`,
+  `Border` or `DevicePixelContent`. The last reports sizes in device
+  pixels. The content rectangle remains in CSS pixels.
+- `observe_intersection(node, browser.viewport_intersection)` tracks
+  visibility in the viewport. `IntersectionOptions` also accepts a
+  mounted ancestor as the root, a root margin and up to 1,024 thresholds
+  between zero and one. Observations include the ratio, intersection
+  flag, timestamp, element and intersection rectangles and optional
+  root bounds.
+- `observe_mutations(node, options)` reports ordered batches of child
+  counts, attribute names and text changes on managed nodes. Select at
+  least one kind. Set `subtree` to include descendants. A batch can
+  contain up to 256 records.
+
+Call `try_next_observation(subscription)` to poll or
+`next_observation(subscription)` to suspend with JSPI. Each queue admits
+one waiter. Another wait or poll while a wait is pending returns `Busy`.
+Cancelling a wait leaves the subscription active. A synchronous host can
+use `onEvents` to drain each queue until it returns `Ok(None)`. A queue
+schedules a notification when it becomes nonempty. Adjacent resize and
+intersection updates keep only the latest snapshot for the target.
+
+Each queue holds up to 256 entries or 1 MiB. On `Overflow`, unsubscribe,
+take a fresh snapshot and register again. `unsubscribe` is idempotent.
+It disconnects the observer, discards queued updates and wakes a waiter
+with `Closed`. All copies of the subscription become stale. Removing
+the element, removing its intersection root or unmounting the application
+has the same effect. The [browser checks](tools/wasm-check/subscriptions.mjs)
+exercise these operations through both delivery modes.
 
 #### Streaming HTTP and server-sent events
 
@@ -316,6 +356,52 @@ Copies share one cursor. Close is idempotent and interrupts a pending read.
 The [streaming example in the browser checks](tools/wasm-check/streaming.mjs)
 renders the first event of a POST while the server waits for a separate
 acknowledgement.
+
+#### Browser files and downloads
+
+Use `browser.open_file` with a file input or a current drop ticket to
+open a selected file as a `browser.Blob`. An open file remains usable
+after the selection changes. Removing the owning node closes the file
+and its slices. Use `blob_from_bytes` to make an immutable Blob from
+Strat bytes and a MIME type.
+
+- `blob.size()` reports the byte count. `slice_blob(blob, start, end)`
+  creates an independent handle to the half-open byte range. Both offsets
+  must lie inside the file or at its end.
+- `open_blob` starts a new cursor at the beginning of the Blob. Read it
+  with `read_into` and release it with `close_body`, just like a Fetch
+  response. `read_file` collects a selected file up to a byte limit.
+- `object_url` returns a stable URL for a preview. `revoke_url` invalidates
+  it. A later call creates a new URL. `download_blob` asks the browser to
+  download through that URL. Success means the browser received the
+  request. Keep the Blob open until the browser has consumed the URL.
+- `close_blob` invalidates all copies of a handle, closes its readers
+  and revokes its URL. Slices have their own lifetime. Instance teardown
+  releases all remaining resources. An instance admits 128 live Blobs.
+
+For a large download, call `begin_download` during a user gesture in
+a secure context. The browser asks the user to choose the destination.
+Handle `Unsupported` if the browser has no save picker and `Cancelled`
+if the user dismisses it. No in-memory fallback runs automatically.
+Check the HTTP status before copying a response. Abort the destination
+if opening the source fails.
+
+`browser.copy_to(body, destination)` transfers a Fetch or Blob body,
+closes the source and commits the destination at EOF. It waits for
+each write before pulling more input. A transfer failure cancels the
+source and requests an abort of the destination. Cleanup preserves the
+first error. An instance admits 16 live destinations.
+
+For manual writes, `write_from` accepts up to 64 KiB per call. Advance
+by the returned count. Call `finish` to commit or `abort` to abandon the
+output. Once commit starts, an explicit abort returns `Busy`. Cancelling
+a task during commit cannot guarantee rollback of an in-flight save.
+The [download checks](tools/wasm-check/files.mjs) show both paths.
+
+The shared `streams.copy_with` loop takes read and write callbacks with
+independent capabilities. It validates byte counts, retries partial
+writes and stops if a nonempty write makes no progress. Browser code
+needs no native handle grants.
 
 #### Graphics, media and input
 
@@ -365,10 +451,9 @@ can substitute for the browser in tests.
   payloads. The host snapshots the transfer during dispatch. A
   `Detail.Transfer` includes text, HTML, URI list, MIME types and an
   optional file ticket. Pass the listener's node and ticket to
-  `selected_files` or `read_file` before the next drop or paste on that
+  `selected_files`, `open_file` or `read_file` before the next drop or paste on that
   node. A stale ticket returns `Closed`. Use `transfer.Source.Input` for
-  a file input. A selection supports up to 256 files. Only `read_file`
-  copies file contents, subject to the caller's byte limit.
+  a file input. A selection supports up to 256 files.
 - [ARIA](standard/browser/aria.strat) maps typed roles, relationships and
   states to commands in an ordinary DOM batch. Prefer native controls
   and use ARIA to supply missing semantics. The task manager gives its
