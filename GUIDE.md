@@ -565,7 +565,9 @@ test "moving out of places and scrutinees" {
   `name: name` (`Rectangle(width, height)`), and single-field records
   (newtypes) may omit the label (`UserId(7)`).
 - **Updating and destructuring:** `frame with (width: 60)` produces a copy with
-  updated fields. Each label names a direct field. To replace a nested field,
+  updated fields. Updates follow the same label rules as construction.
+  For example, `id with (42)` replaces the sole field of a `UserId`.
+  Each label names a direct field. To replace a nested field,
   write `mark with (point: mark.point with (x: 4))`. Dotted labels such as
   `point.x:` are no longer accepted. The base evaluates once before the
   replacements, which evaluate in source order. When grouping replacements
