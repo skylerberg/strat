@@ -1404,6 +1404,13 @@ test "file handle" can panic, run_forever {
 }
 ```
 
+`files.File` is unbuffered. Each nonempty `write_all` starts a write immediately.
+`write_line(bytes)` sends the bytes and a trailing LF in one write, retrying
+short writes. Pass `text.bytes()` to write a string as a line.
+`File.flush()` does nothing. Use `File.synchronize()` to request durable storage.
+To batch several lines, use `streams.BufferedWriter` and flush it before closing
+the file.
+
 ### Custom and narrowing capabilities
 
 `capability fn` declares an operation without a body, `capability name`
