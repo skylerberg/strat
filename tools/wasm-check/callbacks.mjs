@@ -60,6 +60,9 @@ exports = ${JSON.stringify(exports)}
   const synchronous = await import(pathToFileURL(file('sync.mjs')))
   const callbacks = { lookup: value => value }
   assert.equal((await synchronous.instantiate(sync, callbacks)).query(42), 42)
+  const wrong = await synchronous.instantiate(sync, { lookup: () => Promise.reject(new Error('unexpected promise')) })
+  assert.throws(() => wrong.query(1), TypeError)
+  assert.throws(() => wrong.identity(2), /Failed Strat instance/)
   await assert.rejects(synchronous.instantiate(scalar, callbacks))
   if (!WebAssembly.Suspending || !WebAssembly.promising) {
     await assert.rejects(instantiate(scalar, callbacks), /JSPI/)
