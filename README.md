@@ -113,10 +113,14 @@ zero. Use integer bits if the application must preserve a NaN payload.
 
 A call that can suspend returns a Promise. Such modules require WebAssembly
 JavaScript Promise Integration (JSPI). The factory checks for JSPI before
-initialization. A busy instance rejects another call, including one from
-a callback. Await the result before calling that instance again.
-An escaping panic, trap or host exception invalidates the instance.
-Instantiate a fresh copy to recover. A Strat panic includes a backtrace.
+initialization. Once an export parks on a pending operation, another
+export can enter the instance. Calling back into the instance during
+argument validation, a running import or a reserved resumption throws
+`Reentrant Strat call`. Independent calls can finish in any order.
+A synchronous call still returns synchronously. An escaping panic, trap
+or host exception invalidates the instance and rejects all pending calls
+with the same error. Instantiate a fresh copy to recover. A Strat panic
+includes a backtrace.
 
 The host supplies console output, clocks, timers, randomness, platform
 information and the local time zone. The `browser.fetch` capability takes
@@ -242,10 +246,21 @@ same value creates a new handle. The loader checks every argument before
 consuming any handle. A receiver counts as an argument. Repeating a
 handle is valid only when every occurrence borrows it for reading.
 
-Each handle belongs to exactly one instance. Await a suspending method
-before calling another export or disposing a live handle in that instance.
-An escaping panic, trap or host exception invalidates all its handles.
-Disposal after failure is harmless.
+Each handle belongs to exactly one instance. Suspended calls retain their
+borrows. Concurrent readers can share a handle. A mutable borrow excludes
+all other access, and a move or disposal requires an unborrowed handle.
+A conflict throws `Handle is already borrowed` immediately. An `own`
+argument becomes unusable when the call enters Strat. A rejected argument
+check leaves all owners usable. Keep a `using` scope open until the last
+call borrowing its handle settles. Disposal after failure is harmless.
+
+An instance admits up to 16 unfinished public calls. Additional calls
+throw `RangeError` before entering Wasm. Each live call or child task
+requires an 8 MiB stack when running or suspended. Child tasks do not
+consume public admission slots. Limit fan-out to fit the host's memory.
+The scheduler uses a separate 64 KiB allocator stack and yields to the
+browser between batches of 64 ready continuations. Long synchronous
+computations still need explicit yields or a worker.
 
 ## Building the compiler
 

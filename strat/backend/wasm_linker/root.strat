@@ -5,6 +5,7 @@ use backend.linker.resolution
 use backend.object
 use backend.object.definitions
 use backend.object.libraries
+use backend.routines
 use backend.sites
 use backend.symbol
 use backend.system
@@ -16,8 +17,6 @@ use standard.graph as graphs
 use standard.numbers.integers
 use support.rounding
 use support.tables
-
-let stack_end: UInt64 = wasm_module.lowest_object_address + wasm_module.stack_bytes
 
 let memory_name: String = "memory"
 
@@ -87,7 +86,7 @@ fn DataLayout.place(mut self, laid: layout.SectionLayout) -> UInt64
   start
 }
 
-fn lay_out_data(graph: resolution.Graph, retained: List[UInt64]) -> DataLayout
+fn lay_out_data(graph: resolution.Graph, retained: List[UInt64], base: UInt64) -> DataLayout
   can panic
 {
   var written = layout.SectionLayout.empty()
@@ -100,7 +99,7 @@ fn lay_out_data(graph: resolution.Graph, retained: List[UInt64]) -> DataLayout
       _ => mut written.place(index, fragment.length(), fragment.alignment)
     }
   }
-  var laid = DataLayout(written: layout.SectionLayout.empty(), addresses: List.filled(0, count: graph.fragments.length()), start: 0, end: stack_end)
+  var laid = DataLayout(written: layout.SectionLayout.empty(), addresses: List.filled(0, count: graph.fragments.length()), start: 0, end: base)
   laid.start = mut laid.place(written)
   laid.written = own written
   let _ = mut laid.place(zeroed)
@@ -214,19 +213,24 @@ fn Writer.write_data(mut self) -> Result[List[UInt8], linker.LinkError]
   Ok(own bytes)
 }
 
-fn Writer.list_exports(self, exports: Map[String, symbol.Symbol], representatives: List[UInt64]) -> Map[String, wasm_module.Exported]
+fn Writer.list_exports(self, exports: Map[String, symbol.Symbol], representatives: List[UInt64], overlapping: Bool) -> Map[String, wasm_module.Exported]
   can panic
 {
   var exported: Map[String, wasm_module.Exported] = [copy memory_name: wasm_module.Exported.Memory]
-  for imported in self.numbering.imports {
-    if imported.import.library != libraries.browser_host || !imported.import.name.text.starts_with("task_") { continue }
-    mut exported.insert("task_table", wasm_module.Exported.Table)
+  var named = copy exports
+  if overlapping {
+    for imported in self.numbering.imports {
+      if imported.import.library == libraries.browser_host && imported.import.name.text == "prepare_task" {
+        mut exported.insert("task_table", wasm_module.Exported.Table)
+      }
+    }
+    mut named.insert("strat_alloc", routines.allocate_buffer)
+    mut named.insert("strat_free", routines.free_buffer)
     mut exported.insert("stack_pointer", wasm_module.Exported.Global(0))
     mut exported.insert("frame_pointer", wasm_module.Exported.Global(1))
     mut exported.insert("stack_limit", wasm_module.Exported.Global(2))
-    break
   }
-  for (name, entry) in exports {
+  for (name, entry) in named {
     let resolved = self.graph.fragments.find_index(fn(fragment) { fragment.symbol == entry }).expect("an entry is resolved")
     let position = self.numbering.functions.index_of(representatives[resolved]).expect("an entry is a function")
     mut exported.insert(copy name, wasm_module.Exported.Function(self.find_function(position)))
@@ -237,13 +241,12 @@ fn Writer.list_exports(self, exports: Map[String, symbol.Symbol], representative
 public type Linked(bytes: List[UInt8], imports: browser.Bindings)
 
 fn bindings(
-  graph: resolution.Graph, functions: collections.Interner[UInt64], entries: collections.Interner[UInt64], module: wasm_module.Module,
+  graph: resolution.Graph, functions: collections.Interner[UInt64], entries: collections.Interner[UInt64], module: wasm_module.Module, overlapping: Bool,
 ) -> Result[browser.Bindings, linker.LinkError]
   can panic, run_forever
 {
   var bindings = browser.Bindings.empty()
   var names: Set[String] = []
-  var async_imports: Set[String] = []
   for imported in module.imports {
     if imported.module == libraries.browser_host.text { mut bindings.host.push(copy imported.name) }
     if imported.module == libraries.application.text {
@@ -253,11 +256,10 @@ fn bindings(
       if !mut names.insert_new(copy callback.name) {
         return Err(linker.LinkError.Browser("conflicting signatures for browser import `${callback.name}`"))
       }
-      if callback.suspending { mut async_imports.insert(copy imported.name) }
       mut bindings.application.push(own callback)
     }
   }
-  if async_imports.is_empty() && !bindings.host.any(browser.suspends) { return Ok(own bindings) }
+  if !overlapping { return Ok(own bindings) }
   var callers: graphs.Graph[UInt64] = graphs.Graph.new()
   var suspending: List[UInt64] = []
   for caller in functions {
@@ -266,8 +268,7 @@ fn bindings(
     for (position, target) in graph.targets[caller].enumerate() {
       if !(fragment.references[position].field is WasmFunctionIndex) { continue }
       match target {
-        Import(symbol) => if (symbol.library == libraries.browser_host && browser.suspends(symbol.name.text))
-          || (symbol.library == libraries.application && async_imports.contains(symbol.name.text)) {
+        Import(symbol) => if libraries.suspends(symbol.library, symbol.name.text) {
           mut suspending.push(caller)
         }
         Fragment(callee) => mut callers.add_edge(from: callee, to: caller)
@@ -307,7 +308,17 @@ public fn link(
   let retained = merged.list_retained()
   let traces = build_trace_table(mut merged.graph, retained, own files, frames)?
   let numbering = number_all(merged.graph, retained)?
-  let data = lay_out_data(merged.graph, retained)
+  var overlapping = false
+  if system is Wasm(Browser) {
+    for imported in numbering.imports {
+      if libraries.suspends(imported.import.library, imported.import.name.text) {
+        overlapping = true
+        break
+      }
+    }
+  }
+  let base = if overlapping { wasm_module.allocator_stack_end } else { wasm_module.stack_end }
+  let data = lay_out_data(merged.graph, retained, base)
   let page_count = rounding.round_up(data.end, wasm_module.page_bytes) / wasm_module.page_bytes
   if page_count > wasm_module.most_pages || data.start > 0xffff_ffff { return Err(linker.LinkError.TooLarge) }
   let (graph, representatives) = own merged
@@ -323,7 +334,7 @@ public fn link(
   for pointed in writer.numbering.entries {
     mut table.push(writer.find_function(writer.numbering.functions.index_of(pointed).expect("a function with an entry is in the module")))
   }
-  let exported = writer.list_exports(exports, representatives)
+  let exported = writer.list_exports(exports, representatives, overlapping)
   var imports: List[wasm_module.Import] = List.with_capacity(writer.numbering.imports.length())
   for imported in writer.numbering.imports {
     mut imports.push(wasm_module.Import(module: copy imported.import.library.text, name: copy imported.import.name.text, type: tables.Id(imported.type)))
@@ -334,12 +345,12 @@ public fn link(
     own functions,
     own table,
     page_count,
-    stack_pointer: integers.from_integer(stack_end),
+    stack_pointer: integers.from_integer(wasm_module.stack_end),
     exports: own exported,
     data: wasm_module.Segment(address: integers.from_integer(writer.data.start), own bytes),
   )
   let linked = if system is Wasm(Browser) {
-    bindings(writer.graph, writer.numbering.functions, writer.numbering.entries, module)?
+    bindings(writer.graph, writer.numbering.functions, writer.numbering.entries, module, overlapping)?
   } else { browser.Bindings.empty() }
   if !linked.suspending.is_empty() {
     var renamed: Map[String, wasm_module.Exported] = [:]

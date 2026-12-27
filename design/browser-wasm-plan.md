@@ -87,10 +87,9 @@ values on every call.
 | `Int64`, `UInt64` | `bigint` | Check the range before conversion and restore unsigned results |
 | `String` | `string` | Reject unpaired surrogates and preserve all Unicode scalar values, including an initial U+FEFF |
 | `List[UInt8]` | `Uint8Array` | Copy exactly the supplied view, including its byte offset |
+| `Float32`, `Float64` | `number` | Accept signed zero, subnormals, infinities and NaNs. Round binary32 to nearest with ties to even. NaN payloads may change. |
 
-Begin with integers, booleans and `Unit` results. Add strings and byte
-arrays in phase 3. Defer floats until the boundary specifies the treatment
-of nonfinite values and rounding. Applications can encode records and sums
+Applications can encode records and sums
 with existing Strat libraries. A new general serialization format needs
 evidence that explicit encoding is inadequate.
 
@@ -121,9 +120,12 @@ does not require exposing the allocator to JavaScript. Development
 builds with handles expose `strat_live_blocks` on the raw module to test
 allocation balance. The public JS API omits the counter.
 
-All handles share the existing invocation guard through Promise
-settlement. Overlapping entries and garbage-collector-driven destruction
-are outside this interface.
+The invocation reserves one shared borrow per distinct read handle or
+one exclusive borrow per mutable handle. Validation checks all aliases
+and conflicts before staging. After staging, the wrapper commits borrows
+and moves without running application code. The invocation releases its
+borrows after its last join and result transfer, before public settlement.
+Disposal requires exclusive access. Garbage collection does not call Wasm.
 
 ### Ownership and memory growth
 
@@ -163,15 +165,24 @@ staging copy if measurements justify it and ownership remains explicit.
 | Instance state | Allowed operation | Transition |
 |---|---|---|
 | Initializing | The loader calls `_initialize` once | Success publishes the ready API. Failure rejects instantiation. |
-| Ready | An exported call acquires the guard | Enter busy before inspecting arguments |
-| Busy | The current invocation may call synchronous host imports | Normal completion or argument rejection before Wasm entry restores ready |
+| Idle | Reserve the instance before validating arguments | Start a new root or resume a ready task |
+| Running | One task owns execution, including synchronous callbacks | Save registers and park, or complete and release the reservation |
 | Failed | Reject every invocation before entering Wasm | Create a fresh instance to recover |
 
-Reject a nested call on a busy instance without changing the outer
-invocation's state. A host callback can catch this rejection and finish.
-Any exception that escapes through Wasm, including a host exception, a
-Strat panic or a Wasm trap, permanently fails the instance. Drop references
-to its memory and exports. Other instances remain usable.
+Each public invocation owns its root task, input allocation, result,
+console buffers, borrow set and Promise settlement. Each task owns its
+group, shadow stack registers, pending operation and continuation. A
+suspending import returns control only after the synchronous prefix of
+the host operation finishes. The scheduler marks a ready task active
+before resolving the JSPI continuation. It keeps the reservation across
+the microtask gap until that task parks again or finishes.
+
+An argument or admission failure affects only that attempted call. A
+fatal failure stops dispatch, detaches all callable references, aborts
+host operations and rejects every pending root with the first error.
+Late events cannot resume Wasm. An already selected continuation owns
+execution until the next safe boundary. No failure path calls a Wasm
+destructor after invalidation.
 
 The Wasm epilogue restores the stack and frame pointers on normal return.
 An exception skips the epilogue and may interrupt an allocator update or
@@ -339,7 +350,7 @@ set budgets before changing the default or introducing a zero-copy ABI.
 
 ## Application callbacks
 
-An application import is a `foreign nonblocking` declaration from
+An application import is a `foreign` or `foreign nonblocking` declaration from
 `"strat_application"`. A package must declare foreign code and the call
 must use `system.foreign_io`. The parser and checker use the existing
 foreign binding. Its source string distinguishes the application from the
@@ -366,9 +377,31 @@ Promise return type. This conservative analysis can also mark a call that
 never suspends in a particular execution.
 
 The loader checks for JSPI before instantiating a suspending module.
-The invocation guard covers the interval from argument validation through
-Promise settlement and result transfer. Rejection through Wasm invalidates
-the instance. A normal operation error returns to Strat as a value.
+Blocking application imports receive a trailing AbortSignal. They can
+return an immediate value or a Promise. On group cancellation they must
+stop work and return a valid result promptly. The wrapper supplies an
+already-aborted signal to a cancelled caller. It never invents a scalar
+result. An uncooperative provider can delay a join. Unexpected rejection
+fails the instance. An expected operation error returns to Strat as a
+value.
+
+The raw application import key puts `:async` immediately after the name
+for the blocking form. Public Wasm exports that may suspend carry an
+`:async` suffix. The loader checks these keys before initialization.
+Suspending calls retain allocator dependencies through release optimization.
+Resolution reaches the allocator when a live import can suspend. Only
+such modules reserve an extra page after the initial shadow stack. The
+loader switches to this guarded 64 KiB region for allocation and release.
+The first task uses the initial stack. Subsequent tasks allocate stacks
+on first execution and free them at completion. The initial range is
+available as soon as its owner finishes, regardless of other roots.
+
+The public call limit is 16, including synchronous calls made while
+others are suspended. That bounds root stack capacity to 128 MiB and
+leaves room for child tasks and the heap. This is an admission policy,
+not a guarantee against allocation failure. The manual benchmark requests
+1, 10 and 100 concurrent calls, records admissions and peak memory, and
+repeats each burst to check page reuse.
 
 `standard.browser.fetch` exposes the browser's same-origin GET operation.
 It omits credentials and referrer information, forbids redirects and
@@ -396,7 +429,10 @@ allocator when first scheduled. The scheduler frees it after the child
 returns. A group joins only after all children finish. The parent keeps
 its frames live throughout the join.
 
-The ready queue runs in FIFO order. A wait records a wake ticket. A wake
+The ready queue runs in FIFO order. Dispatch uses microtasks and yields
+via a reusable MessageChannel after 64 continuations, falling back to
+a zero-delay timer. A drain resets the batch count. A suspended callback
+with an immediate result does not schedule an empty drain. A wait records a wake ticket. A wake
 invalidates earlier tickets and schedules one waiter or all waiters for
 that key. A task can yield explicitly to the browser event loop. A group
 cancellation wakes channel waiters and cancels pending timers and Fetch
