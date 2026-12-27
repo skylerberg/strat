@@ -1,10 +1,14 @@
   function inbox(maxBytes, { notify, detach, onEnd, onTake } = {}) {
     const entries = []
     let bytes = 0, waiter, terminal, pending = false
+    function discard(size) {
+      bytes -= size
+      availableBytes += size
+    }
     function take(task, poll, completion) {
       const entry = entries.shift()
       if (entry) {
-        bytes -= entry.size
+        discard(entry.size)
         onTake?.(entry.owner)
         return supply(task, poll ? [unsigned(1), ...entry.parts] : entry.parts)
       }
@@ -39,7 +43,8 @@
       finally { if (!entries.length) wake() }
     }
     function stop(reason) {
-      entries.length = bytes = 0
+      discard(bytes)
+      entries.length = 0
       if (terminal) {
         if (reason === closed) terminal = { result: closed }
         return
@@ -51,10 +56,17 @@
       const size = parts.reduce((total, part) => total + part.length, 0)
       const last = entries.at(-1)
       if (continuous && last && last.owner === owner && last.target === target && last.pointer === pointer) {
-        bytes -= last.size
+        discard(last.size)
         entries.pop()
       }
-      if (entries.length >= 256 || size > maxBytes - bytes) return stop(overflow)
+      if (entries.length >= 256 || size > maxBytes - bytes || size > availableBytes) return stop(overflow)
+      for (let index = 0; index < parts.length; index++) {
+        const part = parts[index]
+        if (part.byteLength !== part.buffer.byteLength || !(part.buffer instanceof ArrayBuffer)) {
+          parts[index] = new Uint8Array(part)
+        }
+      }
+      availableBytes -= size
       entries.push({ parts, size, owner, target, pointer })
       bytes += size
       if (!last) wake()
@@ -62,7 +74,7 @@
     function remove(source) {
       for (let index = entries.length - 1; index >= 0; index--) {
         if (entries[index].owner !== source && entries[index].target !== source) continue
-        bytes -= entries[index].size
+        discard(entries[index].size)
         entries.splice(index, 1)
       }
     }

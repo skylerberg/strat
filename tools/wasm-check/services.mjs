@@ -8,7 +8,7 @@ function services(files, bindings, lifetime = new AbortController()) {
 
 function portLifetime(drain) {
   const { peers, ports, peerChannel, closed } = services(
-    ['codec', 'resources', 'operations', 'queue', 'ports', 'peers'], 'peers, ports, peerChannel, closed')
+    ['budget', 'codec', 'resources', 'operations', 'queue', 'ports', 'peers'], 'peers, ports, peerChannel, closed')
   const peer = {
     channels: new Set(), outputs: new Set(), pending: new Set(),
     controller: new AbortController(), connection: { close() {} }
@@ -31,6 +31,30 @@ function portLifetime(drain) {
 }
 
 export function checkServices() {
+  const { inbox, overflow, remaining } = services(['budget', 'codec', 'queue'],
+    'inbox, overflow, remaining: () => availableBytes')
+  const first = inbox(8), second = inbox(8)
+  const capacity = remaining()
+  const view = new Uint8Array(4096).subarray(1, 2)
+  first.push([view], 1, true)
+  first.push([view], 1, true)
+  second.push([view], 2)
+  assert.equal(remaining(), capacity - 2)
+  second.remove(2)
+  const task = {}
+  assert.equal(first.poll(task), 2)
+  assert.equal(task.chunks[1].buffer.byteLength, 1)
+  assert.equal(remaining(), capacity)
+  const limited = services(['budget', 'codec', 'queue'], 'inbox, limit: size => { availableBytes = size }')
+  limited.limit(1)
+  const left = limited.inbox(8), right = limited.inbox(8)
+  left.push([view])
+  right.push([view])
+  assert.equal(right.poll({}), overflow)
+  left.stop(overflow)
+  const next = limited.inbox(8)
+  next.push([view])
+  assert.equal(next.poll({}), 2)
   portLifetime(true)
   portLifetime(false)
   let shutdown
