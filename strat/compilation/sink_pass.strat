@@ -1,5 +1,6 @@
 use core
 use core.identity
+use core.types
 use core.walk
 use database
 use diagnostics.locations
@@ -8,16 +9,30 @@ use prover.sink_cycles
 use standard.streams
 use workspace
 
-fn list_provided_methods(main: core.Definition) -> List[identity.StableKey] {
+type ProvidedSeeds(
+  methods: List[identity.StableKey],
+  value_types: List[identity.StableKey],
+  has_mutable: Bool,
+)
+
+fn list_provided_seeds(main: core.Definition) -> ProvidedSeeds {
   var methods: List[identity.StableKey] = []
-  walk.walk_body(walk.Reach.Run, fn(part) modifies methods {
+  var value_types: List[identity.StableKey] = []
+  var has_mutable = false
+  walk.walk_body(walk.Reach.Run, fn(part) modifies methods, value_types, has_mutable {
     if part is Expression((kind: Provide(providers, ..), ..)) {
       for provider in providers {
+        if provider.receiver is Mutable(_) { has_mutable = true }
+        types.walk_type(provider.value.type, fn(component) modifies value_types {
+          if component is Named((definition, ..)) | Variants(applied: (definition, ..), ..) {
+            mut value_types.push(definition.key)
+          }
+        })
         for binding in provider.provides { mut methods.push(binding.method.key) }
       }
     }
   }, main)
-  own methods
+  ProvidedSeeds(own methods, own value_types, has_mutable)
 }
 
 fn provides_sinks(
@@ -37,11 +52,46 @@ fn provides_sinks(
   }))
 }
 
+fn missing_input(id: own identity.DefinitionId) -> kv.Error {
+  database.corrupt("Missing input of the sink check ${id.stable_key().to_string()}")
+}
+
+fn check_main(
+  store: mut database.Store,
+  core_definitions: mut core.Program,
+  main: identity.DefinitionId.Function,
+  seeds: ProvidedSeeds,
+  active_package_ids: List[UInt64],
+) -> Result[Option[sink_cycles.SinkProblem], kv.Error]
+  can streams.Handles, panic, run_forever
+{
+  if !(mut store.has_core_dependents(main.stable_key())?) {
+    let task_providers = if seeds.has_mutable {
+      mut store.filter_task_providers(main, active_package_ids)?
+    } else {
+      []
+    }
+    var narrow_seeds = copy seeds.methods
+    mut narrow_seeds.append_items(seeds.value_types)
+    for provider in task_providers { mut narrow_seeds.push(provider.stable_key()) }
+    let narrow_reached = mut store.list_run_requirements(narrow_seeds)?
+    workspace.load_required(mut store, mut core_definitions, narrow_reached)?
+    match sink_cycles.check_narrow(core_definitions, main, task_providers).map_error(missing_input)? {
+      Checked(problem) => return Ok(own problem)
+      NeedsFullProgram => {}
+    }
+  }
+  let reached = mut store.list_run_requirements([main.stable_key()])?
+  workspace.load_required(mut store, mut core_definitions, reached)?
+  sink_cycles.find_sink_problem(core_definitions, main).map_error(missing_input)
+}
+
 public fn check_sinks(
   store: mut database.Store,
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
   mains: List[identity.DefinitionId],
+  active_package_ids: List[UInt64],
 ) -> Result[List[workspace.Reported], kv.Error]
   can streams.Handles, panic, run_forever
 {
@@ -51,17 +101,12 @@ public fn check_sinks(
   var passed: List[identity.DefinitionId] = []
   for main in unchecked {
     if !(main is Function(_)) { continue }
-    let methods = list_provided_methods(core_definitions.find(main).expect("missing `main`"))
-    if methods.is_empty() || !provides_sinks(mut store, mut core_definitions, methods)? {
+    let seeds = list_provided_seeds(core_definitions.find(main).expect("missing `main`"))
+    if seeds.methods.is_empty() || !provides_sinks(mut store, mut core_definitions, seeds.methods)? {
       mut passed.push(main)
       continue
     }
-    let reached = mut store.list_run_requirements([main.stable_key()])?
-    workspace.load_required(mut store, mut core_definitions, reached)?
-    let problem = sink_cycles.find_sink_problem(core_definitions, main).map_error(fn(id) {
-      database.corrupt("Missing input of the sink check ${id.stable_key().to_string()}")
-    })?
-    let Some(described) = problem else {
+    let Some(described) = check_main(mut store, mut core_definitions, main, seeds, active_package_ids)? else {
       mut passed.push(main)
       continue
     }

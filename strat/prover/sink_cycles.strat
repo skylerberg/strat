@@ -350,45 +350,51 @@ fn cyclic_providers(successors: List[List[UInt64]]) -> Set[UInt64]
   cyclic
 }
 
-public fn find_sink_problem(
+public type SinkCheck = Checked(problem: Option[SinkProblem]) | NeedsFullProgram
+
+fn collect_providers(
   definitions: core.Program, main: identity.DefinitionId.Function,
-) -> Result[Option[SinkProblem], identity.DefinitionId]
-  can panic, run_forever
+) -> Result[List[WiredProvider], identity.DefinitionId]
+  can run_forever
 {
   let Some(definition) = definitions.functions.get(main) else { return Err(main) }
   let Written(body, ..) = definition.body else { return Err(main) }
   var wiring = Wiring(providers: [])
   for statement in body.statements { mut wiring.collect(definitions, walk.Part.Statement(statement), [:])? }
   if body.value is Some(value) { mut wiring.collect(definitions, walk.Part.Expression(value), [:])? }
-  let providers = wiring.providers
-  let find_sink = fn(provider: WiredProvider) {
-    provider.capabilities.find(fn(capability) { is_sink(definitions, capability) }).map(fn(capability) { capability })
-  }
-  let Some(first) = providers.find(fn(provider) { find_sink(provider) is Some(_) }) else { return Ok(None) }
-  var facts: Map[Node, CodeFacts] = [:]
-  let entry = Node.Definition(id: main)
-  load_dependencies(definitions, values: [], mut facts, roots: [copy entry])?
-  var reached: Set[identity.DefinitionId] = []
-  for (node, direct) in facts {
-    if direct.dependencies.contains(entry) && find_sink(first) is Some(capability) {
-      return Ok(Some(SinkProblem.ReentersMain(origin: first.origin, capability)))
-    }
-    if node is Definition(id) && id != main { mut reached.insert(id) }
-  }
-  mut reached.insert(main)
-  let values = list_function_values(definitions, reached)?
+  Ok(own wiring.providers)
+}
+
+fn find_first_sink(definitions: core.Program, provider: WiredProvider) -> Option[identity.DefinitionId.Capability] {
+  provider.capabilities.find(fn(capability) { is_sink(definitions, capability) }).map(fn(capability) { capability })
+}
+
+fn collect_task_scopes(
+  definitions: core.Program,
+  main: identity.DefinitionId.Function,
+  providers: List[WiredProvider],
+  candidates: List[identity.DefinitionId],
+) -> Result[List[TaskScope], identity.DefinitionId]
+  can panic, run_forever
+{
   var scopes: List[TaskScope] = []
-  if providers.any(fn(provider) { provider.is_mutable }) {
-    for id in reached {
-      for scope in own list_task_scopes(definitions, id)? {
-        if id == main {
-          mut scopes.push(own scope)
-        } else {
-          mut scopes.push(TaskScope(enclosed: [], facts: own scope.facts))
-        }
+  if !providers.any(fn(provider) { provider.is_mutable }) { return Ok(own scopes) }
+  for id in candidates {
+    for scope in own list_task_scopes(definitions, id)? {
+      if id == main {
+        mut scopes.push(own scope)
+      } else {
+        mut scopes.push(TaskScope(enclosed: [], facts: own scope.facts))
       }
     }
   }
+  Ok(own scopes)
+}
+
+fn collect_roots(
+  providers: List[WiredProvider],
+  scopes: List[TaskScope],
+) -> (Map[identity.DefinitionId.Capability, List[(UInt64, UInt64)]], List[Node]) {
   var providing: Map[identity.DefinitionId.Capability, List[(UInt64, UInt64)]] = [:]
   var roots: List[Node] = []
   for scope in scopes { mut roots.append_items(scope.facts.dependencies) }
@@ -398,8 +404,18 @@ public fn find_sink_problem(
     }
     mut roots.append_items(provider.dependencies)
   }
-  load_dependencies(definitions, values, mut facts, copy roots)?
-  let emissions = collect_emissions(facts, roots)
+  (own providing, own roots)
+}
+
+fn check_emissions(
+  definitions: core.Program,
+  providers: List[WiredProvider],
+  scopes: own List[TaskScope],
+  providing: Map[identity.DefinitionId.Capability, List[(UInt64, UInt64)]],
+  emissions: Emissions,
+) -> Option[SinkProblem]
+  can panic, run_forever
+{
   for scope in own scopes {
     var emitted = own scope.facts.emitted
     emissions.include(scope.facts.dependencies, mut emitted)
@@ -417,7 +433,7 @@ public fn find_sink_problem(
     }
     if first_mutable is Some((index, position)) {
       let provider = providers[index]
-      return Ok(Some(SinkProblem.InnerScheduler(origin: provider.origin, capability: provider.capabilities[position])))
+      return Some(SinkProblem.InnerScheduler(origin: provider.origin, capability: provider.capabilities[position]))
     }
   }
   var successors: List[List[UInt64]] = []
@@ -434,9 +450,57 @@ public fn find_sink_problem(
   }
   let cyclic = cyclic_providers(successors)
   for (index, provider) in providers.enumerate() {
-    if cyclic.contains(index) && find_sink(provider) is Some(capability) {
-      return Ok(Some(SinkProblem.Cycle(origin: provider.origin, capability)))
+    if cyclic.contains(index) && find_first_sink(definitions, provider) is Some(capability) {
+      return Some(SinkProblem.Cycle(origin: provider.origin, capability))
     }
   }
-  Ok(None)
+  None
+}
+
+public fn check_narrow(
+  definitions: core.Program,
+  main: identity.DefinitionId.Function,
+  task_providers: List[identity.DefinitionId],
+) -> Result[SinkCheck, identity.DefinitionId]
+  can panic, run_forever
+{
+  let providers = collect_providers(definitions, main)?
+  if !providers.any(fn(provider) { find_first_sink(definitions, provider) is Some(_) }) {
+    return Ok(SinkCheck.Checked(problem: None))
+  }
+  let scopes = collect_task_scopes(definitions, main, providers, task_providers)?
+  let (providing, roots) = collect_roots(providers, scopes)
+  var facts: Map[Node, CodeFacts] = [:]
+  load_dependencies(definitions, values: [], mut facts, copy roots)?
+  for node in facts.keys() {
+    if node is Carried(_) { return Ok(SinkCheck.NeedsFullProgram) }
+  }
+  let emissions = collect_emissions(facts, roots)
+  Ok(SinkCheck.Checked(problem: check_emissions(definitions, providers, own scopes, providing, emissions)))
+}
+
+public fn find_sink_problem(
+  definitions: core.Program, main: identity.DefinitionId.Function,
+) -> Result[Option[SinkProblem], identity.DefinitionId]
+  can panic, run_forever
+{
+  let providers = collect_providers(definitions, main)?
+  let Some(first) = providers.find(fn(provider) { find_first_sink(definitions, provider) is Some(_) }) else { return Ok(None) }
+  var facts: Map[Node, CodeFacts] = [:]
+  let entry = Node.Definition(id: main)
+  load_dependencies(definitions, values: [], mut facts, roots: [copy entry])?
+  var reached: Set[identity.DefinitionId] = []
+  for (node, direct) in facts {
+    if direct.dependencies.contains(entry) && find_first_sink(definitions, first) is Some(capability) {
+      return Ok(Some(SinkProblem.ReentersMain(origin: first.origin, capability)))
+    }
+    if node is Definition(id) && id != main { mut reached.insert(id) }
+  }
+  mut reached.insert(main)
+  let values = list_function_values(definitions, reached)?
+  let scopes = collect_task_scopes(definitions, main, providers, reached.map(fn(id) { id }))?
+  let (providing, roots) = collect_roots(providers, scopes)
+  load_dependencies(definitions, values, mut facts, copy roots)?
+  let emissions = collect_emissions(facts, roots)
+  Ok(check_emissions(definitions, providers, own scopes, providing, emissions))
 }
