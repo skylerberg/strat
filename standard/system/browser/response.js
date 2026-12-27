@@ -1,9 +1,9 @@
   host.web_response_size = () => active.received
-  host.web_read_response = (address, size) => {
+  host.web_read_response = (address, start, size) => {
     const chunks = active.headers ?? active.chunks
     const received = active.headers ? chunks.reduce((total, part) => total + part.length, 0) : active.received
     if ((size >>> 0) !== received) throw new RangeError('Response length')
-    const target = view(address, received)
+    const target = view(Number(address) + Number(start), received)
     let offset = 0
     for (const part of chunks) {
       target.set(part, offset)
