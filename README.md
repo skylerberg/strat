@@ -158,6 +158,79 @@ for tests that suspend. Test browser-only APIs in a browser. The
 [design and verification notes](design/browser-wasm-plan.md) describe
 the ABI and the local browser checks.
 
+#### Persistent browser state
+
+List public handle types in `[browser].types`. Each type must be a
+monomorphic, `Storable` Strat type from the root module. A handle can own a
+string or collection, but cannot retain a view into a previous call.
+The type may be opaque.
+
+```toml
+[package]
+name = "counter"
+strat = "0.1"
+
+[browser]
+types = ["App"]
+exports = ["App.new", "App.increment", "App.render", "App.close"]
+```
+
+```strat
+public opaque type App(count: Int32, label: String)
+
+public fn App.new(initial: Int32, label: String) -> App {
+  App(count: initial, label: copy label)
+}
+
+public fn App.increment(mut self, delta: Int32) can panic {
+  self.count += delta
+}
+
+public fn App.render(self) -> String {
+  "${self.label} ${self.count}"
+}
+
+public fn App.close(own self) -> String {
+  own self.label
+}
+```
+
+Each listed type must appear as a receiver, parameter or result of an
+export. A method lives on the handle. The loader exposes a namespace
+such as `api.App` only when the type has an exported static function.
+Free functions can also take and return handles.
+
+```js
+import { instantiate } from './counter.mjs'
+
+const api = await instantiate(await fetch('./counter.wasm'))
+const app = api.App.new(0, 'Clicks')
+try {
+  app.increment(1)
+  console.log(app.render())
+} finally {
+  app.dispose()
+}
+```
+
+Call `dispose()` when finished. It is safe to call more than once.
+JavaScript garbage collection alone does not release the Strat value.
+Where `Symbol.dispose` is available, a `using` declaration releases the
+handle at scope exit. Include `esnext.disposable` in TypeScript's
+`lib` when using that syntax.
+
+A read borrows the value. A `mut` argument changes it in place. An
+`own` argument consumes the handle as the call enters Strat. For example,
+`app.close()` returns the label and invalidates `app`. Returning the
+same value creates a new handle. The loader checks every argument before
+consuming any handle. A receiver counts as an argument. Repeating a
+handle is valid only when every occurrence borrows it for reading.
+
+Each handle belongs to exactly one instance. Await a suspending method
+before calling another export or disposing a live handle in that instance.
+An escaping panic, trap or host exception invalidates all its handles.
+Disposal after failure is harmless.
+
 ## Building the compiler
 
 The released compiler builds the compiler of a checkout. Run this from the
