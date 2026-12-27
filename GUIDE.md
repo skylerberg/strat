@@ -1689,11 +1689,14 @@ types), `<`/`<=`/`>`/`>=` compare fields and variant tags in declaration order,
 and equal values hash identically. `Map` and `Set` do not implement
 `Comparable`; compare them with `has_equal_entries` and `has_same_elements`.
 
-When a type defines a custom `compare(self, other: Self) -> Ordering` method
-(such as `math.BigInteger`), the compiler rejects `<`, `<=`, `>`, and `>=` on
-it so you use `compare` and `sort_by` explicitly. Some standard-library types
-have multiple representations of the same logical value and provide value-level
-methods:
+A method named `compare` has no effect on operators or generic ordering.
+For example, `first < second` and `ordering.max(first, second)` use the
+structural order of `math.BigInteger`. For numerical order, write
+`first.compare(second) == Ordering.Less` or sort with
+`numbers.sort_by(math.BigInteger.compare)`.
+
+Several standard library types provide methods to compare logical values
+when their representations differ.
 
 | Type | Representation difference | Value comparison |
 |---|---|---|
