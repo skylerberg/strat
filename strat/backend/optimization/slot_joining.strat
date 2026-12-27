@@ -80,9 +80,14 @@ fn list_copies(function: ssa.Function, indirect_bytes: Option[UInt64]) -> List[W
 
 type ResultAccess = Untouched | Use | Overwrite
 
-fn accesses_result_operand(function: ssa.Function, operands: List[tables.Id[ssa.Node]]) -> Bool {
-  let result_object = memory.Root.ResultMemory.whole()
-  operands.any(fn(operand) { function.nodes().has(operand) && function.describe_address(operand).object == result_object })
+fn is_result_object(object: memory.Object) -> Bool {
+  object == memory.Root.ResultMemory.whole()
+}
+
+fn call_accesses_result(function: ssa.Function, operator: ssa.Operator, operands: List[tables.Id[ssa.Node]]) -> Bool {
+  operator is Call(..) && operands.any(fn(operand) {
+    function.nodes().has(operand) && is_result_object(function.describe_address(operand).object)
+  })
 }
 
 fn classify_result_effect(function: ssa.Function, effect: tables.Id[ssa.Node], bytes: UInt64) -> ResultAccess
@@ -90,10 +95,10 @@ fn classify_result_effect(function: ssa.Function, effect: tables.Id[ssa.Node], b
 {
   let (operator, operands) = function.node(effect)
   if operator is Begin(_) | End(_) { return ResultAccess.Untouched }
-  if operator is Call(..) && accesses_result_operand(function, operands) { return ResultAccess.Use }
+  if call_accesses_result(function, operator, operands) { return ResultAccess.Use }
   var result = ResultAccess.Untouched
   for (kind, area) in memory.list_accesses(function, effect) {
-    if area.object() != memory.Root.ResultMemory.whole() { continue }
+    if !is_result_object(area.object()) { continue }
     let is_whole = operator is Store(_) | Copy && kind is Write
       && area is Bytes(address, count) && address.offset == 0 && address.element is None && count >= bytes
     if !is_whole { return ResultAccess.Use }
@@ -196,17 +201,45 @@ type SlotClasses(
   leaders: tables.Table[ssa.Slot, Target], classes: tables.Table[ssa.Slot, SlotClass], result_class: Option[SlotClass],
 )
 
+fn SlotClasses.record_write(mut self, target: Option[tables.Id[ssa.Slot]], write: Write) -> Bool {
+  match target {
+    Some(slot) => {
+      if !self.classes.has(slot) { return false }
+      let written = mut self.classes.at_mut(slot)
+      mut written.writes.push(write)
+      true
+    }
+    None => {
+      if mut self.result_class is Some(written) {
+        mut written.writes.push(write)
+        true
+      } else {
+        false
+      }
+    }
+  }
+}
+
+fn SlotClasses.set_class(mut self, target: Target, updated: own SlotClass) {
+  match target {
+    Slot(slot) => if self.classes.has(slot) { mut self.classes.set(slot, own updated) }
+    Result(_) => { self.result_class = Some(own updated) }
+  }
+}
+
 fn classify_alone(
   function: ssa.Function, points: timeline.Timeline, by_slot: List[timeline.Lifetime], indirect_bytes: Option[UInt64],
   result_lifetime: own Option[timeline.Lifetime],
 ) -> SlotClasses
   requires points.numbers_effects_of(function)
 {
-  var classes: tables.Table[ssa.Slot, SlotClass] = tables.Table.from(by_slot.enumerate().map(fn((index, lifetime)) {
-    SlotClass(members: [tables.Id(index)], writes: [], lifetime: copy lifetime)
-  }))
-  var result_class = if own result_lifetime is Some(lifetime) { Some(SlotClass(members: [], writes: [], own lifetime)) } else { None }
-  let result_object = memory.Root.ResultMemory.whole()
+  var slot_classes = SlotClasses(
+    leaders: tables.Table.from(List.generate(by_slot.length(), fn(index) { Target.Slot(tables.Id(index)) })),
+    classes: tables.Table.from(by_slot.enumerate().map(fn((index, lifetime)) {
+      SlotClass(members: [tables.Id(index)], writes: [], lifetime: copy lifetime)
+    })),
+    result_class: if own result_lifetime is Some(lifetime) { Some(SlotClass(members: [], writes: [], own lifetime)) } else { None },
+  )
   for index in 0..function.blocks().length() {
     let effects = function.block(function.blocks().key(index)).effects
     for position in 0..effects.length() {
@@ -214,27 +247,22 @@ fn classify_alone(
       let (operator, operands) = function.node(effect)
       if operator is Begin(_) | End(_) { continue }
       let time = points.starts[index] + position + 1
-      let copied_from = if find_whole_copy(function, effect, indirect_bytes) is Some((source, ..)) { Some(source) } else { None }
+      let copied_from = find_whole_copy(function, effect, indirect_bytes).map(fn((source, ..)) { source })
       var wrote_result = false
       for (kind, area) in memory.list_accesses(function, effect) {
         if kind is Read { continue }
-        if area.object().slot() is Some(slot) && classes.has(slot) {
-          let written = mut classes.at_mut(slot)
-          mut written.writes.push(Write(time, copied_from))
-        } else if area.object() == result_object && mut result_class is Some(written) {
-          mut written.writes.push(Write(time, copied_from))
+        if area.object().slot() is Some(slot) {
+          let _ = mut slot_classes.record_write(Some(slot), Write(time, copied_from))
+        } else if is_result_object(area.object()) && mut slot_classes.record_write(None, Write(time, copied_from)) {
           wrote_result = true
         }
       }
-      if !wrote_result && operator is Call(..) && accesses_result_operand(function, operands) && mut result_class is Some(written) {
-        mut written.writes.push(Write(time, copied_from: None))
+      if !wrote_result && call_accesses_result(function, operator, operands) {
+        let _ = mut slot_classes.record_write(None, Write(time, copied_from: None))
       }
     }
   }
-  SlotClasses(
-    leaders: tables.Table.from(List.generate(by_slot.length(), fn(index) { Target.Slot(tables.Id(index)) })),
-    own classes, own result_class,
-  )
+  own slot_classes
 }
 
 fn SlotClasses.leader_of(self, slot: tables.Id[ssa.Slot]) -> Target
@@ -268,11 +296,7 @@ fn SlotClasses.join(mut self, copied: WholeCopy)
   let joined = lifetime.join(other.lifetime)
   mut members.append_items(other.members)
   mut writes.append_items(other.writes)
-  let updated = SlotClass(own members, own writes, lifetime: own joined)
-  match host {
-    Slot(slot) => if self.classes.has(slot) { mut self.classes.set(slot, own updated) }
-    Result(_) => { self.result_class = Some(own updated) }
-  }
+  mut self.set_class(host, SlotClass(own members, own writes, lifetime: own joined))
 }
 
 fn SlotClasses.joins_any(self) -> Bool {
@@ -341,7 +365,7 @@ public fn join_slots(function: own ssa.Function) -> Result[drafts.Edited, checki
   var copies = list_copies(function, indirect_bytes)
   if copies.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   let exposures = exposure.Exposures.of(function)
-  let result_is_private = is_result_private(function, exposures)
+  let result_is_private = copies.any(fn((target, ..)) { target is Result(_) }) && is_result_private(function, exposures)
   mut copies.retain(fn((target, source)) {
     is_private(exposures, source) && match target {
       Slot(slot) => is_private(exposures, slot)
