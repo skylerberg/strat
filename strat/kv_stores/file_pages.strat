@@ -2,150 +2,113 @@ use kv
 use kv.page_store
 use kv_stores.durability
 use standard.files
-use standard.numbers.integers
-use standard.system
-
-foreign type Descriptor: "page_file"
-  released by "close_page_file"
-
-foreign fn open_descriptor(path: List[UInt8], is_read_only: Bool, error: mut Int32) -> Option[Descriptor]
-  can system.foreign_io
-
-foreign fn read_block(descriptor: mut Descriptor, offset: UInt64, block: mut List[UInt8], limit: UInt64) -> Int32
-  requires limit <= block.capacity()
-  ensures block.length() <= limit
-
-foreign fn write_block(descriptor: mut Descriptor, offset: UInt64, bytes: List[UInt8]) -> Int32
-
-foreign fn flush_descriptor(descriptor: mut Descriptor) -> Int32
-
-foreign fn acquire_lock(descriptor: mut Descriptor, is_exclusive: Bool, timeout_ms: UInt32) -> Int32
-
-foreign fn release_lock(descriptor: mut Descriptor)
-
-foreign fn clone_descriptor(source: Descriptor, destination: List[UInt8]) -> Int32
-  can system.foreign_io
-
-foreign nonblocking fn classify_error(number: Int32) -> Int32
-
-foreign nonblocking fn describe_error(number: Int32, output: mut List[UInt8]) -> UInt64
-  ensures output.length() <= output.capacity()
+use standard.streams
 
 public opaque type FilePages(
   path: files.Path,
-  descriptor: Descriptor,
+  file: files.File,
   durability: durability.Durability,
-  busy_timeout_ms: UInt32,
+  timeout: Duration,
 )
-
-internal fn system_error(number: Int32, path: files.Path) -> kv.Error {
-  let kind = match classify_error(number) {
-    1 => kv.ErrorKind.NotFound
-    2 => kv.ErrorKind.AlreadyExists
-    3 => kv.ErrorKind.Busy
-    _ => kv.ErrorKind.Io
-  }
-  var description: List[UInt8] = List.with_capacity(256)
-  let _ = describe_error(number, mut description)
-  var message = ""
-  path.display(mut message)
-  mut message.push(": ")
-  mut message.push(String.from_utf8_lossy(description))
-  kv.Error(kind, message: own message)
-}
-
-internal fn terminated(path: files.Path) -> Result[List[UInt8], kv.Error] {
-  var text = ""
-  path.display(mut text)
-  var bytes = copy text.bytes()
-  if bytes.contains(0) {
-    return Err(kv.Error(kind: kv.ErrorKind.InvalidArgument, message: "a path contains a zero byte"))
-  }
-  mut bytes.push(0)
-  Ok(own bytes)
-}
-
-fn FilePages.check(self, error: Int32) -> Result[Unit, kv.Error] {
-  if error == 0 { Ok(Unit) } else { Err(system_error(error, path: self.path)) }
-}
-
-fn locate_page(page: UInt64) -> Result[UInt64, kv.Error] {
-  match integers.checked_multiply(page, page_store.page_size) {
-    Some(offset) => Ok(offset)
-    None => Err(kv.Error(kind: kv.ErrorKind.Corrupt, message: "page ${page} is beyond the largest file"))
-  }
-}
 
 public fn FilePages.open(
   path: files.Path,
   access: kv.Access,
   durability: durability.Durability,
-  busy_timeout_ms: UInt32,
+  timeout: Duration,
 ) -> Result[FilePages, kv.Error]
-  can system.foreign_io
+  can files.Read, files.Write
 {
-  var error: Int32 = 0
-  match own open_descriptor(terminated(path)?, is_read_only: access is ReadOnly, mut error) {
-    Some(descriptor) => Ok(FilePages(path: copy path, own descriptor, durability, busy_timeout_ms))
-    None => Err(system_error(error, path))
+  let opened = match access {
+    ReadOnly => files.open_read(path).map(fn(reader: own files.FileReader) { own reader.into_file() })
+    ReadWrite => files.open_write(path, mode: files.WriteMode.Update)
   }
+  let file = own opened.map_error(fn(error) { kv.Error.from_system(error, path) })?
+  Ok(FilePages(path: copy path, own file, durability, timeout))
+}
+
+fn locate_page(page: UInt64) -> Result[UInt64, kv.Error]
+  ensures !(result is Ok(offset) && offset > UInt64.maximum - page_store.page_size)
+{
+  if page > (UInt64.maximum - page_store.page_size) / page_store.page_size {
+    return Err(kv.Error(kind: kv.ErrorKind.Corrupt, message: "page ${page} is beyond the largest file"))
+  }
+  Ok(page * page_store.page_size)
 }
 
 capability fn FilePages.read_page(mut self, page: UInt64) -> Result[List[UInt8], kv.Error]
   implements page_store.read_page
+  can streams.Handles
 {
+  let offset = locate_page(page)?
   var block: List[UInt8] = List.with_capacity(page_store.page_size)
-  let error = read_block(mut self.descriptor, offset: locate_page(page)?, mut block, limit: page_store.page_size)
-  self.check(error)?
+  while block.length() < page_store.page_size
+    decreases page_store.page_size - block.length()
+  {
+    let start = block.length()
+    let count = mut self.file.read_at(offset + start, mut block, limit: page_store.page_size - start)
+      .map_error(fn(error) { kv.Error.from_system(error, path: self.path) })?
+    if count == 0 { break }
+    if block.length() <= start || block.length() > page_store.page_size {
+      return Err(kv.Error(kind: kv.ErrorKind.Io, message: "invalid read length for page ${page}"))
+    }
+  }
   Ok(own block)
 }
 
 capability fn FilePages.write_page(mut self, page: UInt64, bytes: List[UInt8]) -> Result[Unit, kv.Error]
   implements page_store.write_page
+  can streams.Handles
 {
-  let error = write_block(mut self.descriptor, offset: locate_page(page)?, bytes)
-  self.check(error)
+  let offset = locate_page(page)?
+  if bytes.length() != page_store.page_size {
+    return Err(kv.Error(kind: kv.ErrorKind.InvalidArgument, message: "invalid page length ${bytes.length()}"))
+  }
+  var written: UInt64 = 0
+  while written < bytes.length()
+    invariant written <= bytes.length()
+    decreases bytes.length() - written
+  {
+    let count = mut self.file.write_at(offset + written, bytes: bytes[written..])
+      .map_error(fn(error) { kv.Error.from_system(error, path: self.path) })?
+    if count == 0 || count > bytes.length() - written {
+      return Err(kv.Error(kind: kv.ErrorKind.Io, message: "invalid write length for page ${page}"))
+    }
+    written += count
+  }
+  Ok(Unit)
 }
 
 capability fn FilePages.synchronize(mut self) -> Result[Unit, kv.Error]
   implements page_store.synchronize
+  can streams.Handles
 {
-  if self.durability is ProcessCrash {
-    return Ok(Unit)
-  }
-  let error = flush_descriptor(mut self.descriptor)
-  self.check(error)
+  if self.durability is ProcessCrash { return Ok(Unit) }
+  mut self.file.synchronize().map_error(fn(error) { kv.Error.from_system(error, path: self.path) })
 }
 
 capability fn FilePages.lock(mut self, mode: page_store.LockMode) -> Result[Unit, kv.Error]
   implements page_store.lock
+  can streams.Handles
 {
-  let error = acquire_lock(mut self.descriptor, is_exclusive: mode is Exclusive, timeout_ms: self.busy_timeout_ms)
-  self.check(error)
+  let lock = if mode is Exclusive { files.LockMode.Exclusive } else { files.LockMode.Shared }
+  match mut self.file.lock(lock, timeout: self.timeout) {
+    Ok(_) => Ok(Unit)
+    Err(TimedOut) => Err(kv.Error(kind: kv.ErrorKind.Busy, message: "the store is locked"))
+    Err(error) => Err(kv.Error.from_system(error, path: self.path))
+  }
 }
 
 capability fn FilePages.unlock(mut self)
   implements page_store.unlock
+  can streams.Handles
 {
-  release_lock(mut self.descriptor)
+  mut self.file.unlock()
 }
 
 capability fn FilePages.clone_to(self, destination: files.Path) -> Result[Unit, kv.Error]
   implements page_store.clone_to
-  can system.foreign_io
+  can files.Write
 {
-  let path = terminated(destination)?
-  let error = clone_descriptor(self.descriptor, destination: path)
-  if error == 0 { Ok(Unit) } else { Err(system_error(error, path: destination)) }
-}
-
-public fn clone_file(source: files.Path, destination: files.Path) -> Result[Unit, kv.Error]
-  can system.foreign_io
-{
-  let pages = FilePages.open(
-    source, access: kv.Access.ReadOnly, durability: durability.Durability.ProcessCrash, busy_timeout_ms: 0,
-  )?
-  provide page_store.clone_to from pages {
-    page_store.clone_to(destination)
-  }
+  self.file.clone_to(destination).map_error(fn(error) { kv.Error.from_system(error, path: destination) })
 }
