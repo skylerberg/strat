@@ -33,7 +33,7 @@ The last column is the kind of the stored edge, if the database stores one.
 | Resolution | Body bindings | Only the body needs this binding. A binding in both sets belongs to the header. | |
 | Declaration checking | Signature inputs | Elaboration uses these types, bounds, capabilities, methods, providers and type facts. | `Signature` |
 | Declaration checking | Operations | A capability has this operation. The operation's Core adds the edge to its capability. | `Member` |
-| Inference | References | The typed definition and its evidence refer to these declarations. | `Signature`, `Body` |
+| Inference | References | The typed definition and its evidence refer to these declarations. | `Signature`, `Body`, `ExposedBody` |
 | Inference | Body lookups | A `provide` expression depends on each selected implementation. Monitor checks depend on the capability and its methods. | `Body` |
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. | `Evaluation` |
 | Proof analysis | References | These direct graph edges support recursion, evaluation and cost analysis. | `Reference` |
@@ -97,35 +97,36 @@ and repeat resolution. A failure invalidates its previous success.
 Lookup facts can invalidate a previous rejection when the missing
 declaration appears.
 
-The database keeps the previous Core of a pending definition. `write_core`
-compares it with the new Core, and discards results in the transaction that
-stores the new Core:
+The frontend follows a changed signature through other signatures and
+rechecks the bodies that use them directly. Both ordinary and exposed
+bodies stop this walk.
 
-- A definition whose Core is identical keeps its results, such as after an edit
-  that only changes the layout of its source.
-- A definition whose Core changed starts one walk over the stored edges. The
-  walk follows a changed interface through signatures, and a changed body
-  through calls, evaluations and proofs. A definition that the walk reaches
-  loses its ownership facts, evaluations and proof.
+The database keeps the previous Core of each pending definition.
+`write_core` compares it with the new Core before replacing the stored
+edges. Identical Core keeps its results, even after a source edit.
 
-| Change | Edges that the walk follows |
-|---|---|
-| Interface | `Signature` transitively, then `Signature`, `Body` and `ProofContract`, then `Evaluation` transitively |
-| Interface | `Reference` transitively, then `ProofCost` |
-| Core | `ProofBody` |
-| Core | `Evaluation` transitively |
-| Core | `Reference` transitively, then `ProofEvaluation` |
-| Core | `Signature`, `Body` and `Evaluation` transitively, for the results of tests |
+A constant exposes its initializer to proofs. A transparent proof function
+exposes its body. The database records references from both as
+`ExposedBody` edges. For example, if a postcondition mentions a constant,
+a proof that assumes the postcondition can depend on the contract of a
+function called by the initializer. Changing that contract invalidates the
+proof while preserving the caller's typed Core and ownership analysis.
 
-The interface of an ordinary function includes its contract and excludes its
-body. For every other definition the whole Core is the interface. A constant
-exposes its initializer and a transparent proof function exposes its body.
-The frontend records their dependencies as `Signature` edges. A change to a
-contract they use then reaches proofs that rely on their values.
+| Change | Edges followed from input to user | Results discarded |
+|---|---|---|
+| Interface | `Signature` transitively, then direct `Body` or `ExposedBody` users, then `Evaluation` transitively | Ownership, evaluation and proof |
+| Core | `Evaluation` transitively | Ownership, evaluation and proof |
+| Interface | `Signature` and `ExposedBody` transitively, then direct `ProofContract` users | Proof |
+| Interface | `Reference` transitively, then `ProofCost` | Proof |
+| Core | `ProofBody` | Proof |
+| Core | `Reference` transitively, then `ProofEvaluation` | Proof |
+| Core | `Signature`, `Body`, `ExposedBody` and `Evaluation` transitively | Test results |
 
-The cost of a call depends on the callee's contract, so a changed body keeps
-the cost proofs of its callers. The deletion of a definition starts the same
-walk before its edges are deleted.
+The interface of an ordinary function includes its contract and excludes
+its body. Every other definition exposes its whole Core as its interface.
+The cost of a call depends on the callee's contract, so a body edit keeps
+the cost proofs of its callers. Deletion starts the same walks before
+the database removes the definition's edges.
 
 A result that exists is current, unless its definition waits for a new Core.
 Later passes compute the results that are missing and invalidate nothing. The
@@ -136,8 +137,8 @@ follows the edges from before the change. One rule also reads the
 new edges: a changed body can close a recursion through functions that did not
 change, whose proofs assumed that they do not recurse. After `write_core`
 stores the new edges, it discards the proof of each function that reaches a
-replaced definition and that the definition reaches, by `Signature`, `Body` and
-`Reference` edges. A new definition starts no such walk, because a stored proof
+replaced definition and that the definition reaches, by `Signature`, `Body`,
+`ExposedBody` and `Reference` edges. A new definition starts no such walk, because a stored proof
 can reach it only through a replaced one.
 
 ## Boundaries
