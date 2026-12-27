@@ -11,12 +11,17 @@ use support.tables
 
 public type NamedFunction(name: symbol.Symbol, function: view ssa.Function)
 
+public type ResultDisposition =
+  | Kept
+  | Parameter(position: UInt64)
+  | Unused
+
 public type Body(
-  name: symbol.Symbol, function: view ssa.Function, returned: List[Option[UInt64]], narrower: Option[signature.Signature], is_retained: Bool,
+  name: symbol.Symbol, function: view ssa.Function, results: List[ResultDisposition], narrower: Option[signature.Signature], is_retained: Bool,
 )
 
 public type Shortening(
-  unread: List[Bool], returned: List[Option[UInt64]], remaining: Option[signature.Signature], stated: signature.Signature,
+  unread: List[Bool], results: List[ResultDisposition], remaining: Option[signature.Signature], stated: signature.Signature,
 )
 
 public type Arrivals(of_parameters: Map[tables.Id[ssa.Node], List[tables.Id[ssa.Node]]])
@@ -66,7 +71,7 @@ fn Reading.read_result(
 )
   can panic
 {
-  if find_member(members, callee) is Some(called) && self.bodies[called].returned.get(position) is Some(Some(parameter)) {
+  if find_member(members, callee) is Some(called) && self.bodies[called].results.get(position) is Some(Parameter(parameter)) {
     mut self.pending.push(Read(member: caller, node: operands[parameter]))
   }
 }
@@ -84,11 +89,11 @@ fn Reading.start(mut self, members: Map[symbol.Symbol, UInt64], index: UInt64, f
     }
     if function.tail_callee(block) is Some(callee) {
       mut self.pass(members, index, callee, exit.operands)
-      for position in 0..self.bodies[index].returned.length() {
+      for position in 0..self.bodies[index].results.length() {
         if !self.bodies[index].leaves_out(position) { mut self.read_result(members, index, callee, exit.operands, position) }
       }
     } else if exit.kind is Return {
-      for position in 0..self.bodies[index].returned.length() {
+      for position in 0..self.bodies[index].results.length() {
         if !self.bodies[index].leaves_out(position) && exit.operands.get(position) is Some(value) {
           mut self.pending.push(Read(member: index, node: value))
         }
@@ -118,7 +123,97 @@ internal fn index_names(names: List[symbol.Symbol]) -> Map[symbol.Symbol, UInt64
 
 fn Body.keeps_signature(self) -> Bool { self.is_retained || is_called_from_c(self.function.signature()) }
 
-fn Body.leaves_out(self, position: UInt64) -> Bool { !self.keeps_signature() && self.returned.get(position) is Some(Some(_)) }
+fn Body.leaves_out(self, position: UInt64) -> Bool { !self.keeps_signature() && self.results.get(position) is Some(Parameter(_) | Unused) }
+
+type UsedResult(member: UInt64, position: UInt64)
+
+public fn find_unused_results(
+  members: List[NamedFunction], is_retained: fn(symbol.Symbol) -> Bool, component_of: Map[symbol.Symbol, UInt64],
+) -> Map[symbol.Symbol, List[Bool]]
+  can panic, run_forever
+{
+  let indices = index_names(members.map(fn(member) { member.name }))
+  let arrivals = members.map(fn(member) { Arrivals.of(member.function) })
+  var used: List[List[Bool]] = members.map(fn((function, ..)) { List.filled(false, count: function.signature().result_count()) })
+  var tail_partners: List[List[UInt64]] = List.filled([], count: members.length())
+  var visited: List[List[Bool]] = members.map(fn((function, ..)) { List.filled(false, count: function.nodes().length()) })
+  var pending_nodes: List[Read] = []
+  var pending_results: List[UsedResult] = []
+  let mark_result = fn(member: UInt64, position: UInt64) modifies used, pending_results {
+    if position < used[member].length() && !used[member][position] {
+      used[member][position] = true
+      mut pending_results.push(UsedResult(member, position))
+    }
+  }
+  for (member, (name, function)) in members.enumerate() {
+    let described = function.signature()
+    let keeps = is_retained(name) || is_called_from_c(described)
+    for position in 0..described.result_count() {
+      if keeps || described.states_about(signature.Root.Result(position)) { mark_result(member, position) }
+    }
+    let nodes = function.nodes()
+    for block in function.blocks().entries() {
+      let (effects, exit, ..) = block
+      for effect in effects {
+        if nodes.has(effect) {
+          for operand in nodes.at(effect).operands { mut pending_nodes.push(Read(member, node: operand)) }
+        }
+      }
+      if function.tail_callee(block) is Some(callee) {
+        for operand in exit.operands { mut pending_nodes.push(Read(member, node: operand)) }
+        if !(callee.signature().outcome() is Diverges) {
+          match find_member(indices, callee) {
+            Some(target) => {
+              if component_of.get(name) == component_of.get(members[target].name) {
+                if target != member {
+                  mut tail_partners[member].push(target)
+                  mut tail_partners[target].push(member)
+                }
+              } else {
+                for position in 0..used[member].length() { mark_result(member, position) }
+                for position in 0..used[target].length() { mark_result(target, position) }
+              }
+            }
+            None => for position in 0..used[member].length() { mark_result(member, position) }
+          }
+        }
+      } else if !(exit.kind is Return) {
+        for operand in exit.operands { mut pending_nodes.push(Read(member, node: operand)) }
+      }
+    }
+  }
+  while !pending_results.is_empty() || !pending_nodes.is_empty() {
+    while mut pending_results.try_pop() is Some((member, position)) {
+      for partner in copy tail_partners[member] { mark_result(partner, position) }
+      for (exit, ..) in members[member].function.blocks().entries() {
+        if exit.kind is Return && exit.operands.get(position) is Some(value) {
+          mut pending_nodes.push(Read(member, node: value))
+        }
+      }
+    }
+    while mut pending_nodes.try_pop() is Some((member, node)) {
+      if visited[member][node.index] { continue }
+      visited[member][node.index] = true
+      let function = members[member].function
+      let nodes = function.nodes()
+      let (operator, operands) = nodes.entries()[node.index]
+      if arrivals[member].of_parameters.get(node) is Some(arriving) {
+        for value in arriving { mut pending_nodes.push(Read(member, node: value)) }
+      }
+      if operator is Result(position, ..) && operands.first() is Some(call) && nodes.has(call) && function.callee_of(call) is Some(callee) {
+        if find_member(indices, callee) is Some(target) { mark_result(target, position) }
+      }
+      if !operators.stands_in_block(nodes, nodes.entries()[node.index]) {
+        for operand in operands { mut pending_nodes.push(Read(member, node: operand)) }
+      }
+    }
+  }
+  var unused: Map[symbol.Symbol, List[Bool]] = [:]
+  for (index, (name, ..)) in members.enumerate() {
+    if used[index].contains(false) { mut unused.insert(name, used[index].map(fn(flag) { !flag })) }
+  }
+  own unused
+}
 
 public fn align_tail_call_results(bodies: mut List[Body])
   can panic, run_forever
@@ -138,12 +233,12 @@ public fn align_tail_call_results(bodies: mut List[Body])
   while changed {
     changed = false
     for (caller, called) in edges {
-      for position in 0..bodies[caller].returned.length() {
+      for position in 0..bodies[caller].results.length() {
         let caller_drops = bodies[caller].leaves_out(position)
         let callee_drops = bodies[called].leaves_out(position)
         if caller_drops != callee_drops {
-          if caller_drops { bodies[caller].returned[position] = None }
-          if callee_drops && position < bodies[called].returned.length() { bodies[called].returned[position] = None }
+          if caller_drops { bodies[caller].results[position] = ResultDisposition.Kept }
+          if callee_drops && position < bodies[called].results.length() { bodies[called].results[position] = ResultDisposition.Kept }
           changed = true
         }
       }
@@ -188,33 +283,33 @@ public fn find_unread(members: List[Body], arrivals: List[Arrivals]) -> List[Lis
   reading.reads_parameter.map(fn(is_read) { is_read.map(fn(flag) { !flag }) })
 }
 
-fn is_given(returned: Option[UInt64]) -> Bool { returned is Some(_) }
+fn is_dropped(disposition: ResultDisposition) -> Bool { !(disposition is Kept) }
 
 public fn Body.shorten(self, unread: List[Bool]) -> Option[Shortening]
   can panic
 {
   let written = self.function.signature()
-  let leaves_out = unread.contains(true) || self.returned.any(is_given)
+  let leaves_out = unread.contains(true) || self.results.any(is_dropped)
   let promote_cold = !self.keeps_signature() && written.convention() is Native && written.outcome() is Diverges
   if !leaves_out && !promote_cold && self.narrower is None { return None }
   let stated: view signature.Signature = if self.narrower is Some(narrower) { narrower } else { written }
   if (leaves_out || promote_cold) && !self.keeps_signature() {
     let renumber = fn(described: signature.Signature) {
       let updated = if leaves_out {
-        let (parameters, results) = (signature.Numbering.without(unread), signature.Numbering.without(self.returned.map(is_given)))
+        let (parameters, results) = (signature.Numbering.without(unread), signature.Numbering.without(self.results.map(is_dropped)))
         described.without_unread_parameters(parameters, results).expect("a signature names a result that no body needs")
       } else {
         copy described
       }
       if promote_cold { updated.with_convention(signature.Convention.Cold) } else { own updated }
     }
-    return Some(Shortening(unread: copy unread, returned: copy self.returned, remaining: Some(renumber(written)), stated: renumber(stated)))
+    return Some(Shortening(unread: copy unread, results: copy self.results, remaining: Some(renumber(written)), stated: renumber(stated)))
   }
-  Some(Shortening(unread: copy unread, returned: copy self.returned, remaining: None, stated: copy stated))
+  Some(Shortening(unread: copy unread, results: copy self.results, remaining: None, stated: copy stated))
 }
 
 fn Shortening.list_left_out(self) -> List[Bool] {
-  if self.remaining is None || !self.returned.any(is_given) { [] } else { self.returned.map(is_given) }
+  if self.remaining is None || !self.results.any(is_dropped) { [] } else { self.results.map(is_dropped) }
 }
 
 fn retain[Item: Copyable](items: List[Item], is_left_out: List[Bool]) -> List[Item] {
@@ -223,7 +318,7 @@ fn retain[Item: Copyable](items: List[Item], is_left_out: List[Bool]) -> List[It
   own retained
 }
 
-fn Shortening.changes_calls(self) -> Bool { self.unread.contains(true) || self.returned.any(is_given) }
+fn Shortening.changes_calls(self) -> Bool { self.unread.contains(true) || self.results.any(is_dropped) }
 
 fn find_shortening(shortenings: Map[symbol.Symbol, tasks.Shared[Shortening]], callee: ssa.Callee) -> Option[view Shortening]
   views shortenings
@@ -247,7 +342,7 @@ fn restate_callees(
     let callee = restated.callees().at(name)
     let Some(shortening) = find_shortening(shortenings, callee) else { continue }
     if shortening.changes_calls() { has_changed_call_callee = true }
-    if !shortening.changes_calls() && callee.signature() != shortening.stated {
+    if (shortening.remaining is None || !shortening.changes_calls()) && callee.signature() != shortening.stated {
       mut restated.restate_callee(name, copy shortening.stated)?
       is_changed = true
     }
@@ -302,14 +397,19 @@ fn pass_read(draft: mut drafts.Draft, shortening: Shortening, operands: List[tab
   own passed
 }
 
-type RewrittenCall(call: tables.Id[ssa.Node], operands: List[tables.Id[ssa.Node]], results: signature.Numbering, returned: List[Option[UInt64]])
+type RewrittenCall(call: tables.Id[ssa.Node], operands: List[tables.Id[ssa.Node]], results: signature.Numbering, dispositions: List[ResultDisposition])
 
 fn RewrittenCall.name_result(self, draft: mut drafts.Draft, position: UInt64, type: scalar.Scalar) -> tables.Id[ssa.Node]
   can panic
 {
-  if self.returned[position] is Some(parameter) { return self.operands[parameter] }
-  let remaining = self.results.position(position).expect("a call keeps each result that is no argument")
-  mut draft.compute(ssa.Operator.Result(position: remaining, type), [self.call])
+  match self.dispositions[position] {
+    Parameter(parameter) => self.operands[parameter]
+    Unused => mut draft.compute(operators.write_zero(type), [])
+    Kept => {
+      let remaining = self.results.position(position).expect("a call keeps each result that is kept")
+      mut draft.compute(ssa.Operator.Result(position: remaining, type), [self.call])
+    }
+  }
 }
 
 fn rewrite_call(
@@ -325,8 +425,8 @@ fn rewrite_call(
   } else {
     mut draft.compute(own calling.operator, own calling.operands)
   }
-  let results = if keeps_results { signature.Numbering.of_all(shortening.returned.length()) } else { signature.Numbering.without(shortening.returned.map(is_given)) }
-  RewrittenCall(call: written, own operands, own results, returned: copy shortening.returned)
+  let results = if keeps_results { signature.Numbering.of_all(shortening.results.length()) } else { signature.Numbering.without(shortening.results.map(is_dropped)) }
+  RewrittenCall(call: written, own operands, own results, dispositions: copy shortening.results)
 }
 
 fn rewrite_nodes(
@@ -342,7 +442,7 @@ fn rewrite_nodes(
     mut rewritten.insert(node, rewrite_call(mut draft, mut named, shortening, own call, earlier: Some(node)))
   }
   for (node, call, position, type) in results {
-    if rewritten.get(call) is Some(written) && (written.call != call || written.returned[position] is Some(_)) {
+    if rewritten.get(call) is Some(written) && (written.call != call || is_dropped(written.dispositions[position])) {
       mut draft.replace(node, written.name_result(mut draft, position, type))
     }
   }
@@ -375,7 +475,7 @@ fn end_block(
     return
   }
   let described = called.signature()
-  let nothing = Shortening(unread: [], returned: List.filled(None, count: described.result_count()), remaining: None, stated: copy described)
+  let nothing = Shortening(unread: [], results: List.filled(ResultDisposition.Kept, count: described.result_count()), remaining: None, stated: copy described)
   let results = copy described.results()
   let rewritten = rewrite_call(mut draft, mut named, shortening.unwrap_or(nothing), Call(callee, site, operands: copy operands), earlier: None)
   var returned: List[tables.Id[ssa.Node]] = []
