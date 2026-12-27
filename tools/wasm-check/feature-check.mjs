@@ -112,6 +112,35 @@ export async function checkFeatures(check) {
       check(await api.gpu_buffers(`@group(0) @binding(0) var<storage, read_write> data: array<u32>;
         @compute @workgroup_size(1) fn main() { data[0] *= 2u; }`), 'WebGPU managed buffers')
     }
+    const alt = { alternateSetting: 3, interfaceClass: 1, interfaceSubclass: 0, interfaceProtocol: 0,
+      endpoints: [{ endpointNumber: 1, direction: 'in', type: 'isochronous', packetSize: 64 }] }
+    const iface = { interfaceNumber: 2, claimed: false, alternate: alt, alternates: [alt] }
+    const config = { configurationValue: 1, interfaces: [iface] }
+    const data = new DataView(Uint8Array.of(0, 4, 5).buffer, 1, 2)
+    const usb = {
+      opened: false, configurations: [config], vendorId: 4660, productId: 1,
+      usbVersionMajor: 2, usbVersionMinor: 0, usbVersionSubminor: 0, deviceClass: 1, deviceSubclass: 0,
+      deviceProtocol: 0, deviceVersionMajor: 1, deviceVersionMinor: 0, deviceVersionSubminor: 0,
+      async open() { this.opened = true },
+      async close() { this.opened = false },
+      async selectConfiguration(value) { check(value === 1, 'configuration'); this.configuration = config },
+      async claimInterface(number) { check(number === 2, 'claim'); iface.claimed = true },
+      async selectAlternateInterface(number, setting) { check(number === 2 && setting === 3, 'alternate') },
+      async releaseInterface() { iface.claimed = false },
+      async controlTransferIn(setup, size) {
+        check(setup.requestType === 'vendor' && setup.recipient === 'interface' && setup.request === 7 && size === 2, 'setup packet')
+        return { status: 'ok', data }
+      },
+      async controlTransferOut(_, bytes) { return { status: 'ok', bytesWritten: bytes.length } },
+      async transferIn() { return { status: 'stall', data: null } },
+      async transferOut(_, bytes) { return { status: 'ok', bytesWritten: bytes.length } },
+      async clearHalt(direction, endpoint) { check(direction === 'in' && endpoint === 3, 'clear halt') },
+      async isochronousTransferIn() { return { data, packets: [{ data, status: 'ok' }, { status: 'babble', data: null }] } },
+      async isochronousTransferOut() { return { packets: [{ status: 'ok', bytesWritten: 2 }, { status: 'stall', bytesWritten: 0 }] } },
+    }
+    Object.defineProperty(navigator, 'usb', { configurable: true, value: { getDevices: async () => [usb] } })
+    try { check(await api.usb_test() && !usb.opened && !iface.claimed, 'USB transfer status and lifecycle') }
+    finally { delete navigator.usb }
   } finally {
     lifetime.abort()
     root.remove()

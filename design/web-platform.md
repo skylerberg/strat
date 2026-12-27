@@ -19,7 +19,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 
 Run the [local inventory tool](../tools/web-coverage/README.md) to search
 the reference declarations and compare them with the library. The
-baseline for `8b527fa1be` uses `@webref/idl` 3.88.3 and `@webref/events`
+reference snapshot uses `@webref/idl` 3.88.3 and `@webref/events`
 1.30.1. It contains 349 IDL sources, 2,854 named definitions and 13,996
 member groups and event targets.
 
@@ -37,30 +37,24 @@ They are not a platform-wide conformance score.
 | WebCodecs | 31 | 25 | 6 |
 | Web Audio | 10 | 49 | 11 |
 | WebTransport | 3 | 13 | 6 |
-| WebUSB | 0 | 7 | 31 |
-| **Total** | **123** | **365** | **90** |
+| WebUSB | 26 | 10 | 2 |
+| **Total** | **149** | **368** | **61** |
 
-### Implementation sequence
+### Reading the results
 
-1. **WebTransport.** Reuse the body, destination and subscription types
-   for incoming streams, unidirectional streams, datagrams and closure
-   details. Test message boundaries, backpressure and shutdown with
-   active readers.
-2. **Web Audio and WebCodecs.** Add offline rendering and automation
-   curves, then persistent codec queues with explicit flush, reset and
-   frame release. Test with deterministic samples and timestamps.
-3. **WebRTC.** Expose connection and ICE state, candidates, transceivers
-   and statistics. Exercise negotiation between two local peers.
-4. **WebGL and WebGPU.** Add resource queries and lifecycle operations
-   before general pipeline and texture APIs. Check known pixel and
-   buffer results as well as resource release.
-5. **WebUSB.** Add descriptor access, alternate interfaces, control and
-   isochronous transfers with separate permission checks and explicit
-   transfer status. Keep hardware verification separate from CI.
+The [initial review](https://github.com/skylerberg/strat/pull/3910) found
+9 bound, 104 partial and 465 missing entries. The table tracks current
+public API coverage. A binding can expose a subset of the Web IDL
+overloads or use managed resources and remain partial. Event
+subscriptions do not automatically count as writable handler attributes.
 
-Each slice should update the [review ledger](../tools/web-coverage/reviews.mjs)
-and include tests for its public behavior. Keep host code in the
-standard library and verify that unrelated applications omit it.
+Use the [review ledger](../tools/web-coverage/reviews.mjs) for individual
+gaps. Remaining work includes WebGPU query sets and render bundles,
+WebRTC configuration and sender controls, video frame metadata, audio
+media source nodes, transport options and event handler attributes.
+Hardware and network interoperability require separate verification.
+Keep host code in the standard library, update the ledger alongside
+each change and check that unrelated applications omit the new code.
 
 ## Workers and communication
 
@@ -184,3 +178,9 @@ Use independent shader creation and linking for pre-link attribute bindings and 
 Pass power preference, fallback selection, feature names and required limits to `gpu_device`. `gpu_info` reports adapter or device features and scalar limits. `gpu_submit` creates resources under IDs that are local to the device and resource type. Supply standard GPU usage masks. Resource commands cover buffers, 2D textures, bitmap copies, samplers, shaders, bind groups, automatic or explicit layouts, compute dispatch and vertex draws.
 
 Configure a canvas explicitly before selecting it as a draw target. Batch validation errors return `Failed`. Earlier commands may already have executed. Release affected resources before retrying. `gpu_sync` waits for queued work. Read up to 16 MiB from a COPY_SRC buffer with four-byte alignment. Start `gpu_lost` before a possible loss to obtain its reason. Close the device to release its resources.
+
+## WebUSB
+
+Use `usb_devices` to enumerate previously authorized devices. `choose_usb` asks the user to select a device and supports inclusion and exclusion filters. Inspect the descriptor before selecting a configuration, claiming an interface and switching its alternate setting. Grant control, bulk and isochronous transfers separately. A completed request can report a stall or babble. Check the returned status, including each packet status in an isochronous batch. The earlier `usb_read` and `usb_write` convenience operations still treat non-success statuses as errors.
+
+Release claimed interfaces and await `close_usb` to close the device. Use `close_device` to discard the handle. `forget_usb` has a separate grant because it revokes permission. The browser suite uses a substitute USB device and never requests hardware access.

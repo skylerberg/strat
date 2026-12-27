@@ -11,7 +11,7 @@
       if (request.stopped) throw closed
       await device.claimInterface(number)
       if (request.stopped) throw closed
-      return [unsigned(peripheral('usb', device, () => device.close(), request))]
+      return [unsigned(usbHandle(device))]
     } catch (error) {
       if (device.opened) await device.close().catch(() => {})
       throw error
