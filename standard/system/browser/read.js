@@ -17,11 +17,13 @@
       const count = Math.min(chunk.length, maximum >>> 0, 65536)
       if (count < chunk.length) {
         const tail = chunk.subarray(count)
-        const available = 16777216 - retainedBytes
+        const available = Math.min(availableBytes, 16777216 - retainedBytes)
         if (tail.length > available) throw -2
         entry.tail = tail.buffer.byteLength > Math.min(available, 2 * tail.length) ? tail.slice() : tail
         retainedBytes += entry.tail.buffer.byteLength
+        availableBytes -= entry.tail.buffer.byteLength
       }
+      task.cancel = undefined
       return supply(task, [chunk.subarray(0, count)])
     } catch (error) {
       const code = entry.body.failure ?? (typeof error === 'number' ? error : entry.ioError)

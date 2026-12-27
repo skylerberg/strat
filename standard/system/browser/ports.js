@@ -1,31 +1,41 @@
-  const ports = resources(128, entry => entry.queue.stop(closed))
-  const transfers = resources(64, () => {})
+  const ports = resources(128, (entry, reason, id) => {
+    entry.owner?.delete(id)
+    entry.queue.stop(closed)
+  })
+  const transfers = resources(64, entry => { availableBytes += entry.size })
   const messageLimit = 1048576
-  function registerPort(port, release, transferable = true) {
+  function registerPort(port, release, transferable = true, owner) {
     const controller = new AbortController()
     const queue = inbox(messageLimit + 4, {
       notify: platform.onEvents,
+      onEnd: () => ports.close(id),
       detach() {
         controller.abort()
         release()
       }
     })
-    const id = ports.add({ port, queue, transferable })
+    const id = ports.add({ port, queue, transferable, owner })
     if (id < 0) {
       release()
       throw id
     }
-    const options = { signal: controller.signal }
-    port.addEventListener('message', event => {
-      const bytes = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : event.data
-      if (!(bytes instanceof Uint8Array)) return queue.stop(invalid)
-      if (bytes.length > messageLimit) return queue.stop(tooLarge)
-      queue.push(field(bytes))
-    }, options)
-    port.addEventListener('messageerror', () => queue.stop(invalid), options)
-    port.addEventListener('error', () => queue.stop(unavailable), options)
-    port.addEventListener('close', () => queue.finish(closed), options)
-    port.start?.()
+    owner?.add(id)
+    try {
+      const options = { signal: controller.signal }
+      port.addEventListener('message', event => {
+        const bytes = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : event.data
+        if (!(bytes instanceof Uint8Array)) return queue.stop(invalid)
+        if (bytes.length > messageLimit) return queue.stop(tooLarge)
+        queue.push(field(bytes))
+      }, options)
+      port.addEventListener('messageerror', () => queue.stop(invalid), options)
+      port.addEventListener('error', () => queue.stop(unavailable), options)
+      port.addEventListener('close', () => queue.finish(closed), options)
+      port.start?.()
+    } catch (error) {
+      ports.close(id)
+      throw error
+    }
     return id
   }
   host.web_workers_channel = () => {
@@ -65,12 +75,14 @@
   host.web_workers_transfer_buffer = operation(reader => {
     const bytes = reader.data()
     if (bytes.length > messageLimit) return tooLarge
-    const id = transfers.add(bytes.slice().buffer)
+    if (bytes.length > availableBytes) return overflow
+    const id = transfers.add({ buffer: bytes.slice().buffer, size: bytes.length })
+    if (id > 0) availableBytes -= bytes.length
     return id < 0 ? id : [unsigned(id)]
   })
   host.web_workers_transfer = operation(reader => {
     const entry = ports.get(reader.number()), id = reader.number()
-    const buffer = transfers.get(id)
+    const buffer = transfers.get(id)?.buffer
     if (!entry || !buffer) return closed
     if (!entry.transferable) return unsupported
     entry.port.postMessage(buffer, [buffer])

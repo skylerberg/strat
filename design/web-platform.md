@@ -64,7 +64,7 @@ Use `start_worker` with a registered module name, kind and worker name. On the w
 
 `channel` returns two connected ports. `broadcast` and `acquire_lock` require a nonempty `storageNamespace`. Release locks explicitly. Cancellation stops a pending lock request. Teardown releases outstanding locks and ports.
 
-`post` copies the supplied bytes out of Wasm memory. `transfer_buffer` creates an independent, transferable ArrayBuffer. Successful `transfer` invalidates every copy of the sender handle. A failed transfer leaves the buffer available for retry or `release_buffer`. Broadcast ports only copy. Each instance admits 128 ports and 64 pending transfer buffers. Messages have a 1 MiB limit. Poll with `poll_message` or suspend with `next_message`. The inbox bounds queued messages by count and bytes. Use `close_port` after an overflow.
+`post` copies the supplied bytes out of Wasm memory. `transfer_buffer` creates an independent, transferable ArrayBuffer. Successful `transfer` invalidates every copy of the sender handle. A failed transfer leaves the buffer available for retry or `release_buffer`. Broadcast ports only copy. Inboxes, unread stream tails and pending transfer buffers share a 32 MiB budget per instance. Inboxes and transfers report `Overflow` when exhausted. Stream tails retain their existing 16 MiB limit and report `TooLarge` at either limit. Each instance admits 128 ports and 64 pending transfer buffers. Messages have a 1 MiB limit. Poll with `poll_message` or suspend with `next_message`. The inbox bounds queued messages by count and bytes. Use `close_port` after an overflow.
 
 ## Audio and recording
 

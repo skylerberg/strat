@@ -56,9 +56,7 @@
   })
   function peerChannel(peer, endpoint) {
     endpoint.binaryType = 'arraybuffer'
-    let id
-    id = registerPort(endpoint, () => { peer.channels.delete(id); endpoint.close() }, false)
-    peer.channels.add(id)
+    const id = registerPort(endpoint, () => endpoint.close(), false, peer.channels)
     for (const name of ['open', 'closing', 'close', 'bufferedamountlow']) {
       endpoint.addEventListener(name, () => peer.events?.push([unsigned(5), unsigned(id), ...field(name)]), { signal: peer.controller.signal })
     }
