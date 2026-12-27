@@ -422,8 +422,6 @@ try {
     const pending: Promise<Uint8Array> = api.download('/data', 1000)
     const pixel: number = api.paint(new Uint8Array())
   `)
-  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022',
-    file('consumer.mts'), file('application.mts')], { stdio: 'inherit' })
   const asyncModule = new WebAssembly.Module(readFileSync(file('async.wasm')))
   const asyncLibrary = await import(pathToFileURL(file('async.mjs')))
   if (WebAssembly.Suspending && WebAssembly.promising) {
@@ -463,7 +461,8 @@ try {
     const answer: Promise<number> = api.query(1)
     const id: number = api.identity(2)
   `)
-  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022', file('callback.mts')], { stdio: 'inherit' })
+  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022',
+    file('consumer.mts'), file('application.mts'), file('callback.mts'), join(handles, 'handles.d.mts')], { stdio: 'inherit' })
   const overlapping = file('_build/overlap')
   mkdirSync(overlapping, { recursive: true })
   await checkOverlap(compiler, overlapping)
