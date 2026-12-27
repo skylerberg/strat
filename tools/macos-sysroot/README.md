@@ -7,9 +7,9 @@ Apple's SDK. Name it in `STRAT_CFLAGS`:
 STRAT_CFLAGS="-isysroot $PWD/tools/macos-sysroot" strat build --target macos-arm64 -C smoketest
 ```
 
-`usr/include` holds the headers that the C of `standard.sqlite` and `strat/kv_stores`
-includes, and those of `tools/strat-declarations/headers.h`, with which the
-declarations of `standard` are compared. They come from the sources that Apple publishes for
+`usr/include` holds the headers that `tools/strat-declarations/headers.h`
+includes. The tool compares their declarations with those in `standard`.
+They come from the sources that Apple publishes for
 macOS 26.1 at https://github.com/apple-oss-distributions, not from the SDK.
 `import.sh` names the version of each source. It changes the headers: it resolves
 the macros of Apple's build with `unifdef` and generates the headers that Apple's
