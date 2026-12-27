@@ -32,13 +32,39 @@ type Passed =
 
 type Call(node: tables.Id[ssa.Node], callee: symbol.Symbol, place: Option[price.Place], arguments: List[Passed])
 
-type Member(definition: program_optimization.Definition, bill: bills.Bill, calls: List[Call])
+type TailCall(callee: symbol.Symbol, arguments: List[Passed])
+
+type Member(definition: program_optimization.Definition, bill: bills.Bill, calls: List[Call], tail_calls: List[TailCall])
 
 type Position(function: symbol.Symbol, parameter: UInt64)
 
 fn describe_passed(function: ssa.Function, node: tables.Id[ssa.Node], value: own known_values.Known) -> Passed {
   if value is Number(_) | Static(..) | Record(..) { return Passed.Known(own value) }
   if function.nodes().has(node) && function.nodes().at(node).operator is Argument(position, ..) { Passed.Received(position) } else { Passed.Computed }
+}
+
+fn describe_operands(
+  function: ssa.Function, operands: List[tables.Id[ssa.Node]], known: List[known_values.Known],
+  slots: argument_facts.PassedSlots, records: known_values.Records,
+) -> List[Passed]
+  can panic
+{
+  operands.map(fn(operand) {
+    let value = match slots.describe(known[operand.index]) {
+      Record(record, offset, ..) if !records.is_empty(record) => known_values.Known.Record(record, offset, is_private: false)
+      Record(..) => known_values.Known.Varying
+      other => copy other
+    }
+    describe_passed(function, operand, own value)
+  })
+}
+
+fn list_tail_calls(function: ssa.Function) -> List[UInt64] {
+  var blocks: List[UInt64] = []
+  for (index, block) in function.blocks().entries().enumerate() {
+    if function.tail_callee(block) is Some(callee) && callee.defined_symbol() is Some(_) { mut blocks.push(index) }
+  }
+  own blocks
 }
 
 fn Member.read(
@@ -50,30 +76,33 @@ fn Member.read(
   let function = definition.function
   let bill = bills.draw_up(function, frequencies.measure_blocks(function, own_symbol), prices)
   let direct = direct_calls.list_calls(function)
+  let tail_blocks = list_tail_calls(function)
   var calls: List[Call] = List.with_capacity(direct.length())
-  if !direct.is_empty() {
+  var tail_calls: List[TailCall] = List.with_capacity(tail_blocks.length())
+  if !direct.is_empty() || !tail_blocks.is_empty() {
     let known = if arguments.is_empty() {
       copy bill.evaluated.values
     } else {
       known_values.evaluate(function, bill.prices.defined_in, arguments, records).values
     }
     let slots = argument_facts.describe_slots(function, known, mut records)
-    let measured = times.measure_times(bill, function, time_of: fn(_) { 0.0 })
-    for (call, callee, block) in direct {
-      let operands = function.nodes().entries()[call.index].operands
-      let arguments = operands.map(fn(operand) {
-        let value = match slots.describe(known[operand.index]) {
-          Record(record, offset, ..) if !records.is_empty(record) => known_values.Known.Record(record, offset, is_private: false)
-          Record(..) => known_values.Known.Varying
-          other => copy other
-        }
-        describe_passed(function, operand, own value)
-      })
-      let place = measured.find_place(bill, function, block)
-      mut calls.push(Call(node: call, callee, place, own arguments))
+    if !direct.is_empty() {
+      let measured = times.measure_times(bill, function, time_of: fn(_) { 0.0 })
+      for (call, callee, block) in direct {
+        let passed = describe_operands(function, function.nodes().entries()[call.index].operands, known, slots, records)
+        let place = measured.find_place(bill, function, block)
+        mut calls.push(Call(node: call, callee, place, arguments: own passed))
+      }
+    }
+    for block_index in tail_blocks {
+      let block = function.blocks().entries()[block_index]
+      let Some(callee) = function.tail_callee(block) else { continue }
+      let Some(called) = callee.defined_symbol() else { continue }
+      let passed = describe_operands(function, block.exit.operands, known, slots, records)
+      mut tail_calls.push(TailCall(callee: called, arguments: own passed))
     }
   }
-  Member(own definition, own bill, own calls)
+  Member(own definition, own bill, own calls, own tail_calls)
 }
 
 type Common =
@@ -100,23 +129,15 @@ fn CommonArguments.include(mut self, position: Position, argument: Common) -> Bo
   true
 }
 
-fn CommonArguments.include_call(mut self, caller: symbol.Symbol, call: Call) {
-  for (parameter, argument) in call.arguments.enumerate() {
-    let target = Position(function: call.callee, parameter)
+fn CommonArguments.include_call(mut self, caller: symbol.Symbol, callee: symbol.Symbol, arguments: List[Passed]) {
+  for (parameter, argument) in arguments.enumerate() {
+    let target = Position(function: callee, parameter)
     match argument {
       Known(value) => { let _ = mut self.include(target, Common.Same(copy value)) }
       Received(received) if self.by_position.contains(Position(function: caller, parameter: received)) =>
         mut self.forwards.get_or_insert(Position(function: caller, parameter: received), default: []).push(target)
       Received(_) | Computed => { let _ = mut self.include(target, Common.Several) }
     }
-  }
-}
-
-fn CommonArguments.include_tail_calls(mut self, caller: ssa.Function) {
-  for block in caller.blocks().entries() {
-    let Some(callee) = caller.tail_callee(block) else { continue }
-    let Some(called) = callee.defined_symbol() else { continue }
-    for parameter in 0..block.exit.operands.length() { let _ = mut self.include(Position(function: called, parameter), Common.Several) }
   }
 }
 
@@ -150,9 +171,9 @@ fn find_common_arguments(members: Map[symbol.Symbol, Member], demands: Map[symbo
       for parameter in 0..body.signature().parameters().length() { mut common.by_position.insert(Position(function, parameter), Common.Unseen) }
     }
   }
-  for (caller, (definition: (function: body, ..), calls, ..)) in members {
-    for call in calls { mut common.include_call(caller, call) }
-    mut common.include_tail_calls(body)
+  for (caller, (calls, tail_calls, ..)) in members {
+    for (callee, arguments, ..) in calls { mut common.include_call(caller, callee, arguments) }
+    for (callee, arguments) in tail_calls { mut common.include_call(caller, callee, arguments) }
   }
   mut common.propagate()
   own common
@@ -167,6 +188,14 @@ fn Passed.rename(own self, names: List[tables.Id[known_values.Record]]) -> Passe
   }
 }
 
+fn rename_passed(arguments: own List[Passed], names: List[tables.Id[known_values.Record]]) -> List[Passed]
+  can panic
+{
+  var passed: List[Passed] = List.with_capacity(arguments.length())
+  for argument in own arguments { mut passed.push((own argument).rename(names)) }
+  own passed
+}
+
 type Reading(member: Member, records: known_values.Records)
 
 fn Reading.join(own self, records: mut known_values.Records) -> Member
@@ -175,14 +204,16 @@ fn Reading.join(own self, records: mut known_values.Records) -> Member
   let (member, records: own_records) = own self
   let names = mut records.include(own own_records)
   if names.is_empty() { return own member }
-  let (definition, bill, calls) = own member
+  let (definition, bill, calls, tail_calls) = own member
   var renamed: List[Call] = List.with_capacity(calls.length())
   for (node, callee, place, arguments) in own calls {
-    var passed: List[Passed] = List.with_capacity(arguments.length())
-    for argument in own arguments { mut passed.push((own argument).rename(names)) }
-    mut renamed.push(Call(node, callee, own place, arguments: own passed))
+    mut renamed.push(Call(node, callee, own place, arguments: rename_passed(own arguments, names)))
   }
-  Member(own definition, own bill, calls: own renamed)
+  var renamed_tails: List[TailCall] = List.with_capacity(tail_calls.length())
+  for (callee, arguments) in own tail_calls {
+    mut renamed_tails.push(TailCall(callee, arguments: rename_passed(own arguments, names)))
+  }
+  Member(own definition, own bill, calls: own renamed, tail_calls: own renamed_tails)
 }
 
 type Unclean(name: symbol.Symbol, source: program_optimization.Source, function: ssa.Function)
