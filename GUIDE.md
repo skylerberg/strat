@@ -1899,6 +1899,7 @@ as `fn(index: UInt64) -> Bool`) so its clauses can refer to them.
 | `(fn(String) can run_forever)` | Potentially diverging function |
 | `(fn(Item) can Granted)` | Callback with polymorphic capabilities |
 | `(fn(Item) modifies captures)` | Callback that may modify captured variables |
+| `fn mut() -> String` | Repeatable function requiring exclusive access |
 | `fn once() -> String` | One-shot function consumed on invocation |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
@@ -1930,12 +1931,45 @@ repeatable function by read-only borrow, or move it with `own`.
 - **Owned captures and `fn once`:** write `fn() own item { own item }` (before
   `modifies`) to move bindings into a closure. Closures with owned captures are
   `fn once` by default (consumed on call), or retain their owned captures across
-  calls when a repeatable `fn` type is expected. A repeatable function also
-  satisfies a `fn once` parameter.
+  calls when a `fn` or `fn mut` type is expected. A shared function without
+  a loan of its own storage also satisfies a `fn once` parameter.
 - **Returning closures:** a closure can outlive its enclosing call when it owns
   every runtime capture. Use `views` (such as `views nothing` or
   `views in callback`) on a function type or return signature when bounding
   borrow dependencies.
+
+#### Exclusive invocation
+
+Use `fn mut` for a repeatable function that updates private state.
+The expected type selects the invocation mode. Each call needs
+exclusive access to the function until the call and any loans of its
+storage end.
+
+```text
+var pending = true
+var take: fn mut() -> Bool = fn() own pending {
+  let previous = pending
+  pending = false
+  previous
+}
+let first = mut take()
+let second = mut take()
+```
+
+The first call returns `true` and the second returns `false`. Each
+writable capture must be an owned variable whose type satisfies
+`Storable`. A scoped function can also borrow read-only inputs.
+Use `modifies captures` on an ordinary function to update a caller's
+variable. Exclusive functions cannot declare that effect.
+
+In `step: mut fn mut()`, the first `mut` borrows the slot and the
+second requires exclusive invocation. A parameter of type `mut fn()`
+holds an ordinary function. A parameter of type `fn mut()` only gives
+read access. Use `mut (worker.step)()` to call a field and `mut step()?`
+to propagate a failed call. An exclusive call cannot appear in a
+specification. A mutable callback parameter with its own preconditions,
+postconditions, conditional capabilities or costs can be invoked but
+cannot be replaced or passed on as a mutable slot.
 
 #### Lending closures
 
@@ -1967,9 +2001,25 @@ and borrowed captures. It excludes a view of private storage.
 `views nothing` excludes both the environment and the arguments.
 
 A lender can satisfy `Storable` while its returned view borrows the
-owner. Lending requires a read-only environment and a result free of
-exclusive borrows for every instantiation. A lender cannot convert
-to a one-shot callback. Use `view T` for a generic shared result.
+owner. A shared function must exclude exclusive result loans for every
+instantiation. Use `view T` for a generic shared result. A lender
+cannot convert to a one-shot callback.
+
+An exclusive function can also lend a whole writable capture.
+For example, given a variable `items: List[Int64]`, the following
+function lends its list.
+
+```text
+var open: (fn mut() -> mut List[Int64] views self) = fn() own items { mut items }
+mut (mut open()).push(5)
+```
+
+The inner `mut` calls the lender. The outer `mut` calls `push`.
+To pass the result to a mutable parameter, write `append(mut open())`.
+The result must have type `mut T` with `T: Storable` and the only
+source must be `self`. An element, slice or borrowed capture cannot
+supply this loan. While a result borrows an exclusive function, the
+caller cannot invoke, move or replace the function.
 
 #### Storable closures
 
@@ -1986,7 +2036,10 @@ through separate views of a `tasks.Shared` value. A shared view cannot
 invoke a one-shot job. To run a job from a cell, take it from an
 `Option` inside `Cell.update` and invoke it after the update returns.
 
-Both types satisfy `Storable`. Each runtime capture needs an explicit
+Use `fn mut storable()` to transfer a stateful handler to another
+task. The receiving task needs exclusive access to invoke it.
+
+All three types satisfy `Storable`. Each runtime capture needs an explicit
 `own` and must itself satisfy `Storable`. This includes scalar captures
 and generic parameters. A record containing a view fails the bound.
 A storable closure cannot declare `modifies captures`. Pass mutable
