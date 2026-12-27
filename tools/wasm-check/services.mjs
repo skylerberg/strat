@@ -8,7 +8,7 @@ function services(files, bindings, lifetime = new AbortController()) {
 
 function portLifetime(drain) {
   const { peers, ports, peerChannel, closed } = services(
-    ['budget', 'codec', 'resources', 'operations', 'queue', 'ports', 'peers'], 'peers, ports, peerChannel, closed')
+    ['budget', 'codec', 'resources', 'operations', 'queue', 'workers/ports', 'webrtc/peers'], 'peers, ports, peerChannel, closed')
   const peer = {
     channels: new Set(), outputs: new Set(), pending: new Set(),
     controller: new AbortController(), connection: { close() {} }

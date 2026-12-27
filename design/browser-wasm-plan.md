@@ -454,13 +454,34 @@ JavaScript host services and factory options. Foreign imports in
 marks suspending imports. The linker retains the imports reachable from
 the selected exports.
 
-Each line of [services.txt](../standard/system/browser/services.txt) names
-a JavaScript file followed by its exact host imports and the files that
-use it. Consumers precede dependencies. The loader marks required files in
-one pass and emits them in reverse order. Regenerate the manifest with
-`node tools/wasm-check/manifest.mjs --write` using the browser runner’s
-TypeScript installation. The application deploys only its own generated
-module and Wasm file. The browser reads no library files at runtime.
+The public capability names stay in `standard.browser`. The default
+provider and its methods share one module, as required by Strat.
+Host implementations live in domain directories. Shared queue, lifetime,
+encoding and request helpers live at the root.
+
+The [manifest](../standard/system/browser/services.txt) lists command
+variants in declaration order. At link time the loader replaces references
+such as `$$webglAction.Clear$$` with the numeric tag. Each file entry names
+its exact host imports and consumers. Consumers precede dependencies.
+The loader marks required files in one pass and emits them in reverse
+order. The browser reads no library files at runtime.
+
+Edit the public declaration and the host implementation together.
+Name a synchronous service `web_<domain>_<capability>` and a suspending
+service `web_async_<domain>_<capability>`. The [binding generator](../tools/wasm-check/bindings.mjs)
+writes the regular provider methods after the `SystemBrowser` declaration.
+Keep handwritten providers above that declaration for custom calling
+conventions. A bulk payload travels separately from encoded metadata.
+A service that retains bytes across suspension must first copy them out
+of Wasm memory.
+
+With the dependencies below installed, regenerate the provider and
+manifest from the repository root. The browser runner checks both
+without writing files.
+
+```sh
+NODE_PATH="$PWD/_build/browser-tools/node_modules" node tools/wasm-check/manifest.mjs --write
+```
 
 ## Reproducing the checks
 

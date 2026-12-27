@@ -1,18 +1,21 @@
 import { commandTags, generated, providers } from './bindings.mjs'
 import { createRequire } from 'node:module'
-import { basename } from 'node:path'
+import { relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readdirSync } from 'node:fs'
 
 const ts = createRequire(import.meta.url)('typescript')
 const directory = new URL('../../standard/system/browser/', import.meta.url)
-const files = readdirSync(directory).filter(name => name.endsWith('.js')).sort()
+function serviceName(path) {
+  return relative(fileURLToPath(directory), path).split(sep).join('/')
+}
+const files = readdirSync(directory, { recursive: true }).filter(name => name.endsWith('.js')).sort()
 const program = ts.createProgram(files.map(name => fileURLToPath(new URL(name, directory))), { allowJs: true, noLib: true })
 const checker = program.getTypeChecker()
 const consumers = new Map(files.map(name => [name, new Set()]))
 const imports = new Set()
 for (const source of program.getSourceFiles()) {
-  const file = basename(source.fileName)
+  const file = serviceName(source.fileName)
   function visit(node) {
     if (ts.isPropertyAccessExpression(node) && node.expression.text === 'host' && node.name.text.startsWith('web_')) {
       const name = node.name.text
@@ -27,7 +30,7 @@ for (const source of program.getSourceFiles()) {
         ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node)
       for (const declaration of symbol?.declarations ?? []) {
         if (!ts.isFunctionDeclaration(declaration) && !ts.isVariableDeclaration(declaration)) continue
-        const dependency = basename(declaration.getSourceFile().fileName)
+        const dependency = serviceName(declaration.getSourceFile().fileName)
         if (dependency !== file) consumers.get(dependency).add(file)
       }
     }

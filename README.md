@@ -223,7 +223,7 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   Removing a subtree releases its IDs, listeners and queued events.
   `SetText` updates text nodes. `Value` preserves the caret when the
   value is unchanged. Group layout reads before writes when possible.
-- The [DOM host](standard/system/browser/apply.js) uses browser element,
+- The [DOM host](standard/system/browser/dom/apply.js) uses browser element,
   namespace, attribute and CSS APIs. Use `Element` for HTML and `ElementNs`
   for SVG or MathML. `SetStyle` takes a CSS property name, including custom
   properties, a value and an `important` flag. Use `ShowDialog` and
