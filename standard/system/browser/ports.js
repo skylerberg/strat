@@ -2,7 +2,7 @@
     entry.owner?.delete(id)
     entry.queue.stop(closed)
   })
-  const transfers = resources(64, () => {})
+  const transfers = resources(64, entry => { availableBytes += entry.size })
   const messageLimit = 1048576
   function registerPort(port, release, transferable = true, owner) {
     const controller = new AbortController()
@@ -75,12 +75,14 @@
   host.web_workers_transfer_buffer = operation(reader => {
     const bytes = reader.data()
     if (bytes.length > messageLimit) return tooLarge
-    const id = transfers.add(bytes.slice().buffer)
+    if (bytes.length > availableBytes) return overflow
+    const id = transfers.add({ buffer: bytes.slice().buffer, size: bytes.length })
+    if (id > 0) availableBytes -= bytes.length
     return id < 0 ? id : [unsigned(id)]
   })
   host.web_workers_transfer = operation(reader => {
     const entry = ports.get(reader.number()), id = reader.number()
-    const buffer = transfers.get(id)
+    const buffer = transfers.get(id)?.buffer
     if (!entry || !buffer) return closed
     if (!entry.transferable) return unsupported
     entry.port.postMessage(buffer, [buffer])
