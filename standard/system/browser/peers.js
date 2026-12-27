@@ -1,4 +1,6 @@
   const peers = resources(32, peer => {
+    peer.events?.stop(closed)
+    peer.controller.abort()
     for (const close of peer.pending) close()
     for (const id of peer.channels) ports.close(id)
     for (const detach of peer.outputs) detach()
@@ -17,8 +19,12 @@
     const iceServers = Array.from({ length: count }, () => ({ urls: reader.text() }))
     const connection = new RTCPeerConnection({ iceServers })
     const stream = new MediaStream()
-    connection.ontrack = event => stream.addTrack(event.track)
-    const id = peers.add({ connection, stream, channels: new Set(), outputs: new Set(), pending: new Set() })
+    const peer = { connection, stream, channels: new Set(), outputs: new Set(), pending: new Set(), controller: new AbortController() }
+    connection.ontrack = event => {
+      stream.addTrack(event.track)
+      peer.events?.push([unsigned(3), ...field(event.track.id), ...field(event.track.kind)])
+    }
+    const id = peers.add(peer)
     if (id < 0) { connection.close(); return id }
     return [unsigned(id)]
   })
@@ -46,10 +52,16 @@
     const peer = peerEntry(reader), label = reader.text(), channel = reader.number()
     if (channel >= 65535) return invalid
     const endpoint = peer.connection.createDataChannel(label, { negotiated: true, id: channel })
+    return [unsigned(peerChannel(peer, endpoint))]
+  })
+  function peerChannel(peer, endpoint) {
     endpoint.binaryType = 'arraybuffer'
     let id
     id = registerPort(endpoint, () => { peer.channels.delete(id); endpoint.close() }, false)
     peer.channels.add(id)
-    return [unsigned(id)]
-  })
+    for (const name of ['open', 'closing', 'close', 'bufferedamountlow']) {
+      endpoint.addEventListener(name, () => peer.events?.push([unsigned(5), unsigned(id), ...field(name)]), { signal: peer.controller.signal })
+    }
+    return id
+  }
   host.web_rtc_close_peer = operation(reader => { peers.close(reader.number()); return 0 })
