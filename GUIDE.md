@@ -271,6 +271,20 @@ test "overflow handling" {
 - **Arithmetic in contracts is exact** (`Integer`), so `left + right <= UInt8.maximum`
   cannot itself overflow.
 
+### Names
+
+`public` and `use` introduce declarations and imports at the top level.
+Inside a function, both are ordinary names. `concurrent` introduces a block
+or a `for` loop. `forall` and `exists` introduce quantifiers before a binder.
+For example, `exists(item)` calls a function and `exists item in items => item.valid`
+quantifies over a collection.
+
+A lowercase keyword can name a field or method, as in `item.view` and
+`pattern.match(text)`. Use an explicit label in a pattern to bind a field
+to a different name, as in `let (view: contents) = item`. A keyword can also
+name a package, as in `use match` and `match.one()`. Use an import alias when
+the name already denotes a value, as in `use true as flags`.
+
 ### Functions and control flow
 
 - A call supplies every argument in parameter order. Arguments evaluate from
@@ -877,6 +891,9 @@ callers as long as its signature holds.
 - `requires P`: precondition proven at every call site.
 - `ensures Q`: postcondition proven at every return; `result` names the return
   value, and `old(expr)` names an expression's entry value.
+- Parameters can shadow `result` and `final` in a contract. Functions and
+  theorems in the same module can shadow `old` and `identical`. Choose a
+  different name when the contract needs the corresponding operator or value.
 - A function or function type can list the places it may change through
   `mut` parameters in one or more `modifies` clauses. These places include
   `mut self` and proof fields. Without a list of modified places, the
