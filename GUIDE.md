@@ -798,12 +798,22 @@ The bound applies whether the constructor's expected type is `Reading` or
 `Reading.Percent`. The implication holds for `Missing` because its premise
 is false.
 
-All variants share the sum's method namespace. A method can restrict its
-receiver to a variant (`self: Self.Move`) or a union
-(`self: Self.Move | Self.Stop`). The restriction also works with `mut self`
-and `own self`. The compiler selects the method by name before checking
-the receiver against its parameter type. A qualified call uses the sum's
-name, as in `Message.at_origin(movement)`.
+Inside a type definition or method, `Self` denotes the enclosing type
+with its type arguments. In a method of `Event[T]`, `Self.Start` denotes
+`Event.Start[T]`. A parameter, result or local binding can use this type
+directly or in a type such as `Option[Self.Start]`. In an expression,
+`Self.Move(x: 1, y: 2)` and `Self.Stop` construct variants of the enclosing
+sum. A receiver restriction leaves the meaning of `Self` unchanged.
+
+All variants share the sum's method namespace. A receiver annotation can
+name the full owner (`self: Self` or `self: Message`), a variant
+(`self: Self.Move` or `self: Message.Move`), a variant union
+(`self: Self.Move | Message.Stop`) or a named refinement of any of these
+types. The owner's type arguments must match exactly. Write the passing
+mode before `self`, as in `mut self: Self.Move` or `own self: Self.Move`.
+The compiler selects the method by name before checking the receiver
+against its parameter type. A qualified call uses the sum's name, as in
+`Message.at_origin(movement)`.
 
 - **Widening and narrowing:** a variant widens freely to its sum type (except
   for `mut` parameters, which require the exact type). The type checker narrows
@@ -1362,9 +1372,11 @@ test "file handle" can panic, run_forever {
 `capability Name = first, second` declares a set. A set can name other sets.
 
 `capability fn Type.method(self) implements operation` defines the method of a
-type that implements an operation. Its parameters after `self` or `mut self`,
-its result and its contract must satisfy those of the operation. Its own `can`
-clause lists what the scope of the `provide` must supply. Declare the method in
+type that implements an operation. The receiver must have the full provider
+type. An explicit annotation can name `Self` or the provider type. The
+parameters after `self` or `mut self`, the result and the contract must
+satisfy those of the operation. The method's `can` clause lists the
+capabilities that the scope of the `provide` must supply. Declare the method in
 the module that defines the type. A type can implement each capability once. To
 implement a capability for a type from another module, define a local wrapper
 type. A type provides a set when it implements every operation of the set.
