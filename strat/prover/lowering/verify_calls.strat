@@ -388,7 +388,7 @@ internal fn verify_lambda_body(
   }
   let lambda_allowed = analysis.AllowedCapabilities.from_uses(function_type.effects.capabilities)
   var modified_captures: List[ModifiedCapture] = []
-  let private_writes = if function_type.multiplicity is Many && function_type.effects.modifies_captures
+  let private_writes = if (function_type.invocation is Mut || (function_type.invocation is Read && function_type.effects.modifies_captures))
     && lambda_captures.any(fn(capture) { capture.access is Owned })
   {
     Set.from_elements(call_edges.list_written_locals(call_edges.Code.Block(lambda_body), walk.Reach.Everything))
@@ -982,7 +982,8 @@ fn check_call_function_arguments(
     let expected: Option[contracts_module.BoundCallback] = find_expected_callback(
       mut symbols.arena, model.core_definitions, contracts, position, evaluated.values,
     )
-    let resolved = types.substitute_erased(frame.scope.substitution, argument.type)
+    let argument_type = if argument.kind is BorrowMut(_) { types.strip_mut(argument.type) } else { argument.type }
+    let resolved = types.substitute_erased(frame.scope.substitution, argument_type)
     if argument.kind is Lambda(..) {
       let closure = encoding.TypedTerm(value_type: own resolved, term: value.term)
       if verify_lambda_body(
@@ -1276,23 +1277,20 @@ fn verify_indirect_call(
   symbols: mut symbols_module.SymbolTable,
   path: mut path_module.Path, lexical: mut store_module.LexicalScope, model: lowering.ProgramModel,
   allowed: analysis.AllowedCapabilities, frame: verify_module.BodyFrame, returns: verify_module.ReturnTarget, execution: verify_module.Execution, active_loop: Option[loops.ActiveLoop],
-  call_origin: core.Origin, evaluated: EvaluatedArguments, callee_operand: core.Expression, capabilities: types.CapabilitySet, resolved_result_type: types.Type,
+  call_origin: core.Origin, evaluated: EvaluatedArguments, callee_operand: core.Expression, receiver: (encoding.TypedTerm, places_module.OperandSource), capabilities: types.CapabilitySet, resolved_result_type: types.Type,
 ) -> Option[encoding.TypedTerm]
   can panic, run_forever
 {
-  let (callee_typed, _) = verify_module.evaluate_operand(
-    mut symbols, mut path, mut lexical, model, allowed, frame, returns, execution, active_loop, callee_operand,
-  )?
+  let (callee_typed, source) = receiver
+  let Function(function_type) = types.erase_views(types.strip_mut(callee_typed.value_type)) else {
+    panic("expected a checked callable at indirect invocation")
+  }
   let call_location = verification.locate(frame.scope.source, call_origin)
   let call_site = verification.Call(at: call_location, callee: None)
   check_call_arguments_valid(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, origin: call_origin, param_typed: evaluated.values, call_site: call_site)
   let substituted_uses = types.substitute_capabilities(frame.scope.substitution, capabilities)
   check_call_uses(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, callback: Some(callee_typed), contracts: [], param_typed: evaluated.values, uses_set: substituted_uses, call_location: call_location, call_site: call_site)
-  let fn_type_opt = match types.erase_views(callee_typed.value_type) {
-    Function(function_type) => Some(own function_type)
-    _ => None
-  }
-  let effects = check_call_function_arguments(mut symbols, mut path, model, allowed, frame, contracts: [], indirect: fn_type_opt, call_origin: call_origin, evaluated: evaluated, call_location: call_location, call_uses: substituted_uses)
+  let effects = check_call_function_arguments(mut symbols, mut path, model, allowed, frame, contracts: [], indirect: Some(function_type), call_origin: call_origin, evaluated: evaluated, call_location: call_location, call_uses: substituted_uses)
   let cb_opt = find_callback_for_operand(path, frame.callbacks, operand: callee_operand, evaluated_term: Some(callee_typed.term))
   if cb_opt is Some((_, cb)) {
     let pre_env = cb.pre().at_entry(evaluated.values).env()
@@ -1309,18 +1307,14 @@ fn verify_indirect_call(
       )
     }
   }
-  let modifies_opt = match fn_type_opt {
-    Some(ft) => Some(copy ft.effects.modifies)
-    None => None
-  }
+  let modifies_opt = Some(copy function_type.effects.modifies)
   let post_param_typed = prepare_call_mut_outputs(mut symbols, mut path, model.core_definitions, scope: frame.scope, evaluated: evaluated, modifies_opt: modifies_opt)
-  let result_term = if fn_type_opt is Some(ft)
-    && analysis.is_pure_function_value(ft)
+  let result_term = if analysis.is_pure_function_value(function_type)
     && evaluated.changed.is_empty() && !analysis.operands_may_invoke_mut(model.core_definitions, frame.scope.bounds, evaluated.values,
       if execution is Proof { analysis.Application.Logical } else { analysis.Application.Indirect })
-    && evaluated.values.length() == ft.parameters.length()
+    && evaluated.values.length() == function_type.parameters.length()
   {
-    let applied = terms_module.apply_function_value(mut symbols.arena, function_type: ft, callee: callee_typed.term, arguments: evaluated.values.map(fn(value) { value.term }))
+    let applied = terms_module.apply_function_value(mut symbols.arena, function_type, callee: callee_typed.term, arguments: evaluated.values.map(fn(value) { value.term }))
     mut path.assume(encoding.make_in_range(mut symbols.arena, value_type: resolved_result_type, term: applied))
     places_module.assume_valid(mut symbols, mut path, model.core_definitions, scope: frame.scope, value_type: resolved_result_type, term: applied)
     applied
@@ -1330,24 +1324,19 @@ fn verify_indirect_call(
   let returned = encoding.TypedTerm(value_type: copy resolved_result_type, term: result_term)
   let transition = contracts_module.CallTransition(inputs: evaluated.values, outputs: post_param_typed, returned: Some(own returned))
   if execution is Runtime(..) && costs_module.has_zero_allocation_bound(returns)
-    && match fn_type_opt {
-      Some(ft) => type_properties.function_type_may_allocate(ft)
-      None => true
-    }
+    && type_properties.function_type_may_allocate(function_type)
   {
     cost_bounds.Cost.unbounded().charge(mut symbols, mut path, store_module.Charge.Metric(metric: language.Metric.Allocations))
     costs_module.check_zero_allocations_at_site(mut symbols, mut path, model, allowed, frame, returns, origin: call_origin)
   }
-  if fn_type_opt is Some(ft) {
-    if transition.callback_relation(mut symbols.arena, ft, callee_typed.term) is Some(ensures_atom) {
-      mut path.assume(ensures_atom)
-    }
+  if transition.callback_relation(mut symbols.arena, function_type, callee_typed.term) is Some(ensures_atom) {
+    mut path.assume(ensures_atom)
   }
   if cb_opt is Some((_, cb)) {
     let post_env = cb.post().at_return(transition).env()
     contracts_module.assume_closed_clauses(mut path, spec.denote_spec_clauses(mut symbols, model, post_env, cb.post().expressions))
   }
-  if cb_opt is None && fn_type_opt is Some(ft) && analysis.is_pure_function_value(ft) {
+  if cb_opt is None && analysis.is_pure_function_value(function_type) {
     for (local, callback) in frame.callbacks {
       if !callback.pre().expressions.is_empty() || callback.post().expressions.is_empty() { continue }
       let Some(parameter) = frame.entry.read_local(local) else { continue }
@@ -1360,13 +1349,10 @@ fn verify_indirect_call(
       }
     }
   }
-  let change = match fn_type_opt {
-    Some(function_type) => transition.potential_change(
-      mut symbols, mut path, model, frame.scope, function_type.parameters, function_type.result,
-      call: Some((evaluated, lexical)), amortized: returns.is_amortized(),
-    )
-    None => logic.zero_term()
-  }
+  let change = transition.potential_change(
+    mut symbols, mut path, model, frame.scope, function_type.parameters, function_type.result,
+    call: Some((evaluated, lexical)), amortized: returns.is_amortized(),
+  )
   commit_call_mut_outputs(mut symbols, mut path, model, scope: frame.scope, allowed: allowed, evaluated: evaluated, transition: transition, effects: effects)
   if !evaluated.changed.is_empty() && path.view_store() is Some(store)
     && store.defined_terms.get(store.resolve_defined(callee_typed.term)) is Some(Closure(effect: Some(effect), ..))
@@ -1374,14 +1360,29 @@ fn verify_indirect_call(
   {
     mut path.assume(outcome)
   }
-  if fn_type_opt is Some(function_type) {
-    let passes_recursive_lambda = call_passes_recursive_lambda(model, frame.scope, evaluated.expressions)
-    costs_module.charge_indirect_call(
-      mut symbols, mut path, model, frame, returns, execution, function_type: function_type,
-      callee_term: callee_typed.term, passes_recursive_lambda: passes_recursive_lambda,
-      transition, callback: cb_opt, potential_change: change,
+  if function_type.invocation is Mut {
+    let Some(place) = source.place() else { panic("exclusive invocation requires a callable place") }
+    let state = places_module.arrive_valid(
+      mut symbols, mut path, model.core_definitions, frame.scope, label: "callback.state", value_type: callee_typed.value_type,
     )
+    places_module.write_evaluated_place(
+      mut symbols, mut path, model, frame.scope, allowed, place, new_value: state,
+      tracked: Some(logic.boolean(place.root is Local(local, ..) && evaluated.tracked.contains(local))),
+      write: places_module.PlaceWrite.Update,
+    )
+    places_module.check_mutated_place(mut symbols, mut path, model, frame.scope, allowed, place, call_origin, include_target: false)
+    costs_module.assume_function_type_costs(mut symbols, mut path, callee_typed.value_type, state)
+    if cb_opt is Some((_, callback)) {
+      let updated = encoding.TypedTerm(value_type: copy callee_typed.value_type, term: state)
+      contracts_module.assume_callback_guards(mut symbols, mut path, model, updated, callback.guards())
+      costs_module.assume_callback_cost_clauses(mut symbols, mut path, updated.value_type, state, callback.costs().expressions)
+    }
   }
+  let passes_recursive_lambda = call_passes_recursive_lambda(model, frame.scope, evaluated.expressions)
+  costs_module.charge_indirect_call(
+    mut symbols, mut path, model, frame, returns, execution, function_type,
+    callee_term: callee_typed.term, passes_recursive_lambda, transition, callback: cb_opt, potential_change: change,
+  )
   finish_call_result(mut path, resolved_result_type, result_term)
 }
 
@@ -1689,6 +1690,11 @@ internal fn verify_call(
   if !path.is_live() {
     return None
   }
+  let receiver = if call.callee is Indirect(operand) {
+    Some(verify_module.evaluate_operand(
+      mut symbols, mut path, mut lexical, model, allowed, frame, returns, execution, active_loop, operand,
+    )?)
+  } else { None }
   let Some(evaluated) = evaluate_call_arguments(
     mut symbols, mut path, mut lexical,
     model, allowed, frame, returns, execution, active_loop, call.arguments.map(fn(argument) { argument }),
@@ -1701,7 +1707,7 @@ internal fn verify_call(
   match call.callee {
     Indirect(callee_operand) => verify_indirect_call(
       mut symbols, mut path, mut lexical,
-      model, allowed, frame, returns, execution, active_loop, call_origin, evaluated, callee_operand, call.capabilities, resolved_result_type,
+      model, allowed, frame, returns, execution, active_loop, call_origin, evaluated, callee_operand, receiver?, call.capabilities, resolved_result_type,
     )
     Direct(target, substitution) if quantification.intrinsic_call(target) is Some(operation) => {
       let type_arguments = substitution.filter_map(fn(argument) { if argument is Type(value, ..) { Some(copy value) } else { None } })

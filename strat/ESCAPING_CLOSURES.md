@@ -124,7 +124,12 @@ would leave the caller without a lifetime guarantee and is rejected.
 
 ### Mutation and proof
 
-Record `modifies captures` for a repeatable closure that can write a
+An [exclusive closure](../GUIDE.md#exclusive-invocation) borrows its
+receiver mutably on each call. It can lend a whole writable private
+field under `views self`. The caller retains the receiver loan through
+the last use of the result.
+
+Record `modifies captures` for a shared closure that can write a
 private field or invoke a captured mutating callback. Preserve existing
 rules for borrowed captures. Track the effect while checking writes,
 including projections, mutable arguments, nested lambdas and forwarding.
@@ -334,8 +339,8 @@ environment. A qualified function carries no external loan. Its
 result dependence for cost accounting and borrow analysis.
 
 The [task APIs](../standard/tasks.strat) use the existing `Storable`
-bound. A repeatable handler can run through multiple shared views, so
-qualification excludes `modifies captures`. A one-shot invocation
+bound. A shared handler can run through multiple views. An exclusive
+handler needs a writable receiver. Qualification excludes `modifies captures`. A one-shot invocation
 requires the owner. A scoped callback passed to `Cell.update` can
 borrow a local during the call. Every replacement must satisfy the
 cell's declared type.

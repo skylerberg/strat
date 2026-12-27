@@ -375,10 +375,33 @@ fn Properties.writes(
   own writes
 }
 
+fn lends_private_field(type: types.Type) -> Bool {
+  types.strip_wrappers(type) is Function(signature) && signature.invocation is Mut
+    && signature.result is Mut(_) && signature.effects.lends_self()
+}
+
+fn field_loan(address: kernel.Address) -> kernel.Transfer {
+  let place = address.place.project([kernel.Part.Summary(kernel.Extent.Whole)])
+  kernel.Transfer.Borrow(address: kernel.Address(own place, through: address.through), relation: kernel.Relation.Exclusive)
+}
+
+fn Properties.returns_slot(self, output: types.Type, path: List[kernel.Part], input: types.Type) -> Bool
+  can panic, run_forever
+{
+  if path.is_empty() { return types.strip_mut(output) == types.strip_mut(input) }
+  var component = copy output
+  for step in source_path(path) {
+    let Some(part) = self.find_part_type(component, step) else { return false }
+    component = own part
+  }
+  types.strip_mut(component) == types.strip_mut(input)
+}
+
 fn Properties.result_transfers(
   self, transfers: mut List[kernel.Transfer], input: Input, writes: List[Modification],
   source: mir.ResultSource, requested: types.Dependence, extent: kernel.Extent, carries_function: Bool,
-) can panic {
+  output: types.Type, path_to_slot: List[kernel.Part],
+) can panic, run_forever {
   let base = input.access.address
   let projection = if source is Projection(path, ..) { self.project(input.type, path) } else { None }
   let path = if projection is Some((parts, _)) { copy parts } else { [] }
@@ -396,7 +419,13 @@ fn Properties.result_transfers(
       let target = if projection is Some(_) { kernel.LoanTarget.Exact(address) }
         else if write.operation.action is Modify(true) && extent is Whole { kernel.LoanTarget.Element }
         else { kernel.LoanTarget.Summary(extent) }
-      if write.operation.delegation(target) is Some(transfer) { mut transfers.push(own transfer) }
+      if write.operation.delegation(target) is Some(transfer) {
+        if projection is Some((_, type)) && lends_private_field(type)
+          && !self.returns_slot(output, path_to_slot, type)
+        {
+          mut transfers.push(field_loan(address))
+        } else { mut transfers.push(own transfer) }
+      }
     }
     if source is Projection(..) { return }
   }
@@ -527,7 +556,9 @@ fn invocation(
     mut inputs.push(Input(position, origin: operand.origin, mode: argument.mode, type: input, own access, own carriers, lends))
   }
   let indirect = if contract is Indirect(signature, place) {
-    let action = if signature.effects.modifies_captures { kernel.Action.InvokeMut } else { kernel.Action.Read }
+    let action = if signature.invocation is Mut { kernel.Action.Lend }
+      else if signature.effects.modifies_captures { kernel.Action.InvokeMut }
+      else { kernel.Action.Read }
     Some(kernel.Operation(action, address: properties.address(body, place)))
   } else { None }
   let sources = Sources(arguments: inputs, environment: indirect)
@@ -567,13 +598,19 @@ fn invocation(
       for (input, argument) in inputs.zip(arguments) {
         for source in call.result_sources {
           if source.includes(input.position) {
-            properties.result_transfers(mut transfers, input, argument.writes, source, requested, extent, carries_function)
+            properties.result_transfers(
+              mut transfers, input, argument.writes, source, requested, extent, carries_function, output, slot.path,
+            )
           }
         }
       }
       if call.result_sources.contains(mir.ResultSource.Environment) && indirect is Some(operation) {
         if contract is Indirect(signature, ..) && signature.effects.lends_self() {
-          mut transfers.push(kernel.Transfer.Borrow(address: copy operation.address, relation: kernel.Relation.Shared))
+          if signature.invocation is Mut && signature.result is Mut(_) {
+            mut transfers.push(field_loan(operation.address))
+          } else {
+            mut transfers.push(kernel.Transfer.Borrow(address: copy operation.address, relation: kernel.Relation.Shared))
+          }
         }
         if slot.component is Contents(carriers) { transfer_environment(properties.bounds, mut transfers, operation, requested, extent, carriers) }
         else { captures(mut transfers, operation, requested, extent) }
@@ -1176,9 +1213,14 @@ fn OwnershipResult.changes(
 fn Properties.permits(self, input: types.Type, part: types.Viewed.InputPath, source: types.Input, edge: kernel.Dependency) -> Bool can panic
 {
   if part.input != source { return false }
-  let Some((path, _)) = self.project(input, part.path) else { return false }
+  let Some((path, type)) = self.project(input, part.path) else { return false }
   if part.carried_only { return edge.carried() && edge.source.path.starts_with(path) }
-  if edge.relation is Exclusive { return !edge.carried() && edge.source.path == path }
+  if edge.relation is Exclusive {
+    if edge.carried() { return false }
+    if edge.source.path == path { return true }
+    return lends_private_field(type) && edge.source.path.starts_with(path) && edge.source.path.length() == path.length() + 1
+      && edge.source.path.last() is Some(Summary(Whole))
+  }
   edge.source.path.starts_with(path)
 }
 
@@ -1276,12 +1318,16 @@ fn OwnershipResult.returned(
   for index in 0..value.count() {
     let edge = value.at(index)
     if edge.relation is Frozen | Suspended { continue }
+    let lends_self = contract.views is Some(parts) && parts.contains(types.Viewed.Callable)
+    if lends_self && edge.relation is Exclusive {
+      if !(edge.source.root is Local(local) && captures.contains(local) && edge.source.path.is_empty()
+        && body.locals[local].kind is Captured(form: Persistent, access: Exclusive, ..))
+      { mut self.escape(body, edge, origin) }
+      continue
+    }
     if edge.source.root is Static(_) | Private(_) || mut placement.promote(edge.source.root) { continue }
     if edge.source.root is Local(local) | Carried(local) | Environment(local) && captures.contains(local) {
-      let lends_self = contract.views is Some(parts) && parts.contains(types.Viewed.Callable)
-      if lends_self && edge.relation is Exclusive {
-        mut self.escape(body, edge, origin)
-      } else if body.locals[local].kind is Captured(form: Persistent, ..) && !edge.carried()
+      if body.locals[local].kind is Captured(form: Persistent, ..) && !edge.carried()
         && !(lends_self && edge.relation is Shared) {
         mut self.reject(diagnostic.OwnershipCode.PrivateCaptureEscapes, origin)
       } else if body.locals[local].kind is Variable(_) && !edge.carried() {
@@ -1552,6 +1598,9 @@ fn later_use(
         if operand.place.root == mir.Root.Local(local) { return Some(operand.origin) }
       }
       let statement = basic.statements[step]
+      if statement.kind is Run(Assign(target, is_initialization: false, ..))
+        && target.root == mir.Root.Local(local) && body.locals[local].access_mode() is Mut
+      { return Some(statement.origin) }
       if (moves.destination(statement) is Some(place) && place.whole_local() == Some(local))
         || (statement.kind is Added(Dead(locals)) && locals.contains(local))
         || (statement.kind is Added(Live(index)) && index == local)
@@ -1576,10 +1625,14 @@ fn OwnershipResult.explain_lender(
   boundary: Boundary, place: mir.Place, origin: core.Origin,
 ) can panic, run_forever {
   let Some(findings) = mut self.failure else { return }
-  let conflict = Finding(code: diagnostic.OwnershipCode.MutatedWhileViewed, site: origin.node(), witness: None)
-  if !findings.contains(conflict) { return }
   let Some(owner) = place.whole_local() else { return }
-  if !(types.strip_wrappers(body.locals[owner].local_type) is Function(signature) && signature.effects.lends_self()) { return }
+  let type = body.locals[owner].local_type
+  if !(types.strip_wrappers(type) is Function(signature) && signature.effects.lends_self()) { return }
+  let exclusive = lends_private_field(type)
+  let code = if exclusive { diagnostic.OwnershipCode.ConflictingLoan } else { diagnostic.OwnershipCode.MutatedWhileViewed }
+  let conflict = Finding(code, site: origin.node(), witness: None)
+  if !findings.contains(conflict) { return }
+  let relation = if exclusive { kernel.Relation.Exclusive } else { kernel.Relation.Shared }
   for index in 0..flow.count() {
     let holder = flow.holder(index)
     let Binding(local) = holder else { continue }
@@ -1587,7 +1640,7 @@ fn OwnershipResult.explain_lender(
     let value = flow.value(index)
     for part in 0..value.count() {
       let edge = value.at(part)
-      if edge.source.root != kernel.Root.Local(owner) || !(edge.relation is Shared) { continue }
+      if edge.source.root != kernel.Root.Local(owner) || edge.relation != relation { continue }
       let Some(later) = later_use(body, analysis, boundary, local) else { continue }
       let witness = Witness.Loan(binding: body.locals[local].origin, later)
       mut findings.remove(conflict)
@@ -1986,7 +2039,7 @@ fn message(code: diagnostic.OwnershipCode) -> String {
     ConflictingLoan => "this access conflicts with an exclusive borrow"
     MutatedWhileViewed => "cannot mutate this place while it is viewed"
     ViewEscapes => "this view escapes its owner"
-    PrivateCaptureEscapes => "a view of private storage requires a read-only repeatable function with `views self`"
+    PrivateCaptureEscapes => "borrowing private storage requires `views self` and a compatible invocation mode"
     SelfReferential => "this assignment would make a value borrow itself"
     ViewCrossesCapability => "a view cannot cross between a capability provider and its caller; pass or return an owned value"
     NeedsOwned => "write `own` to move this value"
@@ -2014,7 +2067,7 @@ public fn Finding.describe(self) -> diagnostic.Description[front_diagnostics.Nod
         mut notes.push(diagnostic.DescriptionNote(
           location: location(binding.node()), message: [diagnostic.Piece.Text(text: "this binding borrows the callable")],
         ))
-        (later, "the borrowed view is used here")
+        (later, "the borrow is used here")
       }
     }
     mut notes.push(diagnostic.DescriptionNote(
