@@ -243,9 +243,11 @@ internal type Constant =
   | Integer(bits: UInt64)
   | VectorZero
   | VectorAllOnes
+  | VectorMask(width: scalar.Width, direction: ShiftDirection, amount: UInt8)
   | Address(address: machine.Address)
   | Import(symbol: symbol.Import)
   invariant match self {
+    VectorMask(width, ..) => !(width is Bits8)
     Address(address) => address.register_count() == 0 && !(address.base is ThreadBase(_))
     _ => true
   }
@@ -256,6 +258,8 @@ internal fn load_constant(value: Constant, target: registers.VirtualRegister) ->
     Integer(bits) => describe([written], [machine.Template.Constant(target: 0, bits)], kept)
     VectorZero => instruction([written], combine_floats(Bitwise.ExclusiveOr, 0, 0), kept)
     VectorAllOnes => instruction([written], packed(0x76, 0, 0), kept)
+    VectorMask(width, direction, amount) =>
+      row([written], [packed(0x76, 0, 0), shift_lanes(direction, width, 0, amount)], kept)
     Address(address) => {
       let stack = if address.is_in_frame() { machine.StackUse.Exposed } else { machine.StackUse.Unused }
       describe([machine.Operand.Loaded(address), written], [machine.Template.Address(target: 1, memory: 0)], kept) with (stack)
@@ -728,7 +732,7 @@ internal fn scan_bits(
     [
       count_bits_form(operator, is_wide, 1, 0),
       encoding.constant(2, when_zero),
-      encoding.move_if(encoding.Condition.Equal, 1, 2),
+      encoding.move_if(is_wide: true, encoding.Condition.Equal, 1, 2),
     ],
     lost,
   )
@@ -737,8 +741,8 @@ internal fn scan_bits(
 internal transparent proof fn compares_places(comparison: machine.Comparison, operands: List[encoding.Place]) -> Bool {
   match comparison {
     Integers(_) | TestBits(_) | Floats(_) => operands.length() >= 2 && encoding.holds_register(operands, 0)
-    TestBit => operands.length() >= 2 && encoding.holds_register(operands, 1)
-    WithImmediate(..) | TestImmediate(..) => operands.length() >= 1
+    TestBit(_) => operands.length() >= 2 && encoding.holds_register(operands, 1)
+    WithImmediate(..) | TestImmediate(..) | TestBitImmediate(_) => operands.length() >= 1
     ByArithmetic => true
   }
 }
@@ -756,7 +760,8 @@ internal fn compare_form(
     WithImmediate(width, right) => Some(encoding.arithmetic_immediate(compare, width, 0, right))
     TestBits(width) => Some(encoding.test(width, 0, 1))
     TestImmediate(width, right) => Some(encoding.test_immediate(width, 0, right))
-    TestBit => Some(encoding.test_bit_register(0, 1))
+    TestBit(is_wide) => Some(encoding.test_bit_register(is_wide, 0, 1))
+    TestBitImmediate(bit) => Some(encoding.test_bit_immediate(0, bit))
     Floats(precision) => Some(encoding.compare_floats(precision, 0, 1))
     ByArithmetic => None
   }
@@ -783,6 +788,7 @@ internal fn move_if(
   check: own machine.OperandCheck,
   condition: machine.MoveCondition,
   class: registers.RegisterClass,
+  is_wide: Bool,
   initial: machine.TiedRegisters,
   replacement: registers.VirtualRegister,
   ends_initial: Bool,
@@ -798,8 +804,9 @@ internal fn move_if(
   if shared is Some(position) { operands[position] = machine.tie(initial) } else { mut operands.push(machine.tie(initial)) }
   let source = operands.length()
   mut operands.push(machine.read(replacement))
-  let template = machine.Template.MoveIf(comparison, compared, condition, class, target: result, replacement: source)
-  describe(own operands, [own template], kept)
+  let template = machine.Template.MoveIf(comparison, compared, condition, class, is_wide, target: result, replacement: source)
+  let zero_above = if class is General && !is_wide { Some(half) } else { None }
+  describe(own operands, [own template], kept) with (zero_above)
 }
 
 internal fn load_table_target(
@@ -931,8 +938,20 @@ internal fn fused_multiply_add_factor(
   fma_instruction(0xA9, precision, tied: first, register: second, operand: addend)
 }
 
+fn unary_scalar_float(
+  opcode: encoding.Opcode, source: machine.Operand, target: registers.VirtualRegister, immediate: Option[encoding.Immediate],
+) -> machine.Instruction {
+  let (operand, first): (machine.Operand, UInt64) = match source {
+    Located(register) => (machine.read(register), 0)
+    Register(_) | Reserved(_) => (source, 0)
+    Loaded(_) | Stored(_) => (source, 1)
+  }
+  let form = binary_float(opcode, is_wide: false, 1, 0) with (vex: encoding.Vex.IfAvailable(Some(first)), immediate)
+  instruction([operand, machine.write(target)], form, kept)
+}
+
 internal fn square_root(precision: meaning.Precision, source: machine.Operand, target: registers.VirtualRegister) -> machine.Instruction {
-  instruction([source, machine.write(target)], binary_float(encoding.secondary(encoding.scalar_prefix(precision), 0x51), is_wide: false, 1, 0), kept)
+  unary_scalar_float(encoding.secondary(encoding.scalar_prefix(precision), 0x51), source, target, immediate: None)
 }
 
 internal type Rounding = ToEven | Down | Up | TowardZero
@@ -947,7 +966,7 @@ internal fn round(
     TowardZero => 11
   }
   let opcode = in_map3a(encoding.Prefix.OperandSize, if precision is Single { 0x0A } else { 0x0B })
-  instruction([source, machine.write(target)], binary_float(opcode, is_wide: false, 1, 0) with (immediate: encoding.byte_of(mode)), kept)
+  unary_scalar_float(opcode, source, target, immediate: encoding.byte_of(mode))
 }
 
 internal fn copy_sign(
@@ -1037,7 +1056,7 @@ internal fn convert_to_unsigned(
       float_to_integer(precision, is_wide: true, result, value),
       encoding.arithmetic(encoding.Arithmetic.Or, wide, lower, result),
       encoding.test(wide, result, result),
-      encoding.move_if(encoding.Condition.Sign, result, lower),
+      encoding.move_if(is_wide: true, encoding.Condition.Sign, result, lower),
     ],
     lost,
   )
@@ -1046,7 +1065,7 @@ internal fn convert_to_unsigned(
 internal fn convert_precision(
   source_precision: meaning.Precision, source: machine.Operand, target: registers.VirtualRegister,
 ) -> machine.Instruction {
-  instruction([source, machine.write(target)], binary_float(encoding.secondary(encoding.scalar_prefix(source_precision), 0x5A), is_wide: false, 1, 0), kept)
+  unary_scalar_float(encoding.secondary(encoding.scalar_prefix(source_precision), 0x5A), source, target, immediate: None)
 }
 
 internal fn copy_to_float(precision: meaning.Precision, source: machine.Operand, target: registers.VirtualRegister) -> machine.Instruction {
@@ -1099,15 +1118,24 @@ internal fn load_vector_constant(
 
 internal fn splat_integer(
   width: scalar.Width,
+  use_vex: Bool,
   source: registers.VirtualRegister,
   target: registers.VirtualRegister,
 ) -> machine.Instruction {
   let forms = match width {
+    Bits8 if use_vex => [
+      move_to_float(meaning.Precision.Single, 1, 0),
+      vex(in_map38(encoding.Prefix.OperandSize, 0x78), is_wide: false, encoding.Field.InRegister(1), first: None, place: 1),
+    ]
     Bits8 => [
       move_to_float(meaning.Precision.Single, 1, 0),
       packed(0x60, 1, 1),
       shuffle(encoding.Prefix.RepeatNotEqual, 1, 1, order: 0),
       shuffle(encoding.Prefix.OperandSize, 1, 1, order: 0),
+    ]
+    Bits16 if use_vex => [
+      move_to_float(meaning.Precision.Single, 1, 0),
+      vex(in_map38(encoding.Prefix.OperandSize, 0x79), is_wide: false, encoding.Field.InRegister(1), first: None, place: 1),
     ]
     Bits16 => [
       move_to_float(meaning.Precision.Single, 1, 0),

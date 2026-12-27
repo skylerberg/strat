@@ -1,3 +1,4 @@
+use backend.signature
 use backend.ssa
 use backend.ssa.checking
 use backend.ssa.drafts
@@ -24,6 +25,22 @@ fn Bodies.find(self, draft: drafts.Draft, call: tables.Id[ssa.Node]) -> Option[v
       if draft.callees().has(callee) { bodies.get(draft.callees().at(callee).defined_symbol()?) } else { None }
     }
   }
+}
+
+public fn can_tail_splice(caller: signature.Signature, callee: signature.Signature) -> Bool
+  cost allocations == 0
+{
+  callee.outcome() is Diverges || callee.outcome() == caller.outcome()
+}
+
+fn Bodies.find_tail(self, draft: drafts.Draft, exit: ssa.Exit) -> Option[view ssa.Function]
+  views self
+{
+  let OfCallees(bodies) = self else { return None }
+  let TailCall(callee, ..) = exit.kind else { return None }
+  if !draft.callees().has(callee) { return None }
+  let body = bodies.get(draft.callees().at(callee).defined_symbol()?)?
+  if can_tail_splice(draft.signature(), body.signature()) { Some(body) } else { None }
 }
 
 fn Bodies.contains_callee(self, callee: ssa.Function) -> Bool {
@@ -148,7 +165,7 @@ fn list_results(draft: mut drafts.Draft, callee: ssa.Callee, call: tables.Id[ssa
 }
 
 fn Copying.copy_block(
-  self, draft: mut drafts.Draft, copied: ssa.Function, block: ssa.Block, resumed: tables.Id[ssa.Block],
+  self, draft: mut drafts.Draft, copied: ssa.Function, block: ssa.Block, resumed: Option[tables.Id[ssa.Block]],
 ) -> Result[ssa.Block, checking.Defect]
   requires block.exit.kind is TailCall(callee, ..) ==> copied.callees().knows(callee)
   ensures draft.blocks().length() == old(draft.blocks().length())
@@ -159,16 +176,36 @@ fn Copying.copy_block(
   var performed = self.name_all(effects, reader)?
   let read = self.name_all(operands, reader)?
   let exit = match kind {
-    Return => jump(resumed, own read)
+    Return => match resumed {
+      Some(after) => jump(after, own read)
+      None => ssa.Exit(kind: ssa.ExitKind.Return, operands: own read, edges: [])
+    }
     TailCall(callee: number, site) => {
       let named = self.name_site(site, reader)?
       let callee = copied.callees().at(number)
-      let call = mut draft.compute(ssa.Operator.Call(callee: mut draft.add_callee(copy callee), site: named), own read)
-      mut performed.push(call)
-      if callee.signature().outcome() is Diverges {
-        ssa.Exit(kind: ssa.ExitKind.Unreachable, operands: [], edges: [])
-      } else {
-        jump(resumed, list_results(mut draft, callee, call))
+      let added = mut draft.add_callee(copy callee)
+      match resumed {
+        Some(after) => {
+          let call = mut draft.compute(ssa.Operator.Call(callee: added, site: named), own read)
+          mut performed.push(call)
+          if callee.signature().outcome() is Diverges {
+            ssa.Exit(kind: ssa.ExitKind.Unreachable, operands: [], edges: [])
+          } else {
+            jump(after, list_results(mut draft, callee, call))
+          }
+        }
+        None => {
+          let outcome = callee.signature().outcome()
+          if outcome is Diverges || outcome == draft.signature().outcome()
+            || (draft.signature().outcome() is Diverges && callee.signature().results().is_empty())
+          {
+            ssa.Exit(kind: ssa.ExitKind.TailCall(callee: added, site: named), operands: own read, edges: [])
+          } else {
+            let call = mut draft.compute(ssa.Operator.Call(callee: added, site: named), own read)
+            mut performed.push(call)
+            ssa.Exit(kind: ssa.ExitKind.Unreachable, operands: [], edges: [])
+          }
+        }
       }
     }
     Jump | Branch | Switch(..) | Unreachable => {
@@ -205,7 +242,7 @@ fn copy_items(
 }
 
 fn Copying.copy_blocks(
-  mut self, draft: mut drafts.Draft, callee: ssa.Function, resumed: tables.Id[ssa.Block],
+  mut self, draft: mut drafts.Draft, callee: ssa.Function, resumed: Option[tables.Id[ssa.Block]],
 ) -> Result[tables.Id[ssa.Block], checking.Defect] {
   for _ in callee.blocks().entries() { mut self.blocks.push(open_block(mut draft)) }
   for position in 0..callee.blocks().length() {
@@ -227,7 +264,11 @@ fn splice_block(
 ) -> Result[Unit, checking.Defect]
   can panic
 {
-  if !draft.blocks().has(block) || !draft.blocks().at(block).effects.any(fn(effect) { bodies.find(draft, effect) is Some(_) }) { return Ok(Unit) }
+  if !draft.blocks().has(block) { return Ok(Unit) }
+  let entered = draft.blocks().at(block)
+  if !entered.effects.any(fn(effect) { bodies.find(draft, effect) is Some(_) }) && bodies.find_tail(draft, entered.exit) is None {
+    return Ok(Unit)
+  }
   let (parameters, effects, exit) = copy draft.blocks().at(block)
   var current = block
   var piece = ssa.Block(own parameters, effects: [], own exit)
@@ -257,7 +298,7 @@ fn splice_block(
     var results: List[tables.Id[ssa.Node]] = []
     for type in result_types { mut results.push(mut draft.compute(ssa.Operator.Parameter(type), [])) }
     let resumed = open_block(mut draft)
-    let entry = mut copying.copy_blocks(mut draft, callee, resumed)?
+    let entry = mut copying.copy_blocks(mut draft, callee, resumed: Some(resumed))?
     var ends: List[tables.Id[ssa.Node]] = []
     append_slot_ends(mut draft, mut ends, open_slots)
     let next = ssa.Block(parameters: copy results, effects: own ends, exit: own piece.exit)
@@ -265,6 +306,24 @@ fn splice_block(
     mut received.insert(effect, own results)
     current = resumed
     piece = own next
+  }
+  if bodies.find_tail(draft, piece.exit) is Some(callee) {
+    let (kind, operands, ..) = own piece.exit
+    let TailCall(site, ..) = kind else { return Err(checking.Defect.WrongExit(current)) }
+    if site is Some(named) && named.index >= draft.sites().length() { return Err(checking.Defect.WrongExit(current)) }
+    var copying = copy_items(mut draft, callee, own operands, site)?
+    if callee.blocks().length() == 1 && !bodies.contains_callee(callee) {
+      let only = callee.block(callee.blocks().key(0))
+      if only.parameters.is_empty() && only.exit.kind is Return | TailCall(..) | Unreachable {
+        let copied = copying.copy_block(mut draft, callee, only, resumed: None)?
+        mut piece.effects.append(own copied.effects)
+        piece.exit = own copied.exit
+        if draft.blocks().has(current) { let _ = mut draft.set_block(current, own piece) }
+        return Ok(Unit)
+      }
+    }
+    let entry = mut copying.copy_blocks(mut draft, callee, resumed: None)?
+    piece.exit = jump(entry, [])
   }
   if draft.blocks().has(current) { let _ = mut draft.set_block(current, own piece) }
   Ok(Unit)
