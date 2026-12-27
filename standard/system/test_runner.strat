@@ -1,3 +1,4 @@
+use standard.c_string
 use standard.growth
 use standard.intrinsic
 use standard.numbers.integers
@@ -6,7 +7,11 @@ use standard.system
 use standard.system.calls
 use standard.system.clock
 use standard.system.environment
+use standard.system.errors
+use standard.system.memory
 use standard.system.processes
+use standard.system.statuses
+use standard.system.threads
 use standard.writing
 
 foreign nonblocking fn count_tests() -> UInt32 = "strat_runtime_test_count"
@@ -17,10 +22,7 @@ foreign nonblocking fn read_time_limit() -> UInt32 = "strat_runtime_test_time_li
 foreign nonblocking fn find_test_group(index: UInt32) -> UInt32 = "strat_runtime_test_group"
   requires index < count_tests()
 
-foreign nonblocking fn measure_test_name(index: UInt32) -> UInt64
-  requires index < count_tests()
-
-foreign nonblocking fn read_test_name(index: UInt32, name: mut intrinsic.Storage[UInt8])
+foreign nonblocking fn test_name(index: UInt32) -> UInt64 = "strat_runtime_test_name"
   requires index < count_tests()
 
 foreign nonblocking fn count_live_blocks() -> UInt64 = "strat_runtime_live_blocks"
@@ -38,16 +40,34 @@ fn open_pipe() -> (Int32, Int32)
   (intrinsic.descriptor_into_number(own reading), intrinsic.descriptor_into_number(own writing))
 }
 
-foreign nonblocking fn fill_standard_descriptors() -> Bool
+foreign nonblocking fn fork() -> Result[Int32, Int32] from "libc"
   can system.foreign_io
 
-foreign nonblocking fn fork_worker(reader: Int32, writer: Int32) -> Int32
+foreign nonblocking fn getpgrp() -> Int32 from "libc"
   can system.foreign_io
 
-type StandardDescriptors(stdout_fileno: Int32, stderr_fileno: Int32)
+foreign nonblocking fn setpgid(process: Int32, group: Int32) -> Result[Int32, Int32] from "libc"
+  can system.foreign_io
+
+foreign fn waitid(kind: Int32, process: UInt32, information: mut Array[UInt64, 16], options: Int32) -> Result[Int32, Int32]
+  from "libc"
+  can system.foreign_io
+
+foreign fn read(descriptor: Int32, byte: mut UInt8, count: UInt64) -> Result[Int64, Int32] from "libc"
+  requires count == 1
+  can system.foreign_io
+
+type WaitOptions(p_pid: Int32, wexited: Int32, wnowait: Int32)
+
+let wait_options: system.BySystem[WaitOptions] = system.BySystem.by_kernel(
+  linux: WaitOptions(p_pid: 1, wexited: 4, wnowait: 16777216),
+  macos: WaitOptions(p_pid: 1, wexited: 4, wnowait: 32),
+)
+
+type StandardDescriptors(stdin_fileno: Int32, stdout_fileno: Int32, stderr_fileno: Int32)
 
 let standard_descriptors: system.BySystem[StandardDescriptors] = system.BySystem.everywhere(
-  StandardDescriptors(stdout_fileno: 1, stderr_fileno: 2),
+  StandardDescriptors(stdin_fileno: 0, stdout_fileno: 1, stderr_fileno: 2),
 )
 
 foreign nonblocking fn duplicate_to(descriptor: Int32, target: Int32) -> Result[Int32, Int32] = "dup2" from "libc"
@@ -75,16 +95,79 @@ fn close_end(descriptor: Int32)
   let _ = calls.close(intrinsic.descriptor_from_number(descriptor))
 }
 
-foreign fn end_group(process: Int32)
+fn open_null(flags: Int32) -> Result[Int32, Int32]
   can system.foreign_io
+{
+  let Some(path) = c_string.CString.from_text("/dev/null") else { intrinsic.out_of_memory("invalid null device path") }
+  calls.open_descriptor(path, flags, mode: 0)
+}
 
-foreign fn await_readable(
-  descriptors: List[Int32],
-  readable: mut List[UInt8],
-  milliseconds: Int32,
-  error: mut Int32,
-) -> Bool
+fn fill_standard_descriptors() -> Bool
+  can system.foreign_io, run_forever
+{
+  while true {
+    let Ok(descriptor) = open_null(calls.open_numbers.here().o_rdwr) else { return false }
+    if descriptor > standard_descriptors.here().stderr_fileno {
+      return calls.close(intrinsic.descriptor_from_number(descriptor)) is Ok(_)
+    }
+  }
+}
+
+fn discard_input() -> Bool
   can system.foreign_io
+{
+  let Ok(empty) = open_null(calls.open_numbers.here().o_rdonly) else { return false }
+  let input = standard_descriptors.here().stdin_fileno
+  if empty == input { return true }
+  let redirected = duplicate_to(empty, input) is Ok(_)
+  close_end(empty)
+  redirected
+}
+
+fn follow_coordinator()
+  can system.foreign_io, run_forever
+{
+  let reader = read_descriptor(MemberWord.Coordinator)
+  var byte: UInt8 = 0
+  while read(reader, mut byte, count: 1) == Err(errors.numbers().eintr) {}
+  let _ = calls.signal_process(0, calls.signal_numbers.here().sigkill)
+  leave_process(1)
+}
+
+fn fork_worker(reader: Int32, writer: Int32) -> Int32
+  can run_forever, system.foreign_io
+{
+  let Ok(process) = fork() else { return -1 }
+  if process > 0 {
+    let _ = setpgid(process, process)
+    return process
+  }
+  close_end(writer)
+  while getpgrp() != environment.getpid() {
+    if setpgid(0, 0) is Err(error) && error != errors.numbers().eperm { leave_process(1) }
+  }
+  if !discard_input() { leave_process(1) }
+  store_member_word(MemberWord.Coordinator, intrinsic.convert(reader.to_unsigned_bits()))
+  threads.Entry.Watcher.install(follow_coordinator)
+  threads.watch_coordinator()
+  process
+}
+
+fn end_group(process: Int32)
+  can run_forever, system.foreign_io
+{
+  let flags = wait_options.here()
+  var information: Array[UInt64, 16] = intrinsic.array_filled(0)
+  while true {
+    match waitid(flags.p_pid, process.to_unsigned_bits(), mut information, flags.wexited | flags.wnowait) {
+      Ok(_) => {
+        kill_worker(process)
+        return
+      }
+      Err(error) => if error != errors.numbers().eintr { return }
+    }
+  }
+}
 
 type Phase =
   | Idle
@@ -226,9 +309,9 @@ fn read_descriptor_command(commands: Int32) -> Option[UInt32]
   Some(intrinsic.convert(low_bytes_first(command, from: 0)))
 }
 
-type MemberWord = Commands | Reports | Pending
+type MemberWord = Commands | Reports | Pending | Coordinator
 
-let member_word_count: UInt64 = 3
+let member_word_count: UInt64 = 4
 
 fn MemberWord.position(self) -> UInt64
   ensures result < member_word_count
@@ -739,8 +822,7 @@ fn list_tests(selected: List[SelectedTest], separator: String) -> ExitCode
     if entry.index >= count_tests() {
       intrinsic.out_of_memory("the test runner selected an unknown test")
     }
-    var name: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(measure_test_name(entry.index))
-    read_test_name(entry.index, mut name)
+    let name = memory.copy_text(system.Address(test_name(entry.index)))
     growth.append_copies(mut names, source: name)
     growth.append_copies(mut names, source: separator.storage)
   }
@@ -780,13 +862,16 @@ fn hand_out(workers: mut List[Worker], life: (Int32, Int32), order: List[Selecte
   handed
 }
 
-fn descriptors_to_wait_for(workers: List[Worker]) -> List[Int32] {
-  var waited_for: List[Int32] = []
+fn poll_requests(workers: List[Worker], report: Int32) -> List[UInt64]
+  can system.foreign_io
+{
+  var requests: List[UInt64] = []
   for worker in workers {
-    mut waited_for.push(if worker.process >= 0 { worker.reports } else { -1 })
-    mut waited_for.push(worker.output)
+    mut requests.push(calls.request_input(if worker.process >= 0 { worker.reports } else { -1 }))
+    mut requests.push(calls.request_input(worker.output))
   }
-  waited_for
+  mut requests.push(calls.request_hangup(report))
+  requests
 }
 
 fn milliseconds_until_a_limit(workers: List[Worker], longest_microseconds: UInt64) -> Int32
@@ -809,11 +894,11 @@ fn milliseconds_until_a_limit(workers: List[Worker], longest_microseconds: UInt6
 
 fn read_what_came(
   workers: mut List[Worker],
-  readable: List[UInt8],
+  requests: List[UInt64],
   longest_microseconds: UInt64,
   failed: mut Bool,
 )
-  requires readable.length() == workers.length() * 2
+  requires requests.length() == workers.length() * 2 + 1
   ensures workers.length() == old(workers.length())
   can run_forever, system.foreign_io
 {
@@ -823,11 +908,11 @@ fn read_what_came(
   {
     let process = workers[index].process
     if process >= 0 {
-      if readable[index * 2 + 1] != 0 {
+      if calls.has_event(requests[index * 2 + 1], input: true) {
         let _ = read_output(mut workers[index].output, printed: mut workers[index].printed)
       }
       var alive = true
-      if readable[index * 2] != 0 {
+      if calls.has_event(requests[index * 2], input: true) {
         alive = mut workers[index].read_reports(mut failed)
       }
       let running = workers[index].is_reporting()
@@ -917,25 +1002,23 @@ fn run_native(command_line: List[String]) -> ExitCode
   }
   var failed = false
   var next: UInt64 = 0
-  var waiting = true
-  while waiting && (next < tests || any_running(workers)) {
+  let output = standard_descriptors.here().stdout_fileno
+  let report = if statuses.is_pipe(output) { output } else { -1 }
+  while next < tests || any_running(workers) {
     next = hand_out(mut workers, life, order: order, next: next, failed: mut failed)
-    let waited_for = descriptors_to_wait_for(workers)
-    var readable: List[UInt8] = List.with_capacity(waited_for.length())
-    var error: Int32 = 0
-    let is_waited = await_readable(
-      waited_for,
-      mut readable,
-      milliseconds: milliseconds_until_a_limit(workers, longest_microseconds: longest_microseconds),
-      mut error,
-    )
-    if !is_waited && !calls.can_retry(error) {
-      waiting = false
-    } else if readable.length() == workers.length() * 2 {
-      read_what_came(mut workers, readable, longest_microseconds: longest_microseconds, failed: mut failed)
-    } else {
+    var requests = poll_requests(workers, report)
+    let count = requests.length()
+    let timeout = milliseconds_until_a_limit(workers, longest_microseconds: longest_microseconds)
+    if calls.poll(mut requests, count, timeout) is Err(error) {
+      if calls.can_retry(error) { continue }
+      failed = true
+      break
+    }
+    if requests.length() != workers.length() * 2 + 1 || requests.is_empty() {
       intrinsic.out_of_memory("the test runner got readiness for other descriptors than it asked for")
     }
+    if calls.has_event(requests[requests.length() - 1], input: false) { leave_process(1) }
+    read_what_came(mut workers, requests, longest_microseconds: longest_microseconds, failed: mut failed)
   }
   leave_all(mut workers, mut failed)
   let (reader, writer) = life

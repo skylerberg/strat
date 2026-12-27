@@ -30,10 +30,10 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 Run the script again to upgrade. `strat install` installs a program into the
 same `bin` directory, which `STRAT_HOME` also moves.
 
-The compiler generates and links machine code itself. Each release includes
-the native code of the standard library for its target. You can check, build,
-run, test, and install Strat programs without a C compiler. Programs that use
-`standard.sqlite` need the SQLite shared library.
+The compiler generates and links machine code itself, including the scheduler
+and test runner. You can check, build, run, test, and install Strat programs
+without a C compiler. Each release includes native bindings for
+`standard.sqlite`. Programs that use them need the SQLite shared library.
 
 Packages that supply C code or bind C headers need `clang` or `cc` on `PATH`,
 or the compiler named by `STRAT_CC`. Building Strat from source also needs a
