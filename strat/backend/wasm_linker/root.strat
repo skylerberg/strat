@@ -100,8 +100,9 @@ fn lay_out_data(graph: resolution.Graph, retained: List[UInt64]) -> DataLayout
       _ => mut written.place(index, fragment.length(), fragment.alignment)
     }
   }
-  var laid = DataLayout(written: copy written, addresses: List.filled(0, count: graph.fragments.length()), start: 0, end: stack_end)
+  var laid = DataLayout(written: layout.SectionLayout.empty(), addresses: List.filled(0, count: graph.fragments.length()), start: 0, end: stack_end)
   laid.start = mut laid.place(written)
+  laid.written = own written
   let _ = mut laid.place(zeroed)
   own laid
 }
@@ -153,10 +154,11 @@ fn Writer.find_function(self, position: UInt64) -> tables.Id[wasm_module.Functio
 }
 
 fn Writer.write_fragment(mut self, index: UInt64) -> Result[List[UInt8], linker.LinkError]
+  modifies self.numbering
   can panic
   ensures result is Ok(bytes) ==> bytes.length() == old(self).graph.fragments[index].bytes.length()
 {
-  let fragment = copy self.graph.fragments[index]
+  let fragment = self.graph.fragments[index]
   var bytes = copy fragment.bytes
   for (position, (offset, field, target, addend, ..)) in fragment.references.enumerate()
     invariant bytes.length() == fragment.bytes.length()
@@ -184,8 +186,8 @@ fn Writer.write_fragment(mut self, index: UInt64) -> Result[List[UInt8], linker.
 fn Writer.write_function(mut self, index: UInt64) -> Result[wasm_module.Function, linker.LinkError]
   can panic
 {
-  let fragment = copy self.graph.fragments[index]
   var body = mut self.write_fragment(index)?
+  let fragment = self.graph.fragments[index]
   let WasmCode(function) = fragment.section else { panic("a function of the module has no code of WebAssembly") }
   for position in 0..function.type_indexes.length()
     invariant body.length() == fragment.bytes.length()
@@ -216,11 +218,13 @@ fn Writer.list_exports(self, exports: Map[String, symbol.Symbol], representative
   can panic
 {
   var exported: Map[String, wasm_module.Exported] = [copy memory_name: wasm_module.Exported.Memory]
-  if (copy self.numbering.imports).to_list().any(fn(imported) { imported.import.library == libraries.browser_host && imported.import.name.text.starts_with("task_") }) {
+  for imported in self.numbering.imports {
+    if imported.import.library != libraries.browser_host || !imported.import.name.text.starts_with("task_") { continue }
     mut exported.insert("task_table", wasm_module.Exported.Table)
     mut exported.insert("stack_pointer", wasm_module.Exported.Global(0))
     mut exported.insert("frame_pointer", wasm_module.Exported.Global(1))
     mut exported.insert("stack_limit", wasm_module.Exported.Global(2))
+    break
   }
   for (name, entry) in exports {
     let resolved = self.graph.fragments.find_index(fn(fragment) { fragment.symbol == entry }).expect("an entry is resolved")
@@ -232,7 +236,11 @@ fn Writer.list_exports(self, exports: Map[String, symbol.Symbol], representative
 
 public type Linked(bytes: List[UInt8], imports: browser.Bindings)
 
-fn Writer.bindings(self, module: wasm_module.Module) -> browser.Bindings can panic, run_forever {
+fn bindings(
+  graph: resolution.Graph, functions: collections.Interner[UInt64], entries: collections.Interner[UInt64], module: wasm_module.Module,
+) -> browser.Bindings
+  can panic, run_forever
+{
   var bindings = browser.Bindings.empty()
   for imported in module.imports {
     if imported.module == libraries.browser_host.text { mut bindings.host.push(copy imported.name) }
@@ -241,12 +249,10 @@ fn Writer.bindings(self, module: wasm_module.Module) -> browser.Bindings can pan
   if !bindings.host.any(browser.suspends) { return own bindings }
   var callers: graphs.Graph[UInt64] = graphs.Graph.new()
   var suspending: List[UInt64] = []
-  let functions = (copy self.numbering.functions).to_list()
-  let entries = (copy self.numbering.entries).to_list()
   for caller in functions {
-    let fragment = self.graph.fragments[caller]
+    let fragment = graph.fragments[caller]
     let WasmCode(code) = fragment.section else { panic("a function has no Wasm code") }
-    for (position, target) in self.graph.targets[caller].enumerate() {
+    for (position, target) in graph.targets[caller].enumerate() {
       if !(fragment.references[position].field is WasmFunctionIndex) { continue }
       match target {
         Import(symbol) => if symbol.library == libraries.browser_host && browser.suspends(symbol.name.text) {
@@ -257,7 +263,7 @@ fn Writer.bindings(self, module: wasm_module.Module) -> browser.Bindings can pan
     }
     for indirect in code.type_indexes {
       for callee in entries {
-        if self.graph.fragments[callee].section is WasmCode(function) && function.type == indirect.type {
+        if graph.fragments[callee].section is WasmCode(function) && function.type == indirect.type {
           mut callers.add_edge(from: callee, to: caller)
         }
       }
@@ -265,7 +271,7 @@ fn Writer.bindings(self, module: wasm_module.Module) -> browser.Bindings can pan
   }
   let reached = callers.reachable(suspending)
   for (name, exported) in module.exports {
-    if exported is Function(index) && reached.contains(functions[index.index - module.imports.length()]) {
+    if exported is Function(index) && reached.contains(functions.at(index.index - module.imports.length())) {
       mut bindings.suspending.insert(copy name)
     }
   }
@@ -292,23 +298,31 @@ public fn link(
   let (graph, representatives) = own merged
   var writer = Writer(own graph, own numbering, own data, own traces)
   var functions: List[wasm_module.Function] = List.with_capacity(writer.numbering.functions.length())
-  for index in (copy writer.numbering.functions).to_list() { mut functions.push(mut writer.write_function(index)?) }
+  for position in 0..writer.numbering.functions.length() {
+    let index = copy writer.numbering.functions.at(position)
+    mut functions.push(mut writer.write_function(index)?)
+  }
   let bytes = mut writer.write_data()?
   if writer.data.start + bytes.length() > page_count * wasm_module.page_bytes { return Err(linker.LinkError.TooLarge) }
+  var table: List[tables.Id[wasm_module.Function]] = List.with_capacity(writer.numbering.entries.length())
+  for pointed in writer.numbering.entries {
+    mut table.push(writer.find_function(writer.numbering.functions.index_of(pointed).expect("a function with an entry is in the module")))
+  }
+  let exported = writer.list_exports(exports, representatives)
+  var imports: List[wasm_module.Import] = List.with_capacity(writer.numbering.imports.length())
+  for imported in writer.numbering.imports {
+    mut imports.push(wasm_module.Import(module: copy imported.import.library.text, name: copy imported.import.name.text, type: tables.Id(imported.type)))
+  }
   let module = wasm_module.Module(
-    types: (copy writer.numbering.types).to_list(),
-    imports: (copy writer.numbering.imports).to_list().map(fn(imported) {
-      wasm_module.Import(module: copy imported.import.library.text, name: copy imported.import.name.text, type: tables.Id(imported.type))
-    }),
+    types: own writer.numbering.types.to_list(),
+    own imports,
     own functions,
-    table: (copy writer.numbering.entries).to_list().map(fn(pointed) {
-      writer.find_function(writer.numbering.functions.index_of(pointed).expect("a function with an entry is in the module"))
-    }),
+    own table,
     page_count,
     stack_pointer: integers.from_integer(stack_end),
-    exports: writer.list_exports(exports, representatives),
+    exports: own exported,
     data: wasm_module.Segment(address: integers.from_integer(writer.data.start), own bytes),
   )
   let encoded = encoding.encode(module, include_names).map_error(fn(_) { linker.LinkError.TooLarge })?
-  Ok(Linked(bytes: own encoded, imports: if system is Wasm(Browser) { writer.bindings(module) } else { browser.Bindings.empty() }))
+  Ok(Linked(bytes: own encoded, imports: if system is Wasm(Browser) { bindings(writer.graph, writer.numbering.functions, writer.numbering.entries, module) } else { browser.Bindings.empty() }))
 }
