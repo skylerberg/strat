@@ -1,3 +1,4 @@
+use compilation
 use core
 use core.identity
 use core.types
@@ -12,78 +13,149 @@ use workspace
 type ProvidedSeeds(
   methods: List[identity.StableKey],
   value_types: List[identity.StableKey],
-  has_mutable: Bool,
 )
+
+fn collect_type_keys(type: types.Type, keys: mut List[identity.StableKey]) {
+  types.walk_type(type, fn(component) modifies keys {
+    if component is Named((definition, ..)) | Variants(applied: (definition, ..), ..) {
+      mut keys.push(definition.key)
+    }
+  })
+}
 
 fn list_provided_seeds(main: core.Definition) -> ProvidedSeeds {
   var methods: List[identity.StableKey] = []
   var value_types: List[identity.StableKey] = []
-  var has_mutable = false
-  walk.walk_body(walk.Reach.Run, fn(part) modifies methods, value_types, has_mutable {
+  walk.walk_body(walk.Reach.Run, fn(part) modifies methods, value_types {
     if part is Expression((kind: Provide(providers, ..), ..)) {
       for provider in providers {
-        if provider.receiver is Mutable(_) { has_mutable = true }
-        types.walk_type(provider.value.type, fn(component) modifies value_types {
-          if component is Named((definition, ..)) | Variants(applied: (definition, ..), ..) {
-            mut value_types.push(definition.key)
-          }
-        })
+        collect_type_keys(provider.value.type, mut value_types)
         for binding in provider.provides { mut methods.push(binding.method.key) }
       }
     }
   }, main)
-  ProvidedSeeds(own methods, own value_types, has_mutable)
+  ProvidedSeeds(own methods, own value_types)
 }
 
-fn provides_sinks(
-  store: mut database.Store, core_definitions: mut core.Program, methods: List[identity.StableKey],
+fn load_provider_inputs(
+  store: mut database.Store, core_definitions: mut core.Program, seeds: ProvidedSeeds,
 ) -> Result[Bool, kv.Error]
   can streams.Handles, panic, run_forever
 {
-  workspace.load_required(mut store, mut core_definitions, methods)?
-  let implemented: List[identity.StableKey] = methods.filter_map(fn(method) {
+  workspace.load_required(mut store, mut core_definitions, seeds.methods)?
+  let implemented: List[identity.StableKey] = seeds.methods.filter_map(fn(method) {
     let Some((kind: CapabilityMethod(implemented, ..), ..)) =
       core_definitions.functions.get(identity.DefinitionId.Function(method)) else { return None }
     Some(implemented.key)
   })
   workspace.load_required(mut store, mut core_definitions, implemented)?
-  Ok(implemented.any(fn(capability) {
+  let has_sink = implemented.any(fn(capability) {
     core_definitions.capabilities.get(identity.DefinitionId.Capability(capability)) is Some((body: Sink(..), ..))
-  }))
+  })
+  if !has_sink { return Ok(false) }
+  var type_seeds = copy seeds.value_types
+  for key in implemented {
+    if core_definitions.capabilities.get(identity.DefinitionId.Capability(key)) is Some(capability)
+      && capability.body.operation() is Some((parameters, ..))
+    {
+      for parameter in parameters { collect_type_keys(parameter.type.type, mut type_seeds) }
+    }
+  }
+  let type_required = mut store.list_type_requirements(type_seeds)?
+  workspace.load_required(mut store, mut core_definitions, type_required)?
+  Ok(true)
 }
 
 fn missing_input(id: own identity.DefinitionId) -> kv.Error {
   database.corrupt("Missing input of the sink check ${id.stable_key().to_string()}")
 }
 
+fn load_sink_summaries(
+  store: mut database.Store,
+  ids: List[identity.DefinitionId],
+  loaded: mut Set[identity.DefinitionId],
+  summaries: mut Map[identity.DefinitionId, sink_cycles.SinkSummary],
+) -> Result[Unit, kv.Error]
+  can streams.Handles, panic, run_forever
+{
+  var missing: List[identity.DefinitionId] = []
+  for id in ids {
+    if mut loaded.insert_new(id) { mut missing.push(id) }
+  }
+  if missing.is_empty() { return Ok(Unit) }
+  for row in mut store.list_sink_summaries(missing)? {
+    let summary: sink_cycles.SinkSummary = compilation.decode_blob(row.blob, "stored sink summary", row.definition_id)?
+    mut summaries.insert(row.definition_id, own summary)
+  }
+  Ok(Unit)
+}
+
 fn check_main(
   store: mut database.Store,
   core_definitions: mut core.Program,
   main: identity.DefinitionId.Function,
-  seeds: ProvidedSeeds,
   active_package_ids: List[UInt64],
 ) -> Result[Option[sink_cycles.SinkProblem], kv.Error]
   can streams.Handles, panic, run_forever
 {
-  if !(mut store.has_core_dependents(main.stable_key())?) {
-    let task_providers = if seeds.has_mutable {
-      mut store.filter_task_providers(main, active_package_ids)?
-    } else {
-      []
-    }
-    var narrow_seeds = copy seeds.methods
-    mut narrow_seeds.append_items(seeds.value_types)
-    for provider in task_providers { mut narrow_seeds.push(provider.stable_key()) }
-    let narrow_reached = mut store.list_run_requirements(narrow_seeds)?
-    workspace.load_required(mut store, mut core_definitions, narrow_reached)?
-    match sink_cycles.check_narrow(core_definitions, main, task_providers).map_error(missing_input)? {
-      Checked(problem) => return Ok(own problem)
-      NeedsFullProgram => {}
+  let Some(wiring) = sink_cycles.wire_main(core_definitions, main).map_error(missing_input)? else {
+    return Ok(None)
+  }
+  var loaded: Set[identity.DefinitionId] = []
+  var summaries: Map[identity.DefinitionId, sink_cycles.SinkSummary] = [:]
+  let cycle_members = mut store.list_core_cycle_members(main.stable_key())?
+  if !cycle_members.is_empty() {
+    load_sink_summaries(mut store, cycle_members, mut loaded, mut summaries)?
+    if sink_cycles.check_reentry(main, wiring, summaries) is Some(problem) {
+      return Ok(Some(own problem))
     }
   }
-  let reached = mut store.list_run_requirements([main.stable_key()])?
-  workspace.load_required(mut store, mut core_definitions, reached)?
-  sink_cycles.find_sink_problem(core_definitions, main).map_error(missing_input)
+  let task_providers = if wiring.has_mutable() {
+    mut store.filter_task_providers(main, active_package_ids)?
+  } else {
+    []
+  }
+  load_sink_summaries(mut store, task_providers, mut loaded, mut summaries)?
+  var pending = wiring.initial_definitions()
+  var needs_lambdas = wiring.has_carried()
+  for id in task_providers {
+    let Some(summary) = summaries.get(id) else { continue }
+    for scope in summary.task_scopes {
+      mut pending.append_items(scope.direct_callees)
+      if !scope.carried.is_empty() { needs_lambdas = true }
+    }
+  }
+  var lambdas_loaded = false
+  var lambdas: List[sink_cycles.LambdaSummary] = []
+  var explored: Set[identity.DefinitionId] = []
+  while !pending.is_empty() || (needs_lambdas && !lambdas_loaded) {
+    load_sink_summaries(mut store, pending, mut loaded, mut summaries)?
+    var next_pending: List[identity.DefinitionId] = []
+    for id in own pending {
+      if !mut explored.insert_new(id) { continue }
+      if summaries.get(id) is Some(summary) {
+        for callee in summary.direct_callees {
+          if !explored.contains(callee) { mut next_pending.push(callee) }
+        }
+      }
+    }
+    if needs_lambdas && !lambdas_loaded {
+      lambdas_loaded = true
+      let lambda_defs = mut store.filter_sink_lambdas(main, active_package_ids)?
+      load_sink_summaries(mut store, lambda_defs, mut loaded, mut summaries)?
+      for id in lambda_defs {
+        let Some(summary) = summaries.get(id) else { continue }
+        for value in summary.lambda_values {
+          for callee in value.direct_callees {
+            if !explored.contains(callee) { mut next_pending.push(callee) }
+          }
+          mut lambdas.push(copy value)
+        }
+      }
+    }
+    pending = own next_pending
+  }
+  Ok(sink_cycles.check_wiring(core_definitions, main, wiring, task_providers, summaries, lambdas))
 }
 
 public fn check_sinks(
@@ -102,11 +174,11 @@ public fn check_sinks(
   for main in unchecked {
     if !(main is Function(_)) { continue }
     let seeds = list_provided_seeds(core_definitions.find(main).expect("missing `main`"))
-    if seeds.methods.is_empty() || !provides_sinks(mut store, mut core_definitions, seeds.methods)? {
+    if seeds.methods.is_empty() || !load_provider_inputs(mut store, mut core_definitions, seeds)? {
       mut passed.push(main)
       continue
     }
-    let Some(described) = check_main(mut store, mut core_definitions, main, seeds, active_package_ids)? else {
+    let Some(described) = check_main(mut store, mut core_definitions, main, active_package_ids)? else {
       mut passed.push(main)
       continue
     }
