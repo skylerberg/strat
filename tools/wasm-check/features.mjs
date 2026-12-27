@@ -219,5 +219,12 @@ public fn intl_test() -> Bool can browser.format_number, browser.collate, browse
     browser.segment("en", "é🙂", browser.Granularity.Grapheme, 2) ==
       Ok([browser.Segment(start: 0, end: 2, word: false), browser.Segment(start: 2, end: 6, word: false)])
 }
+
+public fn device_test() -> Bool can browser.position, browser.gamepads, browser.share, browser.keep_awake, browser.release_wake, panic {
+  let place = browser.position(false, 1000).expect("position")
+  let lock = browser.keep_awake().expect("wake lock")
+  browser.release_wake(lock).is_ok() && place.latitude == 1.5 && place.altitude == None &&
+    browser.gamepads() is Ok(_) && browser.share("test", "text", "") is Err(Cancelled)
+}
 `
-export const featureExports = ['intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
