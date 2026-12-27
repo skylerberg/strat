@@ -133,13 +133,24 @@ active branch has a separate 8 MiB shadow stack. Bound the number of
 simultaneously suspended branches in a large fan-out. Use
 `tasks.suspend()` to give control back to the event loop during long work.
 
-To call JavaScript, declare a nonblocking foreign function from
+To call JavaScript, declare a foreign function from
 `"strat_application"` in a package with a `[foreign]` table. Declare
 `can system.foreign_io` unconditionally. The function can take read-only
 byte lists, booleans, integers and floats and return a scalar or
-`Unit`. The loader copies list arguments and validates integer results.
-Application imports must complete synchronously and cannot declare
-postconditions. Encapsulate the call in a capability provider to substitute
+`Unit`. The loader copies list arguments and validates scalar results.
+Application imports cannot declare postconditions. A `foreign nonblocking`
+function must complete synchronously. A `foreign fn` can suspend and
+receives an extra trailing `AbortSignal`. It can return a value or a
+Promise of that value. Its callers require JSPI even for an immediate
+answer. For `Unit`, return `undefined`.
+
+Check the signal before starting work. On cancellation, stop external
+effects and promptly return a valid result for the declared type. The
+Strat wrapper can use `tasks.is_cancelled()` to interpret that result.
+A callback that ignores cancellation can delay its group. A thrown
+exception, rejection or invalid result invalidates the instance.
+
+Encapsulate the call in a capability provider to substitute
 a fake in tests. For example, a drawing provider can submit one batch of
 commands per call.
 
