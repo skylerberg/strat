@@ -544,9 +544,12 @@ type Reading =
 
 The invariant applies whether constructing `Reading` or `Reading.Percent`.
 
-All variants share the sum's method namespace, and methods may restrict `self`
-(including `mut self` and `own self`) to a single variant (`self: Self.Move`)
-or a variant union (`self: Self.Move | Self.Stop`). Qualified calls use the
+Inside a type definition or method, `Self` names the enclosing type with its
+type arguments (so `Self.Move` refers to `Message.Move` in types and constructs
+a variant in expressions). All variants share the sum's method namespace, and
+methods may annotate `self` (placing any mode before `self`, as in
+`mut self: Self.Move` or `own self: Self.Move | Self.Stop`) to restrict the
+receiver to a variant, variant union, or refinement. Qualified calls use the
 sum's name (`Message.at_origin(movement)`).
 
 - **Widening and narrowing:** a variant widens freely to its sum type (except
