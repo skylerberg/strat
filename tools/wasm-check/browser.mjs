@@ -1,3 +1,4 @@
+import { checkCallbacks } from './callbacks.mjs'
 import { checkHandles } from './handles.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
@@ -228,6 +229,9 @@ try {
   const parallel = await left.parallel()
   const nested = await right.nested()
   const cancelled = await right.cancel_first()
+  const lookup = await import('./callback.mjs')
+  const queries = await lookup.instantiate(await fetch('./callback.wasm'), { lookup: async (x, signal) => signal.aborted ? 0 : x })
+  if (await queries.query(3.25) !== 3.25) throw new Error('Async application import')
   const handles = await import('./delayed.mjs')
   const counter = await handles.instantiate(await fetch('./delayed.wasm'))
   const app = counter.App.new(4, 'app')
@@ -259,6 +263,8 @@ async function chromium() {
       case '/': return send('text/html', page)
       case '/other': return send('application/octet-stream', Buffer.from([4, 5]))
       case '/data': return send('application/octet-stream', Buffer.from([1, 2, 3]))
+      case '/callback.mjs': return send('text/javascript', readFileSync(file('_build/callbacks/callback.mjs')))
+      case '/callback.wasm': return send('application/wasm', readFileSync(file('_build/callbacks/callback.wasm')))
       case '/delayed.mjs': return send('text/javascript', readFileSync(file('_build/handles/delayed.mjs')))
       case '/delayed.wasm': return send('application/wasm', readFileSync(file('_build/handles/delayed.wasm')))
       case '/async.mjs': return send('text/javascript', readFileSync(file('async.mjs')))
@@ -441,6 +447,16 @@ try {
   const handles = file('_build/handles')
   mkdirSync(handles, { recursive: true })
   await checkHandles(compiler, handles)
+  const callbacksDirectory = file('_build/callbacks')
+  mkdirSync(callbacksDirectory, { recursive: true })
+  await checkCallbacks(compiler, callbacksDirectory)
+  writeFileSync(file('callback.mts'), `
+    import { instantiate } from './_build/callbacks/callback.mjs'
+    const api = await instantiate(new ArrayBuffer(0), { lookup: async (x, signal) => signal.aborted ? 0 : x })
+    const answer: Promise<number> = api.query(1)
+    const id: number = api.identity(2)
+  `)
+  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022', file('callback.mts')], { stdio: 'inherit' })
   await chromium()
   checkStack()
   writeFileSync(file('root.tests.strat'), `
