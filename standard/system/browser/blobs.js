@@ -3,10 +3,11 @@
     for (const close of entry.readers) close()
     if (entry.url) URL.revokeObjectURL(entry.url)
   })
-  function registerBlob(blob, owner) {
+  function registerBlob(blob, owner, created) {
     const entry = { blob, owner, readers: new Set() }
     const id = blobs.add(entry)
     if (id < 0) return id
+    created?.push(id)
     if (owner) entry.detach = onRemoval(owner, () => blobs.close(id))
     return [unsigned(id), unsigned(blob.size)]
   }

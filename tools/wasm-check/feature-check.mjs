@@ -41,6 +41,21 @@ export async function checkFeatures(check) {
     root.append(editor, control, document.createElement('section'))
     check(await api.edit_test() && root.children[1] === control, 'hydrate, edit and clone into a shadow root')
     check(await api.detach() && !root.childNodes.length, 'release hydrated root')
+    const form = document.createElement('form')
+    const input = document.createElement('input')
+    input.name = 'query'
+    input.defaultValue = 'initial'
+    input.value = 'edited'
+    form.append(input)
+    root.append(form)
+    let submitted = false
+    form.onsubmit = event => { submitted = !event.defaultPrevented; event.preventDefault() }
+    check(await api.form_test() && submitted && input.value === 'initial', 'validation, data, submit and reset')
+    check(await api.detach() && await api.history_test(), 'history bytes and page state')
+    history.replaceState(null, '', '/')
+    const offline = api.watch()
+    dispatchEvent(new Event('offline'))
+    check(await offline, 'window subscription')
   } finally {
     lifetime.abort()
     root.remove()
