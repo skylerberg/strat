@@ -283,5 +283,39 @@ public fn offline_samples() -> Bool can browser.offline_audio, browser.audio_com
   browser.close_audio(context).is_ok() && samples.length() == 64 && samples[0] == 0.0 &&
     samples[16] > 0.49 && samples[16] < 0.51 && samples[48] == 1.0
 }
+
+public fn codec_test() -> Bool can browser.codec_supported, browser.open_codec, browser.offscreen, browser.draw_offscreen,
+  browser.snapshot, browser.video_frame, browser.submit_frame, browser.submit_packet, browser.flush_codec,
+  browser.next_codec, browser.close_codec, browser.reset_codec, browser.codec_info, browser.close_frame, browser.video_info,
+  browser.close_bitmap, browser.close_offscreen, panic {
+  let config = browser.CodecConfig.VideoEncoder(codec: "vp8", width: 16, height: 16, bitrate: 100000, frame_rate: 30.0)
+  if browser.codec_supported(config) != Ok(true) { return false }
+  let encoder = browser.open_codec(config, false).expect("encoder")
+  let decoder = browser.open_codec(browser.CodecConfig.VideoDecoder(codec: "vp8", description: []), false).expect("decoder")
+  let canvas_id = browser.offscreen(16, 16).expect("canvas")
+  browser.draw_offscreen(canvas_id, [canvas.Command.BeginPath]).expect("draw")
+  let image = browser.snapshot(canvas_id).expect("snapshot")
+  for timestamp in [0.0, 1000.0] {
+    let frame = browser.video_frame(image, timestamp, None).expect("frame")
+    browser.submit_frame(encoder, frame, true).expect("encode")
+    browser.close_frame(frame).expect("release")
+  }
+  browser.flush_codec(encoder).expect("flush encoder")
+  for _ in 0..2 {
+    let Ok(Encoded(packet)) = browser.next_codec(encoder) else { return false }
+    browser.submit_packet(decoder, packet).expect("decode")
+  }
+  browser.flush_codec(decoder).expect("flush decoder")
+  for timestamp in [0.0, 1000.0] {
+    let Ok(Decoded(frame)) = browser.next_codec(decoder) else { return false }
+    let info = browser.video_info(frame).expect("metadata")
+    if info.timestamp_us != timestamp || info.width != 16 { return false }
+    browser.close_frame(frame).expect("close frame")
+  }
+  browser.reset_codec(encoder).expect("reset")
+  let info = browser.codec_info(encoder).expect("encoder info")
+  browser.close_codec(encoder).is_ok() && browser.close_codec(decoder).is_ok() &&
+    browser.close_bitmap(image).is_ok() && browser.close_offscreen(canvas_id).is_ok() && info.state == "unconfigured"
+}
 `
-export const featureExports = ['offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

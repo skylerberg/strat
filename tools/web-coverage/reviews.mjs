@@ -61,13 +61,6 @@ partial('RTCDataChannel', 'send', 'post', 'Bounded byte messages, no text or Blo
 partial('RTCDataChannel', '@message @close @error', 'next_message', 'A byte queue with terminal errors replaces the DOM event objects.')
 bound('RTCDataChannel', 'close', 'close_port', 'Closes the underlying data channel.')
 
-for (const [owner, operation, method] of [
-  ['VideoEncoder', 'encode', 'encode_frame'],
-  ['VideoDecoder', 'decode', 'decode_frame'],
-]) {
-  partial(owner, 'constructor configure ' + operation, method, 'One keyframe and codec string per call. No persistent codec queue.')
-}
-partial('VideoFrame', 'constructor', 'encode_frame', 'Constructs an internal frame from a Bitmap with a fixed timestamp.')
 
 partial('AudioContext', 'constructor', 'open_audio', 'Default context options.')
 bound('AudioContext', 'resume suspend', 'run_audio', 'The running flag chooses the operation and awaits completion.')
@@ -163,15 +156,12 @@ partial('USBDevice', 'close', 'close_device', 'Initiates close and releases the 
 }
 
 {
-  const reason = "No persistent codec or frame handle exposes this member."
-  missing('VideoEncoder', 'state encodeQueueSize ondequeue flush reset close isConfigSupported @dequeue', reason)
-  missing('VideoDecoder', 'state decodeQueueSize ondequeue flush reset close isConfigSupported @dequeue', reason)
-  missing('AudioEncoder', 'constructor state encodeQueueSize ondequeue configure encode flush reset close isConfigSupported', reason)
-  missing('AudioEncoder', '@dequeue', reason)
-  missing('AudioDecoder', 'constructor state decodeQueueSize ondequeue configure decode flush reset close isConfigSupported', reason)
-  missing('AudioDecoder', '@dequeue', reason)
-  missing('VideoFrame', 'format codedWidth codedHeight codedRect visibleRect rotation flip displayWidth displayHeight duration', reason)
-  missing('VideoFrame', 'timestamp colorSpace metadata allocationSize copyTo clone close', reason)
+  const reason = "No independent property binding for this member."
+  missing('VideoEncoder', 'ondequeue', reason)
+  missing('VideoDecoder', 'ondequeue', reason)
+  missing('AudioEncoder', 'ondequeue', reason)
+  missing('AudioDecoder', 'ondequeue', reason)
+  missing('VideoFrame', 'colorSpace metadata', reason)
 }
 
 {
@@ -224,3 +214,41 @@ partial('AudioNode', 'connect disconnect', 'audio_command', 'Indexed node routin
 partial('AudioParam', 'value automationRate defaultValue minValue maxValue', 'parameter_info', 'Inspect supported parameters and change value and rate with automate.')
 partial('AudioParam', 'exponentialRampToValueAtTime setTargetAtTime setValueCurveAtTime cancelAndHoldAtTime', 'automate', 'Automation is limited to parameters selected by AudioParameter.')
 partial('AudioScheduledSourceNode', '@ended', 'next_audio', 'An ended notice identifies the managed source.')
+partial('AudioEncoder', 'constructor configure', 'open_codec', 'Persistent typed configuration with selected codec options.')
+partial('AudioEncoder', 'encode', 'submit_frame', 'Bounded input queue and managed output.')
+bound('AudioEncoder', 'state encodeQueueSize', 'codec_info', 'Reports current state and queue depth.')
+partial('AudioEncoder', 'isConfigSupported', 'codec_supported', 'Returns the supported flag for the typed configuration.')
+partial('AudioEncoder', '@dequeue', 'next_codec', 'Optional coalesced notice.')
+bound('AudioEncoder', 'reset', 'reset_codec', 'Discards pending work and unclaimed outputs.')
+bound('AudioEncoder', 'close', 'close_codec', 'Explicit release.')
+bound('AudioEncoder', 'flush', 'flush_codec', 'Await completion of submitted work.')
+partial('AudioDecoder', 'constructor configure', 'open_codec', 'Persistent typed configuration with selected codec options.')
+partial('AudioDecoder', 'decode', 'submit_packet', 'Bounded input queue and managed output.')
+bound('AudioDecoder', 'state decodeQueueSize', 'codec_info', 'Reports current state and queue depth.')
+partial('AudioDecoder', 'isConfigSupported', 'codec_supported', 'Returns the supported flag for the typed configuration.')
+partial('AudioDecoder', '@dequeue', 'next_codec', 'Optional coalesced notice.')
+bound('AudioDecoder', 'reset', 'reset_codec', 'Discards pending work and unclaimed outputs.')
+bound('AudioDecoder', 'close', 'close_codec', 'Explicit release.')
+bound('AudioDecoder', 'flush', 'flush_codec', 'Await completion of submitted work.')
+partial('VideoEncoder', 'constructor configure', 'open_codec', 'Persistent typed configuration with selected codec options.')
+partial('VideoEncoder', 'encode', 'submit_frame', 'Bounded input queue and managed output.')
+bound('VideoEncoder', 'state encodeQueueSize', 'codec_info', 'Reports current state and queue depth.')
+partial('VideoEncoder', 'isConfigSupported', 'codec_supported', 'Returns the supported flag for the typed configuration.')
+partial('VideoEncoder', '@dequeue', 'next_codec', 'Optional coalesced notice.')
+bound('VideoEncoder', 'reset', 'reset_codec', 'Discards pending work and unclaimed outputs.')
+bound('VideoEncoder', 'close', 'close_codec', 'Explicit release.')
+bound('VideoEncoder', 'flush', 'flush_codec', 'Await completion of submitted work.')
+partial('VideoDecoder', 'constructor configure', 'open_codec', 'Persistent typed configuration with selected codec options.')
+partial('VideoDecoder', 'decode', 'submit_packet', 'Bounded input queue and managed output.')
+bound('VideoDecoder', 'state decodeQueueSize', 'codec_info', 'Reports current state and queue depth.')
+partial('VideoDecoder', 'isConfigSupported', 'codec_supported', 'Returns the supported flag for the typed configuration.')
+partial('VideoDecoder', '@dequeue', 'next_codec', 'Optional coalesced notice.')
+bound('VideoDecoder', 'reset', 'reset_codec', 'Discards pending work and unclaimed outputs.')
+bound('VideoDecoder', 'close', 'close_codec', 'Explicit release.')
+bound('VideoDecoder', 'flush', 'flush_codec', 'Await completion of submitted work.')
+partial('VideoFrame', 'constructor', 'video_frame', 'Bitmap input with timestamp and optional duration.')
+bound('VideoFrame', 'format codedWidth codedHeight codedRect visibleRect displayWidth displayHeight duration timestamp', 'video_info', 'Metadata snapshot for a managed video frame.')
+partial('VideoFrame', 'rotation flip', 'video_info', 'Defaults to identity when unavailable.')
+partial('VideoFrame', 'allocationSize copyTo', 'frame_bytes', 'Bounded RGBA output only.')
+bound('VideoFrame', 'clone', 'clone_frame', 'Independent frame lifetime.')
+bound('VideoFrame', 'close', 'close_frame', 'Explicit release.')

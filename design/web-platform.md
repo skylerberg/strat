@@ -34,11 +34,11 @@ They are not a platform-wide conformance score.
 | WebGPU | 1 | 5 | 37 |
 | WebGL 1 and 2 | 1 | 50 | 199 |
 | WebRTC | 2 | 13 | 78 |
-| WebCodecs | 0 | 7 | 55 |
+| WebCodecs | 31 | 25 | 6 |
 | Web Audio | 10 | 49 | 11 |
 | WebTransport | 3 | 13 | 6 |
 | WebUSB | 0 | 7 | 31 |
-| **Total** | **17** | **144** | **417** |
+| **Total** | **48** | **162** | **368** |
 
 ### Implementation sequence
 
@@ -162,3 +162,7 @@ Use `accept_body` and `accept_stream` to pull incoming streams. An end to the in
 ## Offline audio
 
 Create a graph with `offline_audio`. Schedule nodes and parameter curves against the context clock, then call `render_audio` once to store the result under a clip ID. Read at most 65,536 Float32 samples from one channel per call. A context accepts up to 16,777,216 samples across channels. Poll for audio notices before starting playback if you need notifications. Stop using a context after closing it.
+
+## Persistent codecs
+
+Check the configuration before opening a codec. Submit frames or encoded packets, and poll or await outputs. Timestamps use microseconds. A queue with 64 pending inputs returns `Busy`. Drain output during long jobs. Output is bounded by 256 items, 16 MiB of encoded data and the instance limit of 128 frames. Close each received frame independently. Reset discards unclaimed output and requires reconfiguration. Flush completes submitted work without releasing the codec. Packet descriptions can initialize a decoder. Pass the description when configuring it. The decoder does not automatically reconfigure on submission.
