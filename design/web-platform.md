@@ -15,6 +15,53 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | Internationalization | Formatting, collation, plural categories and segmentation | Locale-specific application policy |
 | Diagnostics | User, resource, navigation and paint timing, performance observations | Browser-specific entry details |
 
+## Standards audit
+
+Run the [local inventory tool](../tools/web-coverage/README.md) to search
+the reference declarations and compare them with the library. The
+baseline for `8b527fa1be` uses `@webref/idl` 3.88.3 and `@webref/events`
+1.30.1. It contains 349 IDL sources, 2,854 named definitions and 13,996
+member groups and event targets.
+
+The first review covers 29 selected interfaces and mixins across seven
+families. It counts constructors, methods, attributes and target events.
+Overloads share one row. The remaining 13,418 inventory rows are
+unreviewed. These figures measure the scope of the manual audit.
+They are not a platform-wide conformance score.
+
+| Selected declarations | Bound | Partial | Missing |
+|---|---:|---:|---:|
+| WebGPU | 1 | 5 | 37 |
+| WebGL 1 and 2 | 1 | 50 | 199 |
+| WebRTC | 2 | 13 | 78 |
+| WebCodecs | 0 | 7 | 55 |
+| Web Audio | 5 | 16 | 49 |
+| WebTransport | 0 | 6 | 16 |
+| WebUSB | 0 | 7 | 31 |
+| **Total** | **9** | **104** | **465** |
+
+### Next implementation slices
+
+1. **WebTransport.** Reuse the body, destination and subscription types
+   for incoming streams, unidirectional streams, datagrams and closure
+   details. Test message boundaries, backpressure and shutdown with
+   active readers.
+2. **Web Audio and WebCodecs.** Add offline rendering and automation
+   curves, then persistent codec queues with explicit flush, reset and
+   frame release. Test with deterministic samples and timestamps.
+3. **WebRTC.** Expose connection and ICE state, candidates, transceivers
+   and statistics. Exercise negotiation between two local peers.
+4. **WebGL and WebGPU.** Add resource queries and lifecycle operations
+   before general pipeline and texture APIs. Check known pixel and
+   buffer results as well as resource release.
+5. **WebUSB.** Add descriptor access, alternate interfaces, control and
+   isochronous transfers with separate permission checks and explicit
+   transfer status. Keep hardware verification separate from CI.
+
+Each slice should update the [review ledger](../tools/web-coverage/reviews.mjs)
+and include tests for its public behavior. Keep host code in the
+standard library and verify that unrelated applications omit it.
+
 ## Workers and communication
 
 Register trusted same-origin module URLs by name under `modules` in the factory options. The host controls the worker entry point and the capabilities supplied to its own instance. No callbacks, DOM root, namespace or Wasm memory are inherited. The [example bootstrap](../tools/wasm-check/worker-entry.mjs) loads a Strat module for both worker kinds.
