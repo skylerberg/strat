@@ -3,12 +3,15 @@
     for (const close of entry.readers) close()
     if (entry.url) URL.revokeObjectURL(entry.url)
   })
-  function storeBlob(blob, owner) {
+  function registerBlob(blob, owner) {
     const entry = { blob, owner, readers: new Set() }
     const id = blobs.add(entry)
     if (id < 0) return id
     if (owner) entry.detach = onRemoval(owner, () => blobs.close(id))
-    return supply(active, [unsigned(id), unsigned(blob.size)])
+    return [unsigned(id), unsigned(blob.size)]
+  }
+  function storeBlob(blob, owner) {
+    return supply(active, registerBlob(blob, owner))
   }
   host.web_blob_create = (address, size, mime, length) => {
     if (!globalThis.Blob) return unsupported

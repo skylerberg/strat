@@ -70,7 +70,7 @@ export async function checkPolling(sync, root, check, until) {
 }
 
 export async function checkWaits(api, root, check) {
-  check(api.mount_observers(), 'mount asynchronous observers')
+  check(await api.mount_observers(), 'mount asynchronous observers')
   const observed = root.firstChild.firstChild
   const resize = api.resize()
   check(await resize.wait() === 'initial', 'wait for resize')
@@ -83,7 +83,7 @@ export async function checkWaits(api, root, check) {
   const interrupted = changes.wait()
   check(await changes.stop() && await interrupted === 'closed', 'unsubscribe wakes observer')
   const removed = resize.wait()
-  check(api.remove_container() && await removed === 'closed', 'removal wakes observer')
+  check(await api.remove_container() && await removed === 'closed', 'removal wakes observer')
   changes.dispose()
   resize.dispose()
   api.stop()
