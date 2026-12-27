@@ -323,64 +323,23 @@ environment allocation.
 
 ## Persistent storage and tasks
 
-Keep [function carriers](type_properties/root.strat) through generic
-substitution. Preserve today's `Storable` rejection for erased functions
-until the following obligations have a sound representation. Ordinary
-returns, records and collections do not require a blanket change to
-`Storable`.
+The [storage qualifier](../GUIDE.md#storable-closures) records the
+environment guarantee in the function type. A generic relay can
+forward an `own fn once storable()` to a channel without inspecting the
+producer. An `own fn once()` can borrow a local and fails the bound.
 
-A function entering persistent storage must own its environment, contain
-no loans to transient storage and satisfy the storage requirements of
-every runtime field recursively. A captureless function qualifies.
-A heap closure owning a record with a view into a local fails.
-A closure owning another closure inherits its dependencies.
+The checker verifies every runtime capture at construction. The
+ownership pass selects independent storage for a nonempty qualified
+environment. A qualified function carries no external loan. Its
+[carrier](type_properties/root.strat) still records invocation and
+result dependence for cost accounting and borrow analysis.
 
-Prove the requirement where a value enters a `Storable` abstraction,
-including generic arguments, constructors, field replacement, mutable
-callbacks, returned values and writes through aliases. Preserve the
-guarantee through opaque calls and separate compilation. A generic
-body can rely on its declared bound without seeing its callers.
-
-Start with a conservative rule for concrete calls. Use the existing
-carrier flow to require evidence for every function component of a
-value supplied under a storage bound. At construction establish that
-evidence from the owned fields and their bounds. Require it on every
-incoming path at a join. Transfer it on moves and preserve it through
-a generic parameter with the bound. Treat an opaque function input
-without such a guarantee as unknown. A missing dependency in a flow
-summary cannot establish ownership. A successful persistent transfer
-also forces any nonempty environment to outlive the sender's frame.
-
-Use these two witnesses to decide whether existing contracts suffice.
-
-```text
-fn publish[T: Storable](queue: Channel[T], message: own T) { ... }
-fn relay(queue: Channel[fn once()], work: own fn once()) { ... }
-```
-
-The call site of `publish` must distinguish an owned job from a borrowed job
-with the same signature. The body of `relay` must establish the same
-guarantee for its erased input or reject the send. Also check a generic
-writer that installs a borrowed job in an existing slot. Checking only
-the allocation site or only the initial constructor is insufficient.
-
-Require exclusive ownership transfer for a one-shot job sent through
-[Channel](../standard/tasks.strat). Test receipt, closed channels,
-queued discard and cancellation. A scoped callback passed to
-`Cell.update` need only survive the call. The value installed in the
-cell must survive independently. Keep mutable repeatable functions
-out of unrestricted shared storage until invocation through aliases of
-`Shared.value` is proven safe. Test two independently obtained views of
-the same shared value. Audit cycles through cells and channels before
-promising deterministic release of queued callbacks.
-
-If the existing signature cannot express the required guarantee,
-keep that transfer rejected. Submit the witnesses, ownership traces
-and smallest necessary correction for lead approval under the
-[Core decisions](CORE_DECISIONS.md). Do not encode a missing type
-distinction in an auxiliary table. Task transfer is a separate release
-gate. The earlier slices make no promise that an arbitrary function
-satisfies `Storable`.
+The [task APIs](../standard/tasks.strat) use the existing `Storable`
+bound. A repeatable handler can run through multiple shared views, so
+qualification excludes `modifies captures`. A one-shot invocation
+requires the owner. A scoped callback passed to `Cell.update` can
+borrow a local during the call. Every replacement must satisfy the
+cell's declared type.
 
 ## Delivery and regression coverage
 
@@ -438,7 +397,7 @@ and discard. Keep existing one-shot second-call failures.
 
 ### 4. Admit proven persistent transfers
 
-Resolve the two storage witnesses before enabling channel messages.
+Exercise the [relay](../integration-tests/codegen/storable/relay/) across a package boundary.
 Check both direct and generic sends, an aggregate containing a job,
 a carried view hidden in an owned field, a borrowed conversion and
 replacement through a mutable alias. Require negative cases to fail
