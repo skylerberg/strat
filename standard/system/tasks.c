@@ -20,7 +20,16 @@ void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, 
   strat_runtime_install_hooks(&hooks);
 }
 
-bool start_thread(strat_callback_nothing body) {
+static strat_callback_nothing threads[3];
+
+void install_threads(strat_callback_nothing worker, strat_callback_nothing monitor, strat_callback_nothing event_poller) {
+  threads[0] = worker;
+  threads[1] = monitor;
+  threads[2] = event_poller;
+}
+
+bool start_thread(uint64_t role) {
+  strat_callback_nothing body = threads[role];
   pthread_t thread;
   return pthread_create(&thread, NULL, (void *(*)(void *))body.call, body.context) == 0 && pthread_detach(thread) == 0;
 }
