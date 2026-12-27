@@ -33,16 +33,17 @@ with diagnostics.
 ### Contents
 
 1. [Toolchain and Basics](#1-toolchain-and-basics)
-2. [Ownership and Views](#2-ownership-and-views)
-3. [Types, Invariants, and Pattern Matching](#3-types-invariants-and-pattern-matching)
-4. [Contracts, Termination, and Testing](#4-contracts-termination-and-testing)
-5. [Error Handling and Capabilities](#5-error-handling-and-capabilities)
-6. [Packages, Modules, and Collections](#6-packages-modules-and-collections)
-7. [Generics and Bounds](#7-generics-and-bounds)
-8. [Lambdas and Function Types](#8-lambdas-and-function-types)
-9. [Concurrency](#9-concurrency)
-10. [Proof Engineering and Cost Bounds](#10-proof-engineering-and-cost-bounds)
-11. [Calling C](#11-calling-c)
+2. [Types, Invariants, and Pattern Matching](#2-types-invariants-and-pattern-matching)
+3. [Ownership and Views](#3-ownership-and-views)
+4. [Collections](#4-collections)
+5. [Contracts and Termination](#5-contracts-and-termination)
+6. [Error Handling, Capabilities, and Testing](#6-error-handling-capabilities-and-testing)
+7. [Packages and Modules](#7-packages-and-modules)
+8. [Generics, Reflection, and SIMD](#8-generics-reflection-and-simd)
+9. [Lambdas and Function Types](#9-lambdas-and-function-types)
+10. [Concurrency](#10-concurrency)
+11. [Proof Engineering and Cost Bounds](#11-proof-engineering-and-cost-bounds)
+12. [Calling C](#12-calling-c)
 
 Appendix: [The strat Command](#appendix-the-strat-command).
 
@@ -97,8 +98,7 @@ Run `strat check` to verify, `strat test` to run tests, `strat run` to build
 and run, `strat build` for a release binary, and `strat-show PATH` to inspect
 signatures. Single-file programs need no manifest: `strat run hello.strat`
 checks, builds, and runs the file directly, and `check`, `build`, `test`, and
-`install` accept a `.strat` file the same way. See the
-[Appendix](#appendix-the-strat-command) for all commands and flags.
+`install` accept a `.strat` file the same way.
 
 ### Diagnostics
 
@@ -129,6 +129,8 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 - **Unused non-`Unit` expression values** are errors (use `let _ = expr` to
   discard explicitly). `strat-lint` reports unused bindings, imports,
   capabilities, dependencies, unreachable code, and `todo` holes.
+- `test "name" { ... }` defines a test run by `strat test`, using `assert` to
+  check conditions.
 
 A top-level `let` declares a compile-time constant with an explicit type,
 evaluated into static data from a pure, terminating expression. During constant
@@ -176,7 +178,7 @@ type. An empty collection requires an expected type, as in
 | `Float32`, `Float64` | IEEE 754 floats (never panic: `/ 0.0` produces infinity/NaN); default `Float64` |
 | `Bool` | `true` or `false`; no implicit truthiness |
 | `Character` | Unicode scalar value; tagged literal `Character"é"` |
-| `String` | UTF-8 text; `"${expr}"` interpolation; no `+` operator ([Chapter 6](#strings)) |
+| `String` | UTF-8 text; `"${expr}"` interpolation; no `+` operator |
 | `Unit` | Single value `Unit`; the return type when `->` is omitted |
 | `Never` | Uninhabited type of diverging expressions (`return`, `break`, `continue`) |
 | `Array[Element, count]` | Fixed-size inline array; literal `[a, b, c]` when an array type is expected |
@@ -316,207 +318,7 @@ test "functions and control flow" {
 }
 ```
 
-## 2. Ownership and Views
-
-Every variable owns its value, and no two names alias a mutable value. Values
-are freed when their owner goes out of scope. There is no garbage collector, no
-stored references, and no lifetime annotations.
-
-### Copying and moving
-
-The compiler infers copying from a type's runtime fields. A generic function
-can require `Plain` or `Copyable` when it needs to copy a value.
-
-- **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
-  `Character`, and records/sum types/arrays built solely from `Plain` types).
-  `Plain` values copy implicitly.
-- **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
-  containing them). Write `copy value` to copy one explicitly.
-- **Non-`Copyable`**: unique resources such as open file handles.
-
-The prefix in `copy item.name` copies the field; use `(copy item).name` to
-copy the record first.
-
-Storing a value in a `var`, an `own` parameter, a record field, a collection
-element, or a return value requires ownership. A temporary such as a literal
-or call result already provides an owned value, and a field of a fresh owned
-record transfers directly. For a non-`Plain` place (a variable, field, or
-element), write `own` to move the value or `copy` to copy it.
-
-```strat
-fn collect_names(first: own String, second: own String) -> List[String] {
-  var names: List[String] = []
-  mut names.push(own first)
-  mut names.push(own second)
-  names
-}
-
-test "copy and move" {
-  var first: List[Int64] = [1, 2]
-  var second = copy first
-  mut second.push(3)
-  assert first == [1, 2] && second == [1, 2, 3]
-  assert collect_names("Ada", second: "Grace") == ["Ada", "Grace"]
-}
-```
-
-### Parameter modes
-
-Every parameter has one of three modes, repeated at the call site for every
-place passed:
-
-| Parameter | Call site | Semantics |
-|---|---|---|
-| `items: List[Int64]` | `has_negative(items)` | Read-only view, zero copy |
-| `items: mut List[Int64]` | `reset(mut items)` | Exclusive in-place mutation |
-| `item: own String` | `keep(own item)` | Takes ownership from caller |
-
-A read-only `List` parameter accepts a `List`, literal, or slice
-(`numbers[1..]`, or `array[..]` for an `Array`). A `mut` parameter
-accepts a slice (`mut numbers[1..]`, `mut array[..]`) when the function's
-`modifies numbers[..]` contract guarantees its length does not change ([Chapter
-4](#preconditions-postconditions-and-modifies)). A mode keyword applies to the
-longest leading place: `mut config.servers.sort()` passes `config.servers` as
-`mut`.
-
-```strat
-fn has_negative(numbers: List[Int64]) -> Bool {
-  for number in numbers {
-    if number < 0 {
-      return true
-    }
-  }
-  false
-}
-
-fn reset(numbers: mut List[Int64]) {
-  for number in mut numbers {
-    number = 0
-  }
-}
-
-test "parameter modes" {
-  var numbers = [3, -4, 5]
-  assert has_negative(numbers) && !has_negative(numbers[2..])
-  reset(mut numbers)
-  assert numbers == [0, 0, 0]
-}
-```
-
-### Views and mutable borrows
-
-A read-only argument or a `let` binding copies a `Plain` value unless its type
-contains an array. For example, reading an integer from a list leaves the list
-free to change. A read of the list itself borrows its storage. Slices are
-*views* of their owner. Write `view T` when returning a view from a function or
-storing one in a record field or `var` (`view List[Int64]`, `view String`).
-
-A record or list can own storage and carry views at the same time. A copy
-owns its own storage and retains the dependencies of each copied view.
-For example, copying a record with a `String` and a `view String` copies
-the owned string and keeps the view tied to its original owner.
-
-Two rules prevent use-after-free and dangling views:
-
-1. **While a view is live (until its last use), its owner cannot be mutated or
-   moved.**
-2. **A view cannot outlive its owner.** A function can return a view only of
-   values viewed by its parameters.
-
-A `let` or `var` viewing a temporary (`let middle = make_list()[1..4]`) extends
-the temporary's lifetime to the end of the block.
-
-```strat
-fn tail(items: List[Int64]) -> view List[Int64]
-  requires items.length() > 0
-{
-  items[1..]
-}
-
-fn first_name(names: List[String]) -> Option[String] {
-  match names.get(0) {
-    Some(name) => Some(copy name)
-    None => None
-  }
-}
-
-test "views" {
-  let items = [1, 2, 3, 4]
-  assert items[1..3] == [2, 3]
-  assert tail(items) == [2, 3, 4]
-  assert first_name(["Ada", "Grace"]) == Some("Ada")
-}
-```
-
-#### Returning mutable borrows
-
-Methods that expose mutable access to a part return a *mutable borrow* `mut T`
-or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
-`Map.get_or_insert`).
-
-- **Using a mutable borrow:** mutate the result directly or bind it with `let`
-  (such as `let Some(entry) = mut map.get_mut(key) else { return }`). The
-  borrowed owner stays exclusively locked until the borrow's last use.
-- **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
-  or `mut` parameter, and cannot escape its owner. A mutable borrow of a slice
-  permits element changes without changing its length.
-- **Narrowing borrow sources (`views`):** by default, a returned view or
-  mutable borrow borrows every eligible input. Add `views self`,
-  `views self.field`, `views in source`, or `views nothing` to restrict what
-  the result may borrow, leaving other inputs free to mutate.
-- **Postconditions:** in `ensures`, `result` is the initial value of the
-  borrowed place, `final(result)` is its value when the borrow ends, and `self`
-  is the owner's state after the borrow ends.
-
-```strat
-type Item(name: String, count: UInt64)
-type Shelf(items: List[Item])
-
-fn Shelf.first_item(mut self) -> mut Item
-  requires self.items.length() > 0
-  ensures self.items.length() == old(self.items.length())
-{
-  mut self.items[0]
-}
-
-test "returning a mutable borrow" {
-  var shelf = Shelf(items: [Item(name: "pen", count: 1)])
-  let item = mut shelf.first_item()
-  item.count = 5
-  assert shelf.items[0].count == 5
-}
-```
-
-### Moving out of places and `match own`
-
-You may move a field out of a value or move out of a `mut` parameter with `own`,
-provided it is reinitialized before use or return (`Option.take` uses this).
-
-Patterns bind views of the scrutinee's fields by default. Write `match own`,
-`if own x is ...`, or `let own ... else` to move fields out of an owned
-scrutinee:
-
-```strat
-type Entry =
-  | Empty
-  | Named(name: String, count: UInt64)
-
-fn into_name(entry: own Entry) -> Option[String] {
-  match own entry {
-    Empty => None
-    Named(name, ..) => Some(own name)
-  }
-}
-
-test "moving out of places and scrutinees" {
-  var slot = Some("draft")
-  assert mut slot.take() == Some("draft") && slot == None
-  assert into_name(Entry.Named(name: "Ada", count: 1)) == Some("Ada")
-  assert into_name(Entry.Empty) == None
-}
-```
-
-## 3. Types, Invariants, and Pattern Matching
+## 2. Types, Invariants, and Pattern Matching
 
 ### Records and tuples
 
@@ -591,10 +393,12 @@ test "records and invariants" {
 
 ### Methods
 
-Methods are named `Type.method` in the type's module. A method taking `self`,
-`mut self`, or `own self` is called with dot syntax (`frame.area()`) or
-qualified (`Rectangle.area(frame)`). A method without `self` is an associated
-function such as `Rectangle.square(10)`. Methods and member constants share one namespace on their type.
+Methods are named `Type.method` in the type's module. A method taking `self`
+(read-only), `mut self` (in-place mutation), or `own self` (takes ownership) is
+called with dot syntax (`frame.area()`, `mut frame.rotate()`) or qualified
+(`Rectangle.area(frame)`). A method without `self` is an associated function
+such as `Rectangle.square(10)`. Methods and member constants share one
+namespace on their type.
 
 ```strat
 use standard.numbers.integers
@@ -839,7 +643,383 @@ test "named refinements" {
 }
 ```
 
-## 4. Contracts, Termination, and Testing
+## 3. Ownership and Views
+
+Every variable owns its value, and no two names alias a mutable value. Values
+are freed when their owner goes out of scope. There is no garbage collector, no
+stored references, and no lifetime annotations.
+
+### Copying and moving
+
+The compiler infers copying from a type's runtime fields. A generic function
+can require `Plain` or `Copyable` when it needs to copy a value.
+
+- **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
+  `Character`, and records/sum types/arrays built solely from `Plain` types).
+  `Plain` values copy implicitly.
+- **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
+  containing them). Write `copy value` to copy one explicitly.
+- **Non-`Copyable`**: unique resources such as open file handles.
+
+The prefix in `copy item.name` copies the field; use `(copy item).name` to
+copy the record first.
+
+Storing a value in a `var`, an `own` parameter, a record field, a collection
+element, or a return value requires ownership. A temporary such as a literal
+or call result already provides an owned value, and a field of a fresh owned
+record transfers directly. For a non-`Plain` place (a variable, field, or
+element), write `own` to move the value or `copy` to copy it.
+
+```strat
+fn collect_names(first: own String, second: own String) -> List[String] {
+  var names: List[String] = []
+  mut names.push(own first)
+  mut names.push(own second)
+  names
+}
+
+test "copy and move" {
+  var first: List[Int64] = [1, 2]
+  var second = copy first
+  mut second.push(3)
+  assert first == [1, 2] && second == [1, 2, 3]
+  assert collect_names("Ada", second: "Grace") == ["Ada", "Grace"]
+}
+```
+
+### Parameter modes
+
+Every parameter has one of three modes, repeated at the call site for every
+place passed:
+
+| Parameter | Call site | Semantics |
+|---|---|---|
+| `items: List[Int64]` | `has_negative(items)` | Read-only view, zero copy |
+| `items: mut List[Int64]` | `reset(mut items)` | Exclusive in-place mutation |
+| `item: own String` | `keep(own item)` | Takes ownership from caller |
+
+A read-only `List` parameter accepts a `List`, literal, or slice
+(`numbers[1..]`, or `array[..]` for an `Array`). A `mut` parameter
+accepts a slice (`mut numbers[1..]`, `mut array[..]`) when the function's
+contract guarantees its length does not change. A mode keyword applies to the
+longest leading place: `mut config.servers.sort()` passes `config.servers` as
+`mut`.
+
+```strat
+fn has_negative(numbers: List[Int64]) -> Bool {
+  for number in numbers {
+    if number < 0 {
+      return true
+    }
+  }
+  false
+}
+
+fn reset(numbers: mut List[Int64]) {
+  for number in mut numbers {
+    number = 0
+  }
+}
+
+test "parameter modes" {
+  var numbers = [3, -4, 5]
+  assert has_negative(numbers) && !has_negative(numbers[2..])
+  reset(mut numbers)
+  assert numbers == [0, 0, 0]
+}
+```
+
+### Views and mutable borrows
+
+A read-only argument or a `let` binding copies a `Plain` value unless its type
+contains an array. For example, reading an integer from a list leaves the list
+free to change. A read of the list itself borrows its storage. Slices are
+*views* of their owner. Write `view T` when returning a view from a function or
+storing one in a record field or `var` (`view List[Int64]`, `view String`).
+
+A record or list can own storage and carry views at the same time. A copy
+owns its own storage and retains the dependencies of each copied view.
+For example, copying a record with a `String` and a `view String` copies
+the owned string and keeps the view tied to its original owner.
+
+Two rules prevent use-after-free and dangling views:
+
+1. **While a view is live (until its last use), its owner cannot be mutated or
+   moved.**
+2. **A view cannot outlive its owner.** A function can return a view only of
+   values viewed by its parameters.
+
+A `let` or `var` viewing a temporary (`let middle = make_list()[1..4]`) extends
+the temporary's lifetime to the end of the block.
+
+```strat
+fn tail(items: List[Int64]) -> view List[Int64]
+  requires items.length() > 0
+{
+  items[1..]
+}
+
+fn first_name(names: List[String]) -> Option[String] {
+  match names.get(0) {
+    Some(name) => Some(copy name)
+    None => None
+  }
+}
+
+test "views" {
+  let items = [1, 2, 3, 4]
+  assert items[1..3] == [2, 3]
+  assert tail(items) == [2, 3, 4]
+  assert first_name(["Ada", "Grace"]) == Some("Ada")
+}
+```
+
+#### Returning mutable borrows
+
+Methods that expose mutable access to a part return a *mutable borrow* `mut T`
+or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
+`Map.get_or_insert`).
+
+- **Using a mutable borrow:** mutate the result directly or bind it with `let`
+  (such as `let Some(entry) = mut map.get_mut(key) else { return }`). The
+  borrowed owner stays exclusively locked until the borrow's last use.
+- **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
+  or `mut` parameter, and cannot escape its owner. A mutable borrow of a slice
+  permits element changes without changing its length.
+- **Narrowing borrow sources (`views`):** by default, a returned view or
+  mutable borrow borrows every eligible input. Add `views self`,
+  `views self.field`, `views in source`, or `views nothing` to restrict what
+  the result may borrow, leaving other inputs free to mutate.
+
+```strat
+type Item(name: String, count: UInt64)
+type Shelf(items: List[Item])
+
+fn Shelf.first_item(mut self) -> mut Item
+  requires self.items.length() > 0
+  ensures self.items.length() == old(self.items.length())
+{
+  mut self.items[0]
+}
+
+test "returning a mutable borrow" {
+  var shelf = Shelf(items: [Item(name: "pen", count: 1)])
+  let item = mut shelf.first_item()
+  item.count = 5
+  assert shelf.items[0].count == 5
+}
+```
+
+### Moving out of places and `match own`
+
+You may move a field out of a value or move out of a `mut` parameter with `own`,
+provided it is reinitialized before use or return (`Option.take` uses this).
+
+Patterns bind views of the scrutinee's fields by default. Write `match own`,
+`if own x is ...`, or `let own ... else` to move fields out of an owned
+scrutinee:
+
+```strat
+type Entry =
+  | Empty
+  | Named(name: String, count: UInt64)
+
+fn into_name(entry: own Entry) -> Option[String] {
+  match own entry {
+    Empty => None
+    Named(name, ..) => Some(own name)
+  }
+}
+
+test "moving out of places and scrutinees" {
+  var slot = Some("draft")
+  assert mut slot.take() == Some("draft") && slot == None
+  assert into_name(Entry.Named(name: "Ada", count: 1)) == Some("Ada")
+  assert into_name(Entry.Empty) == None
+}
+```
+
+## 4. Collections
+
+### Lists
+
+`List[Element]` is a growable heap sequence. Empty literals require a type
+annotation (`var names: List[String] = []`). Indexing (`numbers[1]`) and slices
+(`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) are proven in bounds, or
+panic out of bounds in code that declares `can panic`; `get` returns `Option`.
+
+| Loop form | Behavior |
+|---|---|
+| `for item in items` | Read-only view per element |
+| `for item in mut items` | In-place `mut` element (cannot change length) |
+| `for item in own items` | Moves elements out of the list |
+| `for item in make_items()` | Evaluates the call once and reads each element as in `for item in items` |
+| `for item in own make_items()` | Moves elements out of the returned list |
+| `for (index, item) in items.enumerate()` | Tuple of index and view |
+| `for item in items.reversed()` | Reverse order |
+
+A temporary list lives until the loop exits, and a view into its storage cannot
+escape the loop. Use `for item in own (source.items())` when consuming a method
+result so `own` applies to the result rather than the receiver.
+
+`List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`,
+`any`, and `all`. A callback passed to `map`/`filter` knows only that its
+argument is an element of the collection (unless caller `requires` bounds
+every element).
+
+```strat
+fn longest(names: own List[String]) -> Option[String] {
+  var best: Option[String] = None
+  for name in own names {
+    match best {
+      None => best = Some(own name)
+      Some(current) => {
+        if name.length() > current.length() {
+          best = Some(own name)
+        }
+      }
+    }
+  }
+  best
+}
+
+test "lists" {
+  var numbers = [5, 3, 8]
+  mut numbers.push(1)
+  mut numbers.insert_at(0, item: 9)
+  assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == 1
+  assert numbers.sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
+  assert [1, 2, 3, 4].filter(fn(n) { n % 2 == 0 }) == [2, 4]
+  assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
+  let longest_word: UInt64 = ["ab", "cde"].fold(0, combine: fn(acc, w) {
+    if w.length() > acc { w.length() } else { acc }
+  })
+  assert longest_word == 3
+  assert longest(["Ada", "Grace", "Alan"]) == Some("Grace") && longest([]) == None
+}
+```
+
+### Strings
+
+`String` is growable UTF-8 text. Slices such as `trim()` or `split()` return
+`view String` (comparable directly with `String`; `copy` allocates a new
+`String`).
+
+- **String literals are static constants:** `let name = "Ada"` binds a view
+  (zero allocation) and cannot be moved with `own`; pass `"Ada"` directly or
+  `copy name` where an owned `String` is needed, or bind with `var`.
+- **No `+` operator and no indexing:** build text with `"${...}"` interpolation
+  or `mut text.push(...)` / `push_character`. `length()` is byte length; use
+  `bytes()`, `characters()`, `graphemes()`, and `character_count()` for text
+  units.
+- **Escapes and raw strings:** `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\${`,
+  `\u{e9}`. Triple-quoted `"""..."""` raw strings ignore escapes and strip
+  common leading indentation when multiline.
+- **Parsing:** numeric types provide `parse` returning `Result`.
+
+```strat
+test "strings" {
+  var text = "apples: "
+  mut text.push("${3}")
+  mut text.push_character(Character"!")
+  assert text == "apples: 3!"
+  let poem = """
+    roses are red
+    violets are blue
+    """
+  assert poem.lines().length() == 2 && """C:\path\to""".length() == 10
+  assert "a,b,c".split(",").length() == 3 && "  hi  ".trim() == "hi"
+  assert "naïve".length() == 6 && "naïve".character_count() == 5
+  assert Int64.parse("-42") == Ok(-42) && UInt8.parse("300").is_err()
+}
+```
+
+#### Tagged templates
+
+Prefixing a string literal with a type (`Tag"..."`) validates the literal at
+compile time and constructs a `Tag` value (usable in constants as well).
+Standard tags include `regex.Regex`, `html.Html` (auto-escaping
+interpolations), `url.Url`, `json.Value`, `files.Glob`, `processes.Command`,
+`http.Route`, `time.Layout`, `Character`, and `UInt8`. Custom tag types define
+`is_valid_template` and `from_template` (whose parameter fixes the
+interpolation type). Each interpolation follows the rules for an element
+of `Template.interpolations`. When the element type is `String`, use
+`${own name}` to move a string from a binding or `${copy name}` to keep it.
+An element of type `view String` borrows the string.
+
+```strat
+use standard.html
+use standard.regex
+
+fn greeting_page(name: String) -> html.Html {
+  html.Html"<p>Hello, ${html.text(name)}</p>"
+}
+
+test "tagged templates" {
+  let word = regex.Regex"[a-z]+"
+  assert word.is_full_match("strat") && !word.is_full_match("Strat")
+  assert greeting_page("<script>").text() == "<p>Hello, &lt;script&gt;</p>"
+}
+```
+
+### Maps, sets, and `standard.collections`
+
+`Map[Key, Value]` and `Set[Element]` preserve insertion order and require
+`Comparable` on keys and elements.
+
+- **Map literals and indexing:** `[:]` is an empty map; `["http": 80]` is a
+  non-empty map. `ports[key] = value` inserts or replaces, `ports[key]`
+  requires proof of membership, and `get` returns `Option[view Value]`.
+- **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
+  returns `mut Value`, and `update` mutates an entry through a callback.
+- **Iteration** over a `Map` or `SortedMap` yields `(Key, Value)` pairs:
+  `for (key, value) in map` borrows entries, `for (key, value) in own map`
+  consumes them, and `keys()` or `values()` iterates one side.
+- **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
+  is expected. `Map` and `Set` do not implement `Comparable`;
+  compare two `Map`s with `has_equal_entries` and two `Set`s with
+  `has_same_elements`. `standard.collections` also provides `Deque`, `Heap`,
+  `SortedMap`, `SortedSet`, `BitSet`, and `LruCache`. Compare the elements of
+  two `Deque`s with `has_same_elements`, and those of two `Heap`s through
+  `to_sorted_list`, not with `==`.
+
+```strat
+use standard.collections
+
+fn count_words(text: String) -> Map[String, UInt64]
+  can panic
+{
+  var counts: Map[String, UInt64] = [:]
+  for word in text.split_whitespace() {
+    mut counts.update(copy word, default: 0, change: fn(count) { count += 1 })
+  }
+  counts
+}
+
+fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
+  var groups: Map[String, List[String]] = [:]
+  for word in words {
+    let key = word.to_lowercase()
+    mut groups.get_or_insert(own key, default: []).push(copy word)
+  }
+  groups
+}
+
+test "maps, sets, and deque" can panic {
+  assert count_words("the cat saw the dog").get("the") == Some(2)
+  assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
+  var seen: Set[Int64] = [1, 2]
+  mut seen.insert(3)
+  mut seen.remove(1)
+  assert seen.contains(3) && seen.length() == 2
+  var queue: collections.Deque[String] = []
+  mut queue.push_back("b")
+  mut queue.push_front("a")
+  assert mut queue.pop_front() == Some("a")
+}
+```
+
+## 5. Contracts and Termination
 
 `strat check` proves contracts with Z3 in isolation: **a caller knows a callee
 only by its signature, never its body.** Editing a function body never breaks
@@ -849,7 +1029,10 @@ callers as long as its signature holds.
 
 - `requires P`: precondition proven at every call site.
 - `ensures Q`: postcondition proven at every return; `result` names the return
-  value, and `old(expr)` names an expression's entry value.
+  value, and `old(expr)` names an expression's entry value. For a function
+  returning a mutable borrow, `result` is the initial value of the borrowed
+  place, `final(result)` is its value when the borrow ends, and `self` is the
+  owner's state after the borrow ends.
 - `modifies`: lists the places a function may change through `mut` parameters
   (multiple `modifies` clauses combine). Without `modifies`, a function may
   change any part of every `mut` parameter. A field path such as `self.count`
@@ -1005,35 +1188,7 @@ test "termination" {
 Without `invariant power >= 1`, `while power <= limit` fails termination
 checking because `power` could be `0`.
 
-### Testing, `todo`, and `debug.echo`
-
-- `test "name" { ... }` defines a test in a production file or a `.tests.strat`
-  file. Tests are type-checked and proved like ordinary functions (declaring
-  `can panic` or `can run_forever` when needed). A companion file such as
-  `json.tests.strat` can access private declarations in `json.strat`, while
-  production code cannot see test files.
-- `test group "name" { ... }` shares setup (such as `provide` fakes) across
-  member tests. Each member runs the setup in its own isolated process.
-- `assert condition` fails the test when false (only valid in tests and
-  proofs), and subsequent lines may rely on the asserted fact.
-- **Deterministic caching:** tests using at most `panic` and `run_forever` run
-  with no real OS capabilities and a fixed hash seed (overridable via
-  `STRAT_SEED`), and their results are cached until reached code changes. Tests
-  declaring real capabilities (such as `can time.now`) are *external* and never
-  cached.
-- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`,
-  `--verbose`. Default per-test time limit is 10 seconds (configurable under
-  `[test]`).
-- **`todo`** stands for an unimplemented expression whose type comes from
-  context. Tests reaching `todo` report *incomplete*, `strat run` and
-  `strat build --dev` halt only if execution reaches it, and `strat build`
-  rejects any reachable `todo`.
-- **`debug.echo(text)`** (`standard.debug`) prints a message with its source
-  location without requiring a capability (use `debug.show(value)` to format
-  any value). Test echoes appear in the test report; programs write them to
-  standard error unless `main` provides `debug.echo`.
-
-## 5. Error Handling and Capabilities
+## 6. Error Handling, Capabilities, and Testing
 
 ### Recoverable errors with `Result`
 
@@ -1142,8 +1297,8 @@ always in scope; import the module of any other capability as for a function.
 | `random.next` | OS randomness | `random.SeededRandom` |
 | `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
-| `tasks.Run` | `concurrent` tasks ([Chapter 9](#9-concurrency)) | `tasks.SeededTasks` |
-| `main_thread.Hold` | Keeping a task on the main thread ([Chapter 9](#the-main-thread)) | `tasks.SeededTasks` |
+| `tasks.Run` | `concurrent` tasks | `tasks.SeededTasks` |
+| `main_thread.Hold` | Pinning a task to the main thread | `tasks.SeededTasks` |
 | `panic` | Crashing the process | None (uncatchable) |
 | `run_forever` | Unproven termination | None |
 
@@ -1349,7 +1504,35 @@ structured records to the `log.record` sink—`log.information("started", fields
 needs no capability, and emits output only when `main` provides `log.record`
 (such as `log.ConsoleLog`).
 
-## 6. Packages, Modules, and Collections
+### Testing, `todo`, and `debug.echo`
+
+- `test "name" { ... }` defines a test in a production file or a `.tests.strat`
+  file. Tests are type-checked and proved like ordinary functions (declaring
+  `can panic` or `can run_forever` when needed). A companion file such as
+  `json.tests.strat` can access private declarations in `json.strat`, while
+  production code cannot see test files.
+- `test group "name" { ... }` shares setup (such as `provide` fakes) across
+  member tests. Each member runs the setup in its own isolated process.
+- `assert condition` fails the test when false (only valid in tests and
+  proofs), and subsequent lines may rely on the asserted fact.
+- **Deterministic caching:** tests using at most `panic` and `run_forever` run
+  with no real OS capabilities and a fixed hash seed (overridable via
+  `STRAT_SEED`), and their results are cached until reached code changes. Tests
+  declaring real capabilities (such as `can time.now`) are *external* and never
+  cached.
+- **Commands:** `strat test [PATH...]`, `--match TEXT`, `--release`,
+  `--verbose`. Default per-test time limit is 10 seconds (configurable under
+  `[test]`).
+- **`todo`** stands for an unimplemented expression whose type comes from
+  context. Tests reaching `todo` report *incomplete*, `strat run` and
+  `strat build --dev` halt only if execution reaches it, and `strat build`
+  rejects any reachable `todo`.
+- **`debug.echo(text)`** (`standard.debug`) prints a message with its source
+  location without requiring a capability (use `debug.show(value)` to format
+  any value). Test echoes appear in the test report; programs write them to
+  standard error unless `main` provides `debug.echo`.
+
+## 7. Packages and Modules
 
 ### Modules, paths, and visibility
 
@@ -1423,185 +1606,7 @@ fixtures = []
 - **Dependency cycles:** packages may depend on each other, though `strat-lint`
   warns on production dependency cycles.
 
-### Lists
-
-`List[Element]` is a growable heap sequence. Empty literals require a type
-annotation (`var names: List[String] = []`). Indexing (`numbers[1]`) and slices
-(`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) are proven in bounds, or
-panic out of bounds in code that declares `can panic`; `get` returns `Option`.
-
-| Loop form | Behavior |
-|---|---|
-| `for item in items` | Read-only view per element |
-| `for item in mut items` | In-place `mut` element (cannot change length) |
-| `for item in own items` | Moves elements out of the list |
-| `for item in make_items()` | Evaluates the call once and reads each element as in `for item in items` |
-| `for item in own make_items()` | Moves elements out of the returned list |
-| `for (index, item) in items.enumerate()` | Tuple of index and view |
-| `for item in items.reversed()` | Reverse order |
-
-A temporary list lives until the loop exits, and a view into its storage cannot
-escape the loop. Use `for item in own (source.items())` when consuming a method
-result so `own` applies to the result rather than the receiver.
-
-`List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`,
-`any`, and `all`. A callback passed to `map`/`filter` knows only that its
-argument is an element of the collection (unless caller `requires` bounds
-every element).
-
-```strat
-fn longest(names: own List[String]) -> Option[String] {
-  var best: Option[String] = None
-  for name in own names {
-    match best {
-      None => best = Some(own name)
-      Some(current) => {
-        if name.length() > current.length() {
-          best = Some(own name)
-        }
-      }
-    }
-  }
-  best
-}
-
-test "lists" {
-  var numbers = [5, 3, 8]
-  mut numbers.push(1)
-  mut numbers.insert_at(0, item: 9)
-  assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == 1
-  assert numbers.sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
-  assert [1, 2, 3, 4].filter(fn(n) { n % 2 == 0 }) == [2, 4]
-  assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
-  let longest_word: UInt64 = ["ab", "cde"].fold(0, combine: fn(acc, w) {
-    if w.length() > acc { w.length() } else { acc }
-  })
-  assert longest_word == 3
-  assert longest(["Ada", "Grace", "Alan"]) == Some("Grace") && longest([]) == None
-}
-```
-
-### Strings
-
-`String` is growable UTF-8 text. Slices such as `trim()` or `split()` return
-`view String` (comparable directly with `String`; `copy` allocates a new
-`String`).
-
-- **String literals are static constants:** `let name = "Ada"` binds a view
-  (zero allocation) and cannot be moved with `own`; pass `"Ada"` directly or
-  `copy name` where an owned `String` is needed, or bind with `var`.
-- **No `+` operator and no indexing:** build text with `"${...}"` interpolation
-  or `mut text.push(...)` / `push_character`. `length()` is byte length; use
-  `bytes()`, `characters()`, `graphemes()`, and `character_count()` for text
-  units.
-- **Escapes and raw strings:** `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\${`,
-  `\u{e9}`. Triple-quoted `"""..."""` raw strings ignore escapes and strip
-  common leading indentation when multiline.
-- **Parsing:** numeric types provide `parse` returning `Result`.
-
-```strat
-test "strings" {
-  var text = "apples: "
-  mut text.push("${3}")
-  mut text.push_character(Character"!")
-  assert text == "apples: 3!"
-  let poem = """
-    roses are red
-    violets are blue
-    """
-  assert poem.lines().length() == 2 && """C:\path\to""".length() == 10
-  assert "a,b,c".split(",").length() == 3 && "  hi  ".trim() == "hi"
-  assert "naïve".length() == 6 && "naïve".character_count() == 5
-  assert Int64.parse("-42") == Ok(-42) && UInt8.parse("300").is_err()
-}
-```
-
-#### Tagged templates
-
-Prefixing a string literal with a type (`Tag"..."`) validates the literal at
-compile time and constructs a `Tag` value (usable in constants as well).
-Standard tags include `regex.Regex`, `html.Html` (auto-escaping
-interpolations), `url.Url`, `json.Value`, `files.Glob`, `processes.Command`,
-`http.Route`, `time.Layout`, `Character`, and `UInt8`. Custom tag types define
-`is_valid_template` and `from_template` (whose parameter fixes the
-interpolation type). Each interpolation follows the rules for an element
-of `Template.interpolations`. When the element type is `String`, use
-`${own name}` to move a string from a binding or `${copy name}` to keep it.
-An element of type `view String` borrows the string.
-
-```strat
-use standard.html
-use standard.regex
-
-fn greeting_page(name: String) -> html.Html {
-  html.Html"<p>Hello, ${html.text(name)}</p>"
-}
-
-test "tagged templates" {
-  let word = regex.Regex"[a-z]+"
-  assert word.is_full_match("strat") && !word.is_full_match("Strat")
-  assert greeting_page("<script>").text() == "<p>Hello, &lt;script&gt;</p>"
-}
-```
-
-### Maps, sets, and `standard.collections`
-
-`Map[Key, Value]` and `Set[Element]` preserve insertion order and require
-`Comparable` on keys and elements.
-
-- **Map literals and indexing:** `[:]` is an empty map; `["http": 80]` is a
-  non-empty map. `ports[key] = value` inserts or replaces, `ports[key]`
-  requires proof of membership, and `get` returns `Option[view Value]`.
-- **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
-  returns `mut Value`, and `update` mutates an entry through a callback.
-- **Iteration** over a `Map` or `SortedMap` yields `(Key, Value)` pairs:
-  `for (key, value) in map` borrows entries, `for (key, value) in own map`
-  consumes them, and `keys()` or `values()` iterates one side.
-- **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
-  is expected. `Map` and `Set` do not implement `Comparable`;
-  compare two `Map`s with `has_equal_entries` and two `Set`s with
-  `has_same_elements`. `standard.collections` also provides `Deque`, `Heap`,
-  `SortedMap`, `SortedSet`, `BitSet`, and `LruCache`. Compare the elements of
-  two `Deque`s with `has_same_elements`, and those of two `Heap`s through
-  `to_sorted_list`, not with `==`.
-
-```strat
-use standard.collections
-
-fn count_words(text: String) -> Map[String, UInt64]
-  can panic
-{
-  var counts: Map[String, UInt64] = [:]
-  for word in text.split_whitespace() {
-    mut counts.update(copy word, default: 0, change: fn(count) { count += 1 })
-  }
-  counts
-}
-
-fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
-  var groups: Map[String, List[String]] = [:]
-  for word in words {
-    let key = word.to_lowercase()
-    mut groups.get_or_insert(own key, default: []).push(copy word)
-  }
-  groups
-}
-
-test "maps, sets, and deque" can panic {
-  assert count_words("the cat saw the dog").get("the") == Some(2)
-  assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
-  var seen: Set[Int64] = [1, 2]
-  mut seen.insert(3)
-  mut seen.remove(1)
-  assert seen.contains(3) && seen.length() == 2
-  var queue: collections.Deque[String] = []
-  mut queue.push_back("b")
-  mut queue.push_front("a")
-  assert mut queue.pop_front() == Some("a")
-}
-```
-
-## 7. Generics and Bounds
+## 8. Generics, Reflection, and SIMD
 
 ### Generic functions and generic types
 
@@ -1847,7 +1852,7 @@ test "cent amounts support addition and structural ordering" {
 }
 ```
 
-## 8. Lambdas and Function Types
+## 9. Lambdas and Function Types
 
 ### Lambdas and function types
 
@@ -1965,14 +1970,13 @@ test "lambdas, capability parameters, and callback contracts" {
 }
 ```
 
-## 9. Concurrency
+## 10. Concurrency
 
 `concurrent { ... }` runs each statement in the block as a task and joins at
 block exit, leaving any `let` bindings in scope afterward; `concurrent for`
 runs each iteration as a task. Both require the set `tasks.Run` (declared
 with `can tasks.Run` or supplied via `provide`, as with `tasks.SeededTasks` in
-tests) and enforce the ownership rules of [Chapter 2](#2-ownership-and-views)
-to prevent data races.
+tests) and enforce Strat's ownership rules to prevent data races.
 
 Branches may use the enclosing function's capabilities and may exit early
 (`?`, `return`, `break`), which cancels all sibling tasks and waits for them to
@@ -2086,7 +2090,7 @@ test "a window draws each event until it closes" can panic, run_forever {
 - Poll for UI events (such as `SDL_PollEvent`) rather than entering a blocking
   C run loop, and keep OpenGL context activation and drawing inside one hold.
 
-## 10. Proof Engineering and Cost Bounds
+## 11. Proof Engineering and Cost Bounds
 
 ### Specifications
 
@@ -2364,7 +2368,7 @@ test "theorems, bit_vector, and evaluation" {
 }
 ```
 
-## 11. Calling C
+## 12. Calling C
 
 A foreign declaration gives a C declaration a Strat signature. Use one for a
 system or a device that Strat code cannot reach. Prefer Strat for everything
@@ -2575,7 +2579,7 @@ export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
   override the C compiler, the flags of foreign code, and the Z3 path. Builds
   keep frame pointers and the names of functions; set the x86-64 CPU level under
-  `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
+  `[build]` in `strat.toml`.
 - **Companion tools:** `strat-show PATH...` prints signatures for any module,
   type, or definition (for example, `strat-show List`, `strat-show String.split`,
   `strat-show standard.json`; accepts `--body`, `--json`, and `-C DIRECTORY`).
