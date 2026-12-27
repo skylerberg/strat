@@ -433,7 +433,7 @@ The released compiler builds the compiler of a checkout. Run this from the
 checkout's root:
 
 ```sh
-strat build --skip-proofs -C strat/driver
+strat build --release --skip-proofs -C strat/driver
 ```
 
 A compiler at `PREFIX/bin` uses the standard library at

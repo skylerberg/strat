@@ -53,10 +53,10 @@ exports = ${JSON.stringify(exports)}
     return new WebAssembly.Module(readFileSync(file(name + '.wasm')))
   }
 
-  const scalar = build('callback', source, ['query', 'identity'], '--dev')
+  const scalar = build('callback', source, ['query', 'identity'])
   assert(WebAssembly.Module.exports(scalar).some(entry => entry.name === 'query:Float32:Float32:async'))
   const { instantiate } = await import(pathToFileURL(file('callback.mjs')))
-  const sync = build('sync', source.replace('foreign fn lookup', 'foreign nonblocking fn lookup'), ['query', 'identity'], '--dev')
+  const sync = build('sync', source.replace('foreign fn lookup', 'foreign nonblocking fn lookup'), ['query', 'identity'])
   const synchronous = await import(pathToFileURL(file('sync.mjs')))
   const callbacks = { lookup: value => value }
   assert.equal((await synchronous.instantiate(sync, { application: callbacks })).query(42), 42)
@@ -81,7 +81,7 @@ exports = ${JSON.stringify(exports)}
   await assert.rejects(invalid.query(2), TypeError)
   assert.throws(() => invalid.identity(1), /Failed Strat instance/)
 
-  const concurrent = build('race', source, ['race', 'cancelled'])
+  const concurrent = build('race', source, ['race', 'cancelled'], '--release')
   const scheduled = await import(pathToFileURL(file('race.mjs')))
   const cancellations = []
   const group = await scheduled.instantiate(concurrent, { application: {
@@ -100,7 +100,7 @@ exports = ${JSON.stringify(exports)}
   assert.equal(await group.cancelled(), 3)
   assert.deepEqual(cancellations, ['during', 'before'])
 
-  const bytes = build('copied', source, ['read', 'identity'])
+  const bytes = build('copied', source, ['read', 'identity'], '--release')
   const copied = await import(pathToFileURL(file('copied.mjs')))
   let resume
   const app = await copied.instantiate(bytes, { application: {

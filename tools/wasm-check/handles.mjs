@@ -84,7 +84,7 @@ exports = ${JSON.stringify(exports)}
   }
   writeFileSync(file('root.strat'), source)
   select(types, names)
-  const module = compile('handles', '--dev')
+  const module = compile('handles')
   const { instantiate } = await import(pathToFileURL(file('handles.mjs')))
   const original = WebAssembly.Instance
   let raw
@@ -196,9 +196,9 @@ exports = ${JSON.stringify(exports)}
   survivor.dispose()
   failed.dispose()
   select(['App'], ['App.new', 'App.delay', 'App.move_later', 'App.render'])
-  compile('delayed')
+  compile('delayed', '--release')
   select(['Marker'], ['Marker.new', 'Marker.move'])
-  const small = compile('marker')
+  const small = compile('marker', '--release')
   const exported = WebAssembly.Module.exports(small).map(entry => entry.name)
   assert(!exported.includes('strat_alloc') && !exported.includes('strat_free') && !exported.includes('strat_live_blocks'))
   refuse(['Private'], ['promise'], /must be public/)
@@ -223,7 +223,7 @@ public fn Document.new(value: UInt32) -> Document { Document(value) }
 public fn Document.read(own self) -> UInt32 { self.value }
 `
   writeFileSync(file('root.strat'), initial)
-  const first = compile('initial', '--dev')
+  const first = compile('initial')
   const consuming = await import(pathToFileURL(file('initial.mjs')))
   const original = await consuming.instantiate(first)
   const before = original.Document.new(41)
@@ -232,7 +232,7 @@ public fn Document.read(own self) -> UInt32 { self.value }
 
   const changed = initial.replace('own self', 'mut self')
   writeFileSync(file('root.strat'), changed)
-  const second = compile('updated', '--dev')
+  const second = compile('updated')
   await assert.rejects(consuming.instantiate(second), /Missing export/)
   const borrowing = await import(pathToFileURL(file('updated.mjs')))
   const updated = await borrowing.instantiate(second)
@@ -244,7 +244,7 @@ public fn Document.read(own self) -> UInt32 { self.value }
   const expanded = changed.replace('type Document(value:', 'type Document(title: String, value:')
     .replace('Document(value) }', 'Document(title: "chapter", value) }')
   writeFileSync(file('root.strat'), expanded)
-  const third = compile('expanded', '--dev')
+  const third = compile('expanded')
   const rebuilt = await borrowing.instantiate(third)
   const document = rebuilt.Document.new(43)
   assert.equal(document.read(), 43)
@@ -254,6 +254,6 @@ public fn Document.read(own self) -> UInt32 { self.value }
   select(['Document'], ['Document.new', 'Document.read'])
   const final = initial.replace('own self', 'self')
   writeFileSync(file('root.strat'), final)
-  const fourth = compile('shared', '--dev')
+  const fourth = compile('shared')
   await assert.rejects(borrowing.instantiate(fourth), /Missing export/)
 }

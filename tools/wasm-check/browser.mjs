@@ -178,7 +178,7 @@ function compile(...flags) {
 
 function checkStack() {
   select(['probe', 'yield_task'])
-  const module = compile('--dev')
+  const module = compile()
   const host = Object.fromEntries(WebAssembly.Module.imports(module).map(({ name }) =>
     [name, () => { throw new Error('Unexpected call to ' + name) }]))
   let lowest
@@ -310,7 +310,7 @@ async function chromium() {
 try {
   writeFileSync(file('root.strat'), source)
   select(['identity'])
-  const scalar = compile('--dev')
+  const scalar = compile()
   assert.equal(WebAssembly.Module.customSections(scalar, 'name').length, 1)
   assert.deepEqual(WebAssembly.Module.imports(scalar), [])
   const loader = pathToFileURL(file('app.mjs'))
@@ -321,7 +321,7 @@ try {
   assert.equal(api.identity(1), 1)
   assert.equal(api.identity(2), 2)
   select(['single', 'double', 'round_single', 'round_double', 'flag', 'narrow'])
-  const scalars = compile()
+  const scalars = compile('--release')
   const scalarLoader = await import(loader + '?scalars')
   const callbacks = {
     sample_float: value => value,
@@ -349,7 +349,7 @@ try {
   assert.throws(() => invalidFloat.round_single(1), TypeError)
   assert.throws(() => invalidFloat.double(1), /Failed Strat instance/)
   select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic'])
-  const module = compile()
+  const module = compile('--release')
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
   const { instantiate } = await import(loader + '?full')
@@ -421,7 +421,7 @@ try {
     const word: bigint = api.wide(3n)
   `)
   select(['identity', 'paint', 'pause', 'download', 'parallel', 'nested', 'rendezvous', 'blocked', 'crash', 'cancel_first'])
-  execFileSync(compiler, [...build, '-o', file('async.wasm')])
+  execFileSync(compiler, [...build, '--release', '-o', file('async.wasm')])
   writeFileSync(file('application.mts'), `
     import { instantiate } from './async.mjs'
     const api = await instantiate(new ArrayBuffer(0), { application: { draw(bytes) { return bytes.length } } })

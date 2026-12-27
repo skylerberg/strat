@@ -103,7 +103,7 @@ programming language theory topics.
 The compiler is written in Strat, in `strat/`, and compiles
 itself. `install.sh` installs its latest release, and
 [README.md](README.md) says how the release builds the compiler of a
-checkout. After cutting a release you should install it locally. If asked to cut
+checkout. Always build the compiler with the release profile (`strat build --release` or `strat install`); a development build of the compiler runs much slower during local testing. After cutting a release you should install it locally. If asked to cut
 a release, tag main without waiting for CI running on merges to finish.
 
 ## Writing tests
