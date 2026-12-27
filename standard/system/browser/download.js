@@ -5,14 +5,7 @@
     try {
       const response = await body.open(target)
       const metadata = headers?.(response)
-      const parts = []
-      let size = 0
-      for (;;) {
-        const chunk = await body.next()
-        if (!chunk) break
-        parts.push(chunk.byteLength === chunk.buffer.byteLength ? chunk : chunk.slice())
-        size += chunk.length
-      }
+      const { parts, size } = await collectBody(body)
       body.stop(0)
       task.headers = metadata
       task.chunks = parts

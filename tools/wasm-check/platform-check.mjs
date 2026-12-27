@@ -1,3 +1,4 @@
+import { checkBlobUrls, checkDownloads } from './file-check.mjs'
 import { checkStreams } from './stream-check.mjs'
 import { checkWeb } from './web-check.mjs'
 import * as sync from './sync.mjs'
@@ -24,6 +25,7 @@ export async function checkPlatform() {
   })
   localStorage.setItem('unrelated', 'keep')
   check(app.storage() && localStorage.getItem('unrelated') === 'keep', 'storage namespace')
+  checkBlobUrls(app, check)
   check(app.render(), 'synchronous render')
   for (const args of [['script', 'title', ''], ['iframe', 'srcdoc', ''], ['div', 'onclick', ''],
     ['a', 'href', 'java\nscript:alert(1)'], ['div', 'style', ''], ['div', 'oNcLiCk', ''], ['x-component', 'id', 'test'], ['img', 'src', '/x']]) {
@@ -70,6 +72,8 @@ export async function checkPlatform() {
     WebAssembly.Instance = Original
   }
   const baseline = raw.strat_live_blocks()
+  await checkDownloads(api, check)
+  check(raw.strat_live_blocks() === baseline, 'download allocations')
   await checkStreams(api, check)
   check(raw.strat_live_blocks() === baseline, 'stream allocations')
   await checkWeb(api, root, check)

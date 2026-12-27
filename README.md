@@ -317,6 +317,52 @@ The [streaming example in the browser checks](tools/wasm-check/streaming.mjs)
 renders the first event of a POST while the server waits for a separate
 acknowledgement.
 
+#### Browser files and downloads
+
+Use `browser.open_file` with a file input or a current drop ticket to
+open a selected file as a `browser.Blob`. An open file remains usable
+after the selection changes. Removing the owning node closes the file
+and its slices. Use `blob_from_bytes` to make an immutable Blob from
+Strat bytes and a MIME type.
+
+- `blob.size()` reports the byte count. `slice_blob(blob, start, end)`
+  creates an independent handle to the half-open byte range. Both offsets
+  must lie inside the file or at its end.
+- `open_blob` starts a new cursor at the beginning of the Blob. Read it
+  with `read_into` and release it with `close_body`, just like a Fetch
+  response. `read_file` collects a selected file up to a byte limit.
+- `object_url` returns a stable URL for a preview. `revoke_url` invalidates
+  it. A later call creates a new URL. `download_blob` asks the browser to
+  download through that URL. Success means the browser received the
+  request. Keep the Blob open until the browser has consumed the URL.
+- `close_blob` invalidates all copies of a handle, closes its readers
+  and revokes its URL. Slices have their own lifetime. Instance teardown
+  releases all remaining resources. An instance admits 128 live Blobs.
+
+For a large download, call `begin_download` during a user gesture in
+a secure context. The browser asks the user to choose the destination.
+Handle `Unsupported` if the browser has no save picker and `Cancelled`
+if the user dismisses it. No in-memory fallback runs automatically.
+Check the HTTP status before copying a response. Abort the destination
+if opening the source fails.
+
+`browser.copy_to(body, destination)` transfers a Fetch or Blob body,
+closes the source and commits the destination at EOF. It waits for
+each write before pulling more input. A transfer failure cancels the
+source and requests an abort of the destination. Cleanup preserves the
+first error. An instance admits 16 live destinations.
+
+For manual writes, `write_from` accepts up to 64 KiB per call. Advance
+by the returned count. Call `finish` to commit or `abort` to abandon the
+output. Once commit starts, an explicit abort returns `Busy`. Cancelling
+a task during commit cannot guarantee rollback of an in-flight save.
+The [download checks](tools/wasm-check/files.mjs) show both paths.
+
+The shared `streams.copy_with` loop takes read and write callbacks with
+independent capabilities. It validates byte counts, retries partial
+writes and stops if a nonempty write makes no progress. Browser code
+needs no native handle grants.
+
 #### Graphics, media and input
 
 [The browser capabilities](standard/browser.strat) use typed values from
@@ -365,10 +411,9 @@ can substitute for the browser in tests.
   payloads. The host snapshots the transfer during dispatch. A
   `Detail.Transfer` includes text, HTML, URI list, MIME types and an
   optional file ticket. Pass the listener's node and ticket to
-  `selected_files` or `read_file` before the next drop or paste on that
+  `selected_files`, `open_file` or `read_file` before the next drop or paste on that
   node. A stale ticket returns `Closed`. Use `transfer.Source.Input` for
-  a file input. A selection supports up to 256 files. Only `read_file`
-  copies file contents, subject to the caller's byte limit.
+  a file input. A selection supports up to 256 files.
 - [ARIA](standard/browser/aria.strat) maps typed roles, relationships and
   states to commands in an ordinary DOM batch. Prefer native controls
   and use ARIA to supply missing semantics. The task manager gives its
