@@ -1809,7 +1809,7 @@ fn infer_statement(
 internal fn check_type(site: core.Origin, actual: types.Type, expected: types.Type) -> Result[Unit, Failure] {
   if actual == expected || actual is Never { return Ok(Unit) }
   if actual is Function(supplied) && expected is Function(required)
-    && required.multiplicity == supplied.multiplicity && requirements.permits(required, supplied)
+    && required.invocation == supplied.invocation && requirements.permits(required, supplied)
   { return Ok(Unit) }
   let origin = match site {
     Written(node) => node
@@ -2618,6 +2618,19 @@ fn infer_mode(
   match value.syntax {
     Call(callee, arguments) if callee.syntax is Member(..) =>
       infer_call(callees, mut cache, scope, callee, arguments, origin, expected, mode, mut body)
+    Call(callee, arguments) if mode is Mut && (callee.syntax is Index(..) | Parenthesized(_) ||
+      (callee.syntax is ValueName(name) && scope.resolved.find_target(name) is Some(Local(_)))) => {
+      let input = write_expression(callees, mut cache, scope, callee, sequences.Access.Mut, mut body)?
+      if types.strip_wrappers(input.type) is Function((invocation: Mut, ..)) {
+        if input.type is View(_) && !(input.kind is Read(place) && !(place.value_type() is View(_))) {
+          return Err(Failure.Rejected([inference.InferenceDiagnostic.ExclusiveView(callee.id)]))
+        }
+        let borrowed = explicit_argument(callees.records(cache), scope.bounds, mut body.locals, language.Mode.Mut, own input, callee.id)?
+        return indirect_call(callees, mut cache, scope, own borrowed, arguments, origin, mut body)
+      }
+      let result = indirect_call(callees, mut cache, scope, own input, arguments, value.id, mut body)?
+      explicit_argument(callees.records(cache), scope.bounds, mut body.locals, mode, own result, origin)
+    }
     Try(inner) => infer_try(callees, mut cache, scope, inner, origin, mode, expected, move_success: true, mut body)
     With(base, updates) => {
       let initial = infer_mode(callees, mut cache, scope, base, base.id, mode, expected, mut body)?
@@ -3330,7 +3343,9 @@ internal fn check_argument(
     return check_argument(callees, mut cache, scope, own recipient, mode, formal, inner, mut solutions, mut body)
   }
   let origin = value.id
-  if value.syntax is Mode(mode: supplied, inner) && !has_method_base(inner) {
+  if value.syntax is Mode(mode: supplied, inner) && !has_method_base(inner)
+    && !(supplied is Mut && inner.syntax is Call(..))
+  {
     if mode is Read { return Err(Failure.Rejected([inference.InferenceDiagnostic.ModeOnReadArgument(origin, own recipient)])) }
     if supplied != mode && !(supplied is Mut && recipient is NamedField(_)) {
       return Err(Failure.Rejected([inference.InferenceDiagnostic.WrongArgumentMode(origin, own recipient, supplied)]))
@@ -3399,7 +3414,7 @@ internal fn check_argument(
   let actual = match mode {
     Mut => types.strip_mut(input.type)
     Read => if formal is View(_) || expected is Some(View(_)) { input.type } else { types.strip_view(types.strip_mut(source_type(input))) }
-    Own if formal is Function((multiplicity: Once, ..)) && types.strip_view(input.type) is Function((multiplicity: Many, ..)) => types.strip_view(input.type)
+    Own if formal is Function((invocation: Own, ..)) && types.strip_view(input.type) is Function((invocation: Read, ..)) => types.strip_view(input.type)
     Own => input.type
   }
   let compatible = mut solutions.infer(formal, actual)
@@ -4138,8 +4153,16 @@ fn infer_lambda(
     }
   }, checked)
   authority?
-  let (bindings, returned, writes_owned) = mut body.locals.leave()
-  var multiplicity = language.Multiplicity.Many
+  let (bindings, returned, written_fields) = mut body.locals.leave()
+  let exclusive = signature is Some((invocation: Mut, ..))
+  if exclusive && !(signature is Some((is_storable: true, ..))) {
+    for local in written_fields {
+      let field = copy body.locals.declarations[local.index].type
+      constraints.check(callees, mut cache, scope.bounds, field, language.Bound.Storable, origin, mut body)?
+    }
+  }
+  let available = callees.records(cache)
+  var invocation = if exclusive { language.Mode.Mut } else { language.Mode.Read }
   var modifies_captures = false
   var captures: List[core.Capture] = List.with_capacity(bindings.length())
   for (_, capture) in own bindings {
@@ -4147,9 +4170,9 @@ fn infer_lambda(
       Read => {}
       Modifies | Forward | Written => modifies_captures = true
       Owned => {
-        if signature is Some((multiplicity: Many, ..)) {
-          modifies_captures = modifies_captures || writes_owned
-        } else { multiplicity = language.Multiplicity.Once }
+        if signature is Some((invocation: Read, ..)) {
+          modifies_captures = modifies_captures || written_fields.contains(capture.local)
+        } else if !exclusive { invocation = language.Mode.Own }
         let carriers = type_properties.carriers(fn(id) { available.find_facts(id) }, capture.type)
         if forwarded.contains(capture.local) || type_properties.may_invoke_mut(carriers) { modifies_captures = true }
       }
@@ -4176,11 +4199,14 @@ fn infer_lambda(
     effects.views = copy expected_callback.effects.views
     effects.modifies = copy expected_callback.effects.modifies
   }
-  if effects.lends_self() && (!(multiplicity is Many) || effects.modifies_captures) {
+  if invocation is Mut && effects.modifies_captures {
+    return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.InvalidLender(origin, reason: interface.LendingError.ExternalMutation)))
+  }
+  if effects.lends_self() && (invocation is Own || effects.modifies_captures) {
     return Err(Failure.InvalidDeclaration(interface.InterfaceDiagnostic.InvalidLender(origin, reason: interface.LendingError.Mutable)))
   }
   let callback = types.FunctionType(
-    multiplicity, is_storable: false,
+    invocation, is_storable: false,
     parameters: inputs.map(fn(parameter) { copy parameter.type }),
     own result,
     own effects,
@@ -4207,18 +4233,26 @@ fn indirect_call(
 ) -> Result[core.Expression, Failure]
   can panic, run_forever, CoreInput
 {
-  let callee = if callee.kind is Read(place) && place.value_type() is Function((multiplicity: Once, ..)) {
+  let callee = if callee.kind is Read(place) && place.value_type() is Function((invocation: Own, ..)) {
     let type = copy place.value_type()
     core.Expression(node: callee.node, origin: callee.origin, own type, kind: core.ExpressionKind.Move(copy place))
   } else { own callee }
   let callee_type = refinements.underlying(callees, mut cache, callee.type, origin, mut body)?
-  let Function(signature) = types.strip_view(callee_type) else {
+  let Function(signature) = types.strip_wrappers(callee_type) else {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.NotCallable(origin, callee: copy callee.type)]))
   }
-  if signature.multiplicity is Once && callee_type is View(_) {
+  if signature.invocation is Mut {
+    if scope.phase is Proof(..) {
+      return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(origin, construct: inference.FormulaConstruct.ExclusiveCall)]))
+    }
+    if !(callee.kind is BorrowMut(place) && place.value_type() is Function((invocation: Mut, ..))) {
+      return Err(Failure.Rejected([inference.InferenceDiagnostic.MissingExclusiveCall(origin)]))
+    }
+  }
+  if signature.invocation is Own && callee_type is View(_) {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.NotCallable(origin, callee: copy callee.type)]))
   }
-  if signature.multiplicity is Once && scope.phase is Proof(..) {
+  if signature.invocation is Own && scope.phase is Proof(..) {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(origin, construct: inference.FormulaConstruct.OnceCall)]))
   }
   let callee = refinements.convert(callees, mut cache, scope, own callee, callee_type, mut body)?
@@ -4315,9 +4349,11 @@ fn function_value(
     }
   }
   let effects = if receiver is Some(_) { positional_effects(effects) } else { copy effects }
-  if effects.lends_self() { return Err(Failure.MissingInput) }
+  if effects.lends_self() || effects.modifies_captures { return Err(Failure.MissingInput) }
   let type = types.Type.Function(types.FunctionType(
-    multiplicity: language.Multiplicity.Many, is_storable: false,
+    invocation: if expected is Some(context) && types.strip_view(context) is Function((invocation: Mut, ..)) {
+      language.Mode.Mut
+    } else { language.Mode.Read }, is_storable: false,
     parameters: own inputs,
     result: copy output,
     own effects,

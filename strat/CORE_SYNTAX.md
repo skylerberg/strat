@@ -13,7 +13,7 @@ to one variant. Indices are zero based. The notation leaves boxing,
 concrete collection types and binary layout to the implementation.
 
 Reuse the [language](support/language.strat) vocabulary for primitive
-types, invocation multiplicity, visibility, literals, bounds, metrics, comparisons, connectives
+types, invocation mode, visibility, literals, bounds, metrics, comparisons, connectives
 and quantifiers. Keep the existing [stable keys](core/identity.strat),
 paths, files, syntax node IDs, field and variant indices, mathematical
 integers, [type facts and reflection shapes](core/types.strat), and
@@ -111,7 +111,7 @@ Type =
   | Vector(form: Vector128 | Mask128, lane: Type)
   | Tuple(Type*) | View(Type) | Mut(Type) | Function(FunctionType)
 AppliedType(definition: DefinitionId.Type, arguments: Type*)
-FunctionType(multiplicity: Multiplicity, isStorable: Bool, parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
+FunctionType(invocation: Mode, isStorable: Bool, parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
 ParameterType(mode: Mode, type: Type, isProof: Bool)
 Mode = Read | Own | Mut
 Parameter(binding: Binding, type: ParameterType, callback: CallbackContract?)
@@ -139,6 +139,12 @@ MemberBinding[K](id: K, origin: Origin)
 Node(index: UInt64)
 ```
 
+Invocation mode determines the access to an indirect callee. Read
+borrows the callable, Mut requires a writable place represented by
+`BorrowMut`, and Own consumes the owner. Mut permits private writes
+and excludes `modifiesCaptures`. The callee is separate from the
+explicit argument list.
+
 A storable function owns every runtime capture. Each captured type
 satisfies `Storable`. The function cannot have `modifiesCaptures`.
 Preserve `isStorable` on each derived `Carrier.Function` so aggregate
@@ -147,8 +153,9 @@ An ordinary function type makes no storage guarantee. A borrowed
 `ToOnce` conversion cannot supply the guarantee.
 
 A function type can list `Callable` once in its explicit result sources.
-It permits shared loans of the callable's persistent storage and carried
-loans. The function must be repeatable and cannot modify captures.
+It permits shared loans of persistent storage and carried loans.
+Only Mut invocation may delegate exclusive access to private storage.
+The function must be repeatable and cannot declare `modifiesCaptures`.
 Omission permits carried loans and excludes private storage. Only
 `InputPath` names an argument. A method receiver still becomes argument
 zero when the method is used as a function value.
