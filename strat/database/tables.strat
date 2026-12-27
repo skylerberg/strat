@@ -7,7 +7,7 @@ use standard.cryptography
 use support.language
 use support.profile
 
-internal let format_version: UInt64 = 118
+internal let format_version: UInt64 = 119
 
 internal let packages: kv.Table = kv.Table(index: 0, name: "packages")
 internal let files: kv.Table = kv.Table(index: 1, name: "files")
@@ -61,7 +61,48 @@ internal type FileRow(module: String, source_hash: List[UInt8], revision: Option
 
 internal type SourceRow(source: String, source_index: List[UInt8])
 
-internal type Stage = Declared | Checked | Analyzed | Proved
+internal type CoreFacts(proof_only: Bool, generic: Bool, provides_tasks: Bool, sink_checked: Bool)
+
+internal type ProofFacts(has_holes: Bool, is_recursive: Bool)
+
+internal type Stage =
+  | Declared(previous_proof: Option[ProofFacts])
+  | Checked(core: CoreFacts)
+  | Analyzed(core: CoreFacts)
+  | Proved(core: CoreFacts, proof_facts: ProofFacts)
+
+internal fn Stage.core_facts(self) -> Option[CoreFacts]
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Declared(_) => None
+    Checked(core) | Analyzed(core) | Proved(core, ..) => Some(core)
+  }
+}
+
+internal fn Stage.proof_facts(self) -> Option[ProofFacts]
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Declared(previous_proof) => previous_proof
+    Proved(proof_facts, ..) => Some(proof_facts)
+    Checked(_) | Analyzed(_) => None
+  }
+}
+
+internal fn Stage.with_sink_checked(self, sink_checked: Bool) -> Stage
+  cost time O(1)
+  cost allocations == 0
+{
+  match self {
+    Declared(previous_proof) => Stage.Declared(previous_proof)
+    Checked(core) => Stage.Checked(core: core with (sink_checked))
+    Analyzed(core) => Stage.Analyzed(core: core with (sink_checked))
+    Proved(core, proof_facts) => Stage.Proved(core: core with (sink_checked), proof_facts)
+  }
+}
 
 internal type DeclarationRow(
   definition_id: identity.DefinitionId,
@@ -72,12 +113,6 @@ internal type DeclarationRow(
   text_hash: List[UInt8],
   signature_text_hash: List[UInt8],
   stage: Stage,
-  has_proof_holes: Bool,
-  sink_checked: Bool,
-  is_proof_only: Bool,
-  is_generic: Bool,
-  is_recursive: Bool,
-  provides_tasks: Bool,
 )
 
 internal type AnalysisRow(ownership_facts: List[UInt8], evaluations: Option[List[UInt8]])
@@ -338,100 +373,99 @@ fn kind_index_tag(syntax_kind: language.DefinitionKind) -> Option[UInt8]
   }
 }
 
+fn file_index_key(row: DeclarationRow) -> List[UInt8] {
+  tagged_file_key(index_by_file, row.package_id, row.file_id, row.definition_id.stable_key())
+}
+
+fn kind_index_key(row: DeclarationRow) -> Option[List[UInt8]] {
+  kind_index_tag(row.syntax_kind).map(fn(tag) {
+    tagged_package_key(tag, row.package_id, row.definition_id.stable_key())
+  })
+}
+
+fn tasks_index_key(row: DeclarationRow) -> Option[List[UInt8]] {
+  if row.stage.core_facts() is Some((provides_tasks: true, ..)) {
+    Some(tagged_package_key(index_provides_tasks, row.package_id, row.definition_id.stable_key()))
+  } else {
+    None
+  }
+}
+
 fn stage_index_key(row: DeclarationRow) -> Option[List[UInt8]] {
   let key = row.definition_id.stable_key()
   match row.stage {
-    Declared => Some(tagged_file_key(index_unchecked, row.package_id, row.file_id, key))
-    Checked => Some(tagged_package_key(index_unanalyzed, row.package_id, key))
-    Analyzed => Some(tagged_package_key(index_unproved, row.package_id, key))
-    Proved => if row.has_proof_holes { Some(tagged_package_key(index_proof_hole, row.package_id, key)) } else { None }
+    Declared(_) => Some(tagged_file_key(index_unchecked, row.package_id, row.file_id, key))
+    Checked(_) => Some(tagged_package_key(index_unanalyzed, row.package_id, key))
+    Analyzed(_) => Some(tagged_package_key(index_unproved, row.package_id, key))
+    Proved(proof_facts, ..) => if proof_facts.has_holes { Some(tagged_package_key(index_proof_hole, row.package_id, key)) } else { None }
   }
+}
+
+fn sync_index_entry[Value: Decomposable](
+  same_id: Bool,
+  old_key: Option[List[UInt8]],
+  new_key: Option[List[UInt8]],
+  value: Value,
+) -> Result[Unit, kv.Error]
+  can kv.Write
+{
+  if same_id && old_key == new_key { return Ok(Unit) }
+  if old_key is Some(key) { let _ = kv.delete(indexes, key)? }
+  if new_key is Some(key) { write_row(indexes, key, row: value)? }
+  Ok(Unit)
 }
 
 internal fn write_declaration(previous: Option[DeclarationRow], row: DeclarationRow) -> Result[Unit, kv.Error]
   can kv.Write
 {
-  let key = row.definition_id.stable_key()
-  write_row(declarations, key: definition_key(key), row)?
+  write_row(declarations, key: definition_key(row.definition_id.stable_key()), row)?
   let same_id = previous is Some(old) && old.definition_id == row.definition_id
-  if !(same_id && previous is Some(old) && old.package_id == row.package_id && old.file_id == row.file_id) {
-    if previous is Some(old) {
-      let _ = kv.delete(indexes, key: tagged_file_key(index_by_file, old.package_id, old.file_id, old.definition_id.stable_key()))?
-    }
-    write_row(indexes, key: tagged_file_key(index_by_file, row.package_id, row.file_id, key), row: row.definition_id)?
-  }
+  let old_file_key = if previous is Some(old) { Some(file_index_key(old)) } else { None }
+  sync_index_entry(same_id, old_key: old_file_key, new_key: Some(file_index_key(row)), value: row.definition_id)?
   let old_stage_key = if previous is Some(old) { stage_index_key(old) } else { None }
   let new_stage_key = stage_index_key(row)
-  if !(same_id && old_stage_key == new_stage_key) {
-    if old_stage_key is Some(stage_key) { let _ = kv.delete(indexes, key: stage_key)? }
-    if new_stage_key is Some(stage_key) {
-      if row.stage is Declared {
-        write_row(indexes, key: stage_key, row: database.PendingDefinition(key: row.definition_id, file: row.file_id))?
-      } else {
-        write_row(indexes, key: stage_key, row: row.definition_id)?
-      }
-    }
+  if row.stage is Declared(_) {
+    sync_index_entry(same_id, old_stage_key, new_stage_key, value: database.PendingDefinition(key: row.definition_id, file: row.file_id))?
+  } else {
+    sync_index_entry(same_id, old_stage_key, new_stage_key, value: row.definition_id)?
   }
-  let old_kind_tag = if previous is Some(old) { kind_index_tag(old.syntax_kind) } else { None }
-  let new_kind_tag = kind_index_tag(row.syntax_kind)
-  if !(same_id && previous is Some(old) && old.package_id == row.package_id && old_kind_tag == new_kind_tag) {
-    if previous is Some(old) && old_kind_tag is Some(tag) {
-      let _ = kv.delete(indexes, key: tagged_package_key(tag, old.package_id, old.definition_id.stable_key()))?
-    }
-    if new_kind_tag is Some(tag) {
-      write_row(indexes, key: tagged_package_key(tag, row.package_id, key), row: row.definition_id)?
-    }
-  }
-  let old_provides_tasks = previous is Some(old) && old.provides_tasks
-  let same_tasks_entry = previous is Some(old)
-    && old.package_id == row.package_id
-    && old.definition_id == row.definition_id
-    && old_provides_tasks == row.provides_tasks
-  if !same_tasks_entry {
-    if previous is Some(old) && old.provides_tasks {
-      let _ = kv.delete(indexes, key: tagged_package_key(index_provides_tasks, old.package_id, old.definition_id.stable_key()))?
-    }
-    if row.provides_tasks {
-      write_row(indexes, key: tagged_package_key(index_provides_tasks, row.package_id, key), row: row.definition_id)?
-    }
-  }
-  Ok(Unit)
+  let old_kind_key = if previous is Some(old) { kind_index_key(old) } else { None }
+  sync_index_entry(same_id, old_key: old_kind_key, new_key: kind_index_key(row), value: row.definition_id)?
+  let old_tasks_key = if previous is Some(old) { tasks_index_key(old) } else { None }
+  sync_index_entry(same_id, old_key: old_tasks_key, new_key: tasks_index_key(row), value: row.definition_id)
 }
 
 internal fn delete_declaration_indexes(row: DeclarationRow) -> Result[Unit, kv.Error]
   can kv.Write
 {
-  let key = row.definition_id.stable_key()
-  let _ = kv.delete(indexes, key: tagged_file_key(index_by_file, row.package_id, row.file_id, key))?
-  if stage_index_key(row) is Some(stage_key) { let _ = kv.delete(indexes, key: stage_key)? }
-  if kind_index_tag(row.syntax_kind) is Some(tag) {
-    let _ = kv.delete(indexes, key: tagged_package_key(tag, row.package_id, key))?
-  }
-  if row.provides_tasks {
-    let _ = kv.delete(indexes, key: tagged_package_key(index_provides_tasks, row.package_id, key))?
+  let _ = kv.delete(indexes, key: file_index_key(row))?
+  for key in [stage_index_key(row), kind_index_key(row), tasks_index_key(row)] {
+    if key is Some(entry) { let _ = kv.delete(indexes, key: entry)? }
   }
   Ok(Unit)
 }
 
 internal fn scan_tagged_packages[Row: Constructible + Storable](
-  tag: UInt8, ids: List[UInt64], visit: (fn(Row) modifies captures),
+  tag: UInt8, ids: List[UInt64], visit: (fn(own Row) modifies captures),
 ) -> Result[Unit, kv.Error]
   can kv.Read
 {
   var visited: Set[UInt64] = []
   for id in ids {
     if mut visited.insert_new(id) {
-      scan_rows(indexes, tagged_package_prefix(tag, id), fn(_, row: own Row) modifies visit { visit(row) })?
+      scan_rows(indexes, tagged_package_prefix(tag, id), fn(_, row: own Row) modifies visit { visit(own row) })?
     }
   }
   Ok(Unit)
 }
 
-internal fn list_tagged_packages(tag: UInt8, ids: List[UInt64]) -> Result[List[identity.DefinitionId], kv.Error]
+internal fn list_tagged_packages[Row: Constructible + Storable + Comparable](
+  tag: UInt8, ids: List[UInt64],
+) -> Result[List[Row], kv.Error]
   can kv.Read
 {
-  var listed: List[identity.DefinitionId] = []
-  scan_tagged_packages(tag, ids, fn(id: identity.DefinitionId) modifies listed { mut listed.push(id) })?
+  var listed: List[Row] = []
+  scan_tagged_packages(tag, ids, fn(row: own Row) modifies listed { mut listed.push(own row) })?
   mut listed.sort()
   Ok(own listed)
 }
