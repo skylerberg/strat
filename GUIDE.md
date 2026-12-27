@@ -1920,6 +1920,45 @@ repeatable function by read-only borrow, or move it with `own`.
   `views in callback`) on a function type or return signature when bounding
   borrow dependencies.
 
+#### Storable closures
+
+Use `fn once storable() -> String` for a job that a channel can retain.
+For example, a function with that return type can return
+`fn() own text { own text }` for an owned string. The receiver owns the
+job. Calling it consumes the job and returns the string. Discarding the
+job releases the string.
+
+Use `fn storable() -> UInt64` for a repeatable handler. The binding
+`let length: fn storable() -> UInt64 = fn() own text { text.length() }`
+keeps the string for repeated calls. Two tasks can invoke the handler
+through separate views of a `tasks.Shared` value. A shared view cannot
+invoke a one-shot job. To run a job from a cell, take it from an
+`Option` inside `Cell.update` and invoke it after the update returns.
+
+Both types satisfy `Storable`. Each runtime capture needs an explicit
+`own` and must itself satisfy `Storable`. This includes scalar captures
+and generic parameters. A record containing a view fails the bound.
+A storable closure cannot declare `modifies captures`. Pass mutable
+state as a `mut` argument or capture a synchronized handle. The usual
+rules for result views, capabilities and contracts apply at invocation.
+
+A qualified expected type or an unresolved `T: Storable` argument
+can qualify a fresh lambda or a named function. The bound alone leaves
+the usual multiplicity inference in place. Write the repeatable type
+explicitly when the lambda owns captures and needs to run repeatedly.
+An ordinary binding stays ordinary even if its initializer captures
+nothing. Moving a qualified owner into an ordinary binding forgets the
+guarantee. Mutable slots require matching types. To turn a repeatable
+owner into a storable one-shot job, wrap it in `fn() own read { read() }`.
+
+A qualified closure with runtime captures allocates one environment
+at construction, even for a scoped call. A named function or a
+captureless lambda needs none. Moving or invoking a job allocates no
+additional environment. A queue can still allocate space for messages.
+A job that captures a handle to its own cell or channel can create a
+reference cycle. Take the job or drain the queue to break the cycle
+before dropping the last external handle.
+
 ### Capability parameters and callback contracts
 
 - **`[capability Granted]`** declares a capability parameter among the generic
