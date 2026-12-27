@@ -18,6 +18,8 @@ internal type Piece(offset: UInt64, size: UInt64, shape: tables.Id[shapes.Shape]
 
 internal let misapplied: String = "an operation is applied to a value that does not support it"
 
+internal let unrolled_comparison_bytes: UInt64 = 64
+
 let outlined_variant_count: UInt64 = 3
 let outlined_field_count: UInt64 = 4
 
@@ -35,39 +37,66 @@ internal fn is_list_cursor(type: types.Type) -> Bool {
   type is Named(_) && type_properties.known_type(type) is Some(ListCursor)
 }
 
-fn is_outlined(shape: shapes.Shape) -> Bool {
-  if shape.is_trivially_copyable { return false }
-  if is_list_cursor(shape.type) { return true }
+internal fn is_padding_free(shapes: shapes.Shapes, subject: tables.Id[shapes.Shape]) -> Bool
+  can panic, run_forever
+{
+  let shape = shapes.read(subject)
   match shape.form {
-    Record(parts) => parts.length() >= outlined_field_count
-    Sum(variants, ..) => variants.length() >= outlined_variant_count
+    Number(Integer(_)) => true
+    Record(parts) => {
+      var covered: UInt64 = 0
+      for part in parts {
+        if !is_padding_free(shapes, part.shape) { return false }
+        covered += shapes.read(part.shape).layout.size
+      }
+      covered == shape.layout.size
+    }
+    Array(element, ..) => is_padding_free(shapes, element)
     _ => false
   }
 }
 
-fn find_action(shapes: shapes.Shapes, operation: callee.Operation, subject: tables.Id[shapes.Shape]) -> Action
+fn is_outlined(shapes: shapes.Shapes, operation: callee.Operation, subject: tables.Id[shapes.Shape]) -> Bool
   can panic, run_forever
 {
   let shape = shapes.read(subject)
-  if is_outlined(shape) { return Action.Calls(call_routine(operation, callee.Part.Value(subject))) }
-  find_inline_action(shapes, operation, subject)
+  if is_list_cursor(shape.type) { return true }
+  match shape.form {
+    Record(parts) => parts.length() >= outlined_field_count
+      && !(operation is Equal && shape.layout.size <= unrolled_comparison_bytes && is_padding_free(shapes, subject))
+      && parts.count_where(fn(part) { !(describe_piece(shapes, operation, part.shape).action is Nothing) }) >= outlined_field_count
+    Sum(variants, ..) => variants.length() >= outlined_variant_count
+      && variants.any(fn(variant) { !(variant is Inline(parts) && parts.is_empty()) })
+    _ => false
+  }
+}
+
+fn may_do_nothing(operation: callee.Operation, shape: shapes.Shape) -> Bool {
+  if operation is Drop { shape.beneath.borrowed is Mutable } else { relates_values(operation) && shape.layout.size == 0 }
 }
 
 fn find_inline_action(shapes: shapes.Shapes, operation: callee.Operation, subject: tables.Id[shapes.Shape]) -> Action
   can panic, run_forever
 {
-  let (type, form, is_trivially_copyable, ..) = shapes.read(subject)
-  if is_trivially_copyable && !relates_values(operation) { return Action.Nothing }
-  match form {
+  let shape = shapes.read(subject)
+  if shape.is_trivially_copyable && !relates_values(operation) { return Action.Nothing }
+  match shape.form {
     Number(numeric) => Action.Relates(numeric)
-    Header(_) if type is Storage(_) => Action.Calls(call_routine(operation, callee.Part.Buffer(subject)))
-    Pointer(..) => find_pointer_action(operation, type, subject)
+    Header(_) if shape.type is Storage(_) => Action.Calls(call_routine(operation, callee.Part.Buffer(subject)))
+    Pointer(..) => match shape.type, operation {
+      View(_), Equal | Compare | Hash => Action.Calls(call_routine(operation, callee.Part.View(subject)))
+      Mut(_), Drop => Action.Nothing
+      Shared(_), Copy => Action.Retains
+      Shared(_), Drop => Action.Releases(last: call_routine(operation, callee.Part.Shared(subject)))
+      _, _ => panic(misapplied)
+    }
     Resource(_) if operation is Drop => Action.Calls(call_routine(operation, callee.Part.Value(subject)))
     Function if operation is Drop => Action.Cleanup
-    Record(parts) => if do_nothing(shapes, operation, parts) { Action.Nothing } else { Action.Divides }
-    Array(element, ..) => if describe_piece(shapes, operation, element).action is Nothing { Action.Nothing } else { Action.Divides }
+    Record(parts) => if may_do_nothing(operation, shape) && do_nothing(shapes, operation, parts) { Action.Nothing } else { Action.Divides }
+    Array(element, ..) =>
+      if may_do_nothing(operation, shape) && describe_piece(shapes, operation, element).action is Nothing { Action.Nothing } else { Action.Divides }
     Sum(variants, ..) => {
-      let is_idle = !relates_values(operation) && variants.all(fn(variant) {
+      let is_idle = operation is Drop && shape.beneath.borrowed is Mutable && variants.all(fn(variant) {
         variant is Inline(parts) && do_nothing(shapes, operation, parts)
       })
       if variants.is_empty() || is_idle { Action.Nothing } else { Action.Divides }
@@ -82,23 +111,17 @@ fn do_nothing(shapes: shapes.Shapes, operation: callee.Operation, parts: List[sh
   parts.all(fn(part) { describe_piece(shapes, operation, part.shape).action is Nothing })
 }
 
-fn find_pointer_action(operation: callee.Operation, pointer: types.Type, subject: tables.Id[shapes.Shape]) -> Action
-  can panic
-{
-  match pointer, operation {
-    View(_), Equal | Compare | Hash => Action.Calls(call_routine(operation, callee.Part.View(subject)))
-    Mut(_), Drop => Action.Nothing
-    Shared(_), Copy => Action.Retains
-    Shared(_), Drop => Action.Releases(last: call_routine(operation, callee.Part.Shared(subject)))
-    _, _ => panic(misapplied)
-  }
-}
-
 internal fn describe_piece(shapes: shapes.Shapes, operation: callee.Operation, shape: tables.Id[shapes.Shape]) -> Piece
   can panic, run_forever
 {
   let operand = if relates_values(operation) { shapes.forget_borrow(shape) } else { shape }
-  Piece(offset: 0, size: shapes.read(operand).layout.size, shape: operand, action: find_action(shapes, operation, operand))
+  let inline = find_inline_action(shapes, operation, operand)
+  let action = if inline is Divides && is_outlined(shapes, operation, operand) {
+    Action.Calls(call_routine(operation, callee.Part.Value(operand)))
+  } else {
+    own inline
+  }
+  Piece(offset: 0, size: shapes.read(operand).layout.size, shape: operand, own action)
 }
 
 internal fn describe_inline_piece(shapes: shapes.Shapes, operation: callee.Operation, shape: tables.Id[shapes.Shape]) -> Piece

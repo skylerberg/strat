@@ -1,6 +1,10 @@
+use backend.program_optimization.arguments as argument_facts
+use backend.program_optimization.inlining
+use backend.program_optimization.price
 use backend.program_optimization.repeated_calls
 use backend.program_optimization.components
 use backend.program_optimization.direct_calls
+use backend.program_optimization.malformed
 use backend.program_optimization.moved_bodies
 use backend.program_optimization.parameters as unread_parameters
 use backend.program_optimization.reentrancy
@@ -8,7 +12,6 @@ use backend.program_optimization.references
 use backend.program_optimization.returned_arguments
 use backend.program_optimization.shared_copies
 use backend.program_optimization.splicing
-use backend.program_optimization.times as time_measures
 use backend.program_optimization.written_ranges
 use backend.interpreter
 use backend.interpreter.comparison
@@ -30,6 +33,7 @@ use backend.ssa.callees
 use backend.ssa.costs
 use backend.ssa.frame_size
 use backend.ssa.frequencies
+use backend.ssa.known_values
 use backend.ssa.machine_facts
 use backend.ssa.sites
 use backend.symbol
@@ -47,7 +51,7 @@ let facts: machine_facts.MachineFacts = machine_facts.MachineFacts(
   prices: costs.prices_of_register_machines, addressing: addressing.Addressing.AnyScale, upper_bits: machine_facts.UpperBits.Undefined, code_unit_bytes: 1,
 )
 
-let no_passes: optimization.PassList = optimization.PassList(passes: [], begins_simplified: false)
+let no_passes: optimization.PassList = optimization.PassList(passes: [], begins_settled: [])
 
 fn ids[Of](indices: List[UInt64]) -> List[tables.Id[Of]] { indices.map(fn(index) { tables.Id(index) }) }
 
@@ -807,9 +811,10 @@ test "a tail call passes only the parameters that its callee reads" can panic, r
   mut nodes.append(mix(argument: 0, first: 1, length: 100))
   let forwards = define_leaving_to(name(helper(1), copy binary), unary(), [argument(0), constant(9)], [leaving([0, 1])])
   let optimized = optimize_with([
-    Named(name: entry, function: call_each([helper(2)])), Named(name: helper(2), function: own forwards),
+    Named(name: entry, function: call_each([helper(2)])), Named(name: helper(2), function: copy forwards),
+    Named(name: helper(3), function: own forwards),
     Named(name: helper(1), function: define(binary, slots: [], nodes, [returning([], [100])])),
-  ], addressed: [helper(2)])
+  ], addressed: [helper(2), helper(3)])
   assert optimized[helper(1)].signature().parameters().length() == 1
   assert optimized[helper(2)].blocks().entries()[0].exit.operands.length() == 1
 }
@@ -829,7 +834,7 @@ fn find_returned(functions: List[unread_parameters.NamedFunction]) -> List[List[
 fn keep_results(name: symbol.Symbol, function: ssa.Function) -> unread_parameters.Body
   views function
 {
-  unread_parameters.Body(name, function, returned: List.filled(None, count: function.signature().result_count()), narrower: None, is_retained: false)
+  unread_parameters.Body(name, function, results: List.filled(unread_parameters.ResultDisposition.Kept, count: function.signature().result_count()), narrower: None, is_retained: false)
 }
 
 test "a parameter that a tail call only passes around a cycle is unread" can panic, run_forever {
@@ -846,10 +851,15 @@ test "a parameter that a tail call only passes around a cycle is unread" can pan
   ]) == [[false, true], [false, true]]
 }
 
-test "a parameter that a declared effect names stays although no body reads it" can panic, run_forever {
+test "an unread parameter named by a declared effect is dropped while an indirect result stays" can panic, run_forever {
   let described = declare(describe([pointer, word], signature.Outcome.Returns([])), signature.Access.Read)
   let function = define(described, slots: [], [], [returning([], [])])
-  assert find_unread([keep_results(helper(1), function)]) == [[false, true]]
+  assert find_unread([keep_results(helper(1), function)]) == [[true, true]]
+  var indirect = describe([pointer, word], signature.Outcome.Returns([]))
+  if !(indirect.parameters().first() is Some(Pointer)) { panic("the result has no address") }
+  mut indirect.mark_indirect_result()
+  let with_indirect = define(indirect, slots: [], [], [returning([], [])])
+  assert find_unread([keep_results(helper(1), with_indirect)]) == [[false, true]]
 }
 
 test "a function that C calls receives what C passes, whether it reads it or not" can panic, run_forever {
@@ -873,7 +883,7 @@ test "naming a callee and dropping a parameter leave nothing to simplify" can pa
     Named(name: entry, function: call_with(helper(1), [3, 4])), Named(name: helper(1), function: own unread),
     Named(name: outside, function: call_through_address(helper(2))), Named(name: helper(2), function: compute(100)),
   ], addressed: [])
-  let simplifying = optimization.PassList(passes: [optimization.Pass.Simplify], begins_simplified: false)
+  let simplifying = optimization.PassList(passes: [optimization.Pass.Simplify], begins_settled: [])
   match own optimize_program(own program, cleaning: no_passes, canonical: simplifying, statics.Statics.empty(), facts, worker_count: 1) {
     Ok(definitions) => {
       assert count_calls(definitions[outside].function, helper(2)) == 2
@@ -1084,19 +1094,15 @@ test "a constant that does not pay for a copy of its own is left out of the copy
   assert list_copied(program, addressed: [helper(1)]) == [helper(1)]
 }
 
-test "a call that takes a tiny share of its caller's time is not worth a copy" can panic, run_forever, tasks.Run {
-  let binary = describe([word, word], signature.Outcome.Returns([word]))
-  let copied = fn(length: UInt64) {
-    var nodes = [argument(0)]
-    mut nodes.append(mix(argument: 0, first: 1, length))
-    mut nodes.append([constant(10), call(helper(1), copy binary, [length, length + 1]), result(length + 2)])
-    list_copied([
-      Named(name: entry, function: define(unary(), slots: [], nodes, [returning([length + 2], [length + 3])])),
-      Named(name: helper(1), function: define(binary, slots: [], list_foldable(60), [returning([], [82])])),
-    ], addressed: [helper(1)])
-  }
-  assert copied(10) == [helper(1)]
-  assert copied(8000).is_empty()
+test "Copy.measure_worth scales call overhead structurally by loop depth" can panic {
+  let described = unary()
+  let call_only = price.Copy.in_place_of_call(described, bytes: 100.0, saved_steps: 0.0, facts.prices)
+  let wide = call_only.measure_worth(price.Place(rounds_around: 0.1, share_of_step: 1.0))
+  let outside = call_only.measure_worth(price.Place(rounds_around: 1.0, share_of_step: 1.0))
+  let one_loop = call_only.measure_worth(price.Place(rounds_around: 10.0, share_of_step: 1.0))
+  let nested = call_only.measure_worth(price.Place(rounds_around: 100.0, share_of_step: 1.0))
+  let damped = call_only.measure_worth(price.Place(rounds_around: 100.0, share_of_step: 0.001))
+  assert wide < outside && outside < one_loop && one_loop < nested && damped < nested
 }
 
 test "a saving behind a call pays for the copies on the way to it" can panic, run_forever, tasks.Run {
@@ -1285,9 +1291,9 @@ test "a constant that a tail call does not pass is not bound" can panic, run_for
   let forwards = define_leaving_to(name(helper(1), own binary), unary(), [argument(0)], [leaving([0, 0])])
   let program = [
     Named(name: entry, function: call_with(helper(1), [0])), Named(name: helper(1), function: choose_by_second(200)),
-    Named(name: helper(2), function: own forwards),
+    Named(name: helper(2), function: copy forwards), Named(name: helper(3), function: own forwards),
   ]
-  let optimized = optimize_with(program, addressed: [helper(2)])
+  let optimized = optimize_with(program, addressed: [helper(2), helper(3)])
   assert optimized[helper(1)].blocks().length() == 3
 }
 
@@ -1298,25 +1304,6 @@ test "the only call of a function stays where the program is about to stop" can 
   ])
   let optimized = optimize([Named(name: entry, function: own stops), Named(name: helper(1), function: compute(10))])
   assert optimized.contains(helper(1))
-}
-
-fn measure_with(caller: ssa.Function, time_of_helper: Float64) -> time_measures.Times
-  can panic
-{
-  let bill = bills.draw_up(caller, frequencies.measure_blocks(caller, own_symbol: entry), facts.prices)
-  time_measures.measure_times(bill, caller, time_of: fn(called) { if called == helper(1) { time_of_helper } else { 0.0 } })
-}
-
-test "the time of a callee counts once for each iteration" can panic {
-  let calls = call_in_loop(helper(1))
-  assert measure_with(calls, 500.0).whole - measure_with(calls, 0.0).whole == 5000.0
-}
-
-test "a step in a loop has its share of an iteration, whatever runs behind the loop" can panic {
-  let share = fn(time: Float64, count_behind: UInt64) { measure_with(call_in_loop_and_behind(helper(1), count_behind), time).share_of_step[1] }
-  assert share(500.0, 0) < share(0.0, 0) && share(500.0, 0) > 0.0
-  assert share(500.0, 9) == share(500.0, 0)
-  assert share(1.0e308, 0) == 0.0
 }
 
 fn bill_member(name: symbol.Symbol, function: own ssa.Function) -> BilledMember
@@ -1339,78 +1326,13 @@ fn call_both_in_loop(first: symbol.Symbol, second: symbol.Symbol) -> ssa.Functio
   ])
 }
 
-test "a slow callee in an iteration makes the copy of the other callee worth fewer bytes" can panic, run_forever, tasks.Run {
-  let count_beside = fn(length: UInt64) {
-    let program = [
-      Named(name: entry, function: call_both_in_loop(helper(1), helper(2))), Named(name: helper(1), function: compute(length)),
-      Named(name: helper(2), function: compute(150)),
-    ]
-    let caller = optimize_with(program, addressed: [helper(1), helper(2)])[entry]
-    (count_calls(caller, helper(1)), count_calls(caller, helper(2)))
-  }
-  assert count_beside(450) == (1, 0)
-  assert count_beside(1500) == (1, 1)
-}
-
-test "the members of a cycle share one time, ten times the sum of their own steps" can panic {
-  let time_beneath: Map[symbol.Symbol, Float64] = [helper(3): 500.0]
-  let measure = fn(called: List[(symbol.Symbol, symbol.Symbol)]) {
-    let members: List[BilledMember] = called.map(fn((name, callee)) { bill_member(name, call_each([callee])) })
-    measure_component(members, time_beneath)
-  }
-  let alone = measure([(helper(1), helper(4))])
-  assert measure([(helper(1), helper(1))]) == 10.0 * alone
-  assert measure([(helper(1), helper(2)), (helper(2), helper(1))]) == 20.0 * alone
-  assert measure([(helper(1), helper(2)), (helper(2), helper(4)), (helper(4), helper(1))]) == 30.0 * alone
-  assert measure([(helper(1), helper(3))]) == alone + 500.0
-}
-
-test "a cold arm takes no part in the time of its round, however long its callee runs" can panic {
-  let measure = fn(convention: signature.Convention.Native | signature.Convention.Cold, time: Float64) {
-    let described = signature.Signature.create(convention, [word], signature.Outcome.Returns([word]))
-    let calls = define(unary(), slots: [], [argument(0), low_byte(0), call(helper(1), own described, [0]), result(2)], [
-      block([], [], ssa.ExitKind.Branch, [1], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
-      returning([2], [3]), returning([], [0]),
-    ])
-    measure_with(calls, time).whole
-  }
-  assert measure(signature.Convention.Cold, 500.0) == measure(signature.Convention.Cold, 0.0)
-  assert measure(signature.Convention.Native, 500.0) > measure(signature.Convention.Native, 0.0)
-}
-
-fn time_of_call(function: own signature.Function) -> Float64
-  can panic
-{
-  let calls = define(unary(), slots: [], [argument(0), call_of(ssa.Callee.Named(own function), site: None, [0]), result(1)], [
-    returning([1], [2]),
-  ])
-  measure_with(calls, 0.0).whole
-}
-
-test "a call that may ask the system takes longer than a call within the program" can panic {
-  let describe_with = fn(convention: signature.Convention.Native | signature.Convention.Foreign, external: signature.ExternalAccess) {
-    var described = signature.Signature.create(convention, [word], signature.Outcome.Returns([word]))
-    mut described.access_external(external)
-    described
-  }
-  let foreign = describe_with(signature.Convention.Foreign, signature.ExternalAccess.Written)
-  let native = describe_with(signature.Convention.Native, signature.ExternalAccess.Written)
-  let imported = symbol.Import(library: symbol.Library.C(copy symbol.first_versions), name: symbol.LinkName.create("poll").expect("a name"))
-  let within = time_of_call(signature.Function.Defined(symbol: outside, signature: copy native))
-  let switch = symbol.Symbol.Machine(symbol.MachineRoutine.SwitchStack)
-  let read = symbol.Symbol.Machine(symbol.MachineRoutine.ReadThreadPointer)
-  assert time_of_call(signature.Function.Defined(symbol: outside, signature: copy foreign)) > within
-  assert time_of_call(signature.Function.Imported(symbol: copy imported, signature: copy foreign, may_ask_system: true)) > within
-  assert time_of_call(signature.Function.Imported(symbol: copy imported, signature: own foreign, may_ask_system: false)) == within
-  assert time_of_call(signature.Function.Defined(symbol: switch, signature: copy native)) > within
-  assert time_of_call(signature.Function.Defined(symbol: read, signature: own native)) == within
-  let pure = describe_with(signature.Convention.Foreign, signature.ExternalAccess.Untouched)
-  assert time_of_call(signature.Function.Imported(symbol: own imported, signature: own pure, may_ask_system: true)) == within
-}
-
-test "a tail call counts the time of its callee" can panic, run_forever {
-  let leaves = define_leaving_to(name(helper(1), unary()), unary(), [argument(0)], [leaving([0])])
-  assert measure_with(leaves, 500.0).whole == measure_with(call_each([helper(1)]), 500.0).whole
+test "a slow sibling callee in a loop does not suppress inlining a small helper in the same loop" can panic, run_forever, tasks.Run {
+  let program = [
+    Named(name: entry, function: call_both_in_loop(helper(1), helper(2))), Named(name: helper(1), function: compute(1500)),
+    Named(name: helper(2), function: compute(150)),
+  ]
+  let caller = optimize_with(program, addressed: [helper(1), helper(2)])[entry]
+  assert (count_calls(caller, helper(1)), count_calls(caller, helper(2))) == (1, 0)
 }
 
 fn is_named(defined: signature.Signature, offset: UInt64) -> Bool
@@ -1420,7 +1342,7 @@ fn is_named(defined: signature.Signature, offset: UInt64) -> Bool
     argument(0), node(ssa.Operator.SymbolAddress(referent: symbol.Referent.Defined(helper(1)), offset), []),
     call_of(ssa.Callee.Pointed(unary()), site: None, [0, 1]), result(2),
   ], [returning([2], [3])])
-  let named = direct_calls.name_callees(own calls, [helper(1): copy defined]).expect("the function stays well formed")
+  let named = direct_calls.name_callees(own calls, [helper(1): copy defined], [:]).expect("the function stays well formed").into_function()
   count_calls(named, helper(1)) == 1
 }
 
@@ -1552,14 +1474,18 @@ test "an object whose address becomes a number varies" can panic, run_forever {
   ]))
 }
 
-test "an object whose address a call receives varies" can panic, run_forever {
-  let receives = describe([pointer], signature.Outcome.Returns([]))
-  assert !is_zero_beside(use_cell([call(helper(1), own receives, [1])], effects: [4]))
+test "an object whose address a call receives varies only if the callee writes or keeps it" can panic, run_forever {
+  let reads = describe([pointer], signature.Outcome.Returns([]))
+  let writes = declare(copy reads, signature.Access.Write)
+  assert is_zero_beside(use_cell([call(helper(1), own reads, [1])], effects: [4]))
+  assert !is_zero_beside(use_cell([call(helper(1), own writes, [1])], effects: [4]))
 }
 
-test "an object whose address a tail call passes on varies" can panic, run_forever {
-  let receives = describe([pointer], signature.Outcome.Returns([word]))
-  assert !is_zero_beside(define_leaving_to(name(helper(1), own receives), unary(), [argument(0), address(cell)], [leaving([1])]))
+test "an object whose address a tail call passes on varies only if the callee writes or keeps it" can panic, run_forever {
+  let reads = describe([pointer], signature.Outcome.Returns([word]))
+  let writes = declare(copy reads, signature.Access.Write)
+  assert is_zero_beside(define_leaving_to(name(helper(1), own reads), unary(), [argument(0), address(cell)], [leaving([1])]))
+  assert !is_zero_beside(define_leaving_to(name(helper(1), own writes), unary(), [argument(0), address(cell)], [leaving([1])]))
 }
 
 test "an object whose address reaches a parameter of a block varies" can panic, run_forever {
@@ -1724,8 +1650,9 @@ test "a tail call whose callee loses a result that the caller keeps becomes a ca
   let forwards = define_leaving_to(name(helper(1), plain_pair()), plain_pair(), [argument(0), argument(1)], [leaving([0, 1])])
   let optimized = optimize_with([
     Named(name: entry, function: use_pair(helper(2))), Named(name: helper(2), function: own forwards),
+    Named(name: helper(3), function: use_pair(helper(1))),
     Named(name: helper(1), function: mix_and_give_back([1, 1], length: 200)),
-  ], addressed: [helper(2)])
+  ], addressed: [helper(2), helper(3)])
   assert count_results(optimized[helper(1)]) == 1 && count_results(optimized[helper(2)]) == 2
   assert optimized[helper(2)].blocks().entries().all(fn(entered) { !(entered.exit.kind is TailCall(..)) })
 }
@@ -1752,12 +1679,12 @@ fn call_and_return_second(ends_in_tail_call: Bool) -> ssa.Function
 
 test "an argument that stands for a result is read, and one that only its own result reads is not" can panic, run_forever {
   let gives_back = mix_and_give_back([1, 1], length: 5)
-  let returned: List[Option[UInt64]] = [None, Some(1)]
+  let results = [unread_parameters.ResultDisposition.Kept, unread_parameters.ResultDisposition.Parameter(1)]
   for ends_in_tail_call in [false, true] {
     let calls = call_and_return_second(ends_in_tail_call)
     for is_retained in [false, true] {
       assert find_unread([
-        keep_results(helper(1), calls), unread_parameters.Body(name: helper(2), function: gives_back, returned: copy returned, narrower: None, is_retained),
+        keep_results(helper(1), calls), unread_parameters.Body(name: helper(2), function: gives_back, results: copy results, narrower: None, is_retained),
       ]) == [[false, false], [false, !is_retained]]
     }
   }
@@ -1878,7 +1805,7 @@ fn state_less() -> unread_parameters.Shortening
   can panic
 {
   unread_parameters.Shortening(
-    unread: [false, false], returned: [], remaining: None, stated: receive_storage().narrow(fn(_) { Some([bytes(0, 8)]) }),
+    unread: [false, false], results: [], remaining: None, stated: receive_storage().narrow(fn(_) { Some([bytes(0, 8)]) }, leaves_external_untouched: false),
   )
 }
 
@@ -1950,10 +1877,59 @@ test "a tail call of a function that only loses a parameter stays a tail call" c
   mut nodes.append(mix(argument: 0, first: 1, length: 100))
   let forwards = define_leaving_to(name(helper(1), copy binary), unary(), [argument(0), constant(9)], [leaving([0, 1])])
   let optimized = optimize_with([
-    Named(name: entry, function: call_each([helper(2)])), Named(name: helper(2), function: own forwards),
+    Named(name: entry, function: call_each([helper(2)])), Named(name: helper(2), function: copy forwards),
+    Named(name: helper(3), function: own forwards),
     Named(name: helper(1), function: define(binary, slots: [], nodes, [returning([], [100])])),
-  ], addressed: [helper(2)])
+  ], addressed: [helper(2), helper(3)])
   assert optimized[helper(2)].blocks().entries()[0].exit.kind is TailCall(..)
+}
+
+test "a body reached only by a tail call moves into its caller" can panic, run_forever, tasks.Run {
+  let first = define_leaving_to(name(helper(1), unary()), unary(), [argument(0), constant(3), combine(meaning.IntegerBinary.Add, 0, 1)], [leaving([2])])
+  let second = define_leaving_to(name(helper(2), unary()), unary(), [argument(0), low_byte(0), constant(7), combine(meaning.IntegerBinary.Add, 0, 2)], [
+    block([], [], ssa.ExitKind.Branch, [1], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    leaving([3]), returning([], [0]),
+  ])
+  let third = define(unary(), slots: [], [argument(0), constant(5), combine(meaning.IntegerBinary.Multiply, 0, 1)], [returning([], [2])])
+  var before: Map[symbol.Symbol, ssa.Function] = [:]
+  mut before.insert(entry, copy first)
+  mut before.insert(helper(1), copy second)
+  mut before.insert(helper(2), copy third)
+  let program = define_program([
+    Named(name: entry, function: own first), Named(name: helper(1), function: own second), Named(name: helper(2), function: own third),
+  ], addressed: [])
+  let demands = measure_demands(program)
+  let reentered = reentrancy.ReenteredByStrat.of(program)
+  let Ok(moved) = moved_bodies.move_bodies(own program.functions, demands, reentered, worker_count: 1) else { panic("a tail-called body does not fit") }
+  assert !moved.contains(helper(1)) && !moved.contains(helper(2))
+  assert moved[entry].function.blocks().entries().all(fn(entered) { !(entered.exit.kind is TailCall(..)) })
+  let after: Map[symbol.Symbol, ssa.Function] = [entry: copy moved[entry].function]
+  assert returns_the_same(run_all(before, argument: 4), run_all(after, argument: 4))
+  assert returns_the_same(run_all(before, argument: 3), run_all(after, argument: 3))
+}
+
+test "a diverging body reached only by a tail call moves into a returning caller" can panic, run_forever, tasks.Run {
+  let diverges = describe([word], signature.Outcome.Diverges)
+  let caller_body = define_leaving_to(name(helper(1), copy diverges), unary(), [argument(0)], [leaving([0])])
+  let callee_body = define(diverges, slots: [], [argument(0)], [block([], [], ssa.ExitKind.Unreachable, [], [])])
+  let program = define_program([Named(name: entry, function: own caller_body), Named(name: helper(1), function: own callee_body)], addressed: [])
+  let demands = measure_demands(program)
+  let reentered = reentrancy.ReenteredByStrat.of(program)
+  let Ok(moved) = moved_bodies.move_bodies(own program.functions, demands, reentered, worker_count: 1) else { panic("a diverging body does not fit") }
+  assert !moved.contains(helper(1))
+  assert moved[entry].function.blocks().entries().all(fn(entered) { !(entered.exit.kind is TailCall(..)) })
+}
+
+test "a returning body reached only by a tail call does not move into a diverging caller" can panic, run_forever, tasks.Run {
+  let diverges = describe([word], signature.Outcome.Diverges)
+  let returns_unit = describe([word], signature.Outcome.Returns([]))
+  let caller_body = define_leaving_to(name(helper(1), copy returns_unit), diverges, [argument(0)], [leaving([0])])
+  let callee_body = define(returns_unit, slots: [], [argument(0)], [returning([], [])])
+  let program = define_program([Named(name: entry, function: own caller_body), Named(name: helper(1), function: own callee_body)], addressed: [])
+  let demands = measure_demands(program)
+  let reentered = reentrancy.ReenteredByStrat.of(program)
+  let Ok(moved) = moved_bodies.move_bodies(own program.functions, demands, reentered, worker_count: 1) else { panic("unexpected defect") }
+  assert moved.contains(helper(1))
 }
 
 fn pointer_pair() -> signature.Signature {
@@ -2009,6 +1985,13 @@ test "a function that writes a part of its indirect result still states all of i
   let result_address = node(ssa.Operator.ResultAddress, [])
   let writes_first = define(described, slots: [], [own result_address, argument(1), store(0, 1)], [returning([2], [])])
   assert list_written([writes_first]) == [None]
+}
+
+fn offer_member(billed: BilledMember, is_in_cycle: Bool) -> Option[tasks.Shared[inlining.Candidate]]
+  can panic
+{
+  let (member: (symbol: name, definition: (function, ..)), bill) = billed
+  if routines.is_buffer_routine(name) { None } else { inlining.make_candidate(name, function, bill, is_in_cycle) }
 }
 
 fn count_reused_calls(calling: own ssa.Function, called: own ssa.Function) -> UInt64
@@ -2078,4 +2061,601 @@ test "an empty drop between two reads preserves the first result" can panic {
   let rewritten = repeated_calls.reuse(own calling, candidates: [callee: own reader, outside: own destructor]).expect("the caller stays well formed")
   let calls = count_calls(own rewritten.into_function(), callee)
   if calls != 1 { panic("expected one read across an empty drop, got ${calls}") }
+}
+
+test "a tiny copy whose size does not exceed the replaced call adds zero bytes" can panic {
+  let described = unary()
+  let call_bytes = price.call_site_bytes(described, facts.prices)
+  let shrinking = price.Copy.in_place_of_call(described, bytes: call_bytes, saved_steps: 1.0, facts.prices)
+  if shrinking.added_bytes() != 0.0 { panic("expected zero added bytes, got ${shrinking.added_bytes()}") }
+  let growing = price.Copy.in_place_of_call(described, bytes: call_bytes + 12.0, saved_steps: 1.0, facts.prices)
+  if growing.added_bytes() != 12.0 { panic("expected 12 added bytes, got ${growing.added_bytes()}") }
+  let with_convention = price.Copy.in_place_of_call(described, bytes: facts.prices.cost_of_call(described).bytes, saved_steps: 1.0, facts.prices)
+  if with_convention.added_bytes() <= 0.0 { panic("expected callee convention bytes not to be subtracted") }
+}
+
+test "interleaved read-only calls reuse the earlier matching call" can panic {
+  let calling = define(read_word(), slots: [], [
+    storage(), call(callee, read_word(), [0]), result(1),
+    call(outside, read_word(), [0]), result(3),
+    call(callee, read_word(), [0]), result(5),
+    combine(meaning.IntegerBinary.Add, 4, 6),
+  ], [returning([1, 3, 5], [7])])
+  let first_reader = offer_member(bill_member(callee, load_word()), is_in_cycle: false).expect("the first reader is an inline candidate")
+  let second_reader = offer_member(bill_member(outside, load_word()), is_in_cycle: false).expect("the second reader is an inline candidate")
+  let rewritten = repeated_calls.reuse(own calling, candidates: [callee: own first_reader, outside: own second_reader]).expect("the caller stays well formed")
+  let calls = count_calls(own rewritten.into_function(), callee)
+  if calls != 1 { panic("expected one call to the interleaved reader, got ${calls}") }
+}
+
+test "stack slot lifetime markers preserve an active read-only call" can panic {
+  let slot: tables.Id[ssa.Slot] = tables.Id(0)
+  let calling = define(read_word(), slots: [8], [
+    storage(), call(callee, read_word(), [0]), result(1),
+    node(ssa.Operator.Begin(slot), []), node(ssa.Operator.End(slot), []),
+    call(callee, read_word(), [0]), result(5),
+    combine(meaning.IntegerBinary.Add, 2, 6),
+  ], [returning([1, 3, 4, 5], [7])])
+  let calls = count_reused_calls(own calling, load_word())
+  if calls != 1 { panic("expected one read across Begin and End markers, got ${calls}") }
+}
+
+test "splicing a single-block return callee keeps one block without parameters" can panic, run_forever {
+  let original = define(unary(), slots: [], [argument(0), call(callee, unary(), [0]), result(1)], [returning([1], [2])])
+  let called = define(unary(), slots: [], [argument(0), constant(5), combine(meaning.IntegerBinary.Add, 0, 1)], [returning([], [2])])
+  let inlined = change(original, called)
+  if inlined.blocks().length() != 1 { panic("expected one block, got ${inlined.blocks().length()}") }
+  if inlined.nodes().entries().any(fn(entry) { entry.operator is Parameter(_) }) {
+    panic("expected no block parameters for a single-block return callee")
+  }
+}
+
+test "a constant passed through a tail call binds the callee parameter" can panic, run_forever, tasks.Run {
+  let binary = describe([word, word], signature.Outcome.Returns([word]))
+  let target = ssa.Callee.Named(signature.Function.Defined(symbol: helper(1), signature: copy binary))
+  let caller_function = define_leaving_to(own target, unary(), [argument(0), constant(7)], [leaving([0, 1])])
+  let callee_function = define(copy binary, slots: [], [argument(0), argument(1), combine(meaning.IntegerBinary.Add, 0, 1)], [returning([], [2])])
+  let program = define_program([Named(name: entry, function: own caller_function), Named(name: helper(1), function: own callee_function)], [])
+  let demands = measure_demands(program)
+  let Ok(shared) = shared_copies.share_copies(
+    own program.functions, demands, worker_count: 1, facts.prices, clean: fn(_, source, function) { Ok(Definition.of(own source, own function)) },
+  ) else { panic("a shared copy is malformed") }
+  let bound = shared[helper(1)].function()
+  if !bound.nodes().entries().any(fn(entry) { entry.operator is Constant(bits: 7, ..) }) {
+    panic("expected constant 7 to be bound into the tail-called callee")
+  }
+}
+
+test "a self-recursive function folds away when called with a known base-case constant" can panic, run_forever, tasks.Run {
+  let recursive = call_each_other(helper(1))
+  let known_base = define(unary(), slots: [], [
+    argument(0), constant(0), call(helper(1), unary(), [1]), result(2), combine(meaning.IntegerBinary.Add, 0, 3),
+  ], [returning([2], [4])])
+  let optimize_release = fn(caller_function: own ssa.Function) {
+    let program = define_program([Named(name: entry, function: own caller_function), Named(name: helper(1), function: copy recursive)], addressed: [helper(1)])
+    let optimized = optimize_program(
+      own program, optimization.cleaning, optimization.release.canonical, statics.Statics.empty(), facts, worker_count: 1,
+    ).expect("the optimized program is well formed")
+    count_calls(optimized[entry].function(), helper(1))
+  }
+  let base_calls = optimize_release(own known_base)
+  if base_calls != 0 { panic("expected known base-case self-recursive call to fold away, got ${base_calls} calls") }
+  let unknown_calls = optimize_release(call_each([helper(1)]))
+  if unknown_calls != 1 { panic("expected unknown self-recursive call to stay outlined, got ${unknown_calls} calls") }
+}
+
+test "a callee write whose shifted offset overflows leaves the caller parameter wholly written" can panic, run_forever {
+  let caller = change_storage([field(-8), call(helper(1), receive_storage(), [2, 1])], effects: [3])
+  let callee = change_storage([field(8), store(2, 1)], effects: [3])
+  assert list_written([own caller, own callee]) == [None, Some([bytes(8, 8)])]
+}
+
+test "mutually tail-recursive functions preserve tail calls when one keeps its signature" can panic, run_forever, tasks.Run {
+  let optimized = optimize_with([
+    Named(name: entry, function: use_pair(helper(1))),
+    Named(name: helper(1), function: descend(helper(2), passed: 1, ends_in_tail_call: true)),
+    Named(name: helper(2), function: descend(helper(1), passed: 1, ends_in_tail_call: true)),
+  ], addressed: [helper(1)])
+  assert optimized[helper(1)].blocks().entries().any(fn(entered) { entered.exit.kind is TailCall(..) })
+  assert optimized[helper(2)].blocks().entries().any(fn(entered) { entered.exit.kind is TailCall(..) })
+}
+
+test "a non-overlapping store in the same word preserves a packed discriminant constant" can panic {
+  let byte_type = scalar.Scalar.Integer(scalar.Width.Bits8)
+  let half_type = scalar.Scalar.Integer(scalar.Width.Bits32)
+  let caller_function = define(unary(), slots: [8], [
+    argument(0), node(ssa.Operator.Begin(tables.Id(0)), []), node(ssa.Operator.SlotAddress(tables.Id(0)), []),
+    node(ssa.Operator.Constant(type: byte_type, bits: 1), []), node(ssa.Operator.Store(byte_type), [2, 3]),
+    node(ssa.Operator.FieldAddress(4), [2]),
+    node(ssa.Operator.Convert(meaning.Conversion.TruncateInteger(source: scalar.Width.Bits64, target: scalar.Width.Bits32)), [0]),
+    node(ssa.Operator.Store(half_type), [5, 6]),
+  ], [returning([1, 4, 7], [0])])
+  let bill = bills.draw_up(caller_function, frequencies.measure_blocks(caller_function, own_symbol: entry), facts.prices)
+  var records = known_values.Records.empty()
+  let slots = argument_facts.describe_slots(caller_function, bill.evaluated.values, mut records)
+  let described = slots.describe(bill.evaluated.values[2])
+  if !(described is Record(record, offset: 0, ..) && !records.is_empty(record)) {
+    panic("expected packed discriminant constant to be preserved")
+  }
+}
+
+test "a slot read by Copy is not private" can panic {
+  let caller_function = define(unary(), slots: [8, 8], [
+    argument(0), node(ssa.Operator.Begin(tables.Id(0)), []), node(ssa.Operator.SlotAddress(tables.Id(0)), []),
+    node(ssa.Operator.Begin(tables.Id(1)), []), node(ssa.Operator.SlotAddress(tables.Id(1)), []),
+    constant(8), node(ssa.Operator.Copy, [4, 2, 5]),
+    call(helper(1), describe([pointer], signature.Outcome.Returns([])), [2]),
+  ], [returning([1, 3, 6, 7], [0])])
+  let bill = bills.draw_up(caller_function, frequencies.measure_blocks(caller_function, own_symbol: entry), facts.prices)
+  var records = known_values.Records.empty()
+  let slots = argument_facts.describe_slots(caller_function, bill.evaluated.values, mut records)
+  if slots.describe(bill.evaluated.values[2]) is Record(is_private: true, ..) {
+    panic("expected slot read by Copy not to be private")
+  }
+}
+
+test "Shares.place keeps 2-way branch arms, discounts wide non-loop switches, and skips cold blocks" can panic {
+  let branched = define(unary(), slots: [], [argument(0), low_byte(0)], [
+    block([], [], ssa.ExitKind.Branch, [1], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    returning([], [0]), returning([], [0]),
+  ])
+  let bill = bills.draw_up(branched, frequencies.measure_blocks(branched, own_symbol: entry), facts.prices)
+  let arm = price.Shares.of(bill, branched, callee_steps: fn(_) { Some(0.0) }).place(bill, branched, tables.Id(1)).expect("arm block is warm")
+  if !(arm.rounds_around == 1.0) { panic("expected 2-way branch arm rounds_around 1.0, got ${arm.rounds_around}") }
+  let cold_signature = signature.Signature.create(signature.Convention.Cold, [word], signature.Outcome.Returns([word]))
+  let with_cold = define(unary(), slots: [], [argument(0), low_byte(0), call(helper(1), own cold_signature, [0]), result(2)], [
+    block([], [], ssa.ExitKind.Branch, [1], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    returning([2], [3]), returning([], [0]),
+  ])
+  let cold_bill = bills.draw_up(with_cold, frequencies.measure_blocks(with_cold, own_symbol: entry), facts.prices)
+  if !(price.Shares.of(cold_bill, with_cold, callee_steps: fn(_) { Some(0.0) }).place(cold_bill, with_cold, tables.Id(1)) is None) { panic("expected cold block to have no place") }
+  let deep_branch = define(unary(), slots: [], [argument(0), low_byte(0)], [
+    block([], [], ssa.ExitKind.Branch, [1], [Way(target: 1, arguments: []), Way(target: 4, arguments: [])]),
+    block([], [], ssa.ExitKind.Branch, [1], [Way(target: 2, arguments: []), Way(target: 4, arguments: [])]),
+    block([], [], ssa.ExitKind.Branch, [1], [Way(target: 3, arguments: []), Way(target: 4, arguments: [])]),
+    returning([], [0]), returning([], [0]),
+  ])
+  let deep_bill = bills.draw_up(deep_branch, frequencies.measure_blocks(deep_branch, own_symbol: entry), facts.prices)
+  let deep_arm = price.Shares.of(deep_bill, deep_branch, callee_steps: fn(_) { Some(0.0) }).place(deep_bill, deep_branch, tables.Id(3)).expect("deep branch arm is warm")
+  if !(deep_arm.rounds_around < 0.25) { panic("expected deep branch arm rounds_around below 0.25, got ${deep_arm.rounds_around}") }
+}
+
+test "a tail call through an address names the function only at its start and with its signature" can panic {
+  let is_tail_named = fn(defined: signature.Signature, offset: UInt64) {
+    let leaves = define_leaving_to(ssa.Callee.Pointed(unary()), unary(), [
+      argument(0), node(ssa.Operator.SymbolAddress(referent: symbol.Referent.Defined(helper(1)), offset), []),
+    ], [leaving([0, 1])])
+    let named = direct_calls.name_callees(own leaves, [helper(1): copy defined], [:]).expect("the function stays well formed").into_function()
+    let exit = named.blocks().entries()[0].exit
+    named.tail_callee(named.blocks().entries()[0]) is Some(Named(Defined(symbol: target, ..))) && target == helper(1) && exit.operands.length() == 1
+  }
+  assert is_tail_named(unary(), 0) && !is_tail_named(unary(), 8)
+  assert !is_tail_named(describe([word, word], signature.Outcome.Returns([word])), 0)
+}
+
+test "naming a callee installs its shortened signature when available" can panic {
+  let calls = define(unary(), slots: [], [
+    argument(0), node(ssa.Operator.SymbolAddress(referent: symbol.Referent.Defined(helper(1)), offset: 0), []),
+    call_of(ssa.Callee.Pointed(unary()), site: None, [0, 1]), result(2),
+  ], [returning([2], [3])])
+  var narrowed = unary()
+  mut narrowed.access_external(signature.ExternalAccess.Untouched)
+  let shortening = unread_parameters.Shortening(unread: [false], results: [unread_parameters.ResultDisposition.Kept], remaining: None, stated: copy narrowed)
+  let named = direct_calls.name_callees(own calls, [helper(1): unary()], [helper(1): tasks.Shared.new(own shortening)]).expect("the function stays well formed").into_function()
+  assert named.list_called(named.blocks().entries()[0]).any(fn(callee) { callee.defined_symbol() == Some(helper(1)) && callee.signature() == narrowed })
+}
+
+test "shortening an unread parameter cleans up dead argument computations in the same component" can panic, run_forever, tasks.Run {
+  let binary = describe([word, word], signature.Outcome.Returns([word]))
+  let recursive = define(binary, slots: [], [
+    argument(0), argument(1), constant(1), combine(meaning.IntegerBinary.Subtract, 0, 2),
+    combine(meaning.IntegerBinary.Multiply, 1, 0),
+    call(helper(1), copy binary, [3, 4]), result(5),
+    low_byte(0),
+  ], [
+    block([], [], ssa.ExitKind.Branch, [7], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    returning([], [0]),
+    returning([5], [6]),
+  ])
+  let optimized = optimize([Named(name: entry, function: call_with(helper(1), [0, 0])), Named(name: helper(1), function: own recursive)])
+  assert optimized[helper(1)].signature().parameters().length() == 1
+  assert optimized[helper(1)].nodes().entries().all(fn(entry_node) { !(entry_node.operator is Binary(OnIntegers(operator: Multiply, ..))) })
+}
+
+test "optimize_caller runs clean between splicing rounds and canonical after convergence" can panic, run_forever {
+  let leaf = compute(2)
+  let middle = call_each([helper(2)])
+  let caller = call_each([helper(1)])
+  let leaf_bill = bills.draw_up(leaf, frequencies.measure_blocks(leaf, own_symbol: helper(2)), facts.prices)
+  let middle_bill = bills.draw_up(middle, frequencies.measure_blocks(middle, own_symbol: helper(1)), facts.prices)
+  var candidates: Map[symbol.Symbol, tasks.Shared[inlining.Candidate]] = [:]
+  mut candidates.insert(helper(1), inlining.make_candidate(helper(1), middle, middle_bill, is_in_cycle: false).expect("middle is a candidate"))
+  mut candidates.insert(helper(2), inlining.make_candidate(helper(2), leaf, leaf_bill, is_in_cycle: false).expect("leaf is a candidate"))
+  let finished = inlining.optimize_caller(
+    own caller, initial_settled: [optimization.Pass.JoinTests], own_symbol: entry, candidates, may_recur: false,
+    prices: facts.prices,
+    clean: fn(changed) { Ok(optimization.Optimized(function: own changed, settled: [optimization.Pass.PromoteSlots])) },
+    optimize: fn(changed, already_settled) {
+      if already_settled != [optimization.Pass.JoinTests] && already_settled != [optimization.Pass.PromoteSlots] {
+        panic("unexpected settled passes before canonical")
+      }
+      Ok(optimization.Optimized(function: own changed, settled: [optimization.Pass.Simplify]))
+    },
+  ).expect("inlining stays well formed")
+  assert !has_calls(finished.function)
+  assert finished.settled == [optimization.Pass.Simplify]
+}
+
+fn unary_external() -> signature.Signature {
+  var described = unary()
+  mut described.access_external(signature.ExternalAccess.Written)
+  own described
+}
+
+fn narrow_all(functions: List[ssa.Function]) -> List[Option[signature.Signature]]
+  can panic, run_forever
+{
+  let members = functions.enumerate().map(fn((index, function)) { unread_parameters.NamedFunction(name: helper(index), function) })
+  written_ranges.narrow_signatures(members)
+}
+
+test "a pure component clears external write access" can panic, run_forever {
+  let leaf = define(unary_external(), slots: [], [argument(0), constant(1), combine(meaning.IntegerBinary.Add, 0, 1)], [returning([], [2])])
+  let first = define(unary_external(), slots: [], [argument(0), call(helper(1), unary_external(), [0]), result(1)], [returning([1], [2])])
+  let second = define(unary_external(), slots: [], [argument(0), call(helper(0), unary_external(), [0]), result(1)], [returning([1], [2])])
+  assert narrow_all([own leaf]).all(fn(narrowed) { narrowed is Some(described) && !described.changes_external_memory() })
+  assert narrow_all([own first, own second]).all(fn(narrowed) { narrowed is Some(described) && !described.changes_external_memory() })
+}
+
+test "external writes keep external write access on the component" can panic, run_forever {
+  let writes_static = define(unary_external(), slots: [], [
+    argument(0), node(ssa.Operator.SymbolAddress(referent: symbol.Referent.Defined(outside), offset: 0), []), store(1, 0),
+  ], [returning([2], [0])])
+  let allocates = define(unary_external(), slots: [], [
+    argument(0), node(ssa.Operator.Allocate(site: None), [0]),
+  ], [returning([1], [0])])
+  let atomic_read = define(unary_external(), slots: [], [
+    argument(0), node(ssa.Operator.SymbolAddress(referent: symbol.Referent.Defined(outside), offset: 0), []), atomic(ssa.AtomicOperator.Load, [1]),
+  ], [returning([2], [2])])
+  let calls_external = define(unary_external(), slots: [], [
+    argument(0), call(outside, unary_external(), [0]), result(1),
+  ], [returning([1], [2])])
+  let pure_partner = define(unary_external(), slots: [], [
+    argument(0), call(helper(0), unary_external(), [0]), result(1),
+  ], [returning([1], [2])])
+  assert narrow_all([own writes_static]) == [None]
+  assert narrow_all([own allocates]) == [None]
+  assert narrow_all([own atomic_read]) == [None]
+  assert narrow_all([own calls_external]) == [None]
+  assert narrow_all([
+    define(unary_external(), slots: [], [argument(0), call(outside, unary_external(), [0]), result(1)], [returning([1], [2])]),
+    own pure_partner,
+  ]) == [None, None]
+}
+
+test "a caller forwards a load across a non-inlined pure call" can panic, run_forever, tasks.Run {
+  var pure_body: List[Written] = [argument(0)]
+  mut pure_body.append_items(mix(argument: 0, first: 1, length: 200))
+  let pure_callee = define(unary_external(), slots: [], pure_body, [returning([], [200])])
+  let caller = define(read_word(), slots: [], [
+    storage(),
+    node(ssa.Operator.Load(ssa.Loaded.weakest(word)), [0]),
+    call(helper(1), unary_external(), [1]),
+    result(2),
+    node(ssa.Operator.Load(ssa.Loaded.weakest(word)), [0]),
+    combine(meaning.IntegerBinary.Add, 3, 4),
+  ], [returning([1, 2, 4], [5])])
+  let program = define_program([Named(name: entry, function: own caller), Named(name: helper(1), function: own pure_callee)], addressed: [helper(1)])
+  let optimized = optimize_program(
+    own program, cleaning: no_passes, canonical: optimization.release.canonical, statics.Statics.empty(), facts, worker_count: 1,
+  ).expect("the program is well formed")
+  let function = optimized[entry].function
+  assert count_calls(function, helper(1)) == 1
+  assert function.nodes().entries().count_where(fn(entry_node) { entry_node.operator is Load(..) }) == 1
+}
+
+test "a store through a pointer loaded from a parameter keeps external write access" can panic, run_forever {
+  var described = describe([pointer, word], signature.Outcome.Returns([]))
+  let place = signature.Place(root: signature.Root.Parameter(0), path: [], extent: signature.Extent.Exact)
+  if !signature.permits(place, signature.Access.Write) || !signature.is_bounded(place, described.parameters().length(), result_count: 0) {
+    panic("the place refuses the access")
+  }
+  mut described.add_effect(signature.Effect(own place, access: signature.Access.Write))
+  mut described.access_external(signature.ExternalAccess.Written)
+  let writes_loaded_pointer = define(described, slots: [], [
+    storage(), argument(1), node(ssa.Operator.Load(ssa.Loaded.weakest(pointer)), [0]), store(2, 1),
+  ], [returning([2, 3], [])])
+  assert narrow_all([own writes_loaded_pointer]) == [None]
+}
+
+test "a tail call to an external-writing callee keeps external write access" can panic, run_forever {
+  let tail_calls_external = define_leaving_to(name(outside, unary_external()), unary_external(), [argument(0)], [leaving([0])])
+  assert narrow_all([own tail_calls_external]) == [None]
+}
+
+test "a call passing a static pointer to a parameter-writing callee keeps external write access" can panic, run_forever {
+  var writes_parameter = describe([pointer, word], signature.Outcome.Returns([]))
+  let place = signature.Place(root: signature.Root.Parameter(0), path: [], extent: signature.Extent.Exact)
+  if !signature.permits(place, signature.Access.Write) || !signature.is_bounded(place, writes_parameter.parameters().length(), result_count: 0) {
+    panic("the place refuses the access")
+  }
+  mut writes_parameter.add_effect(signature.Effect(own place, access: signature.Access.Write))
+  let calls_with_static = define(unary_external(), slots: [], [
+    argument(0), node(ssa.Operator.SymbolAddress(referent: symbol.Referent.Defined(outside), offset: 0), []),
+    call(outside, own writes_parameter, [1, 0]),
+  ], [returning([2], [0])])
+  assert narrow_all([own calls_with_static]) == [None]
+}
+
+test "an unread pointer parameter with declared effects is eliminated across the program" can panic, run_forever, tasks.Run {
+  var described = declare(describe([pointer, word], signature.Outcome.Returns([word])), signature.Access.Write)
+  let place = signature.Place(root: signature.Root.Parameter(0), path: [], extent: signature.Extent.Reachable)
+  if !signature.is_bounded(place, described.parameters().length(), result_count: 1) { panic("the place is out of bounds") }
+  mut described.add_return_alias(signature.Alias(first: own place, second: copy signature.external_memory))
+  var callee_nodes: List[Written] = [argument(1)]
+  mut callee_nodes.append_items(mix(argument: 0, first: 1, length: 200))
+  let callee = define(copy described, slots: [], callee_nodes, [returning([], [200])])
+  let caller = define(describe([pointer, word], signature.Outcome.Returns([word])), slots: [], [
+    storage(), argument(1), call(helper(1), copy described, [0, 1]), result(2),
+    call(helper(1), own described, [0, 3]), result(4),
+  ], [returning([2, 4], [5])])
+  let program = define_program([
+    Named(name: entry, function: own caller), Named(name: helper(1), function: own callee),
+  ], addressed: [])
+  let optimized = optimize_program(
+    own program, cleaning: no_passes, canonical: optimization.release.canonical, statics.Statics.empty(), facts, worker_count: 1,
+  ).expect("the program is well formed")
+  let shortened = optimized[helper(1)].function.signature()
+  assert shortened.parameters() == [word] && shortened.effects().is_empty() && shortened.return_aliases().is_empty()
+  let entry_function = optimized[entry].function
+  assert entry_function.blocks().entries().any(fn(called_block) {
+    entry_function.list_called(called_block).any(fn(called) {
+      called.defined_symbol() == Some(helper(1)) && called.signature().parameters() == [word]
+    })
+  })
+}
+
+test "a non-retained diverging internal function is promoted to cold and its callers match" can panic, run_forever, tasks.Run {
+  let diverges = describe([word, pointer], signature.Outcome.Diverges)
+  let external_diverges = describe([word], signature.Outcome.Diverges)
+  let cold_target = define(copy diverges, slots: [], [
+    argument(0), call(outside, copy external_diverges, [0]),
+  ], [block([], [1], ssa.ExitKind.Unreachable, [], [])])
+  let caller = define(describe([pointer, word], signature.Outcome.Returns([word])), slots: [], [
+    storage(), argument(1), constant(0), constant(1),
+    node(ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width: scalar.Width.Bits64)), [1, 2]),
+    node(ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width: scalar.Width.Bits64)), [1, 3]),
+    call(helper(1), copy diverges, [1, 0]),
+    call(helper(1), copy diverges, [1, 0]),
+  ], [
+    block([], [], ssa.ExitKind.Branch, [4], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    block([], [6], ssa.ExitKind.Unreachable, [], []),
+    block([], [], ssa.ExitKind.Branch, [5], [Way(target: 3, arguments: []), Way(target: 4, arguments: [])]),
+    block([], [7], ssa.ExitKind.Unreachable, [], []),
+    returning([], [1]),
+  ])
+  let retained_diverging = define(copy external_diverges, slots: [], [
+    argument(0), call(outside, copy external_diverges, [0]),
+  ], [block([], [1], ssa.ExitKind.Unreachable, [], [])])
+  let program = define_program([
+    Named(name: entry, function: own caller),
+    Named(name: helper(1), function: own cold_target),
+    Named(name: helper(2), function: own retained_diverging),
+  ], addressed: [helper(2)])
+  let optimized = optimize_program(
+    own program, cleaning: no_passes, canonical: optimization.release.canonical, statics.Statics.empty(), facts, worker_count: 1,
+  ).expect("the program is well formed")
+  assert optimized[helper(1)].function.signature().convention() is Cold
+  assert optimized[helper(1)].function.signature().parameters() == [word]
+  assert optimized[helper(2)].function.signature().convention() is Native
+  let entry_function = optimized[entry].function
+  assert entry_function.blocks().entries().any(fn(called_block) {
+    entry_function.list_called(called_block).any(fn(called) {
+      called.defined_symbol() == Some(helper(1)) && called.signature().convention() is Cold && called.signature().parameters() == [word]
+    })
+  })
+}
+
+test "a non-retained diverging internal function with all parameters read is promoted to cold" can panic, run_forever, tasks.Run {
+  let diverges = describe([word], signature.Outcome.Diverges)
+  let cold_target = define(copy diverges, slots: [], [
+    argument(0), call(outside, copy diverges, [0]),
+  ], [block([], [1], ssa.ExitKind.Unreachable, [], [])])
+  let caller = define(describe([word], signature.Outcome.Returns([word])), slots: [], [
+    argument(0), constant(0), constant(1),
+    node(ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width: scalar.Width.Bits64)), [0, 1]),
+    node(ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Equal, width: scalar.Width.Bits64)), [0, 2]),
+    call(helper(1), copy diverges, [0]),
+    call(helper(1), copy diverges, [0]),
+  ], [
+    block([], [], ssa.ExitKind.Branch, [3], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    block([], [5], ssa.ExitKind.Unreachable, [], []),
+    block([], [], ssa.ExitKind.Branch, [4], [Way(target: 3, arguments: []), Way(target: 4, arguments: [])]),
+    block([], [6], ssa.ExitKind.Unreachable, [], []),
+    returning([], [0]),
+  ])
+  let program = define_program([
+    Named(name: entry, function: own caller),
+    Named(name: helper(1), function: own cold_target),
+  ], addressed: [])
+  let optimized = optimize_program(
+    own program, cleaning: no_passes, canonical: optimization.release.canonical, statics.Statics.empty(), facts, worker_count: 1,
+  ).expect("the program is well formed")
+  assert optimized[helper(1)].function.signature().convention() is Cold
+  let entry_function = optimized[entry].function
+  assert entry_function.blocks().entries().any(fn(called_block) {
+    entry_function.list_called(called_block).any(fn(called) {
+      called.defined_symbol() == Some(helper(1)) && called.signature().convention() is Cold
+    })
+  })
+}
+
+test "an unused return value of an internal function is dropped along with its unread parameter" can panic, run_forever, tasks.Run {
+  let binary = describe([word, word], signature.Outcome.Returns([word]))
+  let callee = define(copy binary, slots: [], [
+    argument(0), argument(1), constant(1), combine(meaning.IntegerBinary.Subtract, 0, 2),
+    combine(meaning.IntegerBinary.Multiply, 1, 0),
+    call(helper(1), copy binary, [3, 1]), result(5),
+    combine(meaning.IntegerBinary.Add, 4, 6),
+    low_byte(0),
+  ], [
+    block([], [], ssa.ExitKind.Branch, [8], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    returning([], [4]),
+    returning([5], [7]),
+  ])
+  let caller = define(unary(), slots: [], [
+    argument(0), constant(9), call(helper(1), copy binary, [0, 1]),
+  ], [returning([2], [0])])
+  let optimized = optimize([Named(name: entry, function: own caller), Named(name: helper(1), function: own callee)])
+  assert optimized[helper(1)].signature().results().is_empty()
+  assert optimized[helper(1)].signature().parameters().length() == 1
+  assert optimized[helper(1)].nodes().entries().all(fn(entry_node) { !(entry_node.operator is Binary(OnIntegers(operator: Multiply, ..))) })
+}
+
+test "a retained function keeps its unused return value" can panic, run_forever, tasks.Run {
+  let binary = describe([word, word], signature.Outcome.Returns([word]))
+  let callee = define(copy binary, slots: [], [
+    argument(0), argument(1), constant(1), combine(meaning.IntegerBinary.Subtract, 0, 2),
+    combine(meaning.IntegerBinary.Multiply, 1, 0),
+    call(helper(1), copy binary, [3, 1]), result(5),
+    combine(meaning.IntegerBinary.Add, 4, 6),
+    low_byte(0),
+  ], [
+    block([], [], ssa.ExitKind.Branch, [8], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    returning([], [4]),
+    returning([5], [7]),
+  ])
+  let caller = define(unary(), slots: [], [
+    argument(0), constant(9), call(helper(1), copy binary, [0, 1]),
+  ], [returning([2], [0])])
+  let optimized = optimize_with([Named(name: entry, function: own caller), Named(name: helper(1), function: own callee)], addressed: [helper(1)])
+  assert optimized[helper(1)].signature().results() == [word]
+}
+
+test "a return value used by one of two calls is kept" can panic, run_forever, tasks.Run {
+  let callee = define(unary(), slots: [], [
+    argument(0), constant(1), combine(meaning.IntegerBinary.Subtract, 0, 1),
+    call(helper(1), unary(), [2]), result(3),
+    combine(meaning.IntegerBinary.Add, 0, 4),
+    low_byte(0),
+  ], [
+    block([], [], ssa.ExitKind.Branch, [6], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    returning([], [0]),
+    returning([3], [5]),
+  ])
+  let caller = define(unary(), slots: [], [
+    argument(0), call(helper(1), unary(), [0]), call(helper(1), unary(), [0]), result(2),
+  ], [returning([1, 2], [3])])
+  let optimized = optimize([Named(name: entry, function: own caller), Named(name: helper(1), function: own callee)])
+  assert optimized[helper(1)].signature().results() == [word]
+}
+
+test "a cross-component tail call keeps the callee's return value" can panic, run_forever {
+  let tail_caller = define_leaving_to(name(helper(2), unary()), unary(), [argument(0)], [leaving([0])])
+  let leaf = compute(5)
+  let top = define(unary(), slots: [], [argument(0), call(helper(1), unary(), [0])], [returning([1], [0])])
+  let members = [
+    unread_parameters.NamedFunction(name: entry, function: top),
+    unread_parameters.NamedFunction(name: helper(1), function: tail_caller),
+    unread_parameters.NamedFunction(name: helper(2), function: leaf),
+  ]
+  var component_of: Map[symbol.Symbol, UInt64] = [:]
+  mut component_of.insert(entry, 2)
+  mut component_of.insert(helper(1), 1)
+  mut component_of.insert(helper(2), 0)
+  let unused = unread_parameters.find_unused_results(
+    members, is_retained: fn(symbol) { symbol == entry }, component_of,
+  )
+  assert unused.is_empty()
+}
+
+test "restate_callees propagates narrowed stated signature for retained callees with unread parameters" can panic {
+  let narrowed = receive_storage().narrow(fn(_) { Some([bytes(0, 8)]) }, leaves_external_untouched: false)
+  let shortening = unread_parameters.Shortening(unread: [false, true], results: [], remaining: None, stated: copy narrowed)
+  let shortenings = [helper(1): tasks.Shared.new(own shortening)]
+  let function = keep_field_across_call(helper(1))
+  let shortened = unread_parameters.shorten(copy function, entry, shortenings).expect("the function is well formed").into_function()
+  assert shortened.callees().has(tables.Id(0)) && shortened.callees().at(tables.Id(0)).signature() == narrowed
+}
+
+type EmittedSummaries(names: List[symbol.Symbol], summaries: Map[symbol.Symbol, UInt64], calls_leaf: Bool)
+
+test "optimize_and_emit propagates callee summaries through an inlined middle function" can panic, run_forever, tasks.Run {
+  let leaf = helper(2)
+  let middle = helper(1)
+  let program = define_program([
+    Named(name: entry, function: call_each([middle, middle])),
+    Named(name: middle, function: call_each([leaf])),
+    Named(name: leaf, function: compute(200)),
+  ], addressed: [middle, leaf])
+  let outputs = optimize_and_emit(
+    own program, cleaning: no_passes, canonical: no_passes, statics.Statics.empty(), facts, worker_count: 1,
+    emit_component: fn(members: own List[components.Member[Definition]], summaries: own Map[symbol.Symbol, UInt64]) {
+      let names = members.map(fn(member) { member.symbol })
+      let calls_leaf = members.any(fn(member) { count_calls(member.definition.function, leaf) > 0 })
+      var emitted: Map[symbol.Symbol, UInt64] = [:]
+      if names.contains(leaf) { mut emitted.insert(leaf, 42) }
+      if names.contains(middle) { mut emitted.insert(middle, 7) }
+      (EmittedSummaries(own names, own summaries, calls_leaf), own emitted)
+    },
+  ).expect("the program is well formed")
+  let top = outputs.find(fn(output) { output.names == [entry] }).expect("entry component was emitted")
+  assert top.calls_leaf
+  assert top.summaries.get(leaf) == Some(42)
+  assert top.summaries.get(middle) == Some(7)
+}
+
+test "improve preserves unrelated settled passes when devirtualizing a call" can panic {
+  let signatures = [helper(1): unary()]
+  let noop = fn(_: symbol.Symbol, _: Bool, function: own ssa.Function, settled: List[optimization.Pass]) {
+    let outcome: Result[optimization.Optimized, optimization.Failure] = Ok(optimization.Optimized(own function, settled: copy settled))
+    own outcome
+  }
+  let initial = [
+    optimization.Pass.DirectExits, optimization.Pass.JoinTests, optimization.Pass.ConvertBranches,
+    optimization.Pass.SplitWords, optimization.Pass.LowerOperators, optimization.Pass.Simplify, optimization.Pass.ForwardLoads,
+  ]
+  let Ok((function: changed, settled)) = improve(
+    entry, may_recur: false, call_through_address(helper(1)), initial, signatures, shortenings: [:], noop,
+  ) else {
+    panic("improve failed")
+  }
+  assert count_calls(changed, helper(1)) == 2
+  assert settled.contains(optimization.Pass.DirectExits)
+  assert settled.contains(optimization.Pass.JoinTests)
+  assert settled.contains(optimization.Pass.ConvertBranches)
+  assert settled.contains(optimization.Pass.SplitWords)
+  assert settled.contains(optimization.Pass.LowerOperators)
+  assert !settled.contains(optimization.Pass.Simplify)
+  assert !settled.contains(optimization.Pass.ForwardLoads)
+}
+
+test "retarget_calls preserves settled passes on the retargeted caller" can panic, run_forever, tasks.Run {
+  let target_fn = choose_by_second(200)
+  let caller_fn = call_with(helper(1), [0, 0])
+  let initial = [optimization.Pass.PromoteSlots, optimization.Pass.Simplify, optimization.Pass.ForwardLoads]
+  let clean = fn(_: symbol.Symbol, source: own Source, function: own ssa.Function) {
+    let outcome: Result[Definition, malformed.MalformedFunction] = Ok(Definition.with_settled(own source, own function, settled: copy initial))
+    own outcome
+  }
+  let program = define_program([Named(name: entry, function: own caller_fn), Named(name: helper(1), function: own target_fn)], addressed: [helper(1)])
+  let demands = measure_demands(program)
+  let shared = shared_copies.share_copies(own program.functions, demands, worker_count: 1, facts.prices, clean)
+    .expect("share_copies succeeded")
+  assert shared[entry].settled() == initial
+}
+
+test "shorten_members runs cleaning instead of canonical when a body is shortened" can panic, run_forever, tasks.Run {
+  let binary = describe([word, word], signature.Outcome.Returns([word]))
+  var nodes = [argument(0)]
+  mut nodes.append(mix(argument: 0, first: 1, length: 100))
+  let program = define_program([
+    Named(name: entry, function: call_with(helper(1), [3, 4])),
+    Named(name: helper(1), function: define(binary, slots: [], nodes, [returning([], [100])])),
+  ], addressed: [])
+  let optimized = optimize_program(
+    own program, cleaning: optimization.cleaning, canonical: optimization.release.canonical, statics.Statics.empty(), facts, worker_count: 1,
+  ).expect("the program is well formed")
+  assert optimized[helper(1)].function().signature().parameters().length() == 1
+  assert optimized[helper(1)].settled().contains(optimization.Pass.Simplify)
 }

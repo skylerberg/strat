@@ -13,11 +13,14 @@ use backend.x86_64.instructions
 use backend.x86_64.integer_selection
 use backend.x86_64.machine
 use backend.x86_64.operands
+use standard.numbers.integers
 use support.tables
+use support.x86_64_level
 
 internal type SelectedCheck(check: machine.OperandCheck, test: machine.FlagTest)
 
 fn condition_of(comparison: meaning.IntegerComparison) -> encoding.Condition
+  ensures result is Equal | NotEqual | Below | Less | BelowOrEqual | LessOrEqual
   cost allocations == 0
 {
   match comparison {
@@ -33,25 +36,19 @@ fn condition_of(comparison: meaning.IntegerComparison) -> encoding.Condition
 fn mirrored_condition_of(comparison: meaning.IntegerComparison) -> encoding.Condition
   cost allocations == 0
 {
-  match comparison {
-    Equal => encoding.Condition.Equal
-    NotEqual => encoding.Condition.NotEqual
-    Less(Unsigned) => encoding.Condition.Above
-    Less(Signed) => encoding.Condition.Greater
-    LessOrEqual(Unsigned) => encoding.Condition.AboveOrEqual
-    LessOrEqual(Signed) => encoding.Condition.GreaterOrEqual
-  }
+  let Some(mirrored) = condition_of(comparison).mirrored() else { unreachable }
+  mirrored
 }
 
-fn check_against_immediate(
-  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width, value: tables.Id[ssa.Node],
-  immediate: Int32, condition: encoding.Condition,
+fn check_unary(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], comparison: machine.Comparison,
+  least_bytes: UInt64, value: tables.Id[ssa.Node], condition: encoding.Condition,
 ) -> SelectedCheck
   can panic
+  requires comparison is WithImmediate(..) | TestImmediate(..) | TestBitImmediate(_)
 {
-  let operand = operands.use_place(point, mut demand, mut code, value, least_bytes: width.bytes())
-  let check = machine.Check(comparison: machine.Comparison.WithImmediate(width, right: immediate), operands: [operand])
-  SelectedCheck(own check, test: machine.FlagTest.When(condition))
+  let operand = operands.use_place(point, mut demand, mut code, value, least_bytes)
+  SelectedCheck(check: machine.Check(comparison, operands: [operand]), test: machine.FlagTest.When(condition))
 }
 
 fn check_bits(
@@ -63,12 +60,36 @@ fn check_bits(
   let (operator, left, right, ..) = point.fold_operation(value, width)?
   if !(operator is And) { return None }
   let test = machine.FlagTest.When(condition)
-  for (mask, tested) in [(right, left), (left, right)] {
-    if point.constant(mask) is Some(bits) && operands.fits_immediate(width, bits) is Some(immediate) {
-      let operand = operands.use_place(point, mut demand, mut code, tested, least_bytes: width.bytes())
-      let check = machine.Check(comparison: machine.Comparison.TestImmediate(width, right: immediate), operands: [operand])
-      return Some(SelectedCheck(own check, test))
+  let is_zero_test = condition is Equal | NotEqual
+  if is_zero_test {
+    let bit_condition = if condition is Equal { encoding.Condition.AboveOrEqual } else { encoding.Condition.Below }
+    for (mask, tested) in [(right, left), (left, right)] {
+      if point.constant(mask) is Some(bits) && width is Bits64 && integers.count_ones(bits) == 1 && bits >= 0x8000_0000 {
+        let bit: UInt8 = integers.from_integer(integers.trailing_zeros(bits))
+        return Some(check_unary(point, mut demand, mut code, machine.Comparison.TestBitImmediate(bit), width.bytes(), tested, bit_condition))
+      }
+      if width is Bits32 | Bits64
+        && point.fold_operation(mask, width) is Some((operator: ShiftLeft, left: one, right: index, ..))
+        && point.constant(one) is Some(one_bits) && meaning.truncate(width, one_bits) == 1
+        && point.constant(index) is None
+      {
+        let held = operands.use_value(point, mut demand, mut code, tested)
+        let bit = operands.use_value(point, mut demand, mut code, index)
+        let check = machine.Check(
+          comparison: machine.Comparison.TestBit(is_wide: width is Bits64), operands: [machine.read(held), machine.read(bit)],
+        )
+        return Some(SelectedCheck(own check, test: machine.FlagTest.When(bit_condition)))
+      }
     }
+  }
+  for (mask, tested) in [(right, left), (left, right)] {
+    let Some(bits) = point.constant(mask) else { continue }
+    let test_width = if is_zero_test && width is Bits64 && bits <= 0xFFFF_FFFF { scalar.Width.Bits32 } else { width }
+    let Some(immediate) = operands.fits_immediate(test_width, bits) else { continue }
+    if !is_zero_test && immediate >= 0 { continue }
+    return Some(check_unary(
+      point, mut demand, mut code, machine.Comparison.TestImmediate(width: test_width, right: immediate), test_width.bytes(), tested, condition,
+    ))
   }
   let (held, placed) = if operands.can_fold_load(point, left, least_bytes: width.bytes()) { (right, left) } else { (left, right) }
   let first = operands.use_value(point, mut demand, mut code, held)
@@ -85,7 +106,8 @@ fn check_integers(
 {
   if sign_tests.find_sign_test(point, comparison, width, left, right) is Some((value, is_negative)) {
     let condition = if is_negative { encoding.Condition.Less } else { encoding.Condition.GreaterOrEqual }
-    return check_against_immediate(point, mut demand, mut code, width, value, immediate: 0, condition)
+    if check_bits(point, mut demand, mut code, width, value, condition) is Some(tested) { return own tested }
+    return check_unary(point, mut demand, mut code, machine.Comparison.WithImmediate(width, right: 0), width.bytes(), value, condition)
   }
   let straight = (left, right, condition_of(comparison))
   let mirrored = (right, left, mirrored_condition_of(comparison))
@@ -94,7 +116,11 @@ fn check_integers(
     if bits == 0 && comparison is Equal | NotEqual
       && check_bits(point, mut demand, mut code, width, value, condition) is Some(tested) { return own tested }
     if operands.fits_immediate(width, bits) is Some(immediate) {
-      return check_against_immediate(point, mut demand, mut code, width, value, immediate, condition)
+      return check_unary(point, mut demand, mut code, machine.Comparison.WithImmediate(width, right: immediate), width.bytes(), value, condition)
+    }
+    if width is Bits64 && bits == 0x8000_0000 && condition is Below | AboveOrEqual {
+      let tested_condition = if condition is Below { encoding.Condition.Equal } else { encoding.Condition.NotEqual }
+      return check_unary(point, mut demand, mut code, machine.Comparison.TestImmediate(width, right: Int32.minimum), width.bytes(), value, tested_condition)
     }
   }
   let folds_left = operands.can_fold_load(point, left, least_bytes: width.bytes())
@@ -115,18 +141,21 @@ fn check_floats(
   can panic
 {
   let is_itself = point.is_same(left, right)
-  let (first, second, test) = match comparison {
-    Equal if is_itself => (left, right, machine.FlagTest.When(encoding.Condition.NotParity))
-    Equal => (left, right, machine.FlagTest.WhenOrderedEqual)
-    NotEqual if is_itself => (left, right, machine.FlagTest.When(encoding.Condition.Parity))
-    NotEqual => (left, right, machine.FlagTest.WhenUnorderedOrNotEqual)
-    Less => (right, left, machine.FlagTest.When(encoding.Condition.Above))
-    NotLess => (right, left, machine.FlagTest.When(encoding.Condition.BelowOrEqual))
-    LessOrEqual => (right, left, machine.FlagTest.When(encoding.Condition.AboveOrEqual))
-    NotLessOrEqual => (right, left, machine.FlagTest.When(encoding.Condition.Below))
+  let bytes = precision.width().bytes()
+  let folds_left = !is_itself && operands.can_fold_load(point, left, least_bytes: bytes)
+    && !operands.can_fold_load(point, right, least_bytes: bytes)
+  let swaps = !(comparison is Equal | NotEqual) || folds_left
+  let (first, second) = if swaps { (right, left) } else { (left, right) }
+  let test = match comparison {
+    Equal => if is_itself { machine.FlagTest.When(encoding.Condition.NotParity) } else { machine.FlagTest.WhenOrderedEqual }
+    NotEqual => if is_itself { machine.FlagTest.When(encoding.Condition.Parity) } else { machine.FlagTest.WhenUnorderedOrNotEqual }
+    Less => machine.FlagTest.When(encoding.Condition.Above)
+    NotLess => machine.FlagTest.When(encoding.Condition.BelowOrEqual)
+    LessOrEqual => machine.FlagTest.When(encoding.Condition.AboveOrEqual)
+    NotLessOrEqual => machine.FlagTest.When(encoding.Condition.Below)
   }
   let held = operands.use_value(point, mut demand, mut code, first)
-  let placed = operands.use_place(point, mut demand, mut code, second, least_bytes: precision.width().bytes())
+  let placed = operands.use_place(point, mut demand, mut code, second, least_bytes: bytes)
   SelectedCheck(check: machine.Check(comparison: machine.Comparison.Floats(precision), operands: [machine.read(held), placed]), test)
 }
 
@@ -168,12 +197,12 @@ fn check_narrow_product(
       mut demand.register_of(computation, registers.RegisterClass.General)
     }
     None => {
-      let fresh = operands.add_general(mut demand)
+      let fresh = mut demand.add_general()
       integer_selection.multiply_extended(point, mut demand, mut code, scalar.Signedness.Signed, width, left, right, output: fresh)
       fresh
     }
   }
-  let represented = operands.add_general(mut demand)
+  let represented = mut demand.add_general()
   let place = machine.Operand.Located(product)
   mut code.push(instructions.extend(scalar.Signedness.Signed, width, source: place, target: represented))
   let check = machine.Check(comparison: machine.Comparison.Integers(scalar.Width.Bits32), operands: [machine.read(represented), place])
@@ -200,7 +229,7 @@ fn check_overflow(
     }
     return SelectedCheck(own check, test)
   }
-  let unread = operands.add_general(mut demand)
+  let unread = mut demand.add_general()
   compute_with_flags(point, mut demand, mut code, operator, width, left, right, output: unread)
   SelectedCheck(check: copy machine.arithmetic_check, test)
 }
@@ -218,6 +247,12 @@ fn compute_with_flags(
     let (tied, other) = operands.choose_tied(point, demand, left, right, can_fold)
     (tied, other)
   }
+  if operator is Multiply && point.constant(second) is Some(bits) && operands.fits_immediate(width, bits) is Some(immediate) {
+    let operand = operands.use_place(point, mut demand, mut code, first, least_bytes: width.bytes())
+    let multiplied = instructions.multiply_immediate(is_wide: width is Bits64, left: operand, right: immediate, target: output)
+    mut code.push((own multiplied) with (flags: machine.FlagEffect.ReadLater))
+    return
+  }
   let held = operands.use_value(point, mut demand, mut code, first)
   let source = operands.use_source(point, mut demand, mut code, width, second, least_bytes: width.bytes())
   mut code.push(instructions.compute_flags(operator, width, machine.TiedRegisters(input: held, output), source))
@@ -229,14 +264,13 @@ internal fn select_flag_source(
 )
   can panic
 {
-  let (operator, width, left, right) = operation
-  let checked = match operator {
+  let checked = match operation.operator {
     Add => meaning.CheckedOperator.Add
     Subtract => meaning.CheckedOperator.Subtract
     Multiply => meaning.CheckedOperator.Multiply
     _ => panic("no comparison reads the flags of this operation")
   }
-  compute_with_flags(point, mut demand, mut code, checked, width, left, right, output)
+  compute_with_flags(point, mut demand, mut code, checked, operation.width, operation.left, operation.right, output)
 }
 
 internal fn repeat_flags(
@@ -249,7 +283,7 @@ internal fn repeat_flags(
     Carry(addend, ..) => (used.arithmetic, addend)
     _ if operator is Subtract => (left, right)
     _ => {
-      let unread = operands.add_general(mut demand)
+      let unread = mut demand.add_general()
       return select_flag_source(point, mut demand, mut code, used.operation, output: unread)
     }
   }
@@ -268,13 +302,11 @@ fn check_comparison(
   let compared = point.node(node).operands
   let (left, right) = (compared[0], compared[1])
   match comparison {
-    OfIntegers(comparison: order, width) => {
-      check_integers(point, mut demand, mut code, order, width, left, right)
-    }
-    OfPointers(is_equal) => {
-      let order = if is_equal { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual }
-      check_integers(point, mut demand, mut code, order, scalar.Width.Bits64, left, right)
-    }
+    OfIntegers(comparison: order, width) => check_integers(point, mut demand, mut code, order, width, left, right)
+    OfPointers(is_equal) => check_integers(
+      point, mut demand, mut code, if is_equal { meaning.IntegerComparison.Equal } else { meaning.IntegerComparison.NotEqual },
+      scalar.Width.Bits64, left, right,
+    )
     SignedOverflow(operator, width) => check_overflow(point, mut demand, mut code, comparison: node, operator, width, left, right)
     OfFloats(comparison: order, precision) => check_floats(point, mut demand, mut code, order, precision, left, right)
   }
@@ -297,7 +329,7 @@ internal fn check_condition(
   let (width, is_set) = (scalar.Width.Bits8, encoding.Condition.NotEqual)
   match check_bits(point, mut demand, mut code, width, value: condition, is_set) {
     Some(tested) => own tested
-    None => check_against_immediate(point, mut demand, mut code, width, value: condition, immediate: 0, condition: is_set)
+    None => check_unary(point, mut demand, mut code, machine.Comparison.WithImmediate(width, right: 0), width.bytes(), value: condition, condition: is_set)
   }
 }
 
@@ -305,7 +337,7 @@ fn set_from(
   demand: mut demand.Demand, code: mut List[machine.Instruction], selected: own SelectedCheck, output: registers.VirtualRegister,
 ) {
   let (check, test) = own selected
-  let parity: Option[registers.VirtualRegister] = if test is When(_) { None } else { Some(operands.add_general(mut demand)) }
+  let parity: Option[registers.VirtualRegister] = if test is When(_) { None } else { Some(mut demand.add_general()) }
   mut code.push(instructions.set_if(own check, test, parity, target: output))
 }
 
@@ -325,41 +357,137 @@ fn choose_bit(
 )
   can panic
 {
+  if point.node(condition).operator is Compare(comparison) && !repeats_comparison(point, condition, comparison) {
+    if is_inverted {
+      let extended = if width is Bits8 { operands.use_value(point, mut demand, mut code, condition) }
+        else { operands.extend(point, mut demand, mut code, scalar.Signedness.Unsigned, width: scalar.Width.Bits8, node: condition) }
+      mut code.push(instructions.combine(
+        encoding.Arithmetic.ExclusiveOr, scalar.Width.Bits32,
+        left: machine.TiedRegisters(input: extended, output), right: machine.Source.Immediate(1),
+      ))
+    } else if width is Bits8 {
+      mut code.push(operands.copy_register(operands.use_value(point, mut demand, mut code, condition), output))
+    } else {
+      operands.extend_into(point, mut demand, mut code, scalar.Signedness.Unsigned, width: scalar.Width.Bits8, node: condition, output)
+    }
+    return
+  }
   var selected = check_condition(point, mut demand, mut code, condition)
   if is_inverted { selected.test = selected.test.inverted() }
   if width is Bits8 { return set_from(mut demand, mut code, own selected, output) }
-  let bit = operands.add_general(mut demand)
+  let bit = mut demand.add_general()
   set_from(mut demand, mut code, own selected, output: bit)
   let source = machine.Operand.Located(bit)
   mut code.push(instructions.extend(scalar.Signedness.Unsigned, scalar.Width.Bits8, source, target: output))
 }
 
+fn select_float_extreme(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
+  type: scalar.Scalar, condition: tables.Id[ssa.Node], yes: tables.Id[ssa.Node], no: tables.Id[ssa.Node], output: registers.VirtualRegister,
+) -> Bool
+  can panic
+{
+  let (operator, operands: compared) = point.node(condition)
+  let Compare(OfFloats(comparison, precision)) = operator else { return false }
+  if !(comparison is Less | NotLess) { return false }
+  if !((type is Float32 && precision is Single) || (type is Float64 && precision is Double)) { return false }
+  let (first_node, second_node) = if comparison is Less { (yes, no) } else { (no, yes) }
+  let is_least = point.is_same(compared[0], first_node) && point.is_same(compared[1], second_node)
+  if !is_least && !(point.is_same(compared[0], second_node) && point.is_same(compared[1], first_node)) { return false }
+  let first = operands.use_value(point, mut demand, mut code, first_node)
+  let second = operands.use_place(point, mut demand, mut code, second_node, least_bytes: precision.width().bytes())
+  let extreme = if is_least { instructions.FloatOperator.Minimum } else { instructions.FloatOperator.Maximum }
+  mut code.push(instructions.combine_float(extreme, precision, use_vex: level.has_three_operand_floats(), left: first, right: second, output))
+  true
+}
+
+fn emit_borrow_mask(
+  demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width, invert: Bool,
+  output: registers.VirtualRegister,
+)
+  requires width is Bits32 | Bits64
+{
+  let target = if invert { mut demand.add_general() } else { output }
+  mut code.push(instructions.borrow_mask(width, target))
+  if invert { mut code.push(instructions.complement(width, machine.TiedRegisters(input: target, output))) }
+}
+
+fn choose_mask(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width,
+  condition: tables.Id[ssa.Node], is_inverted: Bool, output: registers.VirtualRegister,
+) -> Bool
+  can panic
+{
+  let op_width = operands.register_width(width)
+  if !code.any(fn(described) { machine.sets_flags(described) })
+    && flag_uses.find_flag_use(point, comparison: condition, can_read) is Some(used)
+    && used.flag is Carry(is_set, ..)
+  {
+    demand.awaited_flags = Some(used)
+    emit_borrow_mask(mut demand, mut code, op_width, invert: is_set == is_inverted, output)
+    return true
+  }
+  let (operator, operands: compared) = point.node(condition)
+  let Compare(OfIntegers(comparison: Less(Unsigned), width: compare_width)) = operator else { return false }
+  let left = operands.use_value(point, mut demand, mut code, compared[0])
+  let right = operands.use_source(point, mut demand, mut code, compare_width, compared[1], least_bytes: compare_width.bytes())
+  mut code.push(instructions.compare(compare_width, left, right))
+  emit_borrow_mask(mut demand, mut code, op_width, invert: is_inverted, output)
+  true
+}
+
 internal fn select_choice(
-  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], type: scalar.Scalar,
-  condition: tables.Id[ssa.Node], yes: tables.Id[ssa.Node], no: tables.Id[ssa.Node], output: registers.VirtualRegister,
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
+  type: scalar.Scalar, condition: tables.Id[ssa.Node], yes: tables.Id[ssa.Node], no: tables.Id[ssa.Node], output: registers.VirtualRegister,
 )
   can panic
 {
   if type is Integer(width) {
+    let all_ones = meaning.maximum_of(width)
     match (point.constant(yes), point.constant(no)) {
       (Some(1), Some(0)) => return choose_bit(point, mut demand, mut code, width, condition, is_inverted: false, output)
       (Some(0), Some(1)) => return choose_bit(point, mut demand, mut code, width, condition, is_inverted: true, output)
+      (Some(yes_bits), Some(0)) if yes_bits == all_ones =>
+        if choose_mask(point, mut demand, mut code, width, condition, is_inverted: false, output) { return }
+      (Some(0), Some(no_bits)) if no_bits == all_ones =>
+        if choose_mask(point, mut demand, mut code, width, condition, is_inverted: true, output) { return }
       _ => {}
     }
   }
+  if select_float_extreme(point, mut demand, mut code, level, type, condition, yes, no, output) { return }
+  let class = calls.class_of(type)
+  let is_wide = !(type is Integer(Bits8 | Bits16 | Bits32))
   let (ends_accepted, ends_rejected) = (operands.ends_here(point, demand, yes), operands.ends_here(point, demand, no))
-  let ties_accepted = ends_accepted && !ends_rejected
-  let accepted = operands.use_value(point, mut demand, mut code, yes)
-  let rejected = operands.use_value(point, mut demand, mut code, no)
-  let (check, test) = own check_condition(point, mut demand, mut code, condition)
-  let (move_condition, initial, replacement): (machine.MoveCondition, registers.VirtualRegister, registers.VirtualRegister) = match test {
-    When(holds) if ties_accepted => (machine.FlagTest.When(holds.inverted()), accepted, rejected)
-    When(holds) => (machine.FlagTest.When(holds), rejected, accepted)
-    WhenOrderedEqual => (machine.FlagTest.WhenUnorderedOrNotEqual, accepted, rejected)
-    WhenUnorderedOrNotEqual => (machine.FlagTest.WhenUnorderedOrNotEqual, rejected, accepted)
+  let (operator: cond_op, operands: cond_operands) = point.node(condition)
+  let unordered_float = cond_op is Compare(OfFloats(comparison: Equal | NotEqual, ..)) && !point.is_same(cond_operands[0], cond_operands[1])
+  let folds_memory = class is General && !unordered_float
+  let least_bytes: UInt64 = if is_wide { 8 } else { 4 }
+  let folds_accepted = folds_memory && operands.can_fold_load(point, yes, least_bytes)
+  let folds_rejected = folds_memory && operands.can_fold_load(point, no, least_bytes)
+  let ties_accepted = (folds_rejected && !folds_accepted) || (!folds_accepted && ends_accepted && !ends_rejected)
+  let (initial, replacement, ends_initial, move_condition, check): (
+    registers.VirtualRegister, machine.Operand, Bool, machine.MoveCondition, machine.OperandCheck,
+  ) = if folds_memory {
+    let (initial_node, replacement_node) = if ties_accepted { (yes, no) } else { (no, yes) }
+    let initial = operands.use_value(point, mut demand, mut code, initial_node)
+    let replacement = operands.use_place(point, mut demand, mut code, replacement_node, least_bytes)
+    let (check, test) = own check_condition(point, mut demand, mut code, condition)
+    let When(holds) = test else { panic("an unordered float equality reached a single conditional move") }
+    (initial, replacement, if ties_accepted { ends_accepted } else { ends_rejected }, machine.FlagTest.When(if ties_accepted { holds.inverted() } else { holds }), own check)
+  } else {
+    let accepted = operands.use_value(point, mut demand, mut code, yes)
+    let rejected = operands.use_value(point, mut demand, mut code, no)
+    let (check, test) = own check_condition(point, mut demand, mut code, condition)
+    let (move_condition, initial, replacement): (machine.MoveCondition, registers.VirtualRegister, registers.VirtualRegister) = match test {
+      When(holds) if ties_accepted => (machine.FlagTest.When(holds.inverted()), accepted, rejected)
+      When(holds) => (machine.FlagTest.When(holds), rejected, accepted)
+      WhenOrderedEqual => (machine.FlagTest.WhenUnorderedOrNotEqual, accepted, rejected)
+      WhenUnorderedOrNotEqual => (machine.FlagTest.WhenUnorderedOrNotEqual, rejected, accepted)
+    }
+    (initial, machine.read(replacement), if initial == accepted { ends_accepted } else { ends_rejected }, move_condition, own check)
   }
   mut code.push(instructions.move_if(
-    own check, condition: move_condition, class: calls.class_of(type), initial: machine.TiedRegisters(input: initial, output), replacement,
-    ends_initial: if initial == accepted { ends_accepted } else { ends_rejected },
+    own check, condition: move_condition, class, is_wide,
+    initial: machine.TiedRegisters(input: initial, output), replacement, ends_initial,
   ))
 }

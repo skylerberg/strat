@@ -9,39 +9,45 @@ use backend.symbol
 use standard.ordering
 use support.tables
 
-type Frame(addressed: tables.Table[ssa.Node, Option[tables.Id[ssa.Slot]]], is_known_outside: Bool)
-
-fn describe_frame(function: ssa.Function) -> Frame
-  can panic
-{
-  let exposures = exposure.Exposures.of(function).of_slots
-  Frame(addressed: exposure.find_addressed_slots(function), is_known_outside: exposures.entries().any(fn(exposed) { exposed is Known }))
-}
-
-fn Frame.is_visible_through(self, operands: List[tables.Id[ssa.Node]]) -> Bool {
-  self.is_known_outside || operands.any(fn(operand) { !self.addressed.has(operand) || self.addressed.at(operand) is Some(_) })
-}
-
 type FinalCall(block: tables.Id[ssa.Block], position: UInt64, callee: tables.Id[ssa.Callee], operands: List[tables.Id[ssa.Node]], site: Option[tables.Id[sites.Site]])
 
 fn only_ends_slots(function: ssa.Function, effect: tables.Id[ssa.Node]) -> Bool {
   function.nodes().has(effect) && function.nodes().at(effect).operator is End(_) | Assume(_)
 }
 
-fn list_returned(function: ssa.Function, exit: ssa.Exit) -> Option[List[tables.Id[ssa.Node]]] {
-  if exit.kind is Return { return Some(copy exit.operands) }
-  if !(exit.kind is Jump) { return None }
-  let (target, arguments) = exit.edges.first()?
-  let (parameters, effects, exit: last) = function.blocks().entries().get(target.index)?
-  if !(last.kind is Return) || !effects.all(fn(effect) { only_ends_slots(function, effect) }) { return None }
-  var returned: List[tables.Id[ssa.Node]] = []
-  for value in last.operands {
-    mut returned.push(match parameters.index_of(value) {
+fn substitute_arguments(
+  values: List[tables.Id[ssa.Node]], parameters: List[tables.Id[ssa.Node]], arguments: List[tables.Id[ssa.Node]],
+) -> Option[List[tables.Id[ssa.Node]]] {
+  var substituted: List[tables.Id[ssa.Node]] = List.with_capacity(values.length())
+  for value in values {
+    mut substituted.push(match parameters.index_of(value) {
       Some(position) => copy arguments.get(position)?
       None => value
     })
   }
-  Some(own returned)
+  Some(own substituted)
+}
+
+fn list_returned(function: ssa.Function, exit: ssa.Exit) -> Option[List[tables.Id[ssa.Node]]] {
+  if exit.kind is Return { return Some(copy exit.operands) }
+  if !(exit.kind is Jump) { return None }
+  let first = exit.edges.first()?
+  var target = first.target
+  var arguments = copy first.arguments
+  for _ in 0..8 {
+    let (parameters, effects, exit: next) = function.blocks().entries().get(target.index)?
+    if !effects.all(fn(effect) { only_ends_slots(function, effect) }) { return None }
+    match next.kind {
+      Return => return substitute_arguments(next.operands, parameters, arguments)
+      Jump => {
+        let edge = next.edges.first()?
+        arguments = substitute_arguments(edge.arguments, parameters, arguments)?
+        target = edge.target
+      }
+      _ => return None
+    }
+  }
+  None
 }
 
 fn gives_back_results(function: ssa.Function, call: tables.Id[ssa.Node], callee: ssa.Callee, returned: List[tables.Id[ssa.Node]]) -> Bool {
@@ -49,7 +55,7 @@ fn gives_back_results(function: ssa.Function, call: tables.Id[ssa.Node], callee:
   if returned.length() != results.length() { return false }
   for (index, value) in returned.enumerate() {
     let is_given_back = function.nodes().has(value) && function.nodes().at(value) is (operator: Result(position, ..), operands)
-      && position == index && operands == [call]
+      && position == index && operands.length() == 1 && operands[0] == call
     if !is_given_back { return false }
   }
   true
@@ -86,9 +92,11 @@ fn list_final_calls(function: ssa.Function, may_replace: fn(FinalCall, ssa.Calle
   for index in 0..blocks.length() {
     if own find_final_call(function, blocks.key(index)) is Some(call) && may_replace(call, function.callees().at(call.callee)) { mut calls.push(own call) }
   }
-  if !calls.is_empty() {
-    let frame = describe_frame(function)
-    mut calls.retain(fn(call) { !frame.is_visible_through(call.operands) })
+  if !calls.is_empty() && function.slots().length() > 0 {
+    let exposures = exposure.Exposures.of(function).of_slots
+    if exposures.entries().any(fn(exposed) { exposed is Known }) { return [] }
+    let addressed = exposure.find_addressed_slots(function)
+    mut calls.retain(fn(call) { !call.operands.any(fn(operand) { !addressed.has(operand) || addressed.at(operand) is Some(_) }) })
   }
   own calls
 }
@@ -99,48 +107,45 @@ fn passes_in_registers(type: scalar.Scalar) -> Bool
   type is Integer(Bits64) | Pointer | Float32 | Float64
 }
 
-fn may_leave_frame_to(caller: signature.Signature, call: FinalCall, callee: ssa.Callee) -> Bool {
-  let called = callee.signature()
-  if !(caller.convention() is Native) { return false }
-  match called.convention() {
-    Native => true
-    Cold => call.site is None
-    Foreign => called.results().length() <= 1 && called.parameters().all(passes_in_registers) && called.results().all(passes_in_registers)
-    Variadic(_) => false
-  }
-}
-
-fn replace_call(draft: mut drafts.Draft, call: FinalCall, exit: own ssa.Exit) {
-  if !draft.blocks().has(call.block) { return }
-  let effects = draft.blocks().at(call.block).effects
-  let retained = copy effects[..ordering.min(call.position, effects.length())]
-  let _ = mut draft.set_effects(call.block, own retained)
-  if draft.blocks().has(call.block) { let _ = mut draft.set_exit(call.block, own exit) }
+fn replace_call(draft: mut drafts.Draft, block: tables.Id[ssa.Block], position: UInt64, exit: own ssa.Exit) {
+  if !draft.blocks().has(block) { return }
+  let effects = draft.blocks().at(block).effects
+  let _ = mut draft.set_effects(block, copy effects[..ordering.min(position, effects.length())])
+  if draft.blocks().has(block) { let _ = mut draft.set_exit(block, own exit) }
 }
 
 public fn end_in_tail_calls(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
-  let calls = list_final_calls(function, fn(call, callee) { may_leave_frame_to(function.signature(), call, callee) })
+  if !(function.signature().convention() is Native) { return Ok(drafts.Edited.Unchanged(own function)) }
+  let calls = list_final_calls(function, fn(call, callee) {
+    let called = callee.signature()
+    match called.convention() {
+      Native => true
+      Cold => call.site is None
+      Foreign => called.results().length() <= 1 && called.parameters().all(passes_in_registers) && called.results().all(passes_in_registers)
+      Variadic(_) => false
+    }
+  })
   if calls.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var draft = (own function).edit()
-  for call in calls {
-    let kind = ssa.ExitKind.TailCall(callee: call.callee, site: call.site)
-    replace_call(mut draft, call, ssa.Exit(own kind, operands: copy call.operands, edges: []))
+  for (block, position, callee, operands, site) in own calls {
+    replace_call(mut draft, block, position, ssa.Exit(kind: ssa.ExitKind.TailCall(callee, site), own operands, edges: []))
   }
   (own draft).finish()
 }
 
-fn starts_next_round(function: ssa.Function, call: FinalCall, callee: ssa.Callee, itself: symbol.Symbol) -> Bool {
-  let calls_itself = callee.defined_symbol() == Some(itself)
-  let keeps_result_memory = !function.signature().has_indirect_result()
-    || (call.operands.first() is Some(address) && function.nodes().has(address) && function.nodes().at(address).operator is ResultAddress)
-  calls_itself && keeps_result_memory
-}
-
 type Received(position: UInt64, parameter: tables.Id[ssa.Node], first: tables.Id[ssa.Node])
 
-fn receive_arguments(draft: mut drafts.Draft) -> List[Received] {
+public fn repeat_self_calls(function: own ssa.Function, itself: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
+  can panic
+{
+  let calls = list_final_calls(function, fn(call, callee) {
+    callee.defined_symbol() == Some(itself) && (!function.signature().has_indirect_result()
+      || (call.operands.first() is Some(address) && function.nodes().has(address) && function.nodes().at(address).operator is ResultAddress))
+  })
+  if calls.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
+  var draft = (own function).edit()
   var received: List[Received] = []
   for index in 0..draft.nodes().length() {
     let argument: tables.Id[ssa.Node] = tables.Id(index)
@@ -151,21 +156,10 @@ fn receive_arguments(draft: mut drafts.Draft) -> List[Received] {
     mut draft.replace(argument, parameter)
     mut received.push(Received(position, parameter, first))
   }
-  own received
-}
-
-public fn repeat_self_calls(function: own ssa.Function, itself: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
-  can panic
-{
-  let calls = list_final_calls(function, fn(call, callee) { starts_next_round(function, call, callee, itself) })
-  if calls.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
-  var draft = (own function).edit()
-  let received = receive_arguments(mut draft)
   let header: tables.Id[ssa.Block] = tables.Id(draft.blocks().length())
   for call in calls {
-    let passed = received.filter_map(fn(argument) { copy call.operands.get(argument.position) })
-    let entering = ssa.Edge(target: header, arguments: own passed)
-    replace_call(mut draft, call, ssa.Exit(kind: ssa.ExitKind.Jump, operands: [], edges: [own entering]))
+    let entering = ssa.Edge(target: header, arguments: received.filter_map(fn(argument) { copy call.operands.get(argument.position) }))
+    replace_call(mut draft, call.block, call.position, ssa.Exit(kind: ssa.ExitKind.Jump, operands: [], edges: [own entering]))
   }
   let entry: tables.Id[ssa.Block] = tables.Id(0)
   if !draft.blocks().has(entry) { return (own draft).finish() }

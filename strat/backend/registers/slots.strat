@@ -1,12 +1,13 @@
 use backend.registers
+use backend.registers.coalescing
 use backend.registers.groups
 use backend.registers.intervals
-use backend.registers.layout
 use backend.registers.masks
 use backend.registers.ranges
 use standard.collections
+use standard.ordering
 
-internal type Partners(first: UInt64, second: UInt64)
+internal type Partners(first: UInt64, second: UInt64, weight: Float64)
 
 internal type Slots(of: List[Option[UInt64]], classes: List[registers.RegisterClass])
 
@@ -14,46 +15,105 @@ type Request(first: UInt64, last: UInt64, bundle: UInt64)
 
 type Expiry(last: UInt64, slot: UInt64)
 
-let shared_slots: UInt64 = 64
-
-fn find_free_mask(tree: intervals.IntervalTree, spans: List[ranges.Span]) -> UInt64
-  can panic
-  cost allocations == 0
-{
-  ~spans.fold(
-    0,
-    fn(occupied, span) { occupied | tree.query(span.extent()).occupied },
-  )
-}
+type Coalesced(parent: List[UInt64], merged: List[List[ranges.Span]])
+  invariant forall i in 0..parent.length() => parent[i] <= i
 
 fn Slots.add(mut self, class: registers.RegisterClass) -> UInt64 {
   mut self.classes.push(class)
   self.classes.length() - 1
 }
 
-fn find_partner_slot(
-  shared: List[UInt64],
-  of: List[Option[UInt64]],
-  partners: List[Partners],
-  free: UInt64,
-) -> Option[UInt64]
+fn group_spans(spans: groups.Groups[ranges.Span], merged: List[List[ranges.Span]], root: UInt64) -> view List[ranges.Span]
   can panic
+  views spans, merged
+  cost allocations == 0
 {
-  for (second, ..) in partners {
-    if of[second] is Some(slot) && shared.find_index(fn(other) { other == slot }) is Some(position) {
-      if position < shared_slots && (free >> position) % 2 == 1 {
-        return Some(position)
-      }
+  if merged[root].is_empty() { spans.at(root) } else { merged[root] }
+}
+
+fn coalesce_partners(
+  spans: groups.Groups[ranges.Span],
+  classes: List[registers.RegisterClass],
+  is_spilled: List[Bool],
+  passed: List[Partners],
+) -> Coalesced
+  can panic
+  ensures result.parent.length() == classes.length()
+{
+  let bundle_count = classes.length()
+  var parent: List[UInt64] = List.generate(bundle_count, fn(index) { index })
+  var merged: List[List[ranges.Span]] = List.filled([], count: bundle_count)
+  var pairs: List[coalescing.WeightedPair] = List.with_capacity(passed.length())
+  for (first, second, weight) in passed {
+    if first != second {
+      mut pairs.push(coalescing.WeightedPair(first: ordering.min(first, second), second: ordering.max(first, second), weight))
     }
   }
-  None
+  for (first, second, ..) in coalescing.aggregate_pairs(own pairs)
+    invariant parent.length() == bundle_count
+    invariant forall i in 0..parent.length() => parent[i] <= i
+  {
+    if first >= bundle_count || second >= bundle_count
+      || !is_spilled[first] || !is_spilled[second] || classes[first] != classes[second]
+    {
+      continue
+    }
+    let left = coalescing.find_root(mut parent, first)
+    let right = coalescing.find_root(mut parent, second)
+    if left == right { continue }
+    let left_spans = group_spans(spans, merged, left)
+    let right_spans = group_spans(spans, merged, right)
+    if coalescing.overlaps(left_spans, right_spans) { continue }
+    let joined = coalescing.join_runs(left_spans, right_spans)
+    let root = ordering.min(left, right)
+    merged[root] = own joined
+    merged[ordering.max(left, right)] = []
+    parent[ordering.max(left, right)] = root
+  }
+  Coalesced(own parent, own merged)
+}
+
+let small_class_limit: UInt64 = 32
+
+fn Slots.color_small_class(
+  mut self,
+  spans: groups.Groups[ranges.Span],
+  merged: List[List[ranges.Span]],
+  requests: List[Request],
+  class: registers.RegisterClass,
+)
+  can panic
+{
+  var shared: List[UInt64] = List.with_capacity(requests.length())
+  var assigned: List[UInt64] = List.with_capacity(requests.length())
+  for index in 0..requests.length()
+    invariant assigned.length() == index
+    invariant forall i in 0..assigned.length() => assigned[i] < registers.physical_count
+  {
+    let (first, bundle, ..) = requests[index]
+    let covered = group_spans(spans, merged, bundle)
+    var occupied: UInt64 = 0
+    for previous in 0..index {
+      if requests[previous].last >= first
+        && coalescing.overlaps(group_spans(spans, merged, requests[previous].bundle), covered)
+      {
+        occupied = occupied | (1 << assigned[previous])
+      }
+    }
+    let free = ~occupied
+    if free == 0 { panic("small slot class exhausted") }
+    let chosen = masks.number_of(masks.first_register(free))
+    if chosen == shared.length() { mut shared.push(mut self.add(class)) }
+    mut assigned.push(chosen)
+    self.of[bundle] = Some(shared[chosen])
+  }
 }
 
 fn Slots.color_class(
   mut self,
   spans: groups.Groups[ranges.Span],
+  merged: List[List[ranges.Span]],
   requests: List[Request],
-  partners: groups.Groups[Partners],
   class: registers.RegisterClass,
   cell_count: UInt64,
 )
@@ -62,35 +122,34 @@ fn Slots.color_class(
   if requests.is_empty() {
     return
   }
+  if requests.length() == 1 {
+    self.of[requests[0].bundle] = Some(mut self.add(class))
+    return
+  }
+  if requests.length() <= small_class_limit {
+    mut self.color_small_class(spans, merged, requests, class)
+    return
+  }
   var tree = intervals.IntervalTree.build(List.filled(0, count: cell_count))
   var shared: List[UInt64] = []
   var expiring: collections.Heap[Expiry] = collections.Heap.smallest_first()
   for (first, last, bundle) in requests {
-    let covered = spans.at(bundle)
-    let free = find_free_mask(tree, covered)
-    let position = match find_partner_slot(shared, self.of, partners.at(bundle), free) {
-      Some(position) => Some(position)
-      None => if free == 0 { None } else { Some(masks.number_of(masks.first_register(free))) }
-    }
-    let slot = match position {
-      Some(chosen) => {
-        if chosen == shared.length() {
-          mut shared.push(mut self.add(class))
-        }
-        for span in covered {
-          mut tree.insert(span.extent(), mask: 1 << chosen, piece: bundle)
-        }
-        shared[chosen]
+    let covered = group_spans(spans, merged, bundle)
+    let occupied: UInt64 = covered.fold(0, fn(occupied, span) { occupied | tree.query(span.extent()).occupied })
+    let free = ~occupied
+    let slot = if free != 0 {
+      let chosen = masks.number_of(masks.first_register(free))
+      if chosen == shared.length() { mut shared.push(mut self.add(class)) }
+      for span in covered { mut tree.insert(span.extent(), mask: 1 << chosen, piece: bundle) }
+      shared[chosen]
+    } else {
+      let slot = if expiring.peek() is Some(earliest) && earliest.last < first && mut expiring.pop() is Some(reused) {
+        reused.slot
+      } else {
+        mut self.add(class)
       }
-      None => {
-        let expired = if expiring.peek() is Some(earliest) && earliest.last < first { mut expiring.pop() } else { None }
-        let slot = match expired {
-          Some(reused) => reused.slot
-          None => mut self.add(class)
-        }
-        mut expiring.push(Expiry(last, slot))
-        slot
-      }
+      mut expiring.push(Expiry(last, slot))
+      slot
     }
     self.of[bundle] = Some(slot)
   }
@@ -106,22 +165,25 @@ internal fn color(
   can panic
 {
   let bundle_count = classes.length()
-  var pairs: List[Partners] = copy passed
-  for (first, second) in passed {
-    mut pairs.push(Partners(first: second, second: first))
-  }
-  let partners = groups.group(bundle_count, pairs, key: fn(pair) { pair.first })
+  var coalesced = coalesce_partners(spans, classes, is_spilled, passed)
   var colored = Slots(of: List.filled(None, count: bundle_count), classes: [])
   for class in [registers.RegisterClass.General, registers.RegisterClass.FloatingPoint] {
     var requests: List[Request] = []
     for bundle in 0..bundle_count {
-      if is_spilled[bundle] && classes[bundle] == class {
-        let covered = spans.at(bundle)
+      if is_spilled[bundle] && classes[bundle] == class && coalesced.parent[bundle] == bundle {
+        let covered = group_spans(spans, coalesced.merged, bundle)
         mut requests.push(Request(first: covered[0].first, last: covered[covered.length() - 1].last, bundle))
       }
     }
     mut requests.sort()
-    mut colored.color_class(spans, requests, partners, class, cell_count)
+    mut colored.color_class(spans, coalesced.merged, requests, class, cell_count)
+  }
+  for bundle in 0..bundle_count
+    invariant coalesced.parent.length() == bundle_count
+  {
+    if is_spilled[bundle] {
+      colored.of[bundle] = colored.of[coalescing.find_root(mut coalesced.parent, bundle)]
+    }
   }
   colored
 }

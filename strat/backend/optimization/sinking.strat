@@ -2,43 +2,63 @@ use backend.ssa
 use backend.ssa.checking
 use backend.ssa.drafts
 use backend.ssa.exposure
-use backend.ssa.latest_changes
+use backend.ssa.graph
 use backend.ssa.meeting_blocks
 use backend.ssa.memory
+use backend.ssa.memory_ssa
+use backend.ssa.operators
 use support.tables
 
-fn repeats_no_more(function: ssa.Function, source: tables.Id[ssa.Block], target: tables.Id[ssa.Block]) -> Bool {
-  let flow = function.flow()
-  target.index < flow.block_count() && flow.dominators().dominates(source, block: target)
-    && flow.loops().is_in_all_loops_of(source, other: target)
-}
-
-fn is_load(function: ssa.Function, node: tables.Id[ssa.Node]) -> Bool {
-  function.nodes().has(node) && function.nodes().at(node).operator is Load(..)
-}
-
 fn reads_the_same(
-  function: ssa.Function, changes: latest_changes.LatestChanges, load: tables.Id[ssa.Node], target: tables.Id[ssa.Block],
+  function: ssa.Function, accesses: memory_ssa.MemorySSA, walker: mut memory_ssa.Walker,
+  load: tables.Id[ssa.Node], target: tables.Id[ssa.Block],
 ) -> Bool {
   if !function.nodes().has(load) { return false }
-  let accesses = memory.list_accesses(function, load)
-  accesses.first() is Some((area, ..)) && changes.before(load, area) == changes.at_start(target, area)
+  let (operator, operands) = function.nodes().at(load)
+  let Load(loaded) = operator else { return true }
+  let area = if operands.first() is Some(address) && function.nodes().has(address) {
+    memory.Area.Bytes(address: function.describe_address(address), count: loaded.scalar().bytes())
+  } else {
+    memory.Area.Beneath(memory.outside)
+  }
+  let Some(before) = accesses.before_effect(load) else { return false }
+  let Some(at_target) = accesses.at_start(target) else { return false }
+  mut walker.clobber(function, accesses, before, area, only_life: false)
+    == mut walker.clobber(function, accesses, at_target, area, only_life: false)
 }
 
 type Sinking(load: tables.Id[ssa.Node], target: tables.Id[ssa.Block])
 
+fn find_target(
+  flow: graph.Graph, placed: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]], nodes: tables.Table[ssa.Node, ssa.Node],
+  node: tables.Id[ssa.Node], meeting: tables.Id[ssa.Block],
+) -> Option[tables.Id[ssa.Block]] {
+  if !nodes.has(node) || !operators.only_computes(nodes, nodes.at(node)) || !placed.has(node) { return None }
+  let Some(source) = copy placed.at(node) else { return None }
+  if meeting.index >= flow.block_count() || !flow.dominators().dominates(source, block: meeting) { return None }
+  var target = meeting
+  while target != source && !flow.loops().is_in_all_loops_of(source, other: target)
+    invariant target.index < flow.block_count()
+    decreases target.index
+  {
+    if target.index == 0 { return None }
+    target = flow.dominators().immediate_dominator(target)
+  }
+  if target != source && flow.dominators().dominates(source, block: target) { Some(target) } else { None }
+}
+
 fn list_sinking(
   function: ssa.Function, placed: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]],
-  sinks: fn(tables.Id[ssa.Node], tables.Id[ssa.Block]) -> Bool,
+  choose_target: (fn(tables.Id[ssa.Node], tables.Id[ssa.Block]) -> Option[tables.Id[ssa.Block]] modifies captures),
 ) -> List[Sinking]
   requires placed.length() == function.nodes().length()
   can panic
 {
   var sinking: List[Sinking] = []
-  let _ = meeting_blocks.find_meeting_blocks_after(function, placed, moves: fn(node, block) modifies sinking {
-    if !sinks(node, block) { return false }
-    mut sinking.push(Sinking(load: node, target: block))
-    true
+  let _ = meeting_blocks.find_meeting_blocks_after(function, placed, moves: fn(node, block) modifies sinking, choose_target {
+    let Some(target) = choose_target(node, block) else { return false }
+    mut sinking.push(Sinking(load: node, target))
+    target == block
   })
   mut sinking.reverse()
   own sinking
@@ -47,17 +67,28 @@ fn list_sinking(
 public fn sink_loads(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
-  let placed = meeting_blocks.place_effects(function)
-  let has_later_block = fn(node: tables.Id[ssa.Node], target: tables.Id[ssa.Block]) {
-    is_load(function, node) && placed.has(node) && copy placed.at(node) is Some(source) && source != target
-      && repeats_no_more(function, source, target)
+  if function.blocks().length() <= 1 || !function.blocks().entries().any(fn(block) {
+    block.effects.any(fn(effect) { function.nodes().has(effect) && operators.only_computes(function.nodes(), function.nodes().at(effect)) })
+  }) {
+    return Ok(drafts.Edited.Unchanged(own function))
   }
-  if list_sinking(function, placed, has_later_block).is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
-  let exposures = exposure.Exposures.of(function)
-  let changes = latest_changes.find_latest_changes(function, own exposures, counts: fn(kind) { !(kind is Read) })
-  let sinking = list_sinking(function, placed, sinks: fn(node, target) {
-    has_later_block(node, target) && reads_the_same(function, changes, load: node, target)
-  })
+  let placed = meeting_blocks.place_effects(function)
+  let flow = function.flow()
+  let choose_block = fn(node: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) {
+    find_target(flow, placed, function.nodes(), node, meeting: block)
+  }
+  let initial = list_sinking(function, placed, choose_block)
+  if initial.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
+  let sinking = if initial.any(fn((load, ..)) { function.nodes().has(load) && function.nodes().at(load).operator is Load(..) }) {
+    let accesses = memory_ssa.MemorySSA.of(function, exposure.Exposures.of(function))
+    var walker = accesses.walker()
+    list_sinking(function, placed, choose_target: fn(node, block) modifies walker {
+      let target = choose_block(node, block)?
+      if reads_the_same(function, accesses, mut walker, load: node, target) { Some(target) } else { None }
+    })
+  } else {
+    own initial
+  }
   if sinking.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var entering: Map[tables.Id[ssa.Block], List[tables.Id[ssa.Node]]] = [:]
   var removed: Set[tables.Id[ssa.Node]] = []

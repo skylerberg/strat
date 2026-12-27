@@ -1,0 +1,292 @@
+use backend.meaning
+use backend.optimization.expressions
+use backend.optimization.integer_tests
+use backend.optimization.linear
+use backend.optimization.loops
+use backend.scalar
+use backend.ssa
+use backend.ssa.graph
+use backend.ssa.operators
+use standard.numbers.integers
+use support.tables
+
+let max_terms: UInt64 = 8
+let max_depth: UInt64 = 8
+
+public type Affine(terms: List[linear.Term], constant: UInt64)
+
+public fn Affine.of_constant(constant: UInt64) -> Affine { Affine(terms: [], constant) }
+public fn Affine.of_node(node: tables.Id[ssa.Node]) -> Affine { Affine(terms: [linear.Term(node, factor: 1)], constant: 0) }
+public fn Affine.of_linear_sum(sum: linear.LinearSum) -> Affine {
+  if sum.term is Some(term) { Affine(terms: [term], constant: sum.constant) } else { Affine(terms: [], constant: sum.constant) }
+}
+public fn Affine.constant_value(self) -> Option[UInt64]
+  cost allocations == 0
+{ if self.terms.is_empty() { Some(self.constant) } else { None } }
+
+public fn Affine.include_term(mut self, width: scalar.Width, term: linear.Term) {
+  let earlier = self.terms.find(fn(included) { included.node == term.node }).map(fn(included) { included.factor }).unwrap_or(0)
+  let factor = meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: earlier, right: term.factor)
+  mut self.terms.retain(fn(included) { included.node != term.node })
+  if factor != 0 { mut self.terms.push(linear.Term(node: term.node, factor)) }
+}
+
+public fn Affine.add(self, width: scalar.Width, other: Affine) -> Affine {
+  var result = Affine(terms: copy self.terms, constant: meaning.evaluate_integers(meaning.IntegerBinary.Add, width, left: self.constant, right: other.constant))
+  for term in other.terms { mut result.include_term(width, term) }
+  own result
+}
+
+public fn Affine.scale(self, width: scalar.Width, factor: UInt64) -> Affine {
+  if factor == 0 { return Affine.of_constant(0) }
+  var result = Affine(terms: [], constant: meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: self.constant, right: factor))
+  for (node, factor: term_factor) in self.terms {
+    let scaled = meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: term_factor, right: factor)
+    if scaled != 0 { mut result.include_term(width, linear.Term(node, factor: scaled)) }
+  }
+  own result
+}
+
+public fn Affine.subtract(self, width: scalar.Width, other: Affine) -> Affine { self.add(width, other.scale(width, meaning.maximum_of(width))) }
+
+public fn Affine.emit_in(self, known: mut expressions.Expressions, width: scalar.Width) -> tables.Id[ssa.Node] {
+  let number = fn(bits: UInt64) modifies known { mut known.compute(ssa.Node(operator: ssa.Operator.Constant(type: scalar.Scalar.Integer(width), bits), operands: [])) }
+  let combine = fn(operator: meaning.IntegerBinary, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node]) modifies known {
+    mut known.compute(ssa.Node(operator: ssa.Operator.Binary(meaning.Binary.OnIntegers(operator, width)), operands: [left, right]))
+  }
+  if self.terms.is_empty() { return number(self.constant) }
+  let negative = meaning.maximum_of(width)
+  var total: Option[tables.Id[ssa.Node]] = None
+  for (node, factor) in self.terms {
+    total = Some(if factor == negative {
+      combine(meaning.IntegerBinary.Subtract, total.unwrap_or(number(0)), node)
+    } else {
+      let scaled = if factor == 1 { node } else { combine(meaning.IntegerBinary.Multiply, node, number(factor)) }
+      if total is Some(earlier) { combine(meaning.IntegerBinary.Add, earlier, scaled) } else { scaled }
+    })
+  }
+  let base = total.unwrap_or(number(0))
+  if self.constant == 0 { base }
+  else if self.constant > negative / 2 { combine(meaning.IntegerBinary.Subtract, base, number(meaning.truncate(width, meaning.wrapping_difference(0, self.constant)))) }
+  else { combine(meaning.IntegerBinary.Add, base, number(self.constant)) }
+}
+
+public type Direction = Up | Down
+public type Stride(direction: Direction, step: UInt64)
+public fn stride_of(width: scalar.Width, step: UInt64) -> Stride
+  cost allocations == 0
+{
+  if step <= meaning.maximum_of(width) / 2 { Stride(direction: Direction.Up, step) }
+  else { Stride(direction: Direction.Down, step: meaning.truncate(width, meaning.wrapping_difference(0, step))) }
+}
+
+public type Recurrence(parameter: tables.Id[ssa.Node], position: UInt64, width: scalar.Width, starts: List[tables.Id[ssa.Node]], advances: List[UInt64])
+
+fn list_arguments(function: ssa.Function, edges: List[graph.IncomingEdge], position: UInt64) -> Option[List[tables.Id[ssa.Node]]] {
+  var arguments: List[tables.Id[ssa.Node]] = List.with_capacity(edges.length())
+  for edge in edges { mut arguments.push(edge.find_argument(function.blocks().entries(), position)?) }
+  Some(own arguments)
+}
+
+public fn find_recurrences(function: ssa.Function, loop: loops.Loop) -> List[Recurrence] {
+  if !function.blocks().has(loop.header) { return [] }
+  var recurrences: List[Recurrence] = []
+  for (position, parameter) in function.block(loop.header).parameters.enumerate() {
+    if !function.nodes().has(parameter) { continue }
+    let Parameter(Integer(width)) = function.nodes().at(parameter).operator else { continue }
+    let Some(back_arguments) = list_arguments(function, loop.back_edges, position) else { continue }
+    var advances: List[UInt64] = List.with_capacity(back_arguments.length())
+    for argument in back_arguments {
+      let (term, constant) = linear.split(function.nodes(), width, argument)
+      if term != Some(linear.Term(node: parameter, factor: 1)) { break }
+      mut advances.push(constant)
+    }
+    if advances.length() == back_arguments.length() && list_arguments(function, loop.entries, position) is Some(starts) {
+      mut recurrences.push(Recurrence(parameter, position, width, own starts, own advances))
+    }
+  }
+  own recurrences
+}
+
+public fn Recurrence.common_step(self) -> Option[UInt64]
+  cost allocations == 0
+{
+  let first = copy self.advances.first()?
+  if first == 0 || self.advances.any(fn(advance) { advance != first }) { None } else { Some(first) }
+}
+
+public type AddRec(header: tables.Id[ssa.Block], width: scalar.Width, parameter: tables.Id[ssa.Node], position: UInt64, factor: UInt64, offset: Affine, step: UInt64)
+public fn AddRec.stride(self) -> Stride
+  cost allocations == 0
+{ stride_of(self.width, self.step) }
+
+public fn AddRec.emit_start(self, known: mut expressions.Expressions, entering: List[tables.Id[ssa.Node]]) -> Option[tables.Id[ssa.Node]] {
+  let start = copy entering.get(self.position)?
+  if self.factor == 1 && self.offset.terms.is_empty() && self.offset.constant == 0 { return Some(start) }
+  Some(Affine.of_linear_sum(linear.split(known.nodes(), self.width, start)).scale(self.width, self.factor).add(self.width, self.offset).emit_in(mut known, self.width))
+}
+
+public type Evolution = Invariant(value: Affine) | AddRec(recurrence: AddRec) | Unknown
+public type LoopEvolution(function: view ssa.Function, loop: view loops.Loop, recurrences: Map[tables.Id[ssa.Node], AddRec], memo: Map[tables.Id[ssa.Node], Evolution])
+
+public fn LoopEvolution.of(function: view ssa.Function, loop: view loops.Loop) -> LoopEvolution {
+  var recurrences: Map[tables.Id[ssa.Node], AddRec] = [:]
+  for recurrence in find_recurrences(function, loop) {
+    if recurrence.common_step() is Some(step) {
+      mut recurrences.insert(recurrence.parameter, AddRec(header: loop.header, width: recurrence.width, parameter: recurrence.parameter, position: recurrence.position, factor: 1, offset: Affine.of_constant(0), step))
+    }
+  }
+  LoopEvolution(function, loop, own recurrences, memo: [:])
+}
+
+fn scale_evolution(width: scalar.Width, value: Evolution, factor: UInt64, constant: UInt64) -> Evolution {
+  let added = Affine.of_constant(constant)
+  match value {
+    Invariant(affine) => Evolution.Invariant(affine.scale(width, factor).add(width, added))
+    AddRec(_) if factor == 0 => Evolution.Invariant(own added)
+    AddRec(rec) => {
+      let step = meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: rec.step, right: factor)
+      if step == 0 { Evolution.Unknown } else {
+        Evolution.AddRec((copy rec) with (factor: meaning.evaluate_integers(meaning.IntegerBinary.Multiply, width, left: rec.factor, right: factor), offset: rec.offset.scale(width, factor).add(width, added), step))
+      }
+    }
+    Unknown => Evolution.Unknown
+  }
+}
+
+fn LoopEvolution.describe_depth(mut self, node: tables.Id[ssa.Node], depth: UInt64) -> Evolution
+  decreases depth
+{
+  if self.memo.get(node) is Some(cached) { return copy cached }
+  if self.recurrences.get(node) is Some(rec) { return Evolution.AddRec(copy rec) }
+  let nodes = self.function.nodes()
+  if !nodes.has(node) { return Evolution.Unknown }
+  let Some(Integer(width)) = operators.result_type_of(nodes.at(node).operator) else { return Evolution.Unknown }
+  let is_invariant = !self.loop.varies(self.function, node)
+  let fallback = fn() { if is_invariant { Evolution.Invariant(Affine.of_linear_sum(linear.split(nodes, width, node))) } else { Evolution.Unknown } }
+  let result = if operators.constant_of(nodes, node) is Some(bits) { Evolution.Invariant(Affine.of_constant(bits)) }
+  else if depth == 0 { fallback() }
+  else {
+    match linear.describe_step(nodes, width, nodes.at(node)) {
+      Some((first, second: None, constant)) => {
+        let scaled = scale_evolution(width, mut self.describe_depth(first.node, depth - 1), first.factor, constant)
+        if scaled is Unknown { fallback() } else { own scaled }
+      }
+      Some((first, second: Some(second), constant)) => {
+        let left = scale_evolution(width, mut self.describe_depth(first.node, depth - 1), first.factor, constant)
+        let right = scale_evolution(width, mut self.describe_depth(second.node, depth - 1), second.factor, constant: 0)
+        match (left, right) {
+          (Invariant(a), Invariant(b)) => {
+            let combined = a.add(width, b)
+            if combined.terms.length() <= max_terms { Evolution.Invariant(own combined) } else { fallback() }
+          }
+          (AddRec(rec), Invariant(offset)) | (Invariant(offset), AddRec(rec)) => {
+            let combined = rec.offset.add(width, offset)
+            if combined.terms.length() <= max_terms { Evolution.AddRec((copy rec) with (offset: own combined)) } else { fallback() }
+          }
+          _ => fallback()
+        }
+      }
+      None => if is_invariant { Evolution.Invariant(Affine.of_node(node)) } else { Evolution.Unknown }
+    }
+  }
+  mut self.memo.insert(node, copy result)
+  own result
+}
+
+public fn LoopEvolution.describe(mut self, node: tables.Id[ssa.Node]) -> Evolution { mut self.describe_depth(node, max_depth) }
+
+public fn LoopEvolution.at_entry(mut self, rec: AddRec, edge: graph.IncomingEdge) -> Option[Affine] {
+  let Invariant(entered) = mut self.describe(edge.find_argument(self.function.blocks().entries(), rec.position)?) else { return None }
+  Some(entered.scale(rec.width, rec.factor).add(rec.width, rec.offset))
+}
+
+public type Bound = Exclusive(signedness: scalar.Signedness) | Inclusive(signedness: scalar.Signedness) | Differs
+public type CountedExit(test: loops.LoopTest, compared: tables.Id[ssa.Node], evolution: AddRec, limit: tables.Id[ssa.Node], bound: Bound)
+
+public fn LoopEvolution.find_counted_exit(mut self, block: tables.Id[ssa.Block]) -> Option[CountedExit] {
+  let test = self.loop.find_test(self.function, block)?
+  if !self.function.nodes().has(test.condition) { return None }
+  let (comparison, width, left, right) = integer_tests.describe_test(self.function.node(test.condition), holds: test.stays_when)?
+  let is_on_left = self.loop.varies(self.function, left)
+  if is_on_left == self.loop.varies(self.function, right) { return None }
+  let (compared, limit) = if is_on_left { (left, right) } else { (right, left) }
+  let AddRec(evolution) = mut self.describe(compared) else { return None }
+  if evolution.width != width { return None }
+  let aligned = is_on_left == (evolution.stride().direction is Up)
+  let bound = match comparison {
+    Less(signedness) if aligned => Bound.Exclusive(signedness)
+    LessOrEqual(signedness) if aligned => Bound.Inclusive(signedness)
+    NotEqual => Bound.Differs
+    _ => return None
+  }
+  Some(CountedExit(test, compared, own evolution, limit, bound))
+}
+
+public fn CountedExit.stops_at_limit(self) -> Bool
+  cost allocations == 0
+{ !(self.bound is Differs) || self.evolution.stride().step == 1 }
+
+fn has_room_beyond(width: scalar.Width, direction: Direction, signedness: scalar.Signedness, limit: UInt64, overshoot: UInt64) -> Bool
+  cost allocations == 0
+{
+  let maximum = meaning.maximum_of(width)
+  if overshoot > maximum { return false }
+  let rank = if signedness is Signed { meaning.truncate(width, integers.wrapping_add(limit, maximum / 2 + 1)) } else { limit }
+  if direction is Up { rank <= maximum - overshoot } else { rank >= overshoot }
+}
+
+public fn LoopEvolution.iterations_if_entered(mut self, counted: CountedExit) -> Option[UInt64] {
+  let width = counted.evolution.width
+  let Invariant(limit) = mut self.describe(counted.limit) else { return None }
+  let (direction, step) = counted.evolution.stride()
+  if step == 0 { return None }
+  var iterations: Option[UInt64] = None
+  for edge in self.loop.entries {
+    let start = mut self.at_entry(counted.evolution, edge)?
+    let traveled = (if direction is Up { limit.subtract(width, start) } else { start.subtract(width, limit) }).constant_value()?
+    let (whole, remainder) = (traveled / step, traveled % step)
+    let count = match counted.bound {
+      Differs => if remainder == 0 { whole } else { return None }
+      Exclusive(_) if remainder == 0 => whole
+      Exclusive(signedness) | Inclusive(signedness) => {
+        if !has_room_beyond(width, direction, signedness, limit.constant_value()?, overshoot: step - remainder) { return None }
+        integers.checked_add(whole, 1)?
+      }
+    }
+    if iterations is Some(known) && known != count { return None }
+    iterations = Some(count)
+  }
+  iterations
+}
+
+public fn CountedExit.fails_eventually(self, function: ssa.Function) -> Bool {
+  let advance = self.evolution.step
+  if advance == 0 { return false }
+  let largest_gap: UInt64 = integers.wrapping_subtract(integers.wrapping_shift_left(1, integers.trailing_zeros(advance)), 1)
+  let signedness = match self.bound {
+    Differs => return largest_gap == 0
+    Exclusive(signedness) | Inclusive(signedness) => signedness
+  }
+  let needed = if self.bound is Inclusive(_) { integers.wrapping_add(largest_gap, 1) } else { largest_gap }
+  match operators.constant_of(function.nodes(), self.limit) {
+    Some(bits) => has_room_beyond(self.evolution.width, self.evolution.stride().direction, signedness, bits, overshoot: needed)
+    None => needed == 0
+  }
+}
+
+public fn is_known_to_end(function: ssa.Function, loop: loops.Loop) -> Bool {
+  let flow = function.flow()
+  var common: Option[tables.Id[ssa.Block]] = None
+  for (source, ..) in loop.back_edges {
+    if source.index >= flow.block_count() { return false }
+    common = Some(if common is Some(earlier) && earlier.index < flow.block_count() { flow.dominators().join(earlier, source) } else { source })
+  }
+  let Some(last) = common else { return false }
+  var loop_evolution = LoopEvolution.of(function, loop)
+  if loop_evolution.recurrences.is_empty() || last.index >= flow.block_count() { return false }
+  for block in loop.blocks {
+    if flow.dominators().dominates(block, block: last) && mut loop_evolution.find_counted_exit(block) is Some(counted) && counted.fails_eventually(function) { return true }
+  }
+  false
+}

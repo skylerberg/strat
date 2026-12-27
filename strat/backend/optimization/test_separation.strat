@@ -1,11 +1,10 @@
-use backend.optimization.counted_loops
+use backend.optimization.evolution
 use backend.optimization.expressions
 use backend.optimization.loop_ends
 use backend.optimization.loop_work
 use backend.optimization.loops
 use backend.optimization.regions
 use backend.ssa
-use backend.ssa.bills
 use backend.ssa.block_copies
 use backend.ssa.checking
 use backend.ssa.copy_price
@@ -13,6 +12,7 @@ use backend.ssa.costs
 use backend.ssa.drafts
 use backend.ssa.frequencies
 use backend.ssa.graph
+use backend.ssa.switches
 use backend.symbol
 use support.tables
 
@@ -23,57 +23,56 @@ type Question =
   | AfterFirstRound(all_pass: tables.Id[ssa.Node])
   | BeforeOuterLoop(always_pass: tables.Id[ssa.Node], all_pass: tables.Id[ssa.Node])
 
-type Candidate(loop: loops.Loop, counted: counted_loops.CountedTest, tests: List[loops.LoopTest])
+type Candidate(
+  loop: loops.Loop,
+  counted: evolution.CountedExit,
+  recurrences: Map[tables.Id[ssa.Node], evolution.AddRec],
+  tests: List[loops.LoopTest],
+)
   invariant loop.is_innermost()
 
 type SeparatedLoop(loop: loops.Loop, whole: regions.Region, without_tests: regions.Region, entrance: tables.Id[ssa.Block], question: Question)
 
-fn list_candidates(
-  function: ssa.Function, listed: List[loops.Loop], runs: frequencies.Frequencies,
-) -> List[Candidate] {
+fn list_candidates(function: ssa.Function, listed: List[loops.Loop]) -> List[Candidate] {
   var candidates: List[Candidate] = []
   for loop in listed {
     if loop.blocks.length() > greatest_block_count || !loop.is_innermost() { continue }
-    let Some(counted) = counted_loops.LoopCounters.of(function, loop).find_counted_test(loop.header) else { continue }
-    var tests: List[loops.LoopTest] = []
-    for block in loop.blocks {
-      if block == loop.header || (block.index < runs.block_count() && runs.is_cold(block)) { continue }
-      if loop.find_test(function, block) is Some(test) { mut tests.push(own test) }
+    var loop_evolution = evolution.LoopEvolution.of(function, loop)
+    let Some(counted) = mut loop_evolution.find_counted_exit(loop.header) else { continue }
+    let tests: List[loops.LoopTest] = loop.blocks.filter_map(fn(block) { if block == loop.header { None } else { loop.find_test(function, block) } })
+    if counted.stops_at_limit() && !tests.is_empty() {
+      mut candidates.push(Candidate(loop: copy loop, own counted, recurrences: own loop_evolution.recurrences, own tests))
     }
-    if counted.stops_at_limit() && !tests.is_empty() { mut candidates.push(Candidate(loop: copy loop, counted, own tests)) }
   }
   own candidates
 }
 
 fn pay_for_separation(
-  function: ssa.Function, bill: bills.Bill, estimation: mut bills.Estimation, loop: loops.Loop, decided: Map[tables.Id[ssa.Block], UInt64],
-  asked: costs.Cost, asks_after_first_round: Bool, budget: mut copy_price.Budget,
+  function: ssa.Function, pricing: mut loop_work.LoopPricing, loop: loops.Loop, decided: Map[tables.Id[ssa.Block], UInt64],
+  asked: costs.Cost, asks_after_first_round: Bool,
 ) -> Bool
   can panic
 {
-  let part = mut estimation.describe(function, bill, loop.blocks)
-  let separated = mut estimation.estimate(function, bill, part, decided)
+  let (part, separated) = mut pricing.estimate_loop(function, loop, decided)
   let (share_of_rounds, first_round_bytes) = if asks_after_first_round {
-    (1.0 - 1.0 / bill.prices.runs.rounds_of(loop.header), part.bytes)
+    (1.0 - 1.0 / pricing.bill.prices.runs.rounds_of(loop.header), part.bytes)
   } else {
     (1.0, 0.0)
   }
-  let saved_steps = share_of_rounds * separated.saved_steps - bill.prices.entries_of(loop.header) * asked.steps
-  let added_bytes = separated.bytes + asked.bytes + first_round_bytes
-  if !budget.affords(bill.prices.weigh_by_depth(function, loop.header, saved_steps), added_bytes) { return false }
-  mut budget.spend(added_bytes)
-  true
+  let saved_steps = share_of_rounds * separated.saved_steps - pricing.bill.prices.entries_of(loop.header) * asked.steps
+  mut pricing.pay(function, loop.header, saved_steps, added_bytes: separated.bytes + asked.bytes + first_round_bytes)
 }
 
 fn ask_before_outer_loop(
-  function: ssa.Function, prices: bills.Prices, known: mut expressions.Expressions, outer: loops.Loop, inner: loops.Loop,
-  conditions: List[tables.Id[ssa.Node]], all_pass: tables.Id[ssa.Node], budget: mut copy_price.Budget,
+  function: ssa.Function, pricing: mut loop_work.LoopPricing, known: mut expressions.Expressions, outer: loops.Loop, inner: loops.Loop,
+  conditions: List[tables.Id[ssa.Node]], all_pass: tables.Id[ssa.Node],
 ) -> Question
   can panic
 {
   let at_each_entry = Question.AtEachEntry(all_pass)
   let varying_added = loop_work.find_varying_added(function, outer, known.draft.nodes(), root: all_pass)
-  let Some(counted) = counted_loops.LoopCounters.of(function, outer).find_counted_test(outer.header) else { return at_each_entry }
+  var loop_evolution = evolution.LoopEvolution.of(function, outer)
+  let Some(counted) = mut loop_evolution.find_counted_exit(outer.header) else { return at_each_entry }
   if !varying_added.contains(all_pass) || !counted.stops_at_limit() || outer.entries.length() != 1 { return at_each_entry }
   let (source, position) = outer.entries[0]
   let entering = function.blocks().entries().get(source.index).and_then(fn(block) { block.exit.edges.get(position).map(fn(edge) { copy edge.arguments }) })
@@ -81,84 +80,73 @@ fn ask_before_outer_loop(
   let block = if inner.entries.length() == 1 { inner.entries[0].source } else { inner.header }
   let tests = conditions.map(fn(condition) { loops.LoopTest(block, condition, stays_when: true, body: block) })
   let first = known.draft.nodes().length()
-  let asked = loop_work.price_added_nodes(known.draft, root: all_pass, first: function.nodes().length(), prices.machine)
-  let Some(rounds) = loop_ends.describe_rounds(mut known, function, outer, own counted, received, own varying_added) else { return at_each_entry }
+  let asked = loop_work.price_added_nodes(known.draft, root: all_pass, first: function.nodes().length(), pricing.bill.prices.machine)
+  let Some(rounds) = loop_ends.describe_rounds(mut known, function, outer, loop_evolution.recurrences, own counted, received, own varying_added) else { return at_each_entry }
   let settled = rounds.settle_tests(mut known, tests)
   let always_pass = settled.write_question(mut known)
-  let common = loop_work.price_added_nodes(known.draft, root: always_pass, first, prices.machine)
-  let saved_steps = prices.entries_of(inner.header) * asked.steps - prices.entries_of(outer.header) * common.steps
-  let is_worth_it = settled.tests.length() == tests.length()
-    && budget.affords(prices.weigh_by_depth(function, outer.header, saved_steps), added_bytes: common.bytes)
-  if !is_worth_it { return at_each_entry }
-  mut budget.spend(common.bytes)
-  Question.BeforeOuterLoop(always_pass, all_pass)
+  let common = loop_work.price_added_nodes(known.draft, root: always_pass, first, pricing.bill.prices.machine)
+  let saved_steps = pricing.bill.prices.entries_of(inner.header) * asked.steps - pricing.bill.prices.entries_of(outer.header) * common.steps
+  if settled.tests.length() == tests.length() && mut pricing.pay(function, outer.header, saved_steps, added_bytes: common.bytes) {
+    Question.BeforeOuterLoop(always_pass, all_pass)
+  } else {
+    at_each_entry
+  }
 }
 
-fn find_blocks_before_crashes(function: ssa.Function) -> List[Bool] {
-  let crashes = function.blocks().entries().map(fn(block) { block.exit.kind is Unreachable })
-  graph.spread_backwards(function.flow().successors(), own crashes)
-}
+type Plan(expressions: expressions.Expressions, separated: List[SeparatedLoop], decided: List[(tables.Id[ssa.Block], UInt64)])
 
-fn may_leave_behind_header(function: ssa.Function, loop: loops.Loop, ends_in_crash: List[Bool]) -> Bool {
-  loop.blocks.any(fn(block) {
-    block != loop.header && function.blocks().has(block)
-      && function.block(block).exit.edges.any(fn(edge) { !loop.contains(function, edge.target) && ends_in_crash.get(edge.target.index) != Some(true) })
-  })
-}
-
-type Plan(expressions: expressions.Expressions, separated: List[SeparatedLoop])
-
-fn plan_separation(function: ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices) -> Option[Plan]
+fn plan_separation(
+  function: ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices, budget: mut Option[copy_price.Budget],
+) -> Option[Plan]
   can panic
 {
   let listed = loops.list_loops(function)
-  if listed.is_empty() { return None }
-  let ends_in_crash = find_blocks_before_crashes(function)
-  let runs = frequencies.measure_blocks(function, own_symbol: itself)
-  let candidates = list_candidates(function, listed, runs)
+  var candidates = list_candidates(function, listed)
   if candidates.is_empty() { return None }
-  let bill = bills.draw_up(function, own runs, prices)
-  var estimation = bill.estimate_parts(function)
-  var budget = copy_price.Budget.of(bill.bytes)
-  var plan = Plan(expressions: expressions.Expressions.over((copy function).edit()), separated: [])
-  for (loop, counted, tests) in candidates {
-    let asks_after_first_round = may_leave_behind_header(function, loop, ends_in_crash)
-    let entrance = if asks_after_first_round {
-      loop.prepare_second_round(mut plan.expressions.draft)
-    } else {
-      loop.enter_once(mut plan.expressions.draft)
-    }
+  let runs = frequencies.measure_blocks(function, own_symbol: itself)
+  for candidate in mut candidates {
+    mut candidate.tests.retain(fn(test) { !(test.block.index < runs.block_count() && runs.is_cold(test.block)) })
+  }
+  mut candidates.retain(fn(candidate) { !candidate.tests.is_empty() })
+  if candidates.is_empty() { return None }
+  let ends_in_crash = graph.spread_backwards(function.flow().successors(), function.blocks().entries().map(fn(block) { block.exit.kind is Unreachable }))
+  var pricing = loop_work.LoopPricing.of(function, own runs, prices, budget)
+  var plan = Plan(expressions: expressions.Expressions.over((copy function).edit()), separated: [], decided: [])
+  for (loop, counted, recurrences, tests) in candidates {
+    let asks_after_first_round = loop.blocks.any(fn(block) {
+      block != loop.header && function.blocks().has(block)
+        && function.block(block).exit.edges.any(fn(edge) { !loop.contains(function, edge.target) && ends_in_crash.get(edge.target.index) != Some(true) })
+    })
+    let entrance = if asks_after_first_round { loop.prepare_second_round(mut plan.expressions.draft) } else { loop.enter_once(mut plan.expressions.draft) }
     let first = plan.expressions.draft.nodes().length()
     let Some(rounds) = loop_ends.describe_rounds(
-      mut plan.expressions, function, loop, copy counted, entrance.arguments, varying_added: [],
+      mut plan.expressions, function, loop, recurrences,
+      copy counted, entrance.arguments, varying_added: [],
     ) else { continue }
     let settled = rounds.settle_tests(mut plan.expressions, tests)
     if settled.tests.is_empty() { continue }
     let all_pass = settled.write_question(mut plan.expressions)
-    let asked = loop_work.price_added_nodes(plan.expressions.draft, root: all_pass, first, prices)
+    let constant_pass = plan.expressions.constant_of(all_pass)
+    if constant_pass == Some(0) { continue }
+    if constant_pass is Some(_) {
+      for test in settled.tests { mut plan.decided.push((test.block, test.staying_position())) }
+      continue
+    }
     var decided: Map[tables.Id[ssa.Block], UInt64] = [:]
     for test in settled.tests { mut decided.insert(test.block, test.staying_position()) }
-    if !pay_for_separation(function, bill, mut estimation, loop, decided, asked, asks_after_first_round, mut budget) { continue }
+    let asked = loop_work.price_added_nodes(plan.expressions.draft, root: all_pass, first, prices)
+    if !pay_for_separation(function, mut pricing, loop, decided, asked, asks_after_first_round) { continue }
     var question = if asks_after_first_round { Question.AfterFirstRound(all_pass) } else { Question.AtEachEntry(all_pass) }
     if !asks_after_first_round && loop.enclosing is Some(header) && listed.find(fn(outer) { outer.header == header }) is Some(outer) {
-      question = ask_before_outer_loop(
-        function, bill.prices, mut plan.expressions, outer, inner: loop, settled.conditions, all_pass, mut budget,
-      )
+      question = ask_before_outer_loop(function, mut pricing, mut plan.expressions, outer, inner: loop, settled.conditions, all_pass)
     }
     mut plan.separated.push(SeparatedLoop(
       loop: copy loop, whole: regions.Region.of_loop(loop, decided: [:]), without_tests: regions.Region.of_loop(loop, own decided),
       entrance: entrance.block, question,
     ))
   }
-  if plan.separated.is_empty() { None } else { Some(own plan) }
-}
-
-fn repeat_behind_first_round(
-  copies: mut block_copies.BlockCopies, loop: loops.Loop, whole: regions.Region, asking: tables.Id[ssa.Block],
-) -> tables.Id[ssa.Block] {
-  let repeated = regions.repeat(mut copies, whole, entering: [])
-  regions.lead_edges(mut copies.draft, loop.back_edges, target: asking)
-  repeated.entry
+  budget = Some(pricing.remaining)
+  if plan.separated.is_empty() && plan.decided.is_empty() { None } else { Some(own plan) }
 }
 
 fn copy_without_tests(copies: mut block_copies.BlockCopies, separated: SeparatedLoop) {
@@ -167,14 +155,14 @@ fn copy_without_tests(copies: mut block_copies.BlockCopies, separated: Separated
   let Some(entered) = copy copies.draft.blocks().at(entrance).exit.edges.first() else { return }
   let header = regions.repeat(mut copies, decided, entering: []).entry
   let entering = if question is AfterFirstRound(_) {
-    (copy entered) with (target: repeat_behind_first_round(mut copies, loop, whole, asking: entrance))
+    let repeated = regions.repeat(mut copies, whole, entering: [])
+    regions.lead_edges(mut copies.draft, loop.back_edges, target: entrance)
+    (copy entered) with (target: repeated.entry)
   } else {
     copy entered
   }
   let without_tests = ssa.Edge(target: header, arguments: copy entering.arguments)
-  let enter_when = fn(condition: tables.Id[ssa.Node], otherwise: ssa.Edge) {
-    ssa.Exit(kind: ssa.ExitKind.Branch, operands: [condition], edges: [copy without_tests, copy otherwise])
-  }
+  let enter_when = fn(condition: tables.Id[ssa.Node], otherwise: ssa.Edge) { switches.branch(condition, copy without_tests, copy otherwise) }
   let exit = match question {
     AtEachEntry(all_pass) | AfterFirstRound(all_pass) => enter_when(all_pass, entering)
     BeforeOuterLoop(always_pass, all_pass) => {
@@ -185,11 +173,20 @@ fn copy_without_tests(copies: mut block_copies.BlockCopies, separated: Separated
   if copies.draft.blocks().has(entrance) { let _ = mut copies.draft.set_exit(entrance, own exit) }
 }
 
-public fn separate_loop_tests(function: own ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices) -> Result[drafts.Edited, checking.Defect]
+public fn separate_loop_tests(
+  function: own ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices, budget: mut Option[copy_price.Budget],
+) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
-  let Some((expressions, separated)) = own plan_separation(function, itself, prices) else { return Ok(drafts.Edited.Unchanged(own function)) }
+  let Some((expressions, separated, decided)) = own plan_separation(function, itself, prices, mut budget) else {
+    return Ok(drafts.Edited.Unchanged(own function))
+  }
   var copies = block_copies.BlockCopies.of(own expressions.draft)
+  for (block, position) in decided {
+    if copies.draft.blocks().has(block) && copy copies.draft.blocks().at(block).exit.edges.get(position) is Some(edge) {
+      let _ = mut copies.draft.set_exit(block, switches.jump(edge))
+    }
+  }
   for loop in separated { copy_without_tests(mut copies, loop) }
   (own copies).finish()
 }

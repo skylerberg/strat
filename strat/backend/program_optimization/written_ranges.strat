@@ -37,7 +37,7 @@ fn Written.include(mut self, added: signature.ByteRange, limit: UInt64) {
   let Ranges(ranges) = self else { return }
   if added.length == 0 { return }
   var joined = added
-  var apart: List[signature.ByteRange] = []
+  var apart: List[signature.ByteRange] = List.with_capacity(ranges.length() + 1)
   for range in ranges { if touch(range, joined) { joined = span(range, joined) } else { mut apart.push(range) } }
   mut apart.push(joined)
   mut apart.sort_by_key(fn(range) { range.offset })
@@ -100,11 +100,16 @@ fn Search.follow(mut self, member: UInt64, function: ssa.Function) {
 
 fn Search.open(mut self, member: UInt64, function: ssa.Function) -> Bool {
   let described = function.signature()
-  let exposures = exposure.Exposures.of(function)
-  var is_open = false
+  var eligible: List[(UInt64, signature.ByteRange)] = []
   for effect in described.effects() {
     let Some((parameter, range)) = described.stored_range(effect) else { continue }
     if range.offset != 0 || (described.has_indirect_result() && parameter == 0) || described.consumes(parameter) { continue }
+    mut eligible.push((parameter, range))
+  }
+  if eligible.is_empty() { return false }
+  let exposures = exposure.Exposures.of(function)
+  var is_open = false
+  for (parameter, range) in eligible {
     let is_followed = exposures.of_parameters.get(parameter) is Some(exposed) && !(exposed is Known)
     let storage = Storage(member, parameter)
     mut self.lengths.insert(storage, range.length)
@@ -117,18 +122,25 @@ fn Search.open(mut self, member: UInt64, function: ssa.Function) -> Bool {
 fn Search.settle(mut self)
   can run_forever
 {
-  var pending: List[Storage] = []
-  for storage in self.written.keys() { mut pending.push(storage) }
+  if self.readers.is_empty() { return }
+  var pending: List[Storage] = List.with_capacity(self.readers.length())
+  for storage in self.readers.keys() { mut pending.push(storage) }
   while mut pending.try_pop() is Some(storage) {
     let Some(written) = copy self.written.get(storage) else { continue }
-    for (storage: receiving, offset) in (copy self.readers.get(storage)).unwrap_or([]) {
+    for (storage: receiving, offset) in self.readers.get(storage).unwrap_or([]) {
       let Some(length) = copy self.lengths.get(receiving) else { continue }
-      let Some(earlier) = copy self.written.get(receiving) else { continue }
+      let Some(earlier) = self.written.get(receiving) else { continue }
+      if earlier is Everything { continue }
       var joined = copy earlier
       match written {
         Everything => joined = Written.Everything
         Ranges(ranges) => for (offset: start, length: count) in ranges {
-          mut joined.include(signature.ByteRange(offset: integers.wrapping_add(offset, start), length: count), limit: length)
+          if integers.checked_add(offset, start) is Some(shifted) {
+            mut joined.include(signature.ByteRange(offset: shifted, length: count), limit: length)
+          } else {
+            joined = Written.Everything
+            break
+          }
         }
       }
       if joined == earlier { continue }
@@ -138,22 +150,82 @@ fn Search.settle(mut self)
   }
 }
 
+fn is_local_object(described: signature.Signature, object: memory.Object) -> Bool
+  cost allocations == 0
+{
+  object.held is None && match object.root {
+    Slot(_) => true
+    Received(position) => described.use_of_argument(position) is Changed | Freed
+    ResultMemory => described.has_indirect_result() && described.use_of_argument(0) is Changed | Freed
+    Static(_) | Allocated(_) | Pointed(_) | Outside => false
+  }
+}
+
+fn call_writes_external(
+  indices: Map[symbol.Symbol, UInt64], function: ssa.Function, callee: tables.Id[ssa.Callee], operands: List[tables.Id[ssa.Node]],
+) -> Bool {
+  if !function.callees().has(callee) { return true }
+  let called = function.callees().at(callee)
+  let in_scc = parameters.find_member(indices, called) is Some(_)
+  called.signature().accesses().any(fn((target, access)) {
+    !(access is Read) && (
+      (!in_scc && access is Consume | FreePart | Create) || match target {
+        Outside => !in_scc
+        BeneathOutside | Beneath(_) => true
+        Whole(parameter) | Within(parameter, ..) => !(
+          operands.get(parameter) is Some(operand) && function.nodes().has(operand)
+            && is_local_object(function.signature(), function.describe_address(operand).object)
+        )
+      }
+    )
+  })
+}
+
+fn writes_external_memory(indices: Map[symbol.Symbol, UInt64], function: ssa.Function) -> Bool {
+  let described = function.signature()
+  for (effects, exit, ..) in function.blocks().entries() {
+    for effect in effects {
+      if !function.nodes().has(effect) { return true }
+      let (operator, operands) = function.nodes().at(effect)
+      let writes = match operator {
+        Allocate(_) | Free(_) | Atomic(_) => true
+        Call(callee, ..) => call_writes_external(indices, function, callee, operands)
+        Store(_) | Copy | Exchange(_) => memory.list_accesses(function, effect).any(fn((kind, area)) {
+          !(kind is Read) && (area is Beneath(_) || !is_local_object(described, area.object()))
+        })
+        _ => false
+      }
+      if writes { return true }
+    }
+    if exit.kind is TailCall(callee, ..) && call_writes_external(indices, function, callee, exit.operands) { return true }
+  }
+  false
+}
+
 public fn narrow_signatures(members: List[parameters.NamedFunction]) -> List[Option[signature.Signature]]
   can panic, run_forever
 {
   var search = Search(indices: parameters.index_names(members.map(fn(member) { member.name })), lengths: [:], written: [:], readers: [:])
-  var opened: List[UInt64] = []
+  var is_opened: List[Bool] = List.filled(false, count: members.length())
   for (member, (function, ..)) in members.enumerate() {
-    if function.signature().writes_storage() && mut search.open(member, function) { mut opened.push(member) }
+    if function.signature().writes_storage() && mut search.open(member, function) { is_opened[member] = true }
   }
-  for member in opened { mut search.follow(member, members[member].function) }
+  for (member, opened) in is_opened.enumerate() {
+    if opened { mut search.follow(member, members[member].function) }
+  }
   mut search.settle()
+  let leaves_external_untouched = members.any(fn(member) { member.function.signature().changes_external_memory() })
+    && members.all(fn(member) { !writes_external_memory(search.indices, member.function) })
   var narrowed: List[Option[signature.Signature]] = List.filled(None, count: members.length())
-  for member in opened {
-    let described = members[member].function.signature()
-    let narrower = described.narrow(fn(parameter) {
-      if search.written.get(Storage(member, parameter)) is Some(Ranges(ranges)) { Some(copy ranges) } else { None }
-    })
+  for (member, (function, ..)) in members.enumerate() {
+    let described = function.signature()
+    if !is_opened[member] && !(leaves_external_untouched && described.changes_external_memory()) { continue }
+    let narrower = described.narrow(
+      fn(parameter) {
+        if search.written.get(Storage(member, parameter)) is Some(Ranges(ranges)) { Some(copy ranges) } else { None }
+      },
+      leaves_external_untouched,
+    )
     if narrower != described { narrowed[member] = Some(own narrower) }
   }
   own narrowed

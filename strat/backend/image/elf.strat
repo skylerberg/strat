@@ -1,4 +1,3 @@
-use backend.image.hashing
 use backend.image.strings
 use backend.linker
 use backend.linker.layout
@@ -7,8 +6,8 @@ use backend.object.elf as elf_format
 use backend.object.libraries
 use backend.symbol
 use standard.binary
+use standard.cryptography
 use standard.numbers.integers
-use standard.tasks
 use support.format
 use support.platform
 use support.rounding
@@ -38,11 +37,7 @@ fn Machine.traits(self) -> Traits {
   }
 }
 
-let little: binary.ByteOrder = binary.ByteOrder.LittleEndian
-
 let base_address: UInt64 = 0x40_0000
-
-let address_limit: UInt64 = 0x7F00_0000
 
 let segment_sections: List[List[layout.Section]] = [
   [layout.Section.ReadOnly],
@@ -51,10 +46,7 @@ let segment_sections: List[List[layout.Section]] = [
   [layout.Section.Writable, layout.Section.Zeroed],
 ]
 
-let special_programs: List[UInt64] = [
-  elf_format.interpreter_program, elf_format.relocated_program, elf_format.dynamic_program, elf_format.note_program,
-  elf_format.thread_program, elf_format.stack_program,
-]
+let special_program_count: UInt64 = 6
 
 let note_text_offset: UInt64 = 16
 
@@ -69,7 +61,7 @@ fn hash_name(name: String) -> UInt32 {
   integers.from_integer(hash)
 }
 
-type LibraryVersions(library: String, versions: List[String])
+type LibraryVersions(library: String, versions: List[(String, UInt16)])
 
 type VersionIndex(library: String, version: String)
 
@@ -87,11 +79,11 @@ fn collect_versions(imports: List[linker.ImportSlot]) -> Versions
   var collected = Versions(libraries: [], indices: [:])
   var next: UInt16 = integers.from_integer(elf_format.unversioned)
   for (library, required) in by_library {
-    var versions: List[String] = []
+    var versions: List[(String, UInt16)] = []
     for version in required {
       next += 1
       mut collected.indices.insert(VersionIndex(library: copy library, version: copy version), next)
-      mut versions.push(copy version)
+      mut versions.push((copy version, next))
     }
     mut collected.libraries.push(LibraryVersions(library: copy library, own versions))
   }
@@ -114,17 +106,13 @@ fn Versions.encode(self, names: mut strings.StringTable) -> List[UInt8]
   for (index, group) in self.libraries.enumerate() {
     let count = group.versions.length()
     let next = if index + 1 == self.libraries.length() { 0 } else { 16 + 16 * count }
-    mut encoder.uint16(1, order: little)
-    mut encoder.uint16(integers.from_integer(count), order: little)
+    strings.append_uint16s(mut encoder, [1, count])
     strings.append_uint32s(mut encoder, [mut names.insert(group.library), 16, strings.narrow(next)])
-    for (position, version) in group.versions.enumerate() {
-      let key = VersionIndex(library: copy group.library, version: copy version)
-      mut encoder.uint32(hash_name(version), order: little)
-      mut encoder.uint16(0, order: little)
-      mut encoder.uint16(self.indices[key], order: little)
-      strings.append_uint32s(
-        mut encoder, [mut names.insert(version), if position + 1 == count { 0 } else { 16 }],
-      )
+    for (position, (version, version_index)) in group.versions.enumerate() {
+      mut encoder.uint32(hash_name(version), order: strings.little)
+      mut encoder.uint16(0, order: strings.little)
+      mut encoder.uint16(version_index, order: strings.little)
+      strings.append_uint32s(mut encoder, [mut names.insert(version), if position + 1 == count { 0 } else { 16 }])
     }
   }
   own encoder.finish()
@@ -149,13 +137,16 @@ type FirstSegment(
   bytes: List[UInt8], sections: List[Header], libraries: List[UInt32], run_path: Option[UInt32], version_count: UInt64,
 )
 
-fn FirstSegment.append(mut self, header: own Header, bytes: List[UInt8])
+fn append_section(
+  file: mut List[UInt8], sections: mut List[Header], header: own Header, bytes: List[UInt8], loaded: Bool,
+)
   can panic
 {
-  strings.pad_to_multiple(mut self.bytes, header.alignment)
-  let offset = self.bytes.length()
-  mut self.sections.push(own header with (address: base_address + offset, offset, length: bytes.length()))
-  mut self.bytes.append_items(bytes)
+  strings.pad_to_multiple(mut file, header.alignment)
+  let offset = file.length()
+  let address = if loaded { base_address + offset } else { 0 }
+  mut sections.push(own header with (address, offset, length: bytes.length()))
+  mut file.append_items(bytes)
 }
 
 fn encode_note(kind: UInt64, description: List[UInt8]) -> List[UInt8]
@@ -163,9 +154,7 @@ fn encode_note(kind: UInt64, description: List[UInt8]) -> List[UInt8]
 {
   var encoder = binary.Encoder.new()
   let name = elf_format.gnu_note_name
-  strings.append_uint32s(
-    mut encoder, [strings.narrow(name.length()), strings.narrow(description.length()), strings.narrow(kind)],
-  )
+  strings.append_words32(mut encoder, [name.length(), description.length(), kind])
   mut encoder.bytes(name)
   mut encoder.bytes(description)
   own encoder.finish()
@@ -173,114 +162,124 @@ fn encode_note(kind: UInt64, description: List[UInt8]) -> List[UInt8]
 
 let build_identifier_length: UInt64 = 20
 
-fn encode_needed_level(level: x86_64_level.Level) -> List[UInt8]
-  can panic
-{
-  let needed: UInt32 = match level {
-    V1 => 0x1
-    V2 => 0x3
-    V3 => 0x7
-    V4 => 0xF
-  }
-  var property = binary.Encoder.new()
-  strings.append_uint32s(mut property, [strings.narrow(elf_format.needed_x86_64_level), 4, needed, 0])
-  encode_note(elf_format.property_note, property.written())
-}
-
-let level_section: String = ".note.gnu.property"
-
 let identifier_section: String = ".note.gnu.build-id"
 
-fn encode_empty_hash(symbol_count: UInt64) -> List[UInt8]
-  can panic
-{
-  var encoder = binary.Encoder.new()
-  strings.append_uint32s(mut encoder, [1, strings.narrow(symbol_count), 1, 0, 0, 0, 0])
-  own encoder.finish()
-}
-
 fn encode_first_segment(
-  machine: Machine, system_library: symbol.LinkName, imports: List[linker.ImportSlot], searched: List[String],
+  machine: Machine, needed: List[String], imports: List[linker.ImportSlot], searched: List[String],
 ) -> FirstSegment
   can panic
 {
   let traits = machine.traits()
   let versions = collect_versions(imports)
-  var names = strings.StringTable.create()
+  let run_path_text: Option[String] = if searched.is_empty() { None } else { Some(format.join(searched, separator: ":")) }
+  var dynamic_names = copy needed
+  for (symbol: import, ..) in imports { mut dynamic_names.push(copy import.name.text) }
+  for group in versions.libraries {
+    mut dynamic_names.push(copy group.library)
+    for (version, _) in group.versions { mut dynamic_names.push(copy version) }
+  }
+  if run_path_text is Some(path) { mut dynamic_names.push(copy path) }
+  var names = strings.StringTable.build_merged(dynamic_names)
   var symbols = binary.Encoder.new()
   var relocations = binary.Encoder.new()
   var symbol_versions = binary.Encoder.new()
-  var libraries: List[UInt32] = [mut names.insert(system_library.text)]
+  var library_names: List[UInt32] = List.with_capacity(needed.length())
+  for library in needed { mut library_names.push(mut names.insert(library)) }
   strings.append_uint64s(mut symbols, [0, 0, 0])
-  mut symbol_versions.uint16(0, order: little)
-  for (index, (symbol: import, address, offset)) in imports.enumerate() {
-    let library = mut names.insert(import.library.text)
-    if !libraries.contains(library) { mut libraries.push(library) }
-    strings.append_uint32s(mut symbols, [mut names.insert(import.name.text), strings.narrow(elf_format.global_binding << 4)])
-    strings.append_uint64s(mut symbols, [0, 0])
-    strings.append_uint64s(
-      mut relocations, [address, ((index + 1) << 32) | traits.relocation, offset.to_unsigned_bits()],
-    )
-    mut symbol_versions.uint16(versions.index_of(import), order: little)
+  mut symbol_versions.uint16(0, order: strings.little)
+  var symbol_indices: Map[libraries.BoundImport, UInt64] = [:]
+  for (symbol: import, address, offset) in imports {
+    let symbol_index = match symbol_indices.get(import) {
+      Some(existing) => existing
+      None => {
+        let added = symbol_indices.length() + 1
+        mut symbol_indices.insert(copy import, added)
+        strings.append_uint32s(mut symbols, [mut names.insert(import.name.text), strings.narrow(elf_format.global_binding << 4)])
+        strings.append_uint64s(mut symbols, [0, 0])
+        mut symbol_versions.uint16(versions.index_of(import), order: strings.little)
+        added
+      }
+    }
+    strings.append_uint64s(mut relocations, [address, (symbol_index << 32) | traits.relocation, offset.to_unsigned_bits()])
   }
   let encoded_versions = versions.encode(mut names)
-  let run_path: Option[UInt32] = if searched.is_empty() { None } else { Some(mut names.insert(format.join(searched, separator: ":"))) }
+  let run_path: Option[UInt32] = match run_path_text {
+    Some(path) => Some(mut names.insert(path))
+    None => None
+  }
   let level_note: Option[List[UInt8]] = match machine {
     X8664(V1) | Arm64 => None
-    X8664(level) => Some(encode_needed_level(level))
+    X8664(level) => {
+      let needed: UInt64 = match level {
+        V1 => 0x1
+        V2 => 0x3
+        V3 => 0x7
+        V4 => 0xF
+      }
+      var property = binary.Encoder.new()
+      strings.append_words32(mut property, [elf_format.needed_x86_64_level, 4, needed, 0])
+      Some(encode_note(elf_format.property_note, property.written()))
+    }
   }
   let program_limit =
-    segment_sections.length() + special_programs.length() + (if level_note is Some(_) { 1 } else { 0 })
+    segment_sections.length() + special_program_count + (if level_note is Some(_) { 1 } else { 0 })
   let header_room = elf_format.file_header_length + program_limit * elf_format.program_header_length
-  var first = FirstSegment(
-    bytes: List.filled(0, count: header_room), sections: [], own libraries, run_path,
-    version_count: versions.libraries.length(),
-  )
+  var bytes: List[UInt8] = List.filled(0, count: header_room)
+  var sections: List[Header] = []
   var interpreter = copy traits.interpreter.bytes()
   mut interpreter.push(0)
-  mut first.append(
-    describe(".interp", kind: elf_format.program_bits, flags: elf_format.allocated, alignment: 1), interpreter,
+  append_section(
+    mut bytes, mut sections, describe(".interp", kind: elf_format.program_bits, flags: elf_format.allocated, alignment: 1),
+    interpreter, loaded: true,
   )
   if level_note is Some(note) {
-    mut first.append(
-      describe(level_section, kind: elf_format.note, flags: elf_format.allocated, alignment: 8), note,
+    append_section(
+      mut bytes, mut sections, describe(".note.gnu.property", kind: elf_format.note, flags: elf_format.allocated, alignment: 8),
+      note, loaded: true,
     )
   }
-  mut first.append(
-    describe(identifier_section, kind: elf_format.note, flags: elf_format.allocated, alignment: 4),
-    encode_note(elf_format.build_identifier_note, List.filled(0, count: build_identifier_length)),
+  append_section(
+    mut bytes, mut sections, describe(identifier_section, kind: elf_format.note, flags: elf_format.allocated, alignment: 4),
+    encode_note(elf_format.build_identifier_note, List.filled(0, count: build_identifier_length)), loaded: true,
   )
-  mut first.append(
+  append_section(
+    mut bytes, mut sections,
     describe(".dynsym", kind: elf_format.dynamic_symbols, flags: elf_format.allocated, alignment: 8)
       with (link: ".dynstr", information: 1, entry_length: elf_format.symbol_length),
-    symbols.written(),
+    symbols.written(), loaded: true,
   )
-  mut first.append(
+  append_section(
+    mut bytes, mut sections,
     describe(".rela.dyn", kind: elf_format.explicit_relocations, flags: elf_format.allocated, alignment: 8)
       with (link: ".dynsym", entry_length: elf_format.relocation_length),
-    relocations.written(),
+    relocations.written(), loaded: true,
   )
-  mut first.append(
-    describe(".gnu.hash", kind: elf_format.symbol_hashes, flags: elf_format.allocated, alignment: 8)
-      with (link: ".dynsym"),
-    encode_empty_hash(imports.length() + 1),
+  var empty_hash = binary.Encoder.new()
+  strings.append_words32(mut empty_hash, [1, symbol_indices.length() + 1, 1, 0, 0, 0, 0])
+  append_section(
+    mut bytes, mut sections,
+    describe(".gnu.hash", kind: elf_format.symbol_hashes, flags: elf_format.allocated, alignment: 8) with (link: ".dynsym"),
+    empty_hash.written(), loaded: true,
   )
   if !versions.libraries.is_empty() {
-    mut first.append(
+    append_section(
+      mut bytes, mut sections,
       describe(".gnu.version_r", kind: elf_format.version_needs, flags: elf_format.allocated, alignment: 4)
         with (link: ".dynstr", information: versions.libraries.length()),
-      encoded_versions,
+      encoded_versions, loaded: true,
     )
-    mut first.append(
+    append_section(
+      mut bytes, mut sections,
       describe(".gnu.version", kind: elf_format.symbol_versions, flags: elf_format.allocated, alignment: 2)
         with (link: ".dynsym", entry_length: 2),
-      symbol_versions.written(),
+      symbol_versions.written(), loaded: true,
     )
   }
-  mut first.append(
-    describe(".dynstr", kind: elf_format.string_table, flags: elf_format.allocated, alignment: 1), names.bytes,
+  append_section(
+    mut bytes, mut sections, describe(".dynstr", kind: elf_format.string_table, flags: elf_format.allocated, alignment: 1),
+    names.bytes, loaded: true,
   )
-  own first
+  FirstSegment(own bytes, own sections, libraries: own library_names, run_path, version_count: versions.libraries.length())
 }
 
 fn FirstSegment.section(self, name: String) -> view Header
@@ -300,35 +299,37 @@ fn FirstSegment.encode_dynamic(self) -> List[UInt8]
     strings.append_uint64s(mut encoder, [elf_format.run_path, integers.from_integer(path)])
   }
   if self.version_count > 0 {
-    strings.append_uint64s(mut encoder, [elf_format.symbol_versions_address, self.section(".gnu.version").address])
-    strings.append_uint64s(mut encoder, [elf_format.version_needs_address, self.section(".gnu.version_r").address])
-    strings.append_uint64s(mut encoder, [elf_format.version_need_count, self.version_count])
+    strings.append_uint64s(mut encoder, [
+      elf_format.symbol_versions_address, self.section(".gnu.version").address,
+      elf_format.version_needs_address, self.section(".gnu.version_r").address,
+      elf_format.version_need_count, self.version_count,
+    ])
   }
-  strings.append_uint64s(mut encoder, [elf_format.symbol_hashes_address, self.section(".gnu.hash").address])
-  strings.append_uint64s(mut encoder, [elf_format.string_table_address, self.section(".dynstr").address])
-  strings.append_uint64s(mut encoder, [elf_format.symbol_table_address, self.section(".dynsym").address])
-  strings.append_uint64s(mut encoder, [elf_format.relocations_address, self.section(".rela.dyn").address])
-  strings.append_uint64s(mut encoder, [elf_format.relocations_length, self.section(".rela.dyn").length])
-  strings.append_uint64s(mut encoder, [elf_format.relocation_entry_length, elf_format.relocation_length])
-  strings.append_uint64s(mut encoder, [elf_format.string_table_length, self.section(".dynstr").length])
-  strings.append_uint64s(mut encoder, [elf_format.symbol_entry_length, elf_format.symbol_length])
-  strings.append_uint64s(mut encoder, [elf_format.debugger_address, 0])
-  strings.append_uint64s(mut encoder, [elf_format.flags, elf_format.bind_now])
-  strings.append_uint64s(mut encoder, [elf_format.extended_flags, elf_format.bind_now_extended, 0, 0])
+  strings.append_uint64s(mut encoder, [
+    elf_format.symbol_hashes_address, self.section(".gnu.hash").address, elf_format.string_table_address,
+    self.section(".dynstr").address, elf_format.symbol_table_address, self.section(".dynsym").address,
+    elf_format.relocations_address, self.section(".rela.dyn").address, elf_format.relocations_length,
+    self.section(".rela.dyn").length, elf_format.relocation_entry_length, elf_format.relocation_length,
+    elf_format.string_table_length, self.section(".dynstr").length, elf_format.symbol_entry_length,
+    elf_format.symbol_length, elf_format.debugger_address, 0, elf_format.flags, elf_format.bind_now,
+    elf_format.extended_flags, elf_format.bind_now_extended, 0, 0,
+  ])
   own encoder.finish()
 }
 
-public fn describe_space(machine: Machine, imports: linker.Imports, searched: List[String]) -> layout.AddressSpace
+public fn describe_space(
+  machine: Machine, bound: List[libraries.BoundImport], needed: List[String], searched: List[String],
+) -> layout.AddressSpace
   can panic
 {
   let first = encode_first_segment(
-    machine, imports.system_library,
-    imports.bound.map(fn(import) { linker.ImportSlot(symbol: copy import, address: 0, offset: 0) }), searched,
+    machine, needed,
+    bound.map(fn(import) { linker.ImportSlot(symbol: copy import, address: 0, offset: 0) }), searched,
   )
   layout.AddressSpace(
     base: base_address,
     page: machine.traits().page,
-    limit: address_limit,
+    limit: strings.address_limit,
     shares_pages: true,
     segments: segment_sections.map(fn(sections) {
       let header_length = if sections.contains(layout.Section.ReadOnly) {
@@ -345,10 +346,6 @@ public fn describe_space(machine: Machine, imports: linker.Imports, searched: Li
 
 let start_symbol: symbol.Symbol = symbol.derive_symbol("start", symbol.Symbol.Item(high: 0, low: 0), offset: 0)
 
-let start_name: symbol.LinkName = symbol.LinkName("__libc_start_main")
-
-let start_library: symbol.Library = symbol.Library.C(symbol.describe_later_version(symbol.LinkName("GLIBC_2.34")))
-
 fn start_fragment(bytes: own List[UInt8], references: own List[object.Reference]) -> object.Fragment
   requires forall i in 0..references.length() => references[i].offset + references[i].field.width() <= bytes.length()
 {
@@ -360,7 +357,10 @@ fn start_fragment(bytes: own List[UInt8], references: own List[object.Reference]
 
 public fn render_start(machine: Machine, main: symbol.Symbol) -> object.Fragment {
   let entry = symbol.Referent.Defined(main)
-  let start = symbol.Referent.Imported(symbol.Import(library: copy start_library, name: copy start_name))
+  let start = symbol.Referent.Imported(symbol.Import(
+    library: symbol.Library.C(symbol.describe_later_version(symbol.LinkName("GLIBC_2.34"))),
+    name: symbol.LinkName("__libc_start_main"),
+  ))
   let through_slot = object.Access.ThroughSlot(target_offset: 0)
   match machine {
     X8664(_) => start_fragment(
@@ -390,20 +390,7 @@ public fn render_start(machine: Machine, main: symbol.Symbol) -> object.Fragment
   }
 }
 
-let executable_flags: UInt64 = elf_format.allocated | elf_format.executable
-
 let writable_flags: UInt64 = elf_format.allocated | elf_format.writable
-
-fn describe_section(placed: layout.PlacedSection) -> Header {
-  let header = match placed.section {
-    Code => describe(".text", kind: elf_format.program_bits, flags: executable_flags, alignment: 16)
-    ReadOnly => describe(".rodata", kind: elf_format.program_bits, flags: elf_format.allocated, alignment: 16)
-    Relocated => describe(".data.rel.ro", kind: elf_format.program_bits, flags: writable_flags, alignment: 8)
-    Writable => describe(".data", kind: elf_format.program_bits, flags: writable_flags, alignment: 8)
-    Zeroed => describe(".bss", kind: elf_format.no_bits, flags: writable_flags, alignment: 8)
-  }
-  own header with (address: placed.address, offset: placed.offset, length: placed.length)
-}
 
 fn append_program(encoder: mut binary.Encoder, kind: UInt64, flags: UInt32, extent: layout.Segment, alignment: UInt64)
   can panic
@@ -458,51 +445,25 @@ fn encode_programs(
       append_program(mut encoder, elf_format.note_program, flags: 4, cover(section), alignment: section.alignment)
     }
   }
-  let thread = layout.Segment(
-    address: base_address, offset: 0, file_length: 0, memory_length: thread_bytes, sections: [],
-  )
+  let thread = layout.Segment(address: base_address, offset: 0, file_length: 0, memory_length: thread_bytes, sections: [])
   append_program(mut encoder, elf_format.thread_program, flags: 4, thread, alignment: 16)
   let stack = layout.Segment(address: 0, offset: 0, file_length: 0, memory_length: 0, sections: [])
   append_program(mut encoder, elf_format.stack_program, flags: 6, stack, alignment: 16)
   own encoder
 }
 
-fn encode_functions(functions: List[linker.Function], code_index: UInt64, names: mut strings.StringTable) -> List[UInt8]
-  can panic
-{
-  var encoder = binary.Encoder.onto(List.with_capacity((functions.length() + 1) * elf_format.symbol_length))
-  strings.append_uint64s(mut encoder, [0, 0, 0])
-  let section: UInt16 = integers.from_integer(code_index)
-  for function in functions {
-    mut encoder.uint32(mut names.insert(function.name), order: little)
-    mut encoder.uint16(integers.from_integer(elf_format.function_symbol), order: little)
-    mut encoder.uint16(section, order: little)
-    mut encoder.uint64(function.address, order: little)
-    mut encoder.uint64(function.length, order: little)
-  }
-  own encoder.finish()
-}
-
-fn append_unloaded(file: mut List[UInt8], sections: mut List[Header], header: own Header, bytes: List[UInt8])
-  can panic
-{
-  strings.pad_to_multiple(mut file, header.alignment)
-  mut sections.push(own header with (offset: file.length(), length: bytes.length()))
-  mut file.append_items(bytes)
-}
-
-fn find_section(sections: List[Header], name: String) -> UInt64
-  can panic
-{
-  sections.find_index(fn(header) { header.name == name }).expect("a section links to a missing section") + 1
-}
-
 fn encode_sections(sections: List[Header], names: mut strings.StringTable) -> List[UInt8]
   can panic
 {
+  var section_indices: Map[String, UInt64] = Map.with_capacity(sections.length())
+  for (index, header) in sections.enumerate() { mut section_indices.insert(copy header.name, index + 1) }
   var encoder = binary.Encoder.onto(List.filled(0, count: elf_format.file_header_length))
   for header in sections {
-    let link = if header.link.is_empty() { 0 } else { find_section(sections, header.link) }
+    let link = if header.link.is_empty() {
+      0
+    } else {
+      section_indices.get(header.link).expect("a section links to a missing section")
+    }
     strings.append_uint32s(mut encoder, [mut names.insert(header.name), strings.narrow(header.kind)])
     strings.append_uint64s(mut encoder, [header.flags, header.address, header.offset, header.length])
     strings.append_uint32s(mut encoder, [strings.narrow(link), strings.narrow(header.information)])
@@ -511,45 +472,15 @@ fn encode_sections(sections: List[Header], names: mut strings.StringTable) -> Li
   own encoder.finish()
 }
 
-fn encode_file_header(
-  machine: UInt64, entry: UInt64, program_count: UInt64, headers_offset: UInt64, section_count: UInt64,
+public fn render(
+  machine: Machine, linked: own linker.Linked, needed: List[String], searched: List[String], thread_bytes: UInt64,
 ) -> List[UInt8]
   can panic
 {
-  var encoder = binary.Encoder.new()
-  strings.append_uint32s(mut encoder, [strings.narrow(elf_format.magic), 0x1_0102, 0, 0])
-  mut encoder.uint16(integers.from_integer(elf_format.executable_file), order: little)
-  mut encoder.uint16(integers.from_integer(machine), order: little)
-  mut encoder.uint32(1, order: little)
-  strings.append_uint64s(mut encoder, [entry, elf_format.file_header_length, headers_offset])
-  mut encoder.uint32(0, order: little)
-  for value in [
-    elf_format.file_header_length, elf_format.program_header_length, program_count, elf_format.section_header_length,
-    section_count, section_count - 1,
-  ] {
-    mut encoder.uint16(integers.from_integer(value), order: little)
-  }
-  own encoder.finish()
-}
-
-fn list_sections(segments: List[layout.Segment], first: FirstSegment, dynamic: Header) -> List[Header] {
-  var sections = copy first.sections
-  for segment in segments {
-    if segment.offset == dynamic.offset { mut sections.push(copy dynamic) }
-    for placed in segment.sections { mut sections.push(describe_section(placed)) }
-  }
-  own sections
-}
-
-public fn render(
-  machine: Machine, linked: own linker.Linked, searched: List[String], thread_bytes: UInt64, worker_count: UInt64,
-) -> List[UInt8]
-  can panic, run_forever, tasks.Run
-{
   let traits = machine.traits()
-  let (file: laid, segments, system_library, imports, functions, entry, ..) = own linked
+  let (file: laid, segments, imports, functions, entry, ..) = own linked
   var file = own laid
-  let first = encode_first_segment(machine, system_library, imports, searched)
+  let first = encode_first_segment(machine, needed, imports, searched)
   if segments[0].sections.first() is Some(placed) && first.bytes.length() > placed.offset {
     panic("the headers exceed their room")
   }
@@ -568,35 +499,68 @@ public fn render(
   if elf_format.file_header_length + programs.length() > first.section(".interp").offset {
     panic("the program headers exceed their room")
   }
+  let identifier_offset = first.section(identifier_section).offset + note_text_offset
   strings.write_at(mut file, elf_format.file_header_length, programs.written())
-  var sections = list_sections(segments, first, dynamic)
-  var names = strings.StringTable.create()
-  let entries = encode_functions(functions, find_section(sections, ".text"), mut names)
-  append_unloaded(
+  var sections = own first.sections
+  for segment in segments {
+    if segment.offset == dynamic.offset { mut sections.push(copy dynamic) }
+    for placed in segment.sections {
+      let header = match placed.section {
+        Code => describe(".text", kind: elf_format.program_bits, flags: elf_format.allocated | elf_format.executable, alignment: 16)
+        ReadOnly => describe(".rodata", kind: elf_format.program_bits, flags: elf_format.allocated, alignment: 16)
+        Relocated => describe(".data.rel.ro", kind: elf_format.program_bits, flags: writable_flags, alignment: 8)
+        Writable => describe(".data", kind: elf_format.program_bits, flags: writable_flags, alignment: 8)
+        Zeroed => describe(".bss", kind: elf_format.no_bits, flags: writable_flags, alignment: 8)
+      }
+      mut sections.push(own header with (address: placed.address, offset: placed.offset, length: placed.length))
+    }
+  }
+  var names = strings.StringTable.build_merged(functions.map(fn(function) { copy function.name }))
+  let text_index = sections.find_index(fn(header) { header.name == ".text" }).expect("a section links to a missing section") + 1
+  var entries = binary.Encoder.onto(List.with_capacity((functions.length() + 1) * elf_format.symbol_length))
+  strings.append_uint64s(mut entries, [0, 0, 0])
+  for function in functions {
+    mut entries.uint32(mut names.insert(function.name), order: strings.little)
+    strings.append_uint16s(mut entries, [elf_format.function_symbol, text_index])
+    strings.append_uint64s(mut entries, [function.address, function.length])
+  }
+  var section_name_list = sections.map(fn(header) { copy header.name })
+  mut section_name_list.append([".symtab", ".strtab", ".shstrtab"])
+  var section_names = strings.StringTable.build_merged(section_name_list)
+  let section_headers_length =
+    elf_format.file_header_length + (sections.length() + 3) * elf_format.section_header_length
+  mut file.reserve(
+    entries.length() + names.bytes.length() + section_names.bytes.length() + section_headers_length + 16,
+  )
+  append_section(
     mut file, mut sections,
     describe(".symtab", kind: elf_format.symbol_table, flags: 0, alignment: 8)
       with (link: ".strtab", information: functions.length() + 1, entry_length: elf_format.symbol_length),
-    entries,
+    entries.written(), loaded: false,
   )
-  append_unloaded(
-    mut file, mut sections, describe(".strtab", kind: elf_format.string_table, flags: 0, alignment: 1), names.bytes,
+  append_section(
+    mut file, mut sections, describe(".strtab", kind: elf_format.string_table, flags: 0, alignment: 1),
+    names.bytes, loaded: false,
   )
-  var section_names = strings.StringTable.create()
-  for header in sections { let _ = mut section_names.insert(header.name) }
-  let _ = mut section_names.insert(".shstrtab")
-  append_unloaded(
+  append_section(
     mut file, mut sections, describe(".shstrtab", kind: elf_format.string_table, flags: 0, alignment: 1),
-    section_names.bytes,
+    section_names.bytes, loaded: false,
   )
   strings.pad_to_multiple(mut file, 8)
   let headers_offset = file.length()
   mut file.append(encode_sections(sections, mut section_names))
-  let header = encode_file_header(
-    traits.code, entry, program_count: programs.length() / elf_format.program_header_length, headers_offset,
-    section_count: sections.length() + 1,
-  )
-  strings.write_at(mut file, 0, header)
-  let stamp = hashing.identify(hashing.hash_pages(file, worker_count))
-  strings.write_at(mut file, first.section(identifier_section).offset + note_text_offset, stamp[0..build_identifier_length])
+  var header = binary.Encoder.new()
+  strings.append_words32(mut header, [elf_format.magic, 0x1_0102, 0, 0])
+  strings.append_uint16s(mut header, [elf_format.executable_file, traits.code])
+  mut header.uint32(1, order: strings.little)
+  strings.append_uint64s(mut header, [entry, elf_format.file_header_length, headers_offset])
+  mut header.uint32(0, order: strings.little)
+  strings.append_uint16s(mut header, [
+    elf_format.file_header_length, elf_format.program_header_length, programs.length() / elf_format.program_header_length,
+    elf_format.section_header_length, sections.length() + 1, sections.length(),
+  ])
+  strings.write_at(mut file, 0, header.written())
+  let stamp = cryptography.blake3(file)
+  strings.write_at(mut file, identifier_offset, stamp[0..build_identifier_length])
   own file
 }

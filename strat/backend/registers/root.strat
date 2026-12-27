@@ -61,7 +61,7 @@ public type FixedOperand(operand: Operand, register: PhysicalRegister)
 
 public type Step(registers: List[Operand], places: List[VirtualRegister], fixed: List[FixedOperand], clobbers: UInt64)
 
-public type Successor(block: UInt64, arguments: List[VirtualRegister])
+public type Successor(block: UInt64, arguments: List[VirtualRegister], frequency: Float64)
 
 public type Reads(registers: List[VirtualRegister], places: List[VirtualRegister])
 
@@ -118,6 +118,7 @@ public fn Block.branch(
   steps: own List[Step],
   reads: Reads,
   targets: List[UInt64],
+  frequencies: List[Float64],
   heat: profile.Heat,
 ) -> Block
   ensures result.steps.length() == old(steps.length()) + 1
@@ -126,7 +127,12 @@ public fn Block.branch(
   ensures result.steps[old(steps.length())].places.length() == reads.places.length()
   ensures leads_to(result, targets) && result.heat == heat
 {
-  let successors = targets.map(fn(target) { Successor(block: target, arguments: []) })
+  var successors: List[Successor] = List.with_capacity(targets.length())
+  for index in 0..targets.length()
+    invariant successors.length() == index && (forall i in 0..successors.length() => successors[i].block == targets[i])
+  {
+    mut successors.push(Successor(block: targets[index], arguments: [], frequency: frequencies.get(index).unwrap_or(0.0)))
+  }
   var all_steps = own steps
   mut all_steps.push(reads.as_step())
   Block(own parameters, steps: own all_steps, own successors, heat)
@@ -218,36 +224,43 @@ public type Move =
   | Between(class: RegisterClass, source: PhysicalRegister, target: PhysicalRegister)
   | Load(class: RegisterClass, slot: UInt64, target: PhysicalRegister)
   | Store(class: RegisterClass, source: PhysicalRegister, slot: UInt64)
+  | Swap(first: PhysicalRegister, second: PhysicalRegister)
 
 public fn Move.class(self) -> RegisterClass
-  ensures result == (match self { Between(class, ..) | Load(class, ..) | Store(class, ..) => class })
+  ensures result == (match self {
+    Between(class, ..) | Load(class, ..) | Store(class, ..) => class
+    Swap(..) => RegisterClass.General
+  })
   cost allocations == 0
 {
-  match self { Between(class, ..) | Load(class, ..) | Store(class, ..) => class }
+  match self {
+    Between(class, ..) | Load(class, ..) | Store(class, ..) => class
+    Swap(..) => RegisterClass.General
+  }
 }
 
 public fn Move.source(self) -> Location
   ensures result == (match self {
-    Between(source, ..) | Store(source, ..) => Location.InRegister(source)
+    Between(source, ..) | Store(source, ..) | Swap(first: source, ..) => Location.InRegister(source)
     Load(slot, ..) => Location.InSpillSlot(slot)
   })
   cost allocations == 0
 {
   match self {
-    Between(source, ..) | Store(source, ..) => Location.InRegister(source)
+    Between(source, ..) | Store(source, ..) | Swap(first: source, ..) => Location.InRegister(source)
     Load(slot, ..) => Location.InSpillSlot(slot)
   }
 }
 
 public fn Move.target(self) -> Location
   ensures result == (match self {
-    Between(target, ..) | Load(target, ..) => Location.InRegister(target)
+    Between(target, ..) | Load(target, ..) | Swap(second: target, ..) => Location.InRegister(target)
     Store(slot, ..) => Location.InSpillSlot(slot)
   })
   cost allocations == 0
 {
   match self {
-    Between(target, ..) | Load(target, ..) => Location.InRegister(target)
+    Between(target, ..) | Load(target, ..) | Swap(second: target, ..) => Location.InRegister(target)
     Store(slot, ..) => Location.InSpillSlot(slot)
   }
 }
@@ -482,7 +495,7 @@ public transparent proof fn is_located(
 
 public transparent proof fn is_performed(problem: Problem, transfer: Transfer, slot_count: UInt64) -> Bool {
   match transfer {
-    Copy(Between(..)) => true
+    Copy(Between(..) | Swap(..)) => true
     Copy(Load(slot, ..) | Store(slot, ..)) => slot < slot_count
     Rematerialize(register, ..) =>
       register.index < problem.constants.length() && problem.constants[register.index] is Some(_)
@@ -582,6 +595,52 @@ public fn Allocation.transfers_at(self, point: MovePoint) -> Option[view List[Tr
   }
 }
 
+public opaque type InsertionCursor(allocation: view Allocation, index: UInt64)
+  invariant index <= allocation.proposal.transfers.items.length()
+
+public fn Allocation.transfers_cursor(self) -> InsertionCursor
+  views self
+  ensures identical(result.allocation(), self)
+  cost time O(1)
+  cost allocations == 0
+{
+  InsertionCursor(allocation: self, index: 0)
+}
+
+public fn InsertionCursor.allocation(self) -> view Allocation
+  views self
+  ensures identical(result, self.allocation)
+  cost time O(1)
+  cost allocations == 0
+{
+  self.allocation
+}
+
+public fn InsertionCursor.next_at(mut self, point: MovePoint) -> Option[view List[Transfer]]
+  views self
+  ensures identical(self.allocation(), old(self.allocation()))
+  ensures result is Some(transfers) ==>
+    (forall i in 0..transfers.length() => is_performed(self.allocation().problem(), transfers[i], self.allocation().spill_slots().length()))
+  cost allocations == 0
+{
+  let count = self.allocation.proposal.transfers.items.length()
+  if self.index > 0 && !is_before(self.allocation.proposal.transfers.items[self.index - 1].point, point) {
+    self.index = self.allocation.proposal.transfers.find_first(point)
+  }
+  while self.index < count && is_before(self.allocation.proposal.transfers.items[self.index].point, point)
+    invariant self.index <= count
+    decreases count - self.index
+    cost allocations == 0
+  {
+    self.index += 1
+  }
+  if self.index < count && self.allocation.proposal.transfers.items[self.index].point == point {
+    Some(self.allocation.insertions()[self.index].transfers)
+  } else {
+    None
+  }
+}
+
 public fn Allocation.list_saved(self) -> List[PhysicalRegister]
   ensures result.length() <= physical_count
 {
@@ -596,12 +655,12 @@ public fn Allocation.list_saved(self) -> List[PhysicalRegister]
   saved
 }
 
-public fn allocate(problem: Problem) -> Result[Allocation, Refusal]
+public fn allocate(problem: Problem, optimize_code: Bool) -> Result[Allocation, Refusal]
   views problem
   can panic
   ensures result is Ok(allocation) ==> identical(allocation.problem(), problem)
 {
-  match checking.check(problem, allocation.propose(problem)?) {
+  match checking.check(problem, allocation.propose(problem, optimize_code)?) {
     Ok(allocation) => Ok(own allocation)
     Err(violation) => Err(Refusal.Rejected(violation.describe()))
   }

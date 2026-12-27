@@ -12,65 +12,95 @@ use support.x86_64_level
 
 type Factors(width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node])
 
+type Division(signedness: scalar.Signedness, width: scalar.Width, dividend: tables.Id[ssa.Node], divisor: tables.Id[ssa.Node])
+
 internal type WideProducts(partners: Map[tables.Id[ssa.Node], tables.Id[ssa.Node]])
 
-fn describe_factors(computations: computations.Computations, node: ssa.Node) -> Option[Factors]
+fn describe_factors(computations: computations.Computations, width: scalar.Width, operands: List[tables.Id[ssa.Node]]) -> Option[Factors]
   can panic
+  requires operands.length() >= 2
 {
-  let Binary(operator: OnIntegers(operator: Multiply | MultiplyHigh(_), width)) = node.operator else { return None }
   if arithmetic.is_narrow(width) { return None }
-  let (first, second) = (computations.source(node.operands[0]), computations.source(node.operands[1]))
+  let (first, second) = (computations.source(operands[0]), computations.source(operands[1]))
   Some(if first.index <= second.index { Factors(width, left: first, right: second) } else { Factors(width, left: second, right: first) })
 }
 
 internal fn WideProducts.of(computations: computations.Computations) -> WideProducts
   can panic
 {
-  let nodes = computations.function().nodes()
-  var high_halves: Map[Factors, tables.Id[ssa.Node]] = [:]
-  for position in 0..nodes.length() {
-    let node = nodes.at(nodes.key(position))
-    if node.operator is Binary(operator: OnIntegers(operator: MultiplyHigh(_), ..)) && describe_factors(computations, node) is Some(factors) {
-      mut high_halves.insert(factors, nodes.key(position))
-    }
-  }
+  let schedule = computations.schedule()
   var products = WideProducts(partners: [:])
-  if high_halves.is_empty() { return own products }
-  for position in 0..nodes.length() {
-    let node = nodes.at(nodes.key(position))
-    if !(node.operator is Binary(operator: OnIntegers(operator: Multiply, ..))) { continue }
-    let Some(factors) = describe_factors(computations, node) else { continue }
-    let Some(high) = high_halves.get(factors) else { continue }
-    if products.partners.contains_key(high) { continue }
-    mut products.partners.insert(copy high, nodes.key(position))
-    mut products.partners.insert(nodes.key(position), copy high)
+  for block in 0..schedule.block_count() {
+    let order = schedule.order(tables.Id(block))
+    var high_halves: Map[Factors, tables.Id[ssa.Node]] = [:]
+    var quotients: Map[Division, tables.Id[ssa.Node]] = [:]
+    for id in order {
+      let node = computations.node(id)
+      match node.operator {
+        Binary(operator: OnIntegers(operator: MultiplyHigh(_), width)) =>
+          if describe_factors(computations, width, node.operands) is Some(factors) { mut high_halves.insert(factors, id) }
+        Binary(operator: OnIntegers(operator: Divide(signedness), width)) =>
+          mut quotients.insert(Division(signedness, width, dividend: computations.source(node.operands[0]), divisor: computations.source(node.operands[1])), id)
+        _ => {}
+      }
+    }
+    if high_halves.is_empty() && quotients.is_empty() { continue }
+    for id in order {
+      let node = computations.node(id)
+      let partner = match node.operator {
+        Binary(operator: OnIntegers(operator: Multiply, width)) =>
+          describe_factors(computations, width, node.operands).and_then(fn(factors) { high_halves.get(factors).map(fn(high) { copy high }) })
+        Binary(operator: OnIntegers(operator: Remainder(signedness), width)) =>
+          quotients.get(Division(signedness, width, dividend: computations.source(node.operands[0]), divisor: computations.source(node.operands[1]))).map(fn(quotient) { copy quotient })
+        _ => None
+      }
+      let Some(other) = partner else { continue }
+      if products.partners.contains_key(other) { continue }
+      mut products.partners.insert(other, id)
+      mut products.partners.insert(id, other)
+    }
   }
   own products
 }
 
-internal type PartnerPlace = Alone | Earlier | Later(partner: tables.Id[ssa.Node])
-
-internal fn WideProducts.place_partner(self, point: computations.Point, node: tables.Id[ssa.Node]) -> PartnerPlace
-  can panic
-{
-  let Some(partner) = self.partners.get(node) else { return PartnerPlace.Alone }
-  match point.find_position(partner) {
-    Some(position) => if position < point.position { PartnerPlace.Earlier } else { PartnerPlace.Later(partner) }
-    None => PartnerPlace.Alone
-  }
-}
-
-internal fn select_wide_product(
+fn select_wide_product(
   point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
   signedness: scalar.Signedness, high: computations.IntegerOperation, low_output: registers.VirtualRegister,
   high_output: registers.VirtualRegister,
 )
   can panic
 {
-  let first = operands.use_value(point, mut demand, mut code, high.left)
-  let second = operands.use_value(point, mut demand, mut code, high.right)
-  let right = machine.Operand.Located(second)
+  let least_bytes = high.width.bytes()
+  let (held, placed) = if operands.can_fold_load(point, high.left, least_bytes) && !operands.can_fold_load(point, high.right, least_bytes) {
+    (high.right, high.left)
+  } else {
+    (high.left, high.right)
+  }
+  let first = operands.use_value(point, mut demand, mut code, held)
+  let right = operands.use_place(point, mut demand, mut code, placed, least_bytes)
   mut code.push(integer_selection.multiply_wide(
     level, signedness, high.width, left: first, right, low: Some(low_output), high: high_output,
   ))
+}
+
+internal fn select_pair(
+  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], level: x86_64_level.Level,
+  operation: computations.IntegerOperation, output: registers.VirtualRegister,
+  partner_operation: computations.IntegerOperation, partner_output: registers.VirtualRegister,
+)
+  can panic
+{
+  match operation.operator {
+    Divide(signedness) =>
+      integer_selection.emit_division(point, mut demand, mut code, signedness, operation.width, operation.left, operation.right, quotient: output, remainder: partner_output)
+    Remainder(signedness) =>
+      integer_selection.emit_division(point, mut demand, mut code, signedness, operation.width, operation.left, operation.right, quotient: partner_output, remainder: output)
+    MultiplyHigh(signedness) =>
+      select_wide_product(point, mut demand, mut code, level, signedness, high: operation, low_output: partner_output, high_output: output)
+    Multiply => {
+      let MultiplyHigh(signedness) = partner_operation.operator else { panic("neither product is the high half") }
+      select_wide_product(point, mut demand, mut code, level, signedness, high: partner_operation, low_output: output, high_output: partner_output)
+    }
+    _ => panic("the paired operation is neither a product nor a division")
+  }
 }

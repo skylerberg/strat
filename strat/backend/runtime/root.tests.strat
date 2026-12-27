@@ -1,4 +1,6 @@
 use backend.data
+use backend.interpreter
+use backend.interpreter.values
 use backend.object
 use backend.routines
 use backend.routines.tables as program_tables
@@ -308,11 +310,21 @@ test "a capability lookup compares both words of the key" can panic, run_forever
   assert find(100, 8) == 11 && find(100, 9) == 12 && find(200, 8) == 13 && find(200, 9) == 0
 }
 
+test "a shared header is sixteen-byte aligned with its count eight bytes before the value" {
+  for system in systems {
+    let header = objects.describe_shared_header(system)
+    assert header.size >= 8 && header.size % 16 == 0 && header.count.offset() == header.size - 8
+  }
+}
+
 test "only the last release of a shared value reports that it was the last" can panic, run_forever {
   var simulated = simulation.Simulation.create()
   let value = mut simulated.call(routines.Routine.AllocateShared, [16])
+  assert simulated.read_word(value - 8) == 1
   mut simulated.complete(routines.Routine.RetainShared, [value])
+  assert simulated.read_word(value - 8) == 2
   assert mut simulated.call(routines.Routine.ReleaseShared, [value]) == 0
+  assert simulated.read_word(value - 8) == 1
   assert mut simulated.call(routines.Routine.ReleaseShared, [value]) == 1
 }
 
@@ -359,20 +371,65 @@ test "a stack that finds the cache full returns its mapping with its guard" can 
 
 let deep_stack_bytes: UInt64 = 1_048_576
 
-fn count_released_bytes(deepest_word: UInt64) -> UInt64
+fn count_released_bytes(stack_bytes: UInt64, depth_below_retained: UInt64, deepest_word: UInt64) -> UInt64
   can panic, run_forever
 {
   var simulated = simulation.Simulation.create()
-  mut simulated.set_static(routines.StaticObject.StackBytes, deep_stack_bytes)
+  mut simulated.set_static(routines.StaticObject.StackBytes, stack_bytes)
   let stack = mut simulated.call(routines.Routine.AcquireStack, [])
-  mut simulated.write_word(stack + deep_stack_bytes - stacks.retained_stack_bytes - 8, deepest_word)
+  mut simulated.write_word(stack + stack_bytes - stacks.retained_stack_bytes - depth_below_retained, deepest_word)
   mut simulated.complete(routines.Routine.ReleaseStack, [stack])
   simulated.system.released_bytes
 }
 
 test "a stack that was used deeply gives back all but its top pages, and one that was used little gives back nothing" can panic, run_forever {
-  assert count_released_bytes(deepest_word: 7) == deep_stack_bytes - stacks.retained_stack_bytes
-  assert count_released_bytes(deepest_word: 0) == 0
+  assert count_released_bytes(deep_stack_bytes, depth_below_retained: 8, deepest_word: 7) == deep_stack_bytes - stacks.retained_stack_bytes
+  assert count_released_bytes(deep_stack_bytes, depth_below_retained: 16_392, deepest_word: 7) == deep_stack_bytes - stacks.retained_stack_bytes
+  assert count_released_bytes(stacks.retained_stack_bytes + simulation.page_bytes, depth_below_retained: 8, deepest_word: 7) == simulation.page_bytes
+  assert count_released_bytes(deep_stack_bytes, depth_below_retained: 8, deepest_word: 0) == 0
+}
+
+test "releasing a deeply used stack on macOS clears sampled words so a second release without reclamation does not purge again" can panic, run_forever {
+  let release = routines.routine_symbol(routines.Routine.ReleaseStack)
+  var program = interpreter.Program.empty()
+  mut program.add(release, simulation.lower(routines.Routine.ReleaseStack, macos, counts_blocks: false))
+  var simulated = simulation.Simulation.create()
+  mut simulated.set_static(routines.StaticObject.StackBytes, deep_stack_bytes)
+  let stack = mut simulated.hold_zeroed(deep_stack_bytes)
+  let deep_end = stack + deep_stack_bytes - stacks.retained_stack_bytes
+  let top_sampled = deep_end - 8
+  let lower_sampled = deep_end - 16_392
+  mut simulated.write_word(top_sampled, 7)
+  mut simulated.write_word(lower_sampled, 9)
+  let expected_advice = system_library.evaluate_constant(system_library.Constant.ReleasePages, system.Posix.Macos).to_unsigned_bits() % 0x1_0000_0000
+  var purge_count: UInt64 = 0
+  let release_once = fn(target: mut simulation.Simulation) modifies purge_count {
+    let finished = interpreter.run(
+      program,
+      fn(callee, arguments, _) modifies purge_count {
+        if callee is Imported(imported) {
+          if imported.name.text == "madvise" {
+            if arguments[2] is Word(advice) && advice.address == expected_advice { purge_count += 1 }
+            return Ok(interpreter.Answer.Returned([values.word(0)]))
+          }
+          if imported.name.text == "pthread_mutex_lock" || imported.name.text == "pthread_mutex_unlock" {
+            return Ok(interpreter.Answer.Returned([values.word(0)]))
+          }
+        }
+        panic("unexpected call")
+      },
+      copy target.memory,
+      release,
+      [values.word(stack)],
+      step_limit: 1_000_000,
+    )
+    if !(finished.ending is Returned(results) && results.is_empty()) { panic("ReleaseStack did not return") }
+    target.memory = copy finished.memory
+  }
+  release_once(mut simulated)
+  assert purge_count == 1 && simulated.read_word(top_sampled) == 0 && simulated.read_word(lower_sampled) == 0
+  release_once(mut simulated)
+  assert purge_count == 1
 }
 
 fn acquire_first_stack(markers: simulation.GuardMarkers) -> (simulation.Simulation, UInt64)

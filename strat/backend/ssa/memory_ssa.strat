@@ -1,0 +1,292 @@
+use backend.ssa
+use backend.ssa.definitions
+use backend.ssa.exposure
+use backend.ssa.graph_walks
+use backend.ssa.meetings
+use backend.ssa.memory
+use support.tables
+
+public type Clobber = LiveOnEntry | Def(effect: tables.Id[ssa.Node]) | Phi(block: tables.Id[ssa.Block])
+
+public type Access =
+  | LiveOnEntry
+  | Def(effect: tables.Id[ssa.Node], block: tables.Id[ssa.Block], defining: tables.Id[Access], first_area: UInt64, end_area: UInt64, has_life: Bool)
+  | Phi(block: tables.Id[ssa.Block], defining: tables.Id[Access], first_incoming: UInt64, end_incoming: UInt64)
+
+transparent proof fn defining_precedes(access: Access, key: tables.Id[Access]) -> Bool {
+  match access {
+    LiveOnEntry => true
+    Def(defining, ..) | Phi(defining, ..) => defining.index < key.index
+  }
+}
+
+public opaque type MemorySSA(
+  accesses: tables.Table[Access, Access], areas: List[memory.Access], incoming: List[tables.Id[Access]],
+  exposures: exposure.Exposures, before_effects: tables.Table[ssa.Node, Option[tables.Id[Access]]],
+  at_starts: tables.Table[ssa.Block, Option[tables.Id[Access]]], at_ends: tables.Table[ssa.Block, Option[tables.Id[Access]]],
+)
+  invariant accesses.length() >= 1
+  invariant forall key: tables.Id[Access] => accesses.knows(key) ==> defining_precedes(accesses.at(key), key)
+  invariant forall i in 0..incoming.length() => incoming[i].index < accesses.length()
+
+type QueryKey(phi: tables.Id[Access], area: memory.Area, only_life: Bool)
+
+public opaque type Walker(walk: graph_walks.Walk, cache: Map[QueryKey, tables.Id[Access]])
+
+let reached_by_address: memory.Area = memory.Area.Beneath(memory.outside)
+
+fn is_defined_above(function: ssa.Function, node: tables.Id[ssa.Node], block: tables.Id[ssa.Block]) -> Bool {
+  function.nodes().has(node) && match function.definition(node) {
+    Everywhere => true
+    From(point) => point.block != block.index && point.precedes(function.flow(), definitions.Point(block: block.index, position: 0))
+    Nowhere => false
+  }
+}
+
+fn is_one_root(function: ssa.Function, root: memory.Root, block: tables.Id[ssa.Block]) -> Bool {
+  match root {
+    Pointed(node) | Allocated(node) => is_defined_above(function, node, block)
+    Slot(_) | Static(_) | Received(_) | ResultMemory | Outside => true
+  }
+}
+
+fn is_one_object(function: ssa.Function, exposures: exposure.Exposures, object: memory.Object, block: tables.Id[ssa.Block]) -> Bool {
+  let (root, held) = object
+  let Some((pointer, ..)) = held else {
+    return is_one_root(function, root, block) || (root is Allocated(_) && exposures.is_unseen(object))
+  }
+  pointer is Some(loaded) && is_defined_above(function, loaded, block)
+}
+
+fn see_from(function: ssa.Function, exposures: exposure.Exposures, area: memory.Area, block: tables.Id[ssa.Block]) -> memory.Area {
+  let object = area.object()
+  if !is_one_object(function, exposures, object, block) {
+    if !(area is Beneath(_)) && object is (root, held: Some(held))
+      && (if held.holder is Some(loaded) { is_defined_above(function, loaded, block) } else { is_one_root(function, root, block) })
+    {
+      return memory.Area.Part(memory.Object(root, held: Some(memory.Held(pointer: None, holder: held.holder))))
+    }
+    return copy reached_by_address
+  }
+  match area {
+    Bytes(address: (element: Some(element), object, ..), ..) if !is_defined_above(function, element, block) => memory.Area.Part(copy object)
+    _ => copy area
+  }
+}
+
+type EffectChange(effect: tables.Id[ssa.Node], first_area: UInt64, end_area: UInt64, has_life: Bool)
+
+type CollectedChanges(areas: List[memory.Access], effects: List[EffectChange], is_defining: List[Bool], defining_blocks: List[UInt64])
+
+fn collect_changes(function: ssa.Function) -> CollectedChanges
+  ensures result.is_defining.length() == function.blocks().length()
+{
+  let block_count = function.blocks().length()
+  var areas: List[memory.Access] = []
+  var effects: List[EffectChange] = []
+  var is_defining: List[Bool] = List.filled(false, count: block_count)
+  var defining_blocks: List[UInt64] = []
+  for index in 0..block_count
+    invariant is_defining.length() == block_count
+  {
+    let block_effects = function.block(function.blocks().key(index)).effects
+    var block_defines = false
+    for position in 0..block_effects.length()
+      invariant is_defining.length() == block_count
+    {
+      let effect = block_effects[position]
+      let first_area = areas.length()
+      var has_life = false
+      for access in memory.list_accesses(function, effect) {
+        if access.kind is Read || (areas.length() > first_area && areas.last() == Some(access)) { continue }
+        if access.kind is Begin | End { has_life = true }
+        mut areas.push(own access)
+      }
+      if areas.length() > first_area {
+        mut effects.push(EffectChange(effect, first_area, end_area: areas.length(), has_life))
+        block_defines = true
+      }
+    }
+    if block_defines {
+      is_defining[index] = true
+      mut defining_blocks.push(index)
+    }
+  }
+  CollectedChanges(own areas, own effects, own is_defining, own defining_blocks)
+}
+
+public fn MemorySSA.of(function: ssa.Function, exposures: own exposure.Exposures) -> MemorySSA {
+  let blocks = function.blocks()
+  let block_count = blocks.length()
+  let flow = function.flow()
+  let dominators = flow.dominators()
+  let (areas, effects: changing, is_defining, defining_blocks) = collect_changes(function)
+  var has_phi: List[Bool] = List.filled(false, count: block_count)
+  if !defining_blocks.is_empty() && block_count == flow.block_count() {
+    var search = meetings.MeetingSearch.over(flow, meetings.find_last_changes(flow, is_defining))
+    for position in mut search.find(defining_blocks)
+      invariant has_phi.length() == block_count
+    {
+      if position < block_count { has_phi[position] = true }
+    }
+  }
+  var initial_accesses: List[Access] = List.with_capacity(changing.length() + 1)
+  mut initial_accesses.push(Access.LiveOnEntry)
+  var accesses: tables.Table[Access, Access] = tables.Table.from(own initial_accesses)
+  var before_effects: tables.Table[ssa.Node, Option[tables.Id[Access]]] = tables.Table.filled(None, count: function.nodes().length())
+  var at_starts: tables.Table[ssa.Block, Option[tables.Id[Access]]] = tables.Table.filled(None, count: block_count)
+  var at_ends: tables.Table[ssa.Block, Option[tables.Id[Access]]] = tables.Table.filled(None, count: block_count)
+  var phi_ids: List[tables.Id[Access]] = []
+  var next_change: UInt64 = 0
+  for index in 0..block_count
+    invariant accesses.length() >= 1 && at_starts.length() == block_count && at_ends.length() == block_count && before_effects.length() == function.nodes().length()
+    invariant forall key: tables.Id[Access] => accesses.knows(key) ==> defining_precedes(accesses.at(key), key)
+    invariant forall key: tables.Id[ssa.Block] => at_ends.knows(key) && at_ends.at(key) is Some(id) ==> id.index < accesses.length()
+  {
+    let block = blocks.key(index)
+    let idom = if index > 0 && index < dominators.block_count() { dominators.immediate_dominator(block) } else { block }
+    var current: tables.Id[Access] = if index > 0 && at_ends.has(idom) { (copy at_ends.at(idom)).unwrap_or(tables.Id(0)) } else { tables.Id(0) }
+    if has_phi[index] {
+      current = mut accesses.add(Access.Phi(block, defining: current, first_incoming: 0, end_incoming: 0))
+      mut phi_ids.push(current)
+    }
+    mut at_starts.set(block, Some(current))
+    for effect in blocks.at(block).effects
+      invariant accesses.length() >= 1 && current.index < accesses.length() && at_ends.length() == block_count && before_effects.length() == function.nodes().length()
+      invariant forall key: tables.Id[Access] => accesses.knows(key) ==> defining_precedes(accesses.at(key), key)
+      invariant forall key: tables.Id[ssa.Block] => at_ends.knows(key) && at_ends.at(key) is Some(id) ==> id.index < accesses.length()
+    {
+      if before_effects.has(effect) { mut before_effects.set(effect, Some(current)) }
+      if changing.get(next_change) is Some((effect: changed, first_area, end_area, has_life)) && changed == effect {
+        current = mut accesses.add(Access.Def(effect, block, defining: current, first_area, end_area, has_life))
+        next_change += 1
+      }
+    }
+    mut at_ends.set(block, Some(current))
+  }
+  var incoming: List[tables.Id[Access]] = []
+  for phi_id in phi_ids
+    invariant accesses.length() >= 1 && forall i in 0..incoming.length() => incoming[i].index < accesses.length()
+    invariant forall key: tables.Id[Access] => accesses.knows(key) ==> defining_precedes(accesses.at(key), key)
+    invariant forall key: tables.Id[ssa.Block] => at_ends.knows(key) && at_ends.at(key) is Some(id) ==> id.index < accesses.length()
+  {
+    if accesses.has(phi_id) && accesses.at(phi_id) is Phi(block, defining, ..) {
+      let first_incoming = incoming.length()
+      if block.index < flow.block_count() {
+        for (source, ..) in flow.incoming(block)
+          invariant forall i in 0..incoming.length() => incoming[i].index < accesses.length()
+        {
+          mut incoming.push(if at_ends.has(source) { (copy at_ends.at(source)).unwrap_or(tables.Id(0)) } else { tables.Id(0) })
+        }
+      }
+      mut accesses.set(phi_id, Access.Phi(block, defining, first_incoming, end_incoming: incoming.length()))
+    }
+  }
+  MemorySSA(own accesses, own areas, own incoming, own exposures, own before_effects, own at_starts, own at_ends)
+}
+
+public fn MemorySSA.walker(self) -> Walker { Walker(walk: graph_walks.Walk.over(self.accesses.length()), cache: [:]) }
+
+public fn MemorySSA.before_effect(self, effect: tables.Id[ssa.Node]) -> Option[tables.Id[Access]] {
+  if self.before_effects.has(effect) { copy self.before_effects.at(effect) } else { None }
+}
+
+public fn MemorySSA.at_start(self, block: tables.Id[ssa.Block]) -> Option[tables.Id[Access]] {
+  if self.at_starts.has(block) { copy self.at_starts.at(block) } else { None }
+}
+
+public fn MemorySSA.at_end(self, block: tables.Id[ssa.Block]) -> Option[tables.Id[Access]] {
+  if self.at_ends.has(block) { copy self.at_ends.at(block) } else { None }
+}
+
+public fn MemorySSA.describe(self, access: tables.Id[Access]) -> Clobber {
+  if !self.accesses.has(access) { return Clobber.LiveOnEntry }
+  match self.accesses.at(access) {
+    LiveOnEntry => Clobber.LiveOnEntry
+    Def(effect, ..) => Clobber.Def(effect)
+    Phi(block, ..) => Clobber.Phi(block)
+  }
+}
+
+fn def_may_alias(
+  function: ssa.Function, memory_ssa: MemorySSA, first_area: UInt64, end_area: UInt64,
+  target: memory.Area, seen_from: Option[tables.Id[ssa.Block]], only_life: Bool,
+) -> Bool {
+  for position in first_area..end_area {
+    if memory_ssa.areas.get(position) is Some((kind, area)) && (!only_life || kind is Begin | End) {
+      let seen = if seen_from is Some(block) { see_from(function, memory_ssa.exposures, area, block) } else { copy area }
+      if memory_ssa.exposures.may_meet(seen, target) { return true }
+    }
+  }
+  false
+}
+
+fn enter_incoming(
+  walk: mut graph_walks.Walk, incoming: List[tables.Id[Access]], first: UInt64, end: UInt64, phi: tables.Id[Access], defining: tables.Id[Access],
+)
+  ensures walk.remaining() == old(walk).remaining()
+{
+  for position in first..end
+    invariant walk.remaining() == old(walk).remaining()
+  {
+    if incoming.get(position) is Some(edge) && edge != phi && edge.index > defining.index { mut walk.enter(edge.index) }
+  }
+}
+
+fn Walker.can_skip_phi(
+  mut self, function: ssa.Function, memory_ssa: MemorySSA, phi: tables.Id[Access], phi_block: tables.Id[ssa.Block],
+  defining: tables.Id[Access], first_incoming: UInt64, end_incoming: UInt64, phi_area: memory.Area, only_life: Bool,
+) -> Bool {
+  mut self.walk.restart()
+  enter_incoming(mut self.walk, memory_ssa.incoming, first_incoming, end_incoming, phi, defining)
+  while mut self.walk.advance() is Some(index)
+    decreases self.walk.remaining()
+  {
+    let key: tables.Id[Access] = tables.Id(index)
+    if !memory_ssa.accesses.has(key) { continue }
+    match memory_ssa.accesses.at(key) {
+      LiveOnEntry => {}
+      Def(defining: earlier, first_area, end_area, has_life, ..) => {
+        if !(only_life && !has_life) && def_may_alias(function, memory_ssa, first_area, end_area, phi_area, Some(phi_block), only_life) { return false }
+        if earlier != phi && earlier.index > defining.index { mut self.walk.enter(earlier.index) }
+      }
+      Phi(first_incoming: nested_first, end_incoming: nested_end, ..) =>
+        enter_incoming(mut self.walk, memory_ssa.incoming, nested_first, nested_end, phi, defining)
+    }
+  }
+  true
+}
+
+public fn Walker.clobber(
+  mut self, function: ssa.Function, memory_ssa: MemorySSA, start: tables.Id[Access], area: memory.Area, only_life: Bool,
+) -> tables.Id[Access] {
+  var current = start
+  var target = copy area
+  var visited_phis: List[QueryKey] = []
+  while current.index > 0 && memory_ssa.accesses.has(current)
+    decreases current.index
+  {
+    match memory_ssa.accesses.at(current) {
+      LiveOnEntry => break
+      Def(defining, first_area, end_area, has_life, ..) => {
+        if !(only_life && !has_life) && def_may_alias(function, memory_ssa, first_area, end_area, target, None, only_life) { break }
+        current = defining
+      }
+      Phi(block, defining, first_incoming, end_incoming) => {
+        let phi_area = see_from(function, memory_ssa.exposures, target, block)
+        let key = QueryKey(phi: current, area: copy phi_area, only_life)
+        if self.cache.get(key) is Some(cached) {
+          current = copy cached
+          break
+        }
+        mut visited_phis.push(own key)
+        if mut self.can_skip_phi(function, memory_ssa, phi: current, block, defining, first_incoming, end_incoming, phi_area, only_life) {
+          current = defining
+          target = own phi_area
+        } else { break }
+      }
+    }
+  }
+  for key in visited_phis { let _ = mut self.cache.insert(own key, current) }
+  current
+}

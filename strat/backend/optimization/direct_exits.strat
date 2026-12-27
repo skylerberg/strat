@@ -4,16 +4,13 @@ use backend.optimization.membership
 use backend.optimization.onward_edges
 use backend.optimization.outcomes
 use backend.rules.formulas
+use backend.scalar
 use backend.ssa
 use backend.ssa.checking
 use backend.ssa.drafts
 use backend.ssa.meeting_blocks
 use backend.ssa.switches
 use support.tables
-
-fn branch_on(condition: tables.Id[ssa.Node], yes: own ssa.Edge, no: own ssa.Edge) -> ssa.Exit {
-  ssa.Exit(kind: ssa.ExitKind.Branch, operands: [condition], edges: [own yes, own no])
-}
 
 fn edge_taken(exit: ssa.Exit, bits: UInt64) -> Option[ssa.Edge] { copy exit.edges.get(outcomes.position_taken(exit.kind, bits)) }
 
@@ -42,17 +39,11 @@ fn branch_between(known: mut expressions.Expressions, exit: ssa.Exit, outcome: o
   match outcome {
     Settled(bits) => Some(switches.jump(edge_taken(exit, bits)?))
     Between(condition, yes, no) => {
-      var edges: List[ssa.Edge] = []
-      for way in [yes, no] {
-        let reached = branch_between(mut known, exit, way)?
-        if way is Settled(_) {
-          mut edges.append(own reached.edges)
-        } else {
-          let target = mut known.draft.add_block(ssa.Block(parameters: [], effects: [], exit: own reached))
-          mut edges.push(ssa.Edge(target, arguments: []))
-        }
-      }
-      Some(ssa.Exit(kind: ssa.ExitKind.Branch, operands: [condition], own edges))
+      let first = branch_between(mut known, exit, yes)?
+      let second = branch_between(mut known, exit, no)?
+      let left = if first.kind is Jump { copy first.edges.first()? } else { ssa.Edge(target: mut known.draft.add_block(ssa.Block(parameters: [], effects: [], exit: own first)), arguments: []) }
+      let right = if second.kind is Jump { copy second.edges.first()? } else { ssa.Edge(target: mut known.draft.add_block(ssa.Block(parameters: [], effects: [], exit: own second)), arguments: []) }
+      if left == right { Some(switches.jump(left)) } else { Some(switches.branch(condition, own left, own right)) }
     }
   }
 }
@@ -66,89 +57,100 @@ fn branch_on_selection(known: mut expressions.Expressions, exit: ssa.Exit) -> Op
   if ways.length() == 1 { return Some(switches.jump(first)) }
   if ways.length() == 2 {
     let is_taken = ask_whether_taken(known, exit, outcome, first)
-    return Some(branch_on(mut known.write(is_taken), copy first, copy ways[1]))
+    return Some(switches.branch(mut known.write(is_taken), copy first, copy ways[1]))
   }
   if outcomes.meets_in_one_block(exit) { None } else { branch_between(mut known, exit, outcome) }
 }
 
-fn branch_on_run(known: mut expressions.Expressions, exit: ssa.Exit) -> Option[ssa.Exit] {
+fn switch_run(exit: ssa.Exit) -> Option[(scalar.Width, UInt64, UInt64)] {
   let Switch(cases) = exit.kind else { return None }
-  if cases.length() != 1 { return None }
-  let (first, last) = cases.ranges().first()?
-  let run = membership.test_run(copy exit.operands.first()?, cases.width(), first, last)?
-  Some(branch_on(mut known.write(run.write()), copy exit.edges.first()?, copy exit.edges.last()?))
+  let ranges = cases.ranges()
+  let width = cases.width()
+  if ranges.length() == 1 { return Some((width, ranges[0].first, ranges[0].last)) }
+  if ranges.length() == 2 && exit.edges.length() == 3 && exit.edges[0] == exit.edges[1]
+    && ranges[0].first == 0 && ranges[0].last < ranges[1].first && ranges[1].last == meaning.maximum_of(width)
+  {
+    Some((width, ranges[1].first, ranges[0].last))
+  } else {
+    None
+  }
 }
 
-fn computes_what_it_passes(
-  function: ssa.Function, meeting: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]], block: tables.Id[ssa.Block],
-) -> Bool {
-  function.blocks().has(block) && function.blocks().at(block).exit.edges.any(fn(edge) {
-    edge.arguments.any(fn(value) { meeting_blocks.is_computed_in(function.nodes(), meeting, value, block) })
-  })
+fn targets_onward(onward: onward_edges.OnwardEdges, exit: ssa.Exit) -> Bool {
+  exit.edges.any(fn(edge) { onward.jumps.has(edge.target) && onward.jumps.at(edge.target) is Some(_) })
 }
 
-fn list_blocks_that_compute_what_they_pass(function: ssa.Function) -> List[Bool]
+fn lead_exits(function: ssa.Function, onward: onward_edges.OnwardEdges) -> List[Option[ssa.Exit]]
   can panic
 {
-  let meeting = meeting_blocks.find_meeting_blocks(function, meeting_blocks.place_effects(function))
-  List.generate(function.blocks().length(), fn(index) { computes_what_it_passes(function, meeting, tables.Id(index)) })
-}
-
-fn lead_exits(function: ssa.Function) -> List[ssa.Exit]
-  can panic
-{
-  let has_switch = function.blocks().entries().any(fn(block) { block.exit.kind is Switch(..) })
-  let computes_passed = if has_switch { list_blocks_that_compute_what_they_pass(function) } else { [] }
-  let onward = onward_edges.find_onward_edges(function)
-  var led: List[ssa.Exit] = List.with_capacity(function.blocks().length())
+  let has_switch_onward = function.blocks().entries().any(fn(block) { block.exit.kind is Switch(..) && targets_onward(onward, block.exit) })
+  let computes_passed = if has_switch_onward {
+    let meeting = meeting_blocks.find_meeting_blocks(function, meeting_blocks.place_effects(function))
+    List.generate(function.blocks().length(), fn(index) {
+      let block: tables.Id[ssa.Block] = tables.Id(index)
+      function.blocks().has(block) && function.blocks().at(block).exit.edges.any(fn(edge) {
+        edge.arguments.any(fn(value) { meeting_blocks.is_computed_in(function.nodes(), meeting, value, block) })
+      })
+    })
+  } else {
+    []
+  }
+  var led: List[Option[ssa.Exit]] = List.with_capacity(function.blocks().length())
   for index in 0..function.blocks().length() {
-    let block = function.blocks().key(index)
-    let (kind, operands, edges) = function.blocks().at(block).exit
-    let is_switch = kind is Switch(..)
-    let led_edges = edges.map(fn(edge) {
+    let exit = function.blocks().at(function.blocks().key(index)).exit
+    if !targets_onward(onward, exit) {
+      mut led.push(None)
+      continue
+    }
+    let is_switch = exit.kind is Switch(..)
+    let led_edges = exit.edges.map(fn(edge) {
       if is_switch && computes_passed.get(edge.target.index) == Some(true) { copy edge } else { onward.lead(function, edge) }
     })
-    mut led.push(ssa.Exit(kind: copy kind, operands: copy operands, edges: own led_edges))
+    let updated = ssa.Exit(kind: copy exit.kind, operands: copy exit.operands, edges: own led_edges)
+    mut led.push(if updated == exit { None } else { Some(own updated) })
   }
   own led
 }
 
-fn is_unchanged(function: ssa.Function, block: tables.Id[ssa.Block], exit: ssa.Exit) -> Bool {
-  function.blocks().has(block) && function.blocks().at(block).exit == exit
-}
-
 fn may_be_directed(function: ssa.Function, exit: ssa.Exit) -> Bool {
-  if !(exit.kind is Branch | Switch(..)) { return false }
-  let has_one_case = exit.kind is Switch(cases) && cases.length() == 1
-  has_one_case || exit.operands.any(fn(tested) { outcomes.find_outcome(function.nodes(), tested, entering: None) is Some(_) })
-}
-
-fn are_direct(function: ssa.Function, led: List[ssa.Exit]) -> Bool {
-  for (index, exit) in led.enumerate() {
-    if !is_unchanged(function, tables.Id(index), exit) || may_be_directed(function, exit) { return false }
-  }
-  true
+  switch_run(exit) is Some(_)
+    || (exit.kind is Branch | Switch(..) && exit.operands.first() is Some(tested) && outcomes.find_outcome(function.nodes(), tested, entering: None) is Some(_))
 }
 
 public fn direct_exits(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
-  let led = lead_exits(function)
-  if are_direct(function, led) { return Ok(drafts.Edited.Unchanged(own function)) }
+  let onward = onward_edges.find_onward_edges(function)
+  if !function.blocks().entries().any(fn(block) { targets_onward(onward, block.exit) || may_be_directed(function, block.exit) }) {
+    return Ok(drafts.Edited.Unchanged(own function))
+  }
+  let led = lead_exits(function, onward)
+  if !led.any(fn(changed) { changed is Some(_) }) && !function.blocks().entries().any(fn(block) { may_be_directed(function, block.exit) }) {
+    return Ok(drafts.Edited.Unchanged(own function))
+  }
   var known = expressions.Expressions.over((own function).edit())
   var index: UInt64 = 0
-  for exit in own led
+  for changed in own led
     invariant index == visited.length()
   {
     let block: tables.Id[ssa.Block] = tables.Id(index)
-    let decided = match branch_on_selection(mut known, exit) {
-      Some(branch) => copy branch
-      None => match branch_on_run(mut known, exit) {
-        Some(branch) => copy branch
-        None => own exit
+    if known.draft.blocks().has(block) && (changed is Some(_) || known.draft.blocks().at(block).exit.kind is Branch | Switch(..)) {
+      let has_led = changed is Some(_)
+      let exit = if own changed is Some(exit) { own exit } else { copy known.draft.blocks().at(block).exit }
+      let decided: Option[ssa.Exit] = if own branch_on_selection(mut known, exit) is Some(branch) {
+        Some(own branch)
+      } else if switch_run(exit) is Some((width, first, last))
+        && exit.operands.first().and_then(fn(tested) { membership.test_run(copy tested, width, first, last) }) is Some(run)
+        && exit.edges.first() is Some(yes) && exit.edges.last() is Some(no)
+      {
+        Some(switches.branch(mut known.write(run.write()), copy yes, copy no))
+      } else if has_led {
+        Some(own exit)
+      } else {
+        None
       }
+      if own decided is Some(updated) && known.draft.blocks().has(block) { let _ = mut known.draft.set_exit(block, own updated) }
     }
-    if known.draft.blocks().has(block) { let _ = mut known.draft.set_exit(block, own decided) }
     index += 1
   }
   (own known.draft).finish()

@@ -1,7 +1,7 @@
+use backend.optimization.loop_work
 use backend.optimization.loops
 use backend.optimization.regions
 use backend.ssa
-use backend.ssa.bills
 use backend.ssa.block_copies
 use backend.ssa.checking
 use backend.ssa.copy_price
@@ -18,6 +18,14 @@ type Dispatch(block: tables.Id[ssa.Block], condition: tables.Id[ssa.Node])
 type Candidate(loop: loops.Loop, dispatch: Dispatch)
   invariant loop.is_innermost()
 
+fn find_invariant_branch(function: ssa.Function, loop: loops.Loop, block: tables.Id[ssa.Block]) -> Option[tables.Id[ssa.Node]] {
+  if !function.blocks().has(block) { return None }
+  let exit = function.block(block).exit
+  if !(exit.kind is Branch) || !exit.edges.all(fn(edge) { loop.contains(function, edge.target) }) { return None }
+  let condition = copy exit.operands.first()?
+  if loop.varies(function, condition) { None } else { Some(condition) }
+}
+
 fn find_dispatch(function: ssa.Function, loop: loops.Loop, runs: frequencies.Frequencies) -> Option[Dispatch]
   requires runs.block_count() == function.blocks().length()
 {
@@ -26,70 +34,64 @@ fn find_dispatch(function: ssa.Function, loop: loops.Loop, runs: frequencies.Fre
   var selected: Option[Dispatch] = None
   for block in loop.blocks {
     if !function.blocks().has(block) || runs.is_cold(block) || runs.at(block) <= most { continue }
-    let exit = function.block(block).exit
-    if !(exit.kind is Branch) || !exit.edges.all(fn(edge) { loop.contains(function, edge.target) }) { continue }
-    let Some(condition) = exit.operands.first() else { continue }
-    if loop.varies(function, condition) { continue }
+    let Some(condition) = find_invariant_branch(function, loop, block) else { continue }
     most = runs.at(block)
-    selected = Some(Dispatch(block, condition: copy condition))
+    selected = Some(Dispatch(block, condition))
   }
   selected
 }
 
-fn choose_loops(function: ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices) -> List[Candidate]
+fn choose_loops(
+  function: ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices, budget: mut Option[copy_price.Budget],
+) -> List[Candidate]
   can panic
 {
-  let listed = loops.list_loops(function)
-  if listed.is_empty() { return [] }
+  let eligible = loops.list_loops(function).filter(fn(loop) {
+    loop.enclosing is None && loop.is_innermost() && !loop.entries.is_empty()
+      && loop.blocks.any(fn(block) { find_invariant_branch(function, loop, block) is Some(_) })
+  })
+  if eligible.is_empty() { return [] }
   let runs = frequencies.measure_blocks(function, own_symbol: itself)
-  var candidates: List[Candidate] = []
-  for loop in own listed {
-    if loop.enclosing is Some(_) || !loop.is_innermost() || loop.entries.is_empty() { continue }
-    let Some(dispatch) = find_dispatch(function, loop, runs) else { continue }
-    mut candidates.push(Candidate(own loop, dispatch))
-  }
+  let candidates: List[Candidate] = eligible.filter_map(fn(loop) { Some(Candidate(loop: copy loop, dispatch: find_dispatch(function, loop, runs)?)) })
   if candidates.is_empty() { return [] }
-  let bill = bills.draw_up(function, own runs, prices)
-  var estimation = bill.estimate_parts(function)
-  var budget = copy_price.Budget.of(bill.bytes)
+  var pricing = loop_work.LoopPricing.of(function, own runs, prices, budget)
   var planned: List[Candidate] = []
   let branch = prices.cost_of_branches(1)
   for candidate in own candidates {
     let (loop, dispatch) = candidate
-    let part = mut estimation.describe(function, bill, loop.blocks)
-    let yes = mut estimation.estimate(function, bill, part, decided: [dispatch.block: 0])
-    let no = mut estimation.estimate(function, bill, part, decided: [dispatch.block: 1])
-    mut estimation.restore(bill, loop.blocks)
+    let part = mut pricing.estimation.describe(function, pricing.bill, loop.blocks)
+    let yes = mut pricing.estimation.estimate(function, pricing.bill, part, decided: [dispatch.block: 0])
+    let no = mut pricing.estimation.estimate(function, pricing.bill, part, decided: [dispatch.block: 1])
+    mut pricing.estimation.restore(pricing.bill, loop.blocks)
     let added = ordering.max(yes.bytes + no.bytes + branch.bytes - part.bytes, 0.0)
-    let saved = (bill.prices.runs_at(dispatch.block) - bill.prices.entries_of(loop.header)) * branch.steps
-    if !budget.affords(bill.prices.weigh_by_depth(function, loop.header, saved), added) { continue }
-    mut budget.spend(added)
-    mut planned.push(own candidate)
+    let (edges, dispatch_runs) = (pricing.bill.prices.runs_at_edges(dispatch.block), pricing.bill.prices.runs_at(dispatch.block))
+    let share = fn(position: UInt64) { if dispatch_runs > 0.0 { copy edges.get(position).unwrap_or(0.0) / dispatch_runs } else { 0.5 } }
+    let saved = share(0) * yes.saved_steps + share(1) * no.saved_steps - pricing.bill.prices.entries_of(loop.header) * branch.steps
+    if mut pricing.pay(function, loop.header, saved, added) { mut planned.push(own candidate) }
   }
+  budget = Some(pricing.remaining)
   own planned
 }
 
 public fn unswitch_loops(
-  function: own ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices,
+  function: own ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices, budget: mut Option[copy_price.Budget],
 ) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
-  let planned = choose_loops(function, itself, prices)
+  let planned = choose_loops(function, itself, prices, mut budget)
   if planned.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var copies = block_copies.BlockCopies.of((own function).edit())
-  var entrances: List[loops.Entrance] = []
+  var entrances: List[loops.Entrance] = List.with_capacity(planned.length())
   for candidate in planned { mut entrances.push(candidate.loop.enter_once(mut copies.draft)) }
-  for (candidate, entrance) in planned.zip(entrances) {
-    let (loop, dispatch) = candidate
-    let region = regions.Region.of_loop(loop, decided: [dispatch.block: 0])
-    let repeated = regions.repeat(mut copies, region, entering: [])
-    let otherwise = switches.jump(copies.draft.blocks().entries()[dispatch.block.index].exit.edges[1])
-    let _ = mut copies.draft.set_exit(dispatch.block, own otherwise)
+  for index in 0..planned.length() {
+    let (loop, dispatch) = planned[index]
+    let entrance = entrances[index]
+    let repeated = regions.repeat(mut copies, regions.Region.of_loop(loop, decided: [dispatch.block: 0]), entering: [])
+    let _ = mut copies.draft.set_exit(dispatch.block, switches.jump(copies.draft.blocks().entries()[dispatch.block.index].exit.edges[1]))
     let yes = ssa.Edge(target: repeated.entry, arguments: copy entrance.arguments)
     let no = ssa.Edge(target: loop.header, arguments: copy entrance.arguments)
-    let exit = ssa.Exit(kind: ssa.ExitKind.Branch, operands: [dispatch.condition], edges: [own yes, own no])
     if !copies.draft.blocks().has(entrance.block) { panic("the loop has no preheader") }
-    let _ = mut copies.draft.set_exit(entrance.block, own exit)
+    let _ = mut copies.draft.set_exit(entrance.block, switches.branch(dispatch.condition, own yes, own no))
   }
   (own copies).finish()
 }

@@ -3,8 +3,8 @@ use backend.registers
 use backend.scalar
 use backend.selection.calls
 use backend.selection.frame_layout
-use backend.selection.instruction
 use backend.ssa.frame_size
+use backend.ssa.sites
 use backend.symbol
 use backend.x86_64.encoding
 use standard.core
@@ -77,7 +77,8 @@ internal type Comparison =
   | WithImmediate(width: scalar.Width, right: Int32)
   | TestBits(width: scalar.Width)
   | TestImmediate(width: scalar.Width, right: Int32)
-  | TestBit
+  | TestBit(is_wide: Bool)
+  | TestBitImmediate(bit: UInt8)
   | Floats(precision: meaning.Precision)
   | ByArithmetic
 
@@ -99,8 +100,8 @@ internal transparent proof fn compares(comparison: Comparison, operands: List[Op
   count <= operands.length()
     && (match comparison {
       Integers(_) | TestBits(_) | Floats(_) => count >= 2 && names_register(operands, 0)
-      TestBit => count >= 2 && names_register(operands, 1)
-      WithImmediate(..) | TestImmediate(..) => count >= 1
+      TestBit(_) => count >= 2 && names_register(operands, 1)
+      WithImmediate(..) | TestImmediate(..) | TestBitImmediate(_) => count >= 1
       ByArithmetic => true
     })
 }
@@ -137,13 +138,14 @@ internal type Template =
   | Address(target: UInt64, memory: UInt64)
   | Import(target: UInt64, symbol: symbol.Import)
   | Sum(width: scalar.Width, target: UInt64, memory: UInt64)
-  | AddImmediate(width: scalar.Width, target: UInt64, left: UInt64, right: Int32)
+  | Add(width: scalar.Width, target: UInt64, left: UInt64, right: UInt64)
   | SetIf(comparison: Comparison, test: FlagTest, target: UInt64, parity: UInt64)
   | MoveIf(
     comparison: Comparison,
     compared: UInt64,
     condition: FlagTest.When | FlagTest.WhenUnorderedOrNotEqual,
     class: registers.RegisterClass,
+    is_wide: Bool,
     target: UInt64,
     replacement: UInt64,
   )
@@ -152,6 +154,7 @@ internal type Template =
   | TableTarget(position: UInt64, target: UInt64, table: UInt64)
   | Call(callee: symbol.Referent)
   invariant self is EncodeFurther(bytes, ..) ==> 0 <= bytes && bytes <= 256
+  invariant self is Sum(width, ..) | Add(width, ..) ==> width is Bits32 | Bits64
   invariant self is Unless(forms, otherwise, ..) ==> are_short(forms) && are_short(otherwise)
   invariant self is RepeatWhile(forms, ..) ==> are_short(forms)
 
@@ -164,6 +167,7 @@ internal transparent proof fn are_short(forms: List[encoding.Form[UInt64, UInt64
 
 internal transparent proof fn names_operands(form: encoding.Form[UInt64, UInt64], operands: List[Operand]) -> Bool {
   (form.field is InRegister(index) | Reversible(index) ==> names_register(operands, index))
+    && (form.field is InOpcode ==> names_register(operands, form.place))
     && (form.vex is Always(Some(first)) | IfAvailable(Some(first)) ==> names_register(operands, first))
     && form.place < operands.length()
 }
@@ -176,15 +180,16 @@ internal transparent proof fn fits(template: Template, operands: List[Operand]) 
     Constant(target, ..) | Import(target, ..) => names_register(operands, target)
     Address(target, memory) | Sum(target, memory, ..) =>
       names_register(operands, target) && names_address(operands, memory) && !names_thread_word(operands[memory])
-    AddImmediate(target, left, ..) => names_register(operands, target) && names_register(operands, left)
+    Add(target, left, right, ..) =>
+      names_register(operands, target) && names_register(operands, left) && right < operands.length()
     SetIf(comparison, test, target, parity) =>
       compares(comparison, operands, count: target)
         && names_register(operands, target)
         && (test is When(_) || names_register(operands, parity))
-    MoveIf(comparison, compared, target, replacement, ..) =>
+    MoveIf(comparison, compared, condition, class, target, replacement, ..) =>
       compares(comparison, operands, count: compared)
         && names_register(operands, target)
-        && names_register(operands, replacement)
+        && (if class is General && condition is When(_) { replacement < operands.length() } else { names_register(operands, replacement) })
     Unless(forms, otherwise, ..) =>
       (forall i in 0..forms.length() => names_operands(forms[i], operands))
         && (forall i in 0..otherwise.length() => names_operands(otherwise[i], operands))
@@ -244,11 +249,34 @@ internal theorem counts_of_two_operands(operands: List[Operand])
   assert registers_from(operands, first: 1) == (if operands.length() == 2 { operands[1].register_count() } else { 0 })
 }
 
-internal type Instruction: instruction.Instruction[Operand, Template]
-  invariant forall i in 0..self.templates.length() => fits(self.templates[i], self.operands)
-  invariant self.flags is ComparedWithZero(operand, ..) ==> names_register(self.operands, operand)
-  invariant self.is_rematerializable ==>
-    registers_from(self.operands, first: 0) == 1 && places_from(self.operands, first: 0) == 0
+internal type FlagEffect =
+  | Kept
+  | Lost
+  | ComparedWithZero(operand: UInt64, width: scalar.Width)
+  | ReadLater
+  | CarryThrough
+
+internal type StackUse =
+  | Unused
+  | Accessed
+  | Exposed
+  | Calls
+
+internal type Instruction(
+  operands: List[Operand],
+  fixed: List[registers.FixedOperand],
+  clobbers: UInt64,
+  templates: List[Template],
+  flags: FlagEffect,
+  stack: StackUse,
+  zero_above: Option[scalar.Width],
+  is_rematerializable: Bool,
+  origins: List[sites.Origin],
+)
+  invariant forall i in 0..templates.length() => fits(templates[i], operands)
+  invariant flags is ComparedWithZero(operand, ..) ==> names_register(operands, operand)
+  invariant is_rematerializable ==>
+    registers_from(operands, first: 0) == 1 && places_from(operands, first: 0) == 0
 
 internal fn sets_flags(described: Instruction) -> Bool
   cost allocations == 0
@@ -322,18 +350,6 @@ internal fn tie(tied: TiedRegisters) -> Operand
   Operand.Register(registers.Operand.Tied(input: tied.input, output: tied.output))
 }
 
-internal fn Address.registers(self) -> List[registers.VirtualRegister]
-  ensures result.length() == self.register_count()
-{
-  match self.base {
-    InRegister(register, index: Some(index)) => [register, index.register]
-    InRegister(register, index: None) => [register]
-    SlotBase(index: Some(index), ..) | SymbolBase(index: Some(index), ..) | ThreadBase(Some(index)) => [index.register]
-    SlotBase(index: None, ..) | SymbolBase(index: None, ..) | ThreadBase(None) | IncomingArguments(_)
-    | OutgoingArguments(_) => []
-  }
-}
-
 internal fn Address.count_registers(self) -> UInt64
   ensures result == self.register_count()
   cost time O(1)
@@ -374,7 +390,7 @@ internal fn list_allocated(operands: List[Operand]) -> AllocatedOperands
   ensures result.registers.length() == registers_from(operands, first: 0)
   ensures result.places.length() == places_from(operands, first: 0)
 {
-  var allocated = AllocatedOperands(registers: [], places: [])
+  var allocated = AllocatedOperands(registers: List.with_capacity(operands.length()), places: [])
   for index in 0..operands.length()
     invariant allocated.registers.length() + registers_from(operands, first: index) == registers_from(operands, first: 0)
     invariant allocated.places.length() + places_from(operands, first: index) == places_from(operands, first: 0)
@@ -383,16 +399,16 @@ internal fn list_allocated(operands: List[Operand]) -> AllocatedOperands
     match operands[index] {
       Register(register) => mut allocated.registers.push(register)
       Located(register) => mut allocated.places.push(register)
-      Loaded(address) | Stored(address) => {
-        let read = address.registers()
-        for position in 0..read.length()
-          invariant allocated.registers.length() + (read.length() - position) + registers_from(operands, first: index + 1)
-            == registers_from(operands, first: 0)
-          invariant allocated.places.length() + places_from(operands, first: index + 1) == places_from(operands, first: 0)
-          invariant read_only(operands) ==> are_inputs(allocated.registers)
-        {
-          mut allocated.registers.push(registers.Operand.Input(read[position]))
+      Loaded(address) | Stored(address) => match address.base {
+        InRegister(register, index: Some(indexed)) => {
+          mut allocated.registers.push(registers.Operand.Input(register))
+          mut allocated.registers.push(registers.Operand.Input(indexed.register))
         }
+        InRegister(register, index: None) => mut allocated.registers.push(registers.Operand.Input(register))
+        SlotBase(index: Some(indexed), ..) | SymbolBase(index: Some(indexed), ..) | ThreadBase(Some(indexed)) =>
+          mut allocated.registers.push(registers.Operand.Input(indexed.register))
+        SlotBase(index: None, ..) | SymbolBase(index: None, ..) | ThreadBase(None) | IncomingArguments(_)
+        | OutgoingArguments(_) => {}
       }
       Reserved(_) => {}
     }

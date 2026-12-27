@@ -2,13 +2,11 @@ use backend.claims
 use backend.emission
 use backend.layout
 use backend.numbers
-use backend.scalar
 use backend.shapes
 use backend.ssa
 use backend.ssa.memory
 use backend.values.variants
 use core.types
-use standard.numbers.integers
 use support.tables
 
 let mismatched: String = "a value does not match the shape that its use needs"
@@ -167,23 +165,25 @@ public fn Value.find_place(self) -> Option[Place]
 public fn read(shapes: shapes.Shapes, builder: mut emission.Builder, place: Place) -> Value
   can panic
 {
-  if fits_registers(shapes, place.shape) { load(shapes, mut builder, place) } else { Value.Stored(place) }
+  let contents = shapes.layout_of(place.shape)
+  if contents.fits_registers() { load_layout(shapes, mut builder, place, contents) } else { Value.Stored(place) }
 }
 
-fn load(shapes: shapes.Shapes, builder: mut emission.Builder, place: Place) -> Value
-  can panic
+fn load_layout(shapes: shapes.Shapes, builder: mut emission.Builder, place: Place, contents: layout.Layout) -> Value
+  requires shapes.layouts().holds(contents) && contents.fits_registers()
 {
-  let parts = list_register_parts(shapes, place.shape)
-  if parts.is_empty() { return Value.Held(registers: [], shape: place.shape) }
+  if contents.size == 0 { return Value.Held(registers: [], shape: place.shape) }
+  let parts = shapes.layouts().register_parts(contents)
   Value.Held(registers: load_registers(mut builder, place.address(mut builder), parts), shape: place.shape)
 }
 
 public fn take(shapes: shapes.Shapes, builder: mut emission.Builder, place: Place) -> Value
   can panic
 {
-  if fits_registers(shapes, place.shape) { return load(shapes, mut builder, place) }
-  let temporary = begin_for_statement(shapes, mut builder, place.shape)
-  write(shapes, mut builder, temporary, Value.Stored(place))
+  let contents = shapes.layout_of(place.shape)
+  if contents.fits_registers() { return load_layout(shapes, mut builder, place, contents) }
+  let temporary = at(mut builder.begin_for_statement(describe_slot(contents)), place.shape)
+  mut builder.copy_bytes(temporary.base, place.address(mut builder), mut builder.word(contents.size))
   Value.Stored(temporary)
 }
 
@@ -192,24 +192,32 @@ public fn Value.registers(self, shapes: shapes.Shapes, builder: mut emission.Bui
 {
   match self {
     Held(registers, ..) => copy registers
-    Stored(place) | Lent(place) => load_registers(mut builder, place.address(mut builder), list_register_parts(shapes, place.shape))
+    Stored(place) | Lent(place) => {
+      let parts = list_register_parts(shapes, place.shape)
+      if parts.is_empty() { [] } else { load_registers(mut builder, place.address(mut builder), parts) }
+    }
   }
 }
 
 public fn write(shapes: shapes.Shapes, builder: mut emission.Builder, target: Place, value: Value)
   can panic
 {
-  if value.find_place() is Some(place) {
-    if place.base == target.base && place.offset == target.offset { return }
-    if !fits_registers(shapes, place.shape) {
-      let size = mut builder.word(shapes.layout_of(place.shape).size)
-      return mut builder.copy_bytes(target.address(mut builder), place.address(mut builder), size)
+  match value {
+    Held(registers, shape) => {
+      let parts = list_register_parts(shapes, shape)
+      if !parts.is_empty() { store_registers(mut builder, target.address(mut builder), parts, registers) }
+    }
+    Stored(place) | Lent(place) => {
+      if place.base == target.base && place.offset == target.offset { return }
+      let contents = shapes.layout_of(place.shape)
+      if !contents.fits_registers() {
+        return mut builder.copy_bytes(target.address(mut builder), place.address(mut builder), mut builder.word(contents.size))
+      }
+      if contents.size == 0 { return }
+      let parts = shapes.layouts().register_parts(contents)
+      store_registers(mut builder, target.address(mut builder), parts, load_registers(mut builder, place.address(mut builder), parts))
     }
   }
-  let parts = list_register_parts(shapes, value.shape())
-  if parts.is_empty() { return }
-  let registers = value.registers(shapes, mut builder)
-  store_registers(mut builder, target.address(mut builder), parts, registers)
 }
 
 public fn may_lie_beside(builder: emission.Builder, target: Place, value: Value) -> Bool {
@@ -220,32 +228,14 @@ public fn may_lie_beside(builder: emission.Builder, target: Place, value: Value)
   memory.may_meet(written, memory.Area.Part(copy builder.describe_address(place.base).object))
 }
 
-fn locate_components(shapes: shapes.Shapes, target: Place, variant: Option[types.VariantIndex]) -> List[Place]
-  can panic
-{
-  match shapes.read(target.shape).form {
-    Array(element, count) => {
-      let stride = shapes.layout_of(element).size
-      var places: List[Place] = List.with_capacity(count)
-      for index in 0..count { mut places.push(Place(base: target.base, offset: target.offset + index * stride, shape: element)) }
-      own places
-    }
-    _ => {
-      if variant is Some(selected) && shapes.find_variant(target.shape, selected) is Boxed(..) {
-        panic("the parts of a boxed variant are written into its sum")
-      }
-      shapes.list_parts(target.shape, variant).map(fn(part) { target.locate_part(part) })
-    }
-  }
-}
-
 fn clear_gaps(shapes: shapes.Shapes, builder: mut emission.Builder, target: Place, variant: Option[types.VariantIndex])
   can panic
 {
-  if !fits_registers(shapes, target.shape) { return }
   let contents = shapes.layout_of(target.shape)
+  if !contents.fits_registers() || contents.size == 0 { return }
   let gaps = shapes.layouts().gaps(contents, if variant is Some(selected) { Some(selected.index) } else { None }).expect(mismatched)
-  for (offset, scalar, ..) in list_register_parts(shapes, target.shape) {
+  if gaps.is_empty() { return }
+  for (offset, scalar, ..) in shapes.layouts().register_parts(contents) {
     let end = offset + scalar.bytes()
     if gaps.any(fn(gap) { gap.start < end && offset < gap.end }) {
       target.store_word(mut builder, offset, mut builder.constant(scalar, bits: 0))
@@ -253,18 +243,35 @@ fn clear_gaps(shapes: shapes.Shapes, builder: mut emission.Builder, target: Plac
   }
 }
 
-fn write_components(shapes: shapes.Shapes, builder: mut emission.Builder, places: List[Place], components: List[Value])
+fn write_components(
+  shapes: shapes.Shapes, builder: mut emission.Builder, target: Place, variant: Option[types.VariantIndex], components: List[Value],
+)
   can panic
 {
-  if places.length() != components.length() { panic(mismatched) }
-  for (place, component) in places.zip(components) { write(shapes, mut builder, place, component) }
+  match shapes.read(target.shape).form {
+    Array(element, count) => {
+      if components.length() != count { panic(mismatched) }
+      let stride = shapes.layout_of(element).size
+      for (index, component) in components.enumerate() {
+        write(shapes, mut builder, target.at_offset(index * stride, element), component)
+      }
+    }
+    _ => {
+      if variant is Some(selected) && shapes.find_variant(target.shape, selected) is Boxed(..) {
+        panic("the parts of a boxed variant are written into its sum")
+      }
+      let parts = shapes.list_parts(target.shape, variant)
+      if parts.length() != components.length() { panic(mismatched) }
+      for (part, component) in parts.zip(components) { write(shapes, mut builder, target.locate_part(part), component) }
+    }
+  }
 }
 
 public fn write_record(shapes: shapes.Shapes, builder: mut emission.Builder, target: Place, components: List[Value])
   can panic
 {
   clear_gaps(shapes, mut builder, target, variant: None)
-  write_components(shapes, mut builder, locate_components(shapes, target, variant: None), components)
+  write_components(shapes, mut builder, target, variant: None, components)
 }
 
 fn write_discriminant(shapes: shapes.Shapes, builder: mut emission.Builder, target: Place, variant: types.VariantIndex)
@@ -281,7 +288,7 @@ public fn write_variant(
   can panic
 {
   clear_gaps(shapes, mut builder, target, Some(variant))
-  write_components(shapes, mut builder, locate_components(shapes, target, Some(variant)), components)
+  write_components(shapes, mut builder, target, Some(variant), components)
   write_discriminant(shapes, mut builder, target, variant)
 }
 

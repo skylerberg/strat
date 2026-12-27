@@ -65,18 +65,6 @@ internal fn refer(
   routines.read(called)
 }
 
-fn call_copy(
-  builder: mut emission.Builder, callee: callables.Function, source: tables.Id[ssa.Node], target: tables.Id[ssa.Node],
-)
-  can panic
-{
-  let returned = find_returned(callee)
-  var arguments = if returned is ByAddress { [target] } else { [] }
-  mut arguments.append(pass(mut builder, callee.callable.parameters[0].passing, source))
-  let results = call_declared(mut builder, callee, own arguments)
-  if returned is InRegisters(parts) { values.store_registers(mut builder, target, parts, results) }
-}
-
 fn copy_range(
   builder: mut emission.Builder, source: tables.Id[ssa.Node], target: tables.Id[ssa.Node], start: UInt64, end: UInt64,
 ) {
@@ -94,7 +82,7 @@ fn copy_pieces(
 {
   var position: UInt64 = 0
   var ordered = copy pieces
-  mut ordered.sort_by_key(fn(piece) { piece.offset })
+  if ordered.length() > 1 { mut ordered.sort_by_key(fn(piece) { piece.offset }) }
   for piece in ordered {
     copy_range(mut builder, source, target, start: position, end: piece.offset)
     position = ordering.max(position, piece.offset + piece.size)
@@ -188,11 +176,19 @@ internal fn copy_piece(
   let copying = callee.Operation.Copy
   match piece.action {
     Nothing => copy_range(mut builder, source, target, start: 0, end: piece.size)
-    Calls(called) => call_copy(mut builder, refer(shapes, mut routines, called), source, target)
+    Calls(called) => {
+      let declared = refer(shapes, mut routines, called)
+      let returned = find_returned(declared)
+      var arguments = if returned is ByAddress { [target] } else { [] }
+      mut arguments.append(pass(mut builder, declared.callable.parameters[0].passing, source))
+      let results = call_declared(mut builder, declared, own arguments)
+      if returned is InRegisters(parts) { values.store_registers(mut builder, target, parts, results) }
+    }
     Retains => {
-      copy_range(mut builder, source, target, start: 0, end: piece.size)
-      let retain = refer(shapes, mut routines, callee.Callee.Runtime(runtime.Routine.RetainShared))
-      let _ = call_declared(mut builder, retain, [mut builder.load(scalar.Scalar.Pointer, target)])
+      let pointer = mut builder.load(scalar.Scalar.Pointer, source)
+      mut builder.store(target, pointer)
+      let count = mut builder.compute(ssa.Operator.FieldAddress(runtime.shared_count_offset), [pointer])
+      let _ = mut builder.access_atomically(ssa.AtomicOperator.Add, [count, mut builder.word(1)])
     }
     Divides => {
       let (form, ..) = shapes.read(piece.shape)
@@ -239,13 +235,15 @@ public fn copy_elements(
   can panic, run_forever
 {
   let piece = actions.describe_piece(shapes, callee.Operation.Copy, element)
+  if piece.action is Nothing && piece.size == 0 { return }
   if piece.action is Nothing { return mut builder.copy_bytes(target, source, measure_elements(mut builder, count, piece.size)) }
   copy_each(shapes, mut builder, mut routines, piece, source, target, count)
 }
 
 internal fn measure_elements(builder: mut emission.Builder, count: tables.Id[ssa.Node], stride: UInt64) -> tables.Id[ssa.Node] {
-  let bytes = mut builder.word(stride)
-  numbers.combine_integers(mut builder, meaning.IntegerBinary.Multiply, scalar.Width.Bits64, left: count, right: bytes)
+  if stride == 0 { return mut builder.word(0) }
+  if stride == 1 { return count }
+  numbers.combine_integers(mut builder, meaning.IntegerBinary.Multiply, scalar.Width.Bits64, left: count, right: mut builder.word(stride))
 }
 
 internal fn drop_pieces(
@@ -261,22 +259,6 @@ fn call_drop(builder: mut emission.Builder, callee: callables.Function, subject:
   can panic
 {
   let _ = call_declared(mut builder, callee, pass(mut builder, callee.callable.parameters[0].passing, subject))
-}
-
-fn release_shared(
-  shapes: shapes.Shapes, builder: mut emission.Builder, routines: mut called_routines.CalledRoutines, last: callee.Callee,
-  subject: tables.Id[ssa.Node],
-)
-  can panic, run_forever
-{
-  let release = refer(shapes, mut routines, callee.Callee.Runtime(runtime.Routine.ReleaseShared))
-  let was_last = call_for_scalar(mut builder, release, [mut builder.load(scalar.Scalar.Pointer, subject)])
-  let arms = mut builder.branch(was_last)
-  mut builder.resume(arms.yes)
-  call_drop(mut builder, refer(shapes, mut routines, last), subject)
-  let dropped = mut builder.leave([])
-  mut builder.resume(arms.no)
-  let _ = mut builder.join([own dropped, mut builder.leave([])], types: [])
 }
 
 public fn write_drop(
@@ -298,12 +280,28 @@ internal fn drop_piece(
   match piece.action {
     Nothing => {}
     Cleanup => {
-      let environment = mut builder.load(scalar.Scalar.Pointer, mut builder.offset(subject, scalar.pointer_bytes))
       let cleanup = mut builder.load(scalar.Scalar.Pointer, mut builder.offset(subject, 2 * scalar.pointer_bytes))
+      let null = mut builder.constant(scalar.Scalar.Pointer, bits: 0)
+      let has_cleanup = mut builder.compute(ssa.Operator.Compare(meaning.Comparison.OfPointers(is_equal: false)), [cleanup, null])
+      let arms = mut builder.branch(has_cleanup)
+      mut builder.resume(arms.yes)
+      let environment = mut builder.load(scalar.Scalar.Pointer, mut builder.offset(subject, scalar.pointer_bytes))
       let _ = mut builder.call(ssa.Callee.Pointed(called_routines.cleanup_signature()), [environment, cleanup], origin: None)
+      let cleaned = mut builder.leave([])
+      mut builder.resume(arms.no)
+      let _ = mut builder.join([own cleaned, mut builder.leave([])], types: [])
     }
     Calls(called) => call_drop(mut builder, refer(shapes, mut routines, called), subject)
-    Releases(last) => release_shared(shapes, mut builder, mut routines, last, subject)
+    Releases(last) => {
+      let release = refer(shapes, mut routines, callee.Callee.Runtime(runtime.Routine.ReleaseShared))
+      let was_last = call_for_scalar(mut builder, release, [mut builder.load(scalar.Scalar.Pointer, subject)])
+      let arms = mut builder.branch(was_last)
+      mut builder.resume(arms.yes)
+      call_drop(mut builder, refer(shapes, mut routines, last), subject)
+      let dropped = mut builder.leave([])
+      mut builder.resume(arms.no)
+      let _ = mut builder.join([own dropped, mut builder.leave([])], types: [])
+    }
     Divides => {
       let (form, ..) = shapes.read(piece.shape)
       match form {

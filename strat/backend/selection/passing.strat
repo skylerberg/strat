@@ -3,15 +3,26 @@ use backend.scalar
 use backend.selection.calls
 use backend.selection.computations
 use backend.selection.demand
-use backend.signature
+use backend.selection.thread_epochs
 use backend.ssa
 use backend.ssa.sites
 use backend.symbol
 use support.tables
 
-public fn use_all(
-  demand: mut demand.Demand, values: List[tables.Id[ssa.Node]],
-  use_value: (fn(tables.Id[ssa.Node], mut demand.Demand) -> registers.VirtualRegister modifies captures can panic),
+public type Step =
+  | Move(move: calls.Move)
+  | Receive(operands: List[registers.FixedOperand])
+  | Call(callee: calls.Callee, operands: List[registers.FixedOperand], clobbers: UInt64, sites: List[sites.Origin])
+  | ReadThreadPointer(target: registers.VirtualRegister)
+
+public type TailExit =
+  | Leave(operands: List[registers.FixedOperand])
+  | TailCall(target: calls.TailCallTarget, operands: List[registers.FixedOperand], clobbers: UInt64)
+  | Stop
+
+public fn use_all[Instruction: Storable](
+  point: computations.Point, demand: mut demand.Demand, code: mut List[Instruction], values: List[tables.Id[ssa.Node]],
+  use_value: (fn(computations.Point, mut demand.Demand, mut List[Instruction], tables.Id[ssa.Node]) -> registers.VirtualRegister can panic),
 ) -> List[registers.VirtualRegister]
   can panic
   ensures result.length() == values.length()
@@ -20,25 +31,28 @@ public fn use_all(
   for value in values
     invariant used.length() == visited.length()
   {
-    mut used.push(use_value(value, mut demand))
+    mut used.push(use_value(point, mut demand, mut code, value))
   }
   own used
 }
 
-fn pass_values(
-  point: computations.Point, demand: mut demand.Demand, values: List[tables.Id[ssa.Node]], assignment: calls.Assignment,
-  use_value: (fn(tables.Id[ssa.Node], mut demand.Demand) -> registers.VirtualRegister modifies captures can panic),
+fn pass_values[Instruction: Storable](
+  point: computations.Point, demand: mut demand.Demand, code: mut List[Instruction], values: List[tables.Id[ssa.Node]],
+  assignment: calls.Assignment,
+  use_value: (fn(computations.Point, mut demand.Demand, mut List[Instruction], tables.Id[ssa.Node]) -> registers.VirtualRegister can panic),
 ) -> List[calls.PassedValue]
   can panic
   requires values.length() == assignment.places.length()
   ensures result.length() == values.length()
 {
-  var passed: List[calls.PassedValue] = []
+  var passed: List[calls.PassedValue] = List.with_capacity(values.length())
   for index in 0..values.length()
     invariant passed.length() == index
   {
     let is_stored_zero = assignment.places[index].location is OnStack(_) && point.constant(values[index]) == Some(0)
-    mut passed.push(if is_stored_zero { calls.PassedValue.IntegerZero } else { calls.PassedValue.Held(use_value(values[index], mut demand)) })
+    mut passed.push(
+      if is_stored_zero { calls.PassedValue.IntegerZero } else { calls.PassedValue.Held(use_value(point, mut demand, mut code, values[index])) },
+    )
   }
   own passed
 }
@@ -46,16 +60,10 @@ fn pass_values(
 type PassedCall(callee: calls.Callee, convention: view calls.Convention, layout: calls.Layout, arguments: List[calls.PassedValue])
   invariant arguments.length() == layout.arguments.places.length()
 
-fn refer_to(function: signature.Function) -> symbol.Referent {
-  match function {
-    Defined(symbol: defined, ..) => symbol.Referent.Defined(defined)
-    Imported(symbol: imported, ..) => symbol.Referent.Imported(copy imported)
-  }
-}
-
-fn pass_operands(
-  point: computations.Point, demand: mut demand.Demand, callee: ssa.Callee, convention: view calls.Convention, passed: List[tables.Id[ssa.Node]],
-  use_value: (fn(tables.Id[ssa.Node], mut demand.Demand) -> registers.VirtualRegister modifies captures can panic),
+fn pass_operands[Instruction: Storable](
+  point: computations.Point, demand: mut demand.Demand, code: mut List[Instruction], callee: ssa.Callee,
+  convention: view calls.Convention, passed: List[tables.Id[ssa.Node]],
+  use_value: (fn(computations.Point, mut demand.Demand, mut List[Instruction], tables.Id[ssa.Node]) -> registers.VirtualRegister can panic),
 ) -> PassedCall
   views convention
   can panic
@@ -66,49 +74,63 @@ fn pass_operands(
   }
   let count = layout.arguments.places.length()
   if passed.length() < count { panic("a call passes too few values") }
-  let arguments = pass_values(point, mut demand, passed[..count], layout.arguments, use_value)
+  let arguments = pass_values(point, mut demand, mut code, passed[..count], layout.arguments, use_value)
   let target = match callee {
-    Named(function) => calls.Callee.Known(refer_to(function))
-    Pointed(_) => calls.Callee.Pointer(use_value(passed[passed.length() - 1], mut demand))
+    Named(Defined(symbol: defined, ..)) => calls.Callee.Known(symbol.Referent.Defined(defined))
+    Named(Imported(symbol: imported, ..)) => calls.Callee.Known(symbol.Referent.Imported(copy imported))
+    Pointed(_) => calls.Callee.Pointer(use_value(point, mut demand, mut code, passed[passed.length() - 1]))
   }
   PassedCall(callee: own target, convention, own layout, own arguments)
 }
 
-public type PlannedCall(callee: calls.Callee, call: calls.Call, sites: List[sites.Origin])
+fn emit_moves[Instruction: Storable](
+  demand: mut demand.Demand, code: mut List[Instruction], moves: List[calls.Move],
+  emit: fn(mut demand.Demand, mut List[Instruction], own Step),
+) {
+  for move in moves { emit(mut demand, mut code, Step.Move(move)) }
+}
 
-fn PassedCall.plan(
-  own self, demand: mut demand.Demand, results: List[Option[registers.VirtualRegister]], callee_clobbers: Map[symbol.Symbol, UInt64],
-  call_sites: own List[sites.Origin],
-) -> PlannedCall
+fn PassedCall.emit[Instruction: Storable](
+  own self, demand: mut demand.Demand, code: mut List[Instruction], results: List[Option[registers.VirtualRegister]],
+  callee_clobbers: Map[symbol.Symbol, UInt64], call_sites: own List[sites.Origin],
+  emit: fn(mut demand.Demand, mut List[Instruction], own Step),
+)
   requires results.length() == self.layout.results.places.length()
 {
-  let call = self.convention.call(
+  let described = self.convention.call(
     self.callee, self.layout, self.arguments, results, callee_clobbers,
     add_register: fn(class) modifies demand { mut demand.add_register(class) },
   )
-  PlannedCall(callee: own self.callee, own call, sites: own call_sites)
+  emit_moves(mut demand, mut code, described.before, emit)
+  emit(mut demand, mut code, Step.Call(callee: own self.callee, operands: own described.operands, clobbers: described.clobbers, sites: own call_sites))
+  emit_moves(mut demand, mut code, described.after, emit)
 }
 
-fn list_call_sites(function: ssa.Function, site: Option[tables.Id[sites.Site]]) -> List[sites.Origin] {
-  if site is Some(called) && called.index < function.sites().length() { function.sites().trace(called) } else { [] }
-}
-
-public fn plan_call(
-  point: computations.Point, demand: mut demand.Demand, conventions: calls.Conventions, call: tables.Id[ssa.Node], callee: ssa.Callee,
-  site: Option[tables.Id[sites.Site]], callee_clobbers: Map[symbol.Symbol, UInt64],
-  use_value: (fn(tables.Id[ssa.Node], mut demand.Demand) -> registers.VirtualRegister modifies captures can panic),
-) -> PlannedCall
+public fn emit_call[Instruction: Storable](
+  point: computations.Point, demand: mut demand.Demand, code: mut List[Instruction], conventions: calls.Conventions,
+  call: tables.Id[ssa.Node], callee: ssa.Callee, site: Option[tables.Id[sites.Site]], callee_clobbers: Map[symbol.Symbol, UInt64],
+  use_value: (fn(computations.Point, mut demand.Demand, mut List[Instruction], tables.Id[ssa.Node]) -> registers.VirtualRegister can panic),
+  emit: fn(mut demand.Demand, mut List[Instruction], own Step),
+)
   can panic
 {
-  let passed = pass_operands(point, mut demand, callee, conventions.of(callee.signature()), point.node(call).operands, use_value)
+  let function = point.computations.function()
+  if function.nodes().has(call) && thread_epochs.reads_thread_pointer(function, call) {
+    let results = define_results(point, mut demand, count: 1)
+    if results[0] is Some(target) { emit(mut demand, mut code, Step.ReadThreadPointer(target)) }
+    return
+  }
+  let passed = pass_operands(point, mut demand, mut code, callee, conventions.of(callee.signature()), point.node(call).operands, use_value)
   let results = define_results(point, mut demand, count: passed.layout.results.places.length())
-  (own passed).plan(mut demand, results, callee_clobbers, call_sites: list_call_sites(point.computations.function(), site))
+  let call_sites = if site is Some(called) && called.index < function.sites().length() { function.sites().trace(called) } else { [] }
+  (own passed).emit(mut demand, mut code, results, callee_clobbers, own call_sites, emit)
 }
 
-public fn plan_library_call(
-  demand: mut demand.Demand, convention: calls.Convention, function: own symbol.Import, type: scalar.Scalar,
+public fn emit_library_call[Instruction: Storable](
+  demand: mut demand.Demand, code: mut List[Instruction], convention: calls.Convention, function: own symbol.Import, type: scalar.Scalar,
   arguments: List[registers.VirtualRegister], results: List[registers.VirtualRegister],
-) -> PlannedCall
+  emit: fn(mut demand.Demand, mut List[Instruction], own Step),
+)
   requires arguments.length() <= convention.arguments.of(calls.class_of(type)).length()
   requires results.length() <= convention.results.of(calls.class_of(type)).length()
 {
@@ -117,46 +139,57 @@ public fn plan_library_call(
     layout: convention.lay_out_in_registers(type, arguments.length(), results.length()),
     arguments: arguments.map(fn(register) { calls.PassedValue.Held(register) }),
   )
-  (own passed).plan(mut demand, results: results.map(fn(register) { Some(register) }), callee_clobbers: [:], call_sites: [])
+  (own passed).emit(mut demand, mut code, results: results.map(fn(register) { Some(register) }), callee_clobbers: [:], call_sites: [], emit)
 }
 
-fn return_values(
-  demand: mut demand.Demand, convention: calls.Convention, layout: calls.Layout, passed: List[calls.PassedValue],
-) -> calls.Transfer
+fn emit_return_values[Instruction: Storable](
+  demand: mut demand.Demand, code: mut List[Instruction], convention: calls.Convention, layout: calls.Layout,
+  passed: List[calls.PassedValue], emit: fn(mut demand.Demand, mut List[Instruction], own Step),
+) -> List[registers.FixedOperand]
   requires passed.length() == layout.results.places.length()
 {
-  convention.pass_results(layout, passed, add_register: fn(class) modifies demand { mut demand.add_register(class) })
+  let returned = convention.pass_results(layout, passed, add_register: fn(class) modifies demand { mut demand.add_register(class) })
+  emit_moves(mut demand, mut code, returned.moves, emit)
+  own returned.operands
 }
 
-public fn plan_return(
-  point: computations.Point, demand: mut demand.Demand, conventions: calls.Conventions, layout: calls.Layout, values: List[tables.Id[ssa.Node]],
-  use_value: (fn(tables.Id[ssa.Node], mut demand.Demand) -> registers.VirtualRegister modifies captures can panic),
-) -> calls.Transfer
+public fn emit_return[Instruction: Storable](
+  point: computations.Point, demand: mut demand.Demand, code: mut List[Instruction], conventions: calls.Conventions,
+  layout: calls.Layout, values: List[tables.Id[ssa.Node]],
+  use_value: (fn(computations.Point, mut demand.Demand, mut List[Instruction], tables.Id[ssa.Node]) -> registers.VirtualRegister can panic),
+  emit: fn(mut demand.Demand, mut List[Instruction], own Step),
+) -> List[registers.FixedOperand]
   can panic
 {
   if values.length() != layout.results.places.length() { panic("the layout does not describe the results") }
-  let passed = pass_values(point, mut demand, values, layout.results, use_value)
-  return_values(mut demand, conventions.of(point.computations.function().signature()), layout, passed)
+  let passed = pass_values(point, mut demand, mut code, values, layout.results, use_value)
+  emit_return_values(mut demand, mut code, conventions.of(point.computations.function().signature()), layout, passed, emit)
 }
 
-public type Departure =
-  | Jumps(callee: calls.Callee, transfer: calls.TailCall)
-  | Returns(call: PlannedCall, returned: Option[calls.Transfer])
-
-public fn plan_tail_call(
-  point: computations.Point, demand: mut demand.Demand, conventions: calls.Conventions, layout: calls.Layout, callee: ssa.Callee,
-  values: List[tables.Id[ssa.Node]], callee_clobbers: Map[symbol.Symbol, UInt64],
-  use_value: (fn(tables.Id[ssa.Node], mut demand.Demand) -> registers.VirtualRegister modifies captures can panic),
-) -> Departure
+public fn emit_tail_call[Instruction: Storable](
+  point: computations.Point, demand: mut demand.Demand, code: mut List[Instruction], conventions: calls.Conventions,
+  layout: calls.Layout, callee: ssa.Callee, values: List[tables.Id[ssa.Node]], callee_clobbers: Map[symbol.Symbol, UInt64],
+  use_value: (fn(computations.Point, mut demand.Demand, mut List[Instruction], tables.Id[ssa.Node]) -> registers.VirtualRegister can panic),
+  emit: fn(mut demand.Demand, mut List[Instruction], own Step),
+) -> TailExit
   can panic
 {
   let convention = conventions.of(point.computations.function().signature())
-  let passed = pass_operands(point, mut demand, callee, conventions.of(callee.signature()), values, use_value)
+  let passed = pass_operands(point, mut demand, mut code, callee, conventions.of(callee.signature()), values, use_value)
   if convention.can_jump_to(layout, passed.convention, passed.layout) {
     let transfer = passed.convention.tail_call(
       passed.callee, passed.layout, passed.arguments, callee_clobbers, add_register: fn(class) modifies demand { mut demand.add_register(class) },
     )
-    return Departure.Jumps(callee: own passed.callee, own transfer)
+    emit_moves(mut demand, mut code, transfer.before, emit)
+    var operands = own transfer.operands
+    let target = match passed.callee {
+      Known(callee: referent) => calls.TailCallTarget.Symbol(copy referent)
+      Pointer(register) => {
+        mut operands.push(registers.FixedOperand(operand: registers.Operand.Input(register), register: conventions.tail_call_register))
+        calls.TailCallTarget.Indirect
+      }
+    }
+    return TailExit.TailCall(own target, own operands, clobbers: transfer.clobbers)
   }
   var results: List[registers.VirtualRegister] = []
   for place in passed.layout.results.places
@@ -164,25 +197,36 @@ public fn plan_tail_call(
   {
     mut results.push(mut demand.add_register(calls.class_of(place.type)))
   }
-  let call = (own passed).plan(mut demand, results.map(fn(register) { Some(register) }), callee_clobbers, call_sites: [])
-  if callee.signature().outcome() is Diverges { return Departure.Returns(own call, returned: None) }
-  let returned = results.map(fn(register) { calls.PassedValue.Held(register) })
-  if returned.length() != layout.results.places.length() { panic("a tail call returns other results than its caller") }
-  Departure.Returns(own call, returned: Some(return_values(mut demand, convention, layout, returned)))
+  (own passed).emit(mut demand, mut code, results.map(fn(register) { Some(register) }), callee_clobbers, call_sites: [], emit)
+  if callee.signature().outcome() is Diverges { return TailExit.Stop }
+  let returned_values = results.map(fn(register) { calls.PassedValue.Held(register) })
+  if returned_values.length() != layout.results.places.length() { panic("a tail call returns other results than its caller") }
+  TailExit.Leave(emit_return_values(mut demand, mut code, convention, layout, returned_values, emit))
 }
 
-public fn receive_arguments(
+public fn receive_arguments[Instruction: Storable](
   computations: computations.Computations, demand: mut demand.Demand, conventions: calls.Conventions, layout: calls.Layout,
-) -> calls.Transfer
+  emit: fn(mut demand.Demand, mut List[Instruction], own Step),
+) -> List[Instruction]
   can panic
   requires layout.arguments.places.length() == computations.function().signature().parameters().length()
 {
-  let targets = define_arguments(computations, mut demand)
+  let point = computations.at(tables.Id(0), position: 0)
+  var targets: List[Option[registers.VirtualRegister]] = List.with_capacity(computations.arguments().length())
+  for argument in computations.arguments()
+    invariant targets.length() == visited.length()
+  {
+    mut targets.push(if argument is Some(node) { mut demand.define(point.see(node)) } else { None })
+  }
   let convention = conventions.of(computations.function().signature())
-  convention.receive_parameters(layout, targets, add_register: fn(class) modifies demand { mut demand.add_register(class) })
+  let received = convention.receive_parameters(layout, targets, add_register: fn(class) modifies demand { mut demand.add_register(class) })
+  var code: List[Instruction] = []
+  emit(mut demand, mut code, Step.Receive(own received.operands))
+  emit_moves(mut demand, mut code, received.moves, emit)
+  own code
 }
 
-public fn define_results(
+fn define_results(
   point: computations.Point, demand: mut demand.Demand, count: UInt64,
 ) -> List[Option[registers.VirtualRegister]]
   can panic
@@ -200,28 +244,12 @@ public fn define_results(
   own results
 }
 
-fn define_arguments(computations: computations.Computations, demand: mut demand.Demand) -> List[Option[registers.VirtualRegister]]
-  can panic
-  ensures result.length() == computations.function().signature().parameters().length()
-{
-  let point = computations.at(tables.Id(0), position: 0)
-  var targets: List[Option[registers.VirtualRegister]] = []
-  for argument in computations.arguments()
-    invariant targets.length() == visited.length()
-  {
-    mut targets.push(match argument {
-      Some(node) => mut demand.define(point.see(node))
-      None => None
-    })
-  }
-  own targets
-}
-
 public fn define_parameters(point: computations.Point, demand: mut demand.Demand) -> List[registers.VirtualRegister]
   can panic
 {
-  var parameters: List[registers.VirtualRegister] = []
-  for parameter in point.computations.function().blocks().at(point.block).parameters {
+  let block_parameters = point.computations.function().blocks().at(point.block).parameters
+  var parameters: List[registers.VirtualRegister] = List.with_capacity(block_parameters.length())
+  for parameter in block_parameters {
     mut parameters.push(mut demand.register_of(point.see(parameter), calls.class_of(point.type_of(parameter))))
   }
   own parameters

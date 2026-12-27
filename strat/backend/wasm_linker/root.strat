@@ -12,6 +12,8 @@ use backend.system
 use backend.system.browser
 use backend.wasm_module
 use backend.wasm_module.encoding
+use backend.wasm_module.leb128
+use standard.binary
 use standard.collections
 use standard.graph as graphs
 use standard.numbers.integers
@@ -24,25 +26,40 @@ type Imported(import: libraries.BoundImport, type: UInt64)
 
 type Numbering(
   types: collections.Interner[wasm_module.FunctionType], imports: collections.Interner[Imported], functions: collections.Interner[UInt64],
-  entries: collections.Interner[UInt64],
+  entries: collections.Interner[UInt64], targets: List[List[Numbered]],
 )
 
 type Numbered = Import(position: UInt64) | Function(position: UInt64) | Entry(position: UInt64) | Trace(fragment: UInt64) | Data(fragment: UInt64)
 
-fn find_imported_type(fragment: object.Fragment, offset: UInt64) -> Option[view wasm_module.FunctionType] {
-  let WasmCode(function) = fragment.section else { return None }
-  function.imported_types.find(fn(imported) { imported.offset == offset }).map(fn(imported) { imported.type })
+fn index_imported_types(fragment: object.Fragment) -> Map[UInt64, UInt64] {
+  let WasmCode(function) = fragment.section else { return [:] }
+  if function.imported_types.is_empty() { return [:] }
+  var indexed: Map[UInt64, UInt64] = Map.with_capacity(function.imported_types.length())
+  for (position, imported) in function.imported_types.enumerate() {
+    mut indexed.insert(imported.offset, position)
+  }
+  own indexed
 }
 
-fn Numbering.number(mut self, graph: resolution.Graph, index: UInt64, position: UInt64) -> Result[Numbered, linker.LinkError]
+fn Numbering.number(
+  mut self, graph: resolution.Graph, index: UInt64, position: UInt64, imported_types: Map[UInt64, UInt64],
+) -> Result[Numbered, linker.LinkError]
   can panic
 {
   let fragment = graph.fragments[index]
   let (offset, field, target, ..) = fragment.references[position]
   match graph.targets[index][position] {
     Import(import) => {
-      let Some(type) = find_imported_type(fragment, offset) else { return Err(refuse(relocation.Unencodable.OutOfReach, target, fragment)) }
-      Ok(Numbered.Import(mut self.imports.intern(Imported(import: copy import, type: mut self.types.intern(copy type)))))
+      let WasmCode(function) = fragment.section else {
+        return Err(refuse(relocation.Unencodable.OutOfReach, target, fragment))
+      }
+      let Some(type_index) = imported_types.get(offset) else {
+        return Err(refuse(relocation.Unencodable.OutOfReach, target, fragment))
+      }
+      let Some(imported) = function.imported_types.get(type_index) else {
+        return Err(refuse(relocation.Unencodable.OutOfReach, target, fragment))
+      }
+      Ok(Numbered.Import(mut self.imports.intern(Imported(import: copy import, type: mut self.types.intern(copy imported.type)))))
     }
     Fragment(pointed) => {
       if !(graph.fragments[pointed].section is WasmCode(_)) { return Ok(Numbered.Data(pointed)) }
@@ -62,7 +79,7 @@ fn number_all(graph: resolution.Graph, retained: List[UInt64]) -> Result[Numberi
 {
   var numbering = Numbering(
     types: collections.Interner.default(), imports: collections.Interner.default(), functions: collections.Interner.default(),
-    entries: collections.Interner.default(),
+    entries: collections.Interner.default(), targets: List.filled([], count: graph.fragments.length()),
   )
   for index in retained {
     let fragment = graph.fragments[index]
@@ -70,7 +87,12 @@ fn number_all(graph: resolution.Graph, retained: List[UInt64]) -> Result[Numberi
     if fragment.section is WasmCode(_) { let _ = mut numbering.functions.intern(index) }
   }
   for index in retained {
-    for position in 0..graph.targets[index].length() { let _ = mut numbering.number(graph, index, position)? }
+    let count = graph.targets[index].length()
+    if count == 0 { continue }
+    let imported_types = index_imported_types(graph.fragments[index])
+    var resolved: List[Numbered] = List.with_capacity(count)
+    for position in 0..count { mut resolved.push(mut numbering.number(graph, index, position, imported_types)?) }
+    numbering.targets[index] = own resolved
   }
   Ok(own numbering)
 }
@@ -108,22 +130,16 @@ fn lay_out_data(graph: resolution.Graph, retained: List[UInt64], base: UInt64) -
 
 type TraceTable(table_fragment: Option[UInt64], row_codes: List[UInt64])
 
-fn hold_trace_table(bytes: own List[UInt8]) -> object.Fragment {
-  object.Fragment(
-    symbol: sites.trace_table_symbol(), name: "trace_table", section: object.Section.ReadOnlyData, alignment: 4,
-    own bytes, references: [], lines: None,
-  )
-}
-
 fn build_trace_table(
-  graph: mut resolution.Graph, retained: List[UInt64], files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]],
+  graph: mut resolution.Graph, retained: List[UInt64], symbol_indices: Map[symbol.Symbol, UInt64],
+  files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]],
 ) -> Result[TraceTable, linker.LinkError]
   can panic
 {
-  let table_symbol = sites.trace_table_symbol()
-  let table_fragment = graph.fragments.find_index(fn(fragment) { fragment.symbol == table_symbol })
+  let Some(table_index) = copy symbol_indices.get(sites.trace_table_symbol()) else {
+    return Ok(TraceTable(table_fragment: None, row_codes: []))
+  }
   var row_codes: List[UInt64] = List.filled(0, count: graph.fragments.length())
-  let Some(table_index) = table_fragment else { return Ok(TraceTable(table_fragment: None, own row_codes)) }
   var traces = sites.Traces.create(own files)
   var rows: List[sites.Row] = []
   var next_code: UInt64 = 1
@@ -140,7 +156,7 @@ fn build_trace_table(
   }
   mut rows.push(sites.Row(code: next_code, coverage: sites.Coverage.Outside))
   let Some(bytes) = traces.render_table(address: 0, rows) else { return Err(linker.LinkError.UnlocatedTraces) }
-  graph.fragments[table_index] = hold_trace_table(own bytes)
+  graph.fragments[table_index] = linker.hold_trace_table(own bytes)
   Ok(TraceTable(table_fragment: Some(table_index), own row_codes))
 }
 
@@ -152,93 +168,130 @@ fn Writer.find_function(self, position: UInt64) -> tables.Id[wasm_module.Functio
   tables.Id(self.numbering.imports.length() + position)
 }
 
-fn Writer.write_fragment(mut self, index: UInt64) -> Result[List[UInt8], linker.LinkError]
-  modifies self.numbering
+fn Writer.resolve_destination(self, target: Numbered) -> UInt64
   can panic
-  ensures result is Ok(bytes) ==> bytes.length() == old(self).graph.fragments[index].bytes.length()
 {
-  let fragment = self.graph.fragments[index]
-  var bytes = copy fragment.bytes
-  for (position, (offset, field, target, addend, ..)) in fragment.references.enumerate()
-    invariant bytes.length() == fragment.bytes.length()
-  {
-    let destination = match mut self.numbering.number(self.graph, index, position)? {
-      Import(number) => number
-      Function(number) => self.find_function(number).index
-      Entry(number) => wasm_module.first_table_entry + number
-      Trace(pointed) => match self.traces.table_fragment {
-        Some(table_index) if self.traces.row_codes[pointed] > 0 =>
-          self.data.addresses[table_index] + self.traces.row_codes[pointed]
-        _ => 0
-      }
-      Data(pointed) => self.data.addresses[pointed]
+  match target {
+    Import(number) => number
+    Function(number) => self.find_function(number).index
+    Entry(number) => wasm_module.first_table_entry + number
+    Trace(pointed) => match self.traces.table_fragment {
+      Some(table_index) if self.traces.row_codes[pointed] > 0 =>
+        self.data.addresses[table_index] + self.traces.row_codes[pointed]
+      _ => 0
     }
-    let width = field.width()
-    let unlinked = relocation.read_word(bytes, offset, width)
-    let word = relocation.encode_field(field, unlinked, address: self.data.addresses[index] + offset, destination, addend)
-      .map_error(fn(cause) { refuse(cause, target, fragment) })?
-    relocation.write_word(mut bytes, offset, width, word)
+    Data(pointed) => self.data.addresses[pointed]
   }
-  Ok(own bytes)
+}
+
+type Patch(offset: UInt64, value: UInt64, is_signed: Bool)
+
+fn add_wasm_offset(destination: UInt64, addend: Int64) -> Option[UInt64] {
+  let sum = if addend >= 0 {
+    integers.checked_add(destination, addend.to_unsigned_bits())?
+  } else {
+    integers.checked_subtract(destination, integers.wrapping_subtract(0, addend.to_unsigned_bits()))?
+  }
+  if sum <= 0xFFFF_FFFF { Some(sum) } else { None }
 }
 
 fn Writer.write_function(mut self, index: UInt64) -> Result[wasm_module.Function, linker.LinkError]
   can panic
 {
-  var body = mut self.write_fragment(index)?
   let fragment = self.graph.fragments[index]
   let WasmCode(function) = fragment.section else { panic("a function of the module has no code of WebAssembly") }
-  for position in 0..function.type_indexes.length()
-    invariant body.length() == fragment.bytes.length()
-  {
-    let (offset, type) = function.type_indexes[position]
+  var patches: List[Patch] = List.with_capacity(fragment.references.length() + function.type_indexes.length())
+  for (position, (offset, field, target, addend, ..)) in fragment.references.enumerate() {
+    let destination = self.resolve_destination(self.numbering.targets[index][position])
+    let Some(value) = add_wasm_offset(destination, addend) else {
+      return Err(refuse(relocation.Unencodable.OutOfReach, target, fragment))
+    }
+    mut patches.push(Patch(offset, value, is_signed: !(field is WasmFunctionIndex)))
+  }
+  for (offset, type) in function.type_indexes {
     let destination = mut self.numbering.types.intern(copy type)
-    let word = relocation.encode_field(object.Field.WasmFunctionIndex, unlinked: 0, address: 0, destination, addend: 0)
-      .map_error(fn(_) { linker.LinkError.TooLarge })?
-    relocation.write_word(mut body, offset, width: object.index_bytes, word)
+    if destination > 0xFFFF_FFFF { return Err(linker.LinkError.TooLarge) }
+    mut patches.push(Patch(offset, value: destination, is_signed: false))
+  }
+  let body = if patches.is_empty() {
+    copy fragment.bytes
+  } else {
+    if patches.length() > 1 { mut patches.sort_by_key(fn(patch) { patch.offset }) }
+    var encoder = binary.Encoder.onto(List.with_capacity(fragment.bytes.length()))
+    var cursor: UInt64 = 0
+    for (offset, value, is_signed) in patches {
+      mut encoder.bytes(fragment.bytes[cursor..offset])
+      if is_signed {
+        leb128.write_signed(mut encoder, value.to_signed_bits())
+      } else {
+        leb128.write_u32(mut encoder, value).map_error(fn(_) { linker.LinkError.TooLarge })?
+      }
+      cursor = offset + object.index_bytes
+    }
+    mut encoder.bytes(fragment.bytes[cursor..fragment.bytes.length()])
+    own encoder.finish()
   }
   Ok(wasm_module.Function(
     type: tables.Id(mut self.numbering.types.intern(copy function.type)), locals: copy function.locals, own body, name: copy fragment.name,
   ))
 }
 
-fn Writer.write_data(mut self) -> Result[List[UInt8], linker.LinkError]
+fn Writer.write_data(self) -> Result[List[UInt8], linker.LinkError]
   can panic
 {
   var bytes: List[UInt8] = List.with_capacity(self.data.written.length)
-  for (fragment, offset) in copy self.data.written.slots {
-    mut bytes.append(List.filled(0, count: offset - bytes.length()))
-    mut bytes.append(mut self.write_fragment(fragment)?)
+  for (fragment: index, offset) in self.data.written.slots {
+    for _ in bytes.length()..offset { mut bytes.push(0) }
+    let fragment = self.graph.fragments[index]
+    let base = bytes.length()
+    mut bytes.append_items(fragment.bytes)
+    for (position, (offset: ref_offset, field, target, addend, ..)) in fragment.references.enumerate()
+      invariant bytes.length() == base + fragment.bytes.length()
+    {
+      let destination = self.resolve_destination(self.numbering.targets[index][position])
+      let width = field.width()
+      let unlinked = relocation.read_word(bytes, base + ref_offset, width)
+      let word = relocation.encode_field(field, unlinked, address: self.data.addresses[index] + ref_offset, destination, addend)
+        .map_error(fn(cause) { refuse(cause, target, fragment) })?
+      relocation.write_word(mut bytes, base + ref_offset, width, word)
+    }
   }
   Ok(own bytes)
 }
 
-fn Writer.list_exports(self, exports: Map[String, symbol.Symbol], representatives: List[UInt64], overlapping: Bool) -> Map[String, wasm_module.Exported]
+fn Writer.list_exports(
+  self, exports: Map[String, symbol.Symbol], representatives: List[UInt64], symbol_indices: Map[symbol.Symbol, UInt64],
+  overlapping: Bool,
+) -> Map[String, wasm_module.Exported]
   can panic
 {
-  var exported: Map[String, wasm_module.Exported] = [copy memory_name: wasm_module.Exported.Memory]
-  var named = copy exports
+  let export_function = fn(entry: symbol.Symbol) {
+    let resolved = symbol_indices.get(entry).expect("an entry is resolved")
+    let position = self.numbering.functions.index_of(representatives[resolved]).expect("an entry is a function")
+    wasm_module.Exported.Function(self.find_function(position))
+  }
+  var exported: Map[String, wasm_module.Exported] = Map.with_capacity(exports.length() + (if overlapping { 7 } else { 1 }))
+  mut exported.insert(copy memory_name, wasm_module.Exported.Memory)
   if overlapping {
     for imported in self.numbering.imports {
       if imported.import.library == libraries.browser_host && imported.import.name.text == "prepare_task" {
         mut exported.insert("task_table", wasm_module.Exported.Table)
+        break
       }
     }
-    mut named.insert("strat_alloc", routines.allocate_buffer)
-    mut named.insert("strat_free", routines.free_buffer)
+    mut exported.insert("strat_alloc", export_function(routines.allocate_buffer))
+    mut exported.insert("strat_free", export_function(routines.free_buffer))
     mut exported.insert("stack_pointer", wasm_module.Exported.Global(0))
     mut exported.insert("frame_pointer", wasm_module.Exported.Global(1))
     mut exported.insert("stack_limit", wasm_module.Exported.Global(2))
   }
-  for (name, entry) in named {
-    let resolved = self.graph.fragments.find_index(fn(fragment) { fragment.symbol == entry }).expect("an entry is resolved")
-    let position = self.numbering.functions.index_of(representatives[resolved]).expect("an entry is a function")
-    mut exported.insert(copy name, wasm_module.Exported.Function(self.find_function(position)))
-  }
+  for (name, entry) in exports { mut exported.insert(copy name, export_function(entry)) }
   own exported
 }
 
 public type Linked(bytes: List[UInt8], imports: browser.Bindings)
+
+type CallNode = Function(index: UInt64) | Signature(type: wasm_module.FunctionType)
 
 fn bindings(
   graph: resolution.Graph, functions: collections.Interner[UInt64], entries: collections.Interner[UInt64], module: wasm_module.Module, overlapping: Bool,
@@ -260,31 +313,33 @@ fn bindings(
     }
   }
   if !overlapping { return Ok(own bindings) }
-  var callers: graphs.Graph[UInt64] = graphs.Graph.new()
-  var suspending: List[UInt64] = []
+  var callers: graphs.Graph[CallNode] = graphs.Graph.new()
+  for callee in entries {
+    if graph.fragments[callee].section is WasmCode(function) {
+      mut callers.add_edge(from: CallNode.Function(callee), to: CallNode.Signature(copy function.type))
+    }
+  }
+  var suspending: List[CallNode] = []
   for caller in functions {
     let fragment = graph.fragments[caller]
     let WasmCode(code) = fragment.section else { panic("a function has no Wasm code") }
+    let caller_node = CallNode.Function(caller)
     for (position, target) in graph.targets[caller].enumerate() {
       if !(fragment.references[position].field is WasmFunctionIndex) { continue }
       match target {
         Import(symbol) => if libraries.suspends(symbol.library, symbol.name.text) {
-          mut suspending.push(caller)
+          mut suspending.push(copy caller_node)
         }
-        Fragment(callee) => mut callers.add_edge(from: callee, to: caller)
+        Fragment(callee) => mut callers.add_edge(from: CallNode.Function(callee), to: copy caller_node)
       }
     }
     for indirect in code.type_indexes {
-      for callee in entries {
-        if graph.fragments[callee].section is WasmCode(function) && function.type == indirect.type {
-          mut callers.add_edge(from: callee, to: caller)
-        }
-      }
+      mut callers.add_edge(from: CallNode.Signature(copy indirect.type), to: copy caller_node)
     }
   }
   let reached = callers.reachable(suspending)
   for (name, exported) in module.exports {
-    if exported is Function(index) && reached.contains(functions.at(index.index - module.imports.length())) {
+    if exported is Function(index) && reached.contains(CallNode.Function(functions.at(index.index - module.imports.length()))) {
       if name is "_initialize" | "strat_alloc" | "strat_free" || name.starts_with("__drop:") {
         return Err(linker.LinkError.Browser("browser runtime entry `${name}` cannot suspend"))
       }
@@ -294,19 +349,23 @@ fn bindings(
   Ok(own bindings)
 }
 
-public fn link(
+public fn link_with(
   defined: own definitions.Definitions, system: system.System, exports: Map[String, symbol.Symbol], distinct: Set[symbol.Symbol],
-  files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]], include_names: Bool,
+  files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]], include_names: Bool, fold_identical: Bool,
 ) -> Result[Linked, linker.LinkError]
   can panic, run_forever
 {
   var definitions = own defined
-  let _ = mut definitions.define(hold_trace_table([]))
-  var entries: List[symbol.Symbol] = []
+  let _ = mut definitions.define(linker.hold_trace_table([]))
+  var entries: List[symbol.Symbol] = List.with_capacity(exports.length())
   for entry in exports.values() { mut entries.push(entry) }
-  var merged = linker.merge(own definitions, system, entries, distinct)?
+  var merged = linker.merge(own definitions, system, entries, distinct, fold_identical)?
   let retained = merged.list_retained()
-  let traces = build_trace_table(mut merged.graph, retained, own files, frames)?
+  var symbol_indices: Map[symbol.Symbol, UInt64] = Map.with_capacity(merged.graph.fragments.length())
+  for (index, fragment) in merged.graph.fragments.enumerate() {
+    mut symbol_indices.insert(fragment.symbol, index)
+  }
+  let traces = build_trace_table(mut merged.graph, retained, symbol_indices, own files, frames)?
   let numbering = number_all(merged.graph, retained)?
   var overlapping = false
   if system is Wasm(Browser) {
@@ -328,13 +387,13 @@ public fn link(
     let index = copy writer.numbering.functions.at(position)
     mut functions.push(mut writer.write_function(index)?)
   }
-  let bytes = mut writer.write_data()?
+  let bytes = writer.write_data()?
   if writer.data.start + bytes.length() > page_count * wasm_module.page_bytes { return Err(linker.LinkError.TooLarge) }
   var table: List[tables.Id[wasm_module.Function]] = List.with_capacity(writer.numbering.entries.length())
   for pointed in writer.numbering.entries {
     mut table.push(writer.find_function(writer.numbering.functions.index_of(pointed).expect("a function with an entry is in the module")))
   }
-  let exported = writer.list_exports(exports, representatives, overlapping)
+  let exported = writer.list_exports(exports, representatives, symbol_indices, overlapping)
   var imports: List[wasm_module.Import] = List.with_capacity(writer.numbering.imports.length())
   for imported in writer.numbering.imports {
     mut imports.push(wasm_module.Import(module: copy imported.import.library.text, name: copy imported.import.name.text, type: tables.Id(imported.type)))
@@ -353,7 +412,7 @@ public fn link(
     bindings(writer.graph, writer.numbering.functions, writer.numbering.entries, module, overlapping)?
   } else { browser.Bindings.empty() }
   if !linked.suspending.is_empty() {
-    var renamed: Map[String, wasm_module.Exported] = [:]
+    var renamed: Map[String, wasm_module.Exported] = Map.with_capacity(module.exports.length())
     for (key, value) in module.exports {
       let async = key.contains(":") && linked.suspending.contains(key)
       mut renamed.insert(browser.export_name(key, async), value)
@@ -362,4 +421,13 @@ public fn link(
   }
   let encoded = encoding.encode(module, include_names).map_error(fn(_) { linker.LinkError.TooLarge })?
   Ok(Linked(bytes: own encoded, imports: own linked))
+}
+
+public fn link(
+  defined: own definitions.Definitions, system: system.System, exports: Map[String, symbol.Symbol], distinct: Set[symbol.Symbol],
+  files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]], include_names: Bool,
+) -> Result[Linked, linker.LinkError]
+  can panic, run_forever
+{
+  link_with(own defined, system, exports, distinct, own files, frames, include_names, fold_identical: true)
 }

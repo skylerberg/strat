@@ -11,6 +11,7 @@ use backend.symbol
 use backend.x86_64.address_plans
 use backend.x86_64.call_selection
 use backend.x86_64.comparison_selection
+use backend.x86_64.conventions
 use backend.x86_64.encoding
 use backend.x86_64.instructions
 use backend.x86_64.machine
@@ -18,13 +19,29 @@ use backend.x86_64.operands
 use standard.numbers.integers
 
 fn compare_with(
-  demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width, value: registers.VirtualRegister, bits: UInt64,
-) -> machine.OperandCheck {
+  demand: mut demand.Demand, code: mut List[machine.Instruction], width: scalar.Width, operand: machine.Operand, bits: UInt64,
+) -> machine.OperandCheck
+  requires operand is Loaded(_) | Located(_)
+{
   if operands.fits_immediate(width, bits) is Some(immediate) {
-    return machine.Check(comparison: machine.Comparison.WithImmediate(width, right: immediate), operands: [machine.Operand.Located(value)])
+    return machine.Check(comparison: machine.Comparison.WithImmediate(width, right: immediate), operands: [operand])
   }
   let constant = operands.load_integer(mut demand, mut code, bits)
-  machine.Check(comparison: machine.Comparison.Integers(width), operands: [machine.read(value), machine.Operand.Located(constant)])
+  match operand {
+    Located(register) => machine.Check(
+      comparison: machine.Comparison.Integers(width),
+      operands: [machine.read(register), machine.Operand.Located(constant)],
+    )
+    Loaded(_) => machine.Check(
+      comparison: machine.Comparison.Integers(width),
+      operands: [machine.read(constant), operand],
+    )
+    Register(_) | Stored(_) | Reserved(_) => unreachable
+  }
+}
+
+internal fn is_mirrored(check: machine.OperandCheck) -> Bool {
+  check.operands.get(1) is Some(Loaded(_))
 }
 
 fn compute_position(
@@ -42,23 +59,10 @@ fn compute_position(
   }
   var extended = value
   if !(width is Bits64) {
-    extended = if first == 0 { target } else { operands.add_general(mut demand) }
+    extended = if first == 0 { target } else { mut demand.add_general() }
     mut code.push(instructions.extend(scalar.Signedness.Unsigned, width, source: machine.Operand.Located(value), target: extended))
   }
   if first != 0 { address_plans.add_constant(mut demand, mut code, extended, addend: opposite, output: target) }
-}
-
-fn use_scrutinee(
-  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction],
-  positions: mut switch_positions.Positions, scrutinee: control_flow.Scrutinee,
-) -> registers.VirtualRegister
-  can panic
-{
-  let register = mut positions.use_scrutinee(mut demand, scrutinee, use_value: fn(value, demanded: mut demand.Demand) modifies code {
-    operands.use_value(point, mut demanded, mut code, value)
-  })
-  if scrutinee is Offset(position, is_new: true) { compute_position(point, mut demand, mut code, position, target: register) }
-  register
 }
 
 fn select_test(
@@ -70,24 +74,26 @@ fn select_test(
   match test {
     Holds(condition) => comparison_selection.check_condition(point, mut demand, mut code, condition)
     Compares(scrutinee, relation, constant) => {
-      let register = use_scrutinee(point, mut demand, mut code, mut positions, scrutinee)
-      let width = match scrutinee {
-        Value(width, ..) => width
-        Offset(..) => scalar.Width.Bits64
+      let (operand, width) = match scrutinee {
+        Value(value, width) => (operands.use_place(point, mut demand, mut code, value, least_bytes: width.bytes()), width)
+        Offset(..) => (
+          machine.Operand.Located(mut positions.use_scrutinee(point, mut demand, mut code, scrutinee, operands.use_value, compute_position)),
+          scalar.Width.Bits64,
+        )
       }
-      let condition = match relation {
-        Equal => encoding.Condition.Equal
-        Above => encoding.Condition.Above
+      let check = compare_with(mut demand, mut code, width, operand, bits: constant)
+      let condition = match relation, is_mirrored(check) {
+        Equal, _ => encoding.Condition.Equal
+        Above, false => encoding.Condition.Above
+        Above, true => encoding.Condition.Below
       }
-      comparison_selection.SelectedCheck(
-        check: compare_with(mut demand, mut code, width, register, bits: constant), test: machine.FlagTest.When(condition),
-      )
+      comparison_selection.SelectedCheck(own check, test: machine.FlagTest.When(condition))
     }
     IsMember(scrutinee, members) => {
-      let index = use_scrutinee(point, mut demand, mut code, mut positions, scrutinee)
+      let index = mut positions.use_scrutinee(point, mut demand, mut code, scrutinee, operands.use_value, compute_position)
       let bits = operands.load_integer(mut demand, mut code, bits: members)
       comparison_selection.SelectedCheck(
-        check: machine.Check(comparison: machine.Comparison.TestBit, operands: [machine.read(bits), machine.read(index)]),
+        check: machine.Check(comparison: machine.Comparison.TestBit(is_wide: true), operands: [machine.read(bits), machine.read(index)]),
         test: machine.FlagTest.When(encoding.Condition.Below),
       )
     }
@@ -102,27 +108,34 @@ internal fn select_exit(
   can panic
 {
   match exit {
-    Jump(target, arguments) => {
-      let passed = passing.use_all(mut demand, arguments, use_value: fn(node, demanded: mut demand.Demand) modifies code { operands.use_value(point, mut demanded, mut code, node) })
-      machine.Exit.Jump(target, arguments: own passed)
-    }
+    Jump(target, arguments) => machine.Exit.Jump(target, arguments: passing.use_all(point, mut demand, mut code, arguments, operands.use_value))
     Branch(test, yes, no) => {
       let (check, test: flag_test) = select_test(point, mut demand, mut code, mut positions, test)
       machine.Exit.Branch(own check, test: flag_test, yes, no)
     }
     Order(value, width, constant, equal, below, above) => {
-      let register = operands.use_value(point, mut demand, mut code, value)
-      machine.Exit.BranchOrder(check: compare_with(mut demand, mut code, width, register, bits: constant), equal, below, above)
+      let operand = operands.use_place(point, mut demand, mut code, value, least_bytes: width.bytes())
+      let check = compare_with(mut demand, mut code, width, operand, bits: constant)
+      let (lower, higher) = if is_mirrored(check) { (above, below) } else { (below, above) }
+      machine.Exit.BranchOrder(own check, equal, below: lower, above: higher)
     }
     Table(scrutinee, entries, landings) => {
-      let index = use_scrutinee(point, mut demand, mut code, mut positions, scrutinee)
-      let (address, table) = (operands.add_general(mut demand), operands.add_general(mut demand))
+      let index = mut positions.use_scrutinee(point, mut demand, mut code, scrutinee, operands.use_value, compute_position)
+      let (address, table) = (mut demand.add_general(), mut demand.add_general())
       mut code.push(instructions.load_table_target(position: index, table, target: address))
       machine.Exit.JumpThroughTable(address, entries: copy entries, landings: copy landings)
     }
-    Return(values) => call_selection.select_return(point, mut demand, mut code, layout, values)
-    TailCall(callee, operands: passed) =>
-      call_selection.select_tail_call(point, mut demand, mut code, layout, point.callee(callee), values: passed, callee_clobbers)
+    Return(values) => machine.Exit.Leave(passing.emit_return(
+      point, mut demand, mut code, conventions.conventions, layout, values, operands.use_value, call_selection.emit_step,
+    ))
+    TailCall(callee, operands: passed) => match passing.emit_tail_call(
+      point, mut demand, mut code, conventions.conventions, layout, point.callee(callee), values: passed, callee_clobbers,
+      operands.use_value, call_selection.emit_step,
+    ) {
+      Leave(operands) => machine.Exit.Leave(own operands)
+      TailCall(target, operands, clobbers) => machine.Exit.TailCall(own target, own operands, clobbers)
+      Stop => machine.Exit.Stop(traps: false)
+    }
     Unreachable(traps) => machine.Exit.Stop(traps)
   }
 }
