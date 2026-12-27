@@ -199,36 +199,77 @@ public fn Store.retain_packages(mut self, names: List[String]) -> Result[Unit, k
 
 public type FileRevision(revision: Option[List[UInt8]], hash: List[UInt8])
 
+fn read_file_revisions(packages: List[UInt64]) -> Result[Map[identity.FileId, FileRevision], kv.Error]
+  can kv.Read
+  cost calls(kv.scan_range) <= packages.length()
+  cost calls(kv.read_value) == 0
+{
+  var revisions: Map[identity.FileId, FileRevision] = [:]
+  for package in packages
+    cost calls(kv.scan_range) <= visited.length()
+    cost calls(kv.read_value) == 0
+  {
+    for (id, row) in own (sync.list_files(package)?)
+      cost calls(kv.scan_range) == 0
+      cost calls(kv.read_value) == 0
+    {
+      mut revisions.insert(id, FileRevision(revision: own row.revision, hash: own row.source_hash))
+    }
+  }
+  Ok(own revisions)
+}
+
 public fn Store.file_revisions(mut self, packages: List[UInt64]) -> Result[Map[identity.FileId, FileRevision], kv.Error]
   can streams.Handles, panic, run_forever
 {
-  mut self.database.read_snapshot(fn() {
-    var revisions: Map[identity.FileId, FileRevision] = [:]
-    for package in packages {
-      for (id, row) in own (sync.list_files(package)?) {
-        mut revisions.insert(id, FileRevision(revision: own row.revision, hash: own row.source_hash))
-      }
-    }
-    Ok(own revisions)
-  })
+  mut self.database.read_snapshot(fn() { read_file_revisions(packages) })
 }
 
 public type VerifiedFile(package: UInt64, file: identity.FileId, hash: List[UInt8], revision: List[UInt8])
+
+fn refresh_file_revisions(files: List[VerifiedFile]) -> Result[Unit, kv.Error]
+  can kv.Read, kv.Write
+  cost calls(kv.read_value) <= files.length()
+  cost calls(kv.scan_range) == 0
+  cost calls(kv.put) <= files.length()
+  cost calls(kv.delete) == 0
+{
+  for file in files
+    cost calls(kv.read_value) <= visited.length()
+    cost calls(kv.scan_range) == 0
+    cost calls(kv.put) <= visited.length()
+    cost calls(kv.delete) == 0
+  {
+    let key = tables.package_file_key(file.package, file.file)
+    let row: Option[tables.FileRow] = tables.read_row(tables.files, key)?
+    if own row is Some(stored) && stored.source_hash == file.hash {
+      tables.write_row(tables.files, key, row: (own stored) with (revision: Some(copy file.revision)))?
+    }
+  }
+  Ok(Unit)
+}
 
 public fn Store.refresh_revisions(mut self, files: List[VerifiedFile]) -> Result[Unit, kv.Error]
   can streams.Handles, panic, run_forever
 {
   if files.is_empty() { return Ok(Unit) }
-  mut self.database.write_transaction(fn() {
-    for file in files {
-      let key = tables.package_file_key(file.package, file.file)
-      let row: Option[tables.FileRow] = tables.read_row(tables.files, key)?
-      if own row is Some(stored) && stored.source_hash == file.hash {
-        tables.write_row(tables.files, key, row: (own stored) with (revision: Some(copy file.revision)))?
-      }
-    }
-    Ok(Unit)
-  })
+  mut self.database.write_transaction(fn() { refresh_file_revisions(files) })
+}
+
+fn read_cached_file_source(
+  package: UInt64, file: identity.FileId, expected_hash: List[UInt8],
+) -> Result[String, kv.Error]
+  can kv.Read
+  cost calls(kv.read_value) <= 2
+  cost calls(kv.scan_range) == 0
+{
+  let row: Option[tables.FileRow] = tables.read_row(tables.files, key: tables.package_file_key(package, file))?
+  if !(row is Some(stored) && stored.source_hash == expected_hash) {
+    return Err(kv.Error(kind: kv.ErrorKind.Outdated, message: "the stored source changed during discovery"))
+  }
+  let source: Option[tables.SourceRow] = tables.read_row(tables.sources, key: tables.file_key(file))?
+  let Some(text) = own source else { return Err(corrupt("Missing stored source")) }
+  Ok(own text.source)
 }
 
 public fn Store.read_cached_source(
@@ -236,15 +277,7 @@ public fn Store.read_cached_source(
 ) -> Result[String, kv.Error]
   can streams.Handles, panic, run_forever
 {
-  mut self.read(fn() {
-    let row: Option[tables.FileRow] = tables.read_row(tables.files, key: tables.package_file_key(package, file))?
-    if !(row is Some(stored) && stored.source_hash == expected_hash) {
-      return Err(kv.Error(kind: kv.ErrorKind.Outdated, message: "the stored source changed during discovery"))
-    }
-    let source: Option[tables.SourceRow] = tables.read_row(tables.sources, key: tables.file_key(file))?
-    let Some(text) = own source else { return Err(corrupt("Missing stored source")) }
-    Ok(own text.source)
-  })
+  mut self.read(fn() { read_cached_file_source(package, file, expected_hash) })
 }
 
 public fn Store.sync_packages(mut self, packages: List[PackageSource]) -> Result[List[PackageSyncResult], kv.Error]
@@ -276,21 +309,54 @@ public fn Store.sync_package_files(mut self, updates: List[PackageUpdate]) -> Re
   Ok(Unit)
 }
 
+fn read_sources_for_files(file_ids: List[identity.FileId]) -> Result[List[FileSourceRow], kv.Error]
+  can kv.Read
+  cost calls(kv.read_value) <= file_ids.length()
+  cost calls(kv.scan_range) == 0
+{
+  let ordered = (copy file_ids).sorted_unique()
+  var rows: List[FileSourceRow] = []
+  for file_id in ordered
+    cost calls(kv.read_value) <= visited.length()
+    cost calls(kv.scan_range) == 0
+  {
+    let source_row: Option[tables.SourceRow] = tables.read_row(tables.sources, key: tables.file_key(file_id))?
+    if own source_row is Some(row) {
+      mut rows.push(FileSourceRow(file_id, source: own row.source, source_index: own row.source_index))
+    }
+  }
+  Ok(own rows)
+}
+
 public fn Store.read_file_sources(mut self, file_ids: List[identity.FileId]) -> Result[List[FileSourceRow], kv.Error]
   can streams.Handles, panic, run_forever
 {
   if file_ids.is_empty() { return Ok([]) }
-  mut self.read(fn() {
-    let ordered = (copy file_ids).sorted_unique()
-    var rows: List[FileSourceRow] = []
-    for file_id in ordered {
-      let source_row: Option[tables.SourceRow] = tables.read_row(tables.sources, key: tables.file_key(file_id))?
-      if own source_row is Some(row) {
-        mut rows.push(FileSourceRow(file_id, source: own row.source, source_index: own row.source_index))
-      }
+  mut self.read(fn() { read_sources_for_files(file_ids) })
+}
+
+fn read_importers(
+  package_ids: List[UInt64], removed_modules: List[identity.FileId],
+) -> Result[List[(UInt64, identity.FileId)], kv.Error]
+  can kv.Read
+  cost calls(kv.scan_range) <= removed_modules.length()
+  cost calls(kv.read_value) == 0
+{
+  var importers: Set[(UInt64, identity.FileId)] = []
+  for module in removed_modules
+    cost calls(kv.scan_range) <= visited.length()
+    cost calls(kv.read_value) == 0
+  {
+    let importer_rows: List[(List[UInt8], UInt64)] = tables.list_rows(tables.indexes, prefix: tables.importer_prefix(module))?
+    for (key, package) in own importer_rows
+      cost calls(kv.scan_range) == 0
+      cost calls(kv.read_value) == 0
+    {
+      let (high, low) = tables.read_pair(key, offset: 17)?
+      if package_ids.contains(package) { mut importers.insert((package, identity.FileId(high, low))) }
     }
-    Ok(own rows)
-  })
+  }
+  Ok(importers.map(fn(entry) { entry }))
 }
 
 public fn Store.importers(
@@ -299,51 +365,78 @@ public fn Store.importers(
   can streams.Handles, panic, run_forever
 {
   if removed_modules.is_empty() { return Ok([]) }
-  mut self.read(fn() {
-    var importers: Set[(UInt64, identity.FileId)] = []
-    for module in removed_modules {
-      let importer_rows: List[(List[UInt8], UInt64)] = tables.list_rows(tables.indexes, prefix: tables.importer_prefix(module))?
-      for (key, package) in own importer_rows {
-        let (high, low) = tables.read_pair(key, offset: 17)?
-        if package_ids.contains(package) { mut importers.insert((package, identity.FileId(high, low))) }
-      }
-    }
-    Ok(importers.map(fn(entry) { entry }))
-  })
+  mut self.read(fn() { read_importers(package_ids, removed_modules) })
+}
+
+fn read_file_stamps(package_ids: List[UInt64]) -> Result[Map[UInt64, List[FileStamp]], kv.Error]
+  can kv.Read
+  cost calls(kv.scan_range) <= 2 * package_ids.length()
+  cost calls(kv.read_value) == 0
+{
+  var stamps: Map[UInt64, List[FileStamp]] = [:]
+  for package in package_ids
+    cost calls(kv.scan_range) <= 2 * visited.length()
+    cost calls(kv.read_value) == 0
+  {
+    var incomplete: Set[identity.FileId] = []
+    tables.scan_rows(tables.indexes, tables.tagged_package_prefix(tables.index_unchecked, package), fn(_, pending: own PendingDefinition) modifies incomplete {
+      mut incomplete.insert(pending.file)
+    })?
+    let files = sync.list_files(package)?.map(fn((file_id, row)) {
+      FileStamp(file_id, source_hash: copy row.source_hash, complete: !incomplete.contains(file_id))
+    })
+    mut stamps.insert(package, value: own files)
+  }
+  Ok(own stamps)
 }
 
 public fn Store.file_stamps(mut self, package_ids: List[UInt64]) -> Result[Map[UInt64, List[FileStamp]], kv.Error]
   can streams.Handles, panic, run_forever
 {
-  mut self.read(fn() {
-    var stamps: Map[UInt64, List[FileStamp]] = [:]
-    for package in package_ids {
-      var incomplete: Set[identity.FileId] = []
-      tables.scan_rows(tables.indexes, tables.tagged_package_prefix(tables.index_unchecked, package), fn(_, pending: own PendingDefinition) modifies incomplete {
-        mut incomplete.insert(pending.file)
-      })?
-      let files = sync.list_files(package)?.map(fn((file_id, row)) {
-        FileStamp(file_id, source_hash: copy row.source_hash, complete: !incomplete.contains(file_id))
-      })
-      mut stamps.insert(package, value: own files)
-    }
-    Ok(own stamps)
-  })
+  mut self.read(fn() { read_file_stamps(package_ids) })
+}
+
+fn read_source_modules(package_ids: List[UInt64]) -> Result[Map[UInt64, List[SourceModule]], kv.Error]
+  can kv.Read
+  cost calls(kv.scan_range) <= package_ids.length()
+  cost calls(kv.read_value) == 0
+{
+  var modules: Map[UInt64, List[SourceModule]] = [:]
+  for package in package_ids
+    cost calls(kv.scan_range) <= visited.length()
+    cost calls(kv.read_value) == 0
+  {
+    var listed = sync.list_files(package)?.map(fn((file_id, row)) { SourceModule(module: copy row.module, file_id) })
+    mut listed.sort_by_key(fn(entry) { copy entry.module })
+    mut modules.insert(package, value: own listed)
+  }
+  Ok(own modules)
 }
 
 public fn Store.list_source_modules(mut self, package_ids: List[UInt64]) -> Result[Map[UInt64, List[SourceModule]], kv.Error]
   can streams.Handles, panic, run_forever
 {
   if package_ids.is_empty() { return Ok([:]) }
-  mut self.read(fn() {
-    var modules: Map[UInt64, List[SourceModule]] = [:]
-    for package in package_ids {
-      var listed = sync.list_files(package)?.map(fn((file_id, row)) { SourceModule(module: copy row.module, file_id) })
-      mut listed.sort_by_key(fn(entry) { copy entry.module })
-      mut modules.insert(package, value: own listed)
+  mut self.read(fn() { read_source_modules(package_ids) })
+}
+
+fn visit_declared_rows(
+  candidates: List[identity.DefinitionId],
+  visit: (fn(identity.DefinitionId, tables.DeclarationRow) modifies captures),
+) -> Result[Unit, kv.Error]
+  can kv.Read
+  cost calls(kv.read_value) <= candidates.length()
+  cost calls(kv.scan_range) == 0
+{
+  for id in candidates
+    cost calls(kv.read_value) <= visited.length()
+    cost calls(kv.scan_range) == 0
+  {
+    if tables.read_declaration(id.stable_key())? is Some(row) && row.definition_id == id {
+      visit(id, row)
     }
-    Ok(own modules)
-  })
+  }
+  Ok(Unit)
 }
 
 fn Store.visit_declared(
@@ -354,14 +447,7 @@ fn Store.visit_declared(
   can streams.Handles, panic, run_forever
 {
   if candidates.is_empty() { return Ok(Unit) }
-  mut self.read(fn() modifies visit {
-    for id in candidates {
-      if tables.read_declaration(id.stable_key())? is Some(row) && row.definition_id == id {
-        visit(id, row)
-      }
-    }
-    Ok(Unit)
-  })
+  mut self.read(fn() modifies visit { visit_declared_rows(candidates, visit) })
 }
 
 public fn Store.declared_ids(mut self, candidates: List[identity.DefinitionId]) -> Result[List[identity.DefinitionId], kv.Error]
@@ -383,28 +469,39 @@ public fn Store.declared_kinds(
   Ok(own kinds)
 }
 
+fn read_entry_ids(
+  package_ids: List[UInt64], mains: List[identity.DefinitionId], include_tests: Bool,
+) -> Result[List[identity.DefinitionId], kv.Error]
+  can kv.Read
+  cost calls(kv.scan_range) <= if include_tests { package_ids.length() } else { 0 }
+  cost calls(kv.read_value) <= mains.length()
+{
+  var ids: List[identity.DefinitionId] = if include_tests {
+    tables.list_tagged_packages(tables.index_test, package_ids)?
+  } else {
+    []
+  }
+  for main in mains
+    cost calls(kv.scan_range) == 0
+    cost calls(kv.read_value) <= visited.length()
+  {
+    if tables.read_declaration(main.stable_key())? is Some(row)
+      && row.definition_id == main && row.syntax_kind is Function && package_ids.contains(row.package_id)
+    {
+      mut ids.push(main)
+    }
+  }
+  mut ids.sort_unique()
+  Ok(own ids)
+}
+
 public fn Store.entry_ids(
   mut self, package_ids: List[UInt64], mains: List[identity.DefinitionId], include_tests: Bool,
 ) -> Result[List[identity.DefinitionId], kv.Error]
   can streams.Handles, panic, run_forever
 {
   if package_ids.is_empty() { return Ok([]) }
-  mut self.read(fn() {
-    var ids: List[identity.DefinitionId] = if include_tests {
-      tables.list_tagged_packages(tables.index_test, package_ids)?
-    } else {
-      []
-    }
-    for main in mains {
-      if tables.read_declaration(main.stable_key())? is Some(row)
-        && row.definition_id == main && row.syntax_kind is Function && package_ids.contains(row.package_id)
-      {
-        mut ids.push(main)
-      }
-    }
-    mut ids.sort_unique()
-    Ok(own ids)
-  })
+  mut self.read(fn() { read_entry_ids(package_ids, mains, include_tests) })
 }
 
 public fn Store.list_unchecked_sinks(
@@ -419,24 +516,37 @@ public fn Store.list_unchecked_sinks(
   Ok(own unchecked)
 }
 
+fn mark_sinks_checked_rows(roots: List[identity.DefinitionId]) -> Result[Unit, kv.Error]
+  can kv.Read, kv.Write
+  cost calls(kv.read_value) <= roots.length()
+  cost calls(kv.scan_range) == 0
+  cost calls(kv.put) <= 6 * roots.length()
+  cost calls(kv.delete) <= 5 * roots.length()
+{
+  for id in roots
+    cost calls(kv.read_value) <= visited.length()
+    cost calls(kv.scan_range) == 0
+    cost calls(kv.put) <= 6 * visited.length()
+    cost calls(kv.delete) <= 5 * visited.length()
+  {
+    let key = id.stable_key()
+    if tables.read_declaration(key)? is Some(row) && row.definition_id == id
+      && row.stage.core_facts() is Some((sink_checked: false, ..))
+    {
+      let stage = row.stage.with_sink_checked(true)
+      tables.write_declaration(previous: Some(copy row), row: (own row) with (stage))?
+    }
+  }
+  Ok(Unit)
+}
+
 public fn Store.mark_sinks_checked(
   mut self, roots: List[identity.DefinitionId],
 ) -> Result[Unit, kv.Error]
   can streams.Handles, panic, run_forever
 {
   if roots.is_empty() { return Ok(Unit) }
-  mut self.write_results(fn() {
-    for id in roots {
-      let key = id.stable_key()
-      if tables.read_declaration(key)? is Some(row) && row.definition_id == id
-        && row.stage.core_facts() is Some((sink_checked: false, ..))
-      {
-        let stage = row.stage.with_sink_checked(true)
-        tables.write_declaration(previous: Some(copy row), row: (own row) with (stage))?
-      }
-    }
-    Ok(Unit)
-  })
+  mut self.write_results(fn() { mark_sinks_checked_rows(roots) })
 }
 
 public fn Store.has_core_dependents(
@@ -524,6 +634,8 @@ public fn Store.list_invalid_definitions(mut self, package_ids: List[UInt64]) ->
 
 fn list_unproved(package_ids: List[UInt64]) -> Result[List[identity.DefinitionId], kv.Error]
   can kv.Read
+  cost calls(kv.scan_range) <= 3 * package_ids.length()
+  cost calls(kv.read_value) == 0
 {
   if tables.has_tagged_packages(tables.index_unchecked, package_ids)?
     || tables.has_tagged_packages(tables.index_unanalyzed, package_ids)?
@@ -535,6 +647,8 @@ fn list_unproved(package_ids: List[UInt64]) -> Result[List[identity.DefinitionId
 
 fn list_pending_analysis(package_ids: List[UInt64]) -> Result[List[identity.DefinitionId], kv.Error]
   can kv.Read
+  cost calls(kv.scan_range) <= 2 * package_ids.length()
+  cost calls(kv.read_value) == 0
 {
   var listed: List[identity.DefinitionId] = []
   tables.scan_tagged_packages(tables.index_unchecked, package_ids, fn(entry: own PendingDefinition) modifies listed {
@@ -620,6 +734,25 @@ public fn Store.list_unanalyzed(
   })
 }
 
+fn load_stage_blobs(
+  definition_ids: List[identity.DefinitionId],
+  read: (fn(tables.DeclarationRow) -> Result[Option[List[UInt8]], kv.Error] can kv.Read),
+) -> Result[List[StageBlob], kv.Error]
+  can kv.Read
+  cost calls(read) <= definition_ids.length()
+{
+  let ordered = (copy definition_ids).sorted_unique()
+  var blobs: List[StageBlob] = []
+  for id in ordered
+    cost calls(read) <= visited.length()
+  {
+    let Some(row) = tables.read_declaration(id.stable_key())? else { continue }
+    if row.definition_id != id { continue }
+    if own read(row)? is Some(blob) { mut blobs.push(StageBlob(definition_id: id, own blob)) }
+  }
+  Ok(own blobs)
+}
+
 fn Store.load(
   mut self,
   definition_ids: List[identity.DefinitionId],
@@ -628,37 +761,39 @@ fn Store.load(
   can streams.Handles, panic, run_forever
 {
   if definition_ids.is_empty() { return Ok([]) }
-  mut self.read(fn() {
-    let ordered = (copy definition_ids).sorted_unique()
-    var blobs: List[StageBlob] = []
-    for id in ordered {
-      let Some(row) = tables.read_declaration(id.stable_key())? else { continue }
-      if row.definition_id != id { continue }
-      if own read(row)? is Some(blob) { mut blobs.push(StageBlob(definition_id: id, own blob)) }
-    }
-    Ok(own blobs)
-  })
+  mut self.read(fn() { load_stage_blobs(definition_ids, read) })
 }
 
 fn read_analysis_row(row: tables.DeclarationRow) -> Result[Option[tables.AnalysisRow], kv.Error]
   can kv.Read
+  cost calls(kv.read_value) <= 1
+  cost calls(kv.scan_range) == 0
 {
   if !(row.stage is Analyzed(_) | Proved(..)) { return Ok(None) }
   tables.read_row(tables.analysis, key: tables.definition_key(row.definition_id.stable_key()))
+}
+
+fn read_definitions(keys: List[identity.StableKey]) -> Result[List[StageBlob], kv.Error]
+  can kv.Read
+  cost calls(kv.read_value) <= 2 * keys.length()
+  cost calls(kv.scan_range) == 0
+{
+  var definitions: List[StageBlob] = List.with_capacity(keys.length())
+  for key in keys
+    cost calls(kv.read_value) <= 2 * visited.length()
+    cost calls(kv.scan_range) == 0
+  {
+    let Some(definition) = read_input(key)? else { return Err(corrupt("Missing definition ${key.to_string()}")) }
+    mut definitions.push(own definition)
+  }
+  Ok(own definitions)
 }
 
 public fn Store.load_definitions(mut self, keys: List[identity.StableKey]) -> Result[List[StageBlob], kv.Error]
   can streams.Handles, panic, run_forever
 {
   if keys.is_empty() { return Ok([]) }
-  mut self.read(fn() {
-    var definitions: List[StageBlob] = List.with_capacity(keys.length())
-    for key in keys {
-      let Some(definition) = read_input(key)? else { return Err(corrupt("Missing definition ${key.to_string()}")) }
-      mut definitions.push(own definition)
-    }
-    Ok(own definitions)
-  })
+  mut self.read(fn() { read_definitions(keys) })
 }
 
 public fn Store.list_positions_for_ids(mut self, definition_ids: List[identity.DefinitionId]) -> Result[List[StageBlob], kv.Error]
@@ -697,24 +832,41 @@ public fn Store.list_sink_summaries(
   })
 }
 
+fn read_owner_machine_code(
+  owners: List[identity.StableKey], system: target_system.System,
+) -> Result[List[MachineCode], kv.Error]
+  can kv.Read
+  cost calls(kv.scan_range) <= owners.length()
+  cost calls(kv.read_value) == 0
+{
+  var stored: List[MachineCode] = []
+  for owner in owners
+    cost calls(kv.scan_range) <= visited.length()
+    cost calls(kv.read_value) == 0
+  {
+    let prefix = tables.machine_code_prefix(owner, system)
+    let code_rows: List[(List[UInt8], tables.MachineCodeRow)] = tables.list_rows(tables.machine_code, prefix)?
+    for (key, row) in own code_rows
+      cost calls(kv.scan_range) == 0
+      cost calls(kv.read_value) == 0
+    {
+      let (input_digest, fragment) = own row
+      if key.length() < prefix.length() {
+        return Err(corrupt("a machine code key of ${key.length()} bytes is shorter than its prefix"))
+      }
+      mut stored.push(MachineCode(owner, symbol: copy key[prefix.length()..], own input_digest, own fragment))
+    }
+  }
+  Ok(own stored)
+}
+
 public fn Store.list_machine_code(
   mut self, owners: List[identity.StableKey], system: target_system.System,
 ) -> Result[List[MachineCode], kv.Error]
   can streams.Handles, panic, run_forever
 {
   if owners.is_empty() { return Ok([]) }
-  mut self.read(fn() {
-    var stored: List[MachineCode] = []
-    for owner in owners {
-      let prefix = tables.machine_code_prefix(owner, system)
-      let code_rows: List[(List[UInt8], tables.MachineCodeRow)] = tables.list_rows(tables.machine_code, prefix)?
-      for (key, row) in own code_rows {
-        let (input_digest, fragment) = own row
-        mut stored.push(MachineCode(owner, symbol: copy key[prefix.length()..], own input_digest, own fragment))
-      }
-    }
-    Ok(own stored)
-  })
+  mut self.read(fn() { read_owner_machine_code(owners, system) })
 }
 
 public fn Store.list_test_results(
@@ -766,6 +918,28 @@ public fn Store.write_machine_code(
   mut self.write_results(fn() { writes_module.write_machine_code(system, writes) })
 }
 
+fn has_foreign_digest_changes(
+  accepted: Map[UInt64, sync.Accepted],
+  writes: List[ForeignDigestWrite],
+  build: Build,
+) -> Result[Bool, kv.Error]
+  can kv.Read
+  cost calls(kv.read_value) <= accepted.length() + 2 * writes.length()
+  cost calls(kv.scan_range) == 0
+{
+  if !sync.is_synced(accepted)? { return Ok(false) }
+  for entry in writes
+    cost calls(kv.read_value) <= 2 * visited.length()
+    cost calls(kv.scan_range) == 0
+  {
+    let key = entry.definition_id.stable_key()
+    if tables.read_declaration(key)? is None { continue }
+    let stored: Option[tables.BuildRow] = tables.read_row(tables.build_results, key: tables.build_key(key, build))?
+    if !(stored is Some(ForeignDigest(digest)) && digest == entry.digest) { return Ok(true) }
+  }
+  Ok(false)
+}
+
 public fn Store.write_foreign_digests(
   mut self, writes: List[ForeignDigestWrite], build: Build,
 ) -> Result[Unit, kv.Error]
@@ -773,16 +947,7 @@ public fn Store.write_foreign_digests(
 {
   if writes.is_empty() { return Ok(Unit) }
   let accepted = self.accepted
-  let has_changes: Bool = mut self.database.read_snapshot(fn() {
-    if !sync.is_synced(accepted)? { return Ok(false) }
-    for entry in writes {
-      let key = entry.definition_id.stable_key()
-      if tables.read_declaration(key)? is None { continue }
-      let stored: Option[tables.BuildRow] = tables.read_row(tables.build_results, key: tables.build_key(key, build))?
-      if !(stored is Some(ForeignDigest(digest)) && digest == entry.digest) { return Ok(true) }
-    }
-    Ok(false)
-  })?
+  let has_changes: Bool = mut self.database.read_snapshot(fn() { has_foreign_digest_changes(accepted, writes, build) })?
   if !has_changes { return Ok(Unit) }
   mut self.write_results(fn() { writes_module.write_foreign_digests(writes, build) })
 }
@@ -798,6 +963,8 @@ public fn Store.write_test_result(
 
 public fn read_input(key: identity.StableKey) -> Result[Option[StageBlob], kv.Error]
   can kv.Read
+  cost calls(kv.read_value) <= 2
+  cost calls(kv.scan_range) == 0
 {
   let Some(row) = tables.read_declaration(key)? else { return Ok(None) }
   match kv.get(tables.core, key: tables.definition_key(key))? {
@@ -810,9 +977,14 @@ public fn read_capability_methods(
   owner: identity.DefinitionId.Type,
 ) -> Result[List[identity.DefinitionId.Function], kv.Error]
   can kv.Read
+  cost calls(kv.read_value) == 1
+  cost calls(kv.scan_range) == 0
 {
   var methods: List[identity.DefinitionId.Function] = []
-  for dependency in graph.read_dependencies(owner.stable_key())? {
+  for dependency in graph.read_dependencies(owner.stable_key())?
+    cost calls(kv.read_value) == 0
+    cost calls(kv.scan_range) == 0
+  {
     if dependency.kinds.intersects(graph.Kind.Member.as_kinds()) {
       mut methods.push(identity.DefinitionId.Function(dependency.target))
     }
