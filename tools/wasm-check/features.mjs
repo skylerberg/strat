@@ -246,5 +246,27 @@ public fn timing_test() -> Bool can browser.UserTiming, browser.observe_performa
     entries.first() is Some(entry) && entry.name == "strat-span" && entry.duration_ms == duration &&
     browser.timing_entries(browser.EntryKind.Resource, 128) is Ok(resources) && !resources.is_empty()
 }
+
+public fn transport_test() -> Bool can browser.open_transport, browser.accept_stream, browser.accept_body,
+  browser.create_sender, browser.write_from, browser.finish, browser.read_into, browser.close_body,
+  browser.send_datagram, browser.receive_datagram, browser.end_transport, browser.transport_closed,
+  browser.close_transport, panic {
+  let session = browser.open_transport("https://example.org/session").expect("transport")
+  let Some(pair) = browser.accept_stream(session).expect("incoming pair") else { return false }
+  let Some(body) = browser.accept_body(session).expect("incoming bytes") else { return false }
+  let sink = browser.create_sender(session).expect("sender")
+  var bytes: List[UInt8] = []
+  if browser.read_into(body, mut bytes, 8) != Ok(1) || bytes != [7] { return false }
+  browser.close_body(body).expect("close reader")
+  if browser.write_from(sink, [8]) != Ok(1) { return false }
+  browser.finish(sink).expect("finish sender")
+  if !(browser.send_datagram(session, [1, 2, 3]) is Err(TooLarge)) { return false }
+  browser.send_datagram(session, [1, 2]).expect("datagram")
+  if browser.receive_datagram(session) != Ok(Some([])) || browser.receive_datagram(session) != Ok(Some([9])) { return false }
+  let reason = browser.TransportClose(code: 12, reason: "done")
+  browser.end_transport(session, reason).expect("end session")
+  browser.transport_closed(session) == Ok(reason) && browser.read_into(pair.body, mut bytes, 1) is Err(Closed) &&
+    browser.write_from(pair.destination, [0]) is Err(Closed) && browser.close_transport(session).is_ok()
+}
 `
-export const featureExports = ['timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

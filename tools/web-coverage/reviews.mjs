@@ -83,7 +83,6 @@ partial('AudioParam', 'setValueAtTime linearRampToValueAtTime cancelScheduledVal
 bound('AudioScheduledSourceNode', 'start stop', 'audio_command', 'Schedules a supported source at the specified context time.')
 
 partial('WebTransport', 'constructor ready', 'open_transport', 'Opening awaits readiness with default options.')
-partial('WebTransport', 'close', 'close_transport', 'No caller-specified close code or reason.')
 partial('WebTransport', 'createBidirectionalStream', 'transport_stream', 'Outgoing streams with default options.')
 partial('WebTransportBidirectionalStream', 'readable writable', 'transport_stream', 'Adapted to a body and destination with bounded transfers.')
 
@@ -191,11 +190,11 @@ partial('USBDevice', 'close', 'close_device', 'Initiates close and releases the 
 }
 
 {
-  const reason = "Transport sessions expose outgoing bidirectional streams and explicit close only."
-  missing('WebTransport', 'getStats exportKeyingMaterial reliability congestionControl', reason)
+  const reason = "The transport binding has no public operation for this setting or feature."
+  missing('WebTransport', 'exportKeyingMaterial', reason)
   missing('WebTransport', 'anticipatedConcurrentIncomingUnidirectionalStreams anticipatedConcurrentIncomingBidirectionalStreams', reason)
-  missing('WebTransport', 'responseHeaders protocol closed draining datagrams incomingBidirectionalStreams', reason)
-  missing('WebTransport', 'createUnidirectionalStream incomingUnidirectionalStreams createSendGroup supportsReliableOnly', reason)
+  missing('WebTransport', 'responseHeaders', reason)
+  missing('WebTransport', 'createSendGroup supportsReliableOnly', reason)
 }
 
 {
@@ -206,3 +205,12 @@ partial('USBDevice', 'close', 'close_device', 'Initiates close and releases the 
   missing('USBDevice', 'serialNumber configuration configurations opened forget releaseInterface selectAlternateInterface', reason)
   missing('USBDevice', 'controlTransferIn controlTransferOut clearHalt isochronousTransferIn isochronousTransferOut reset', reason)
 }
+partial('WebTransport', 'incomingBidirectionalStreams', 'accept_stream', 'Pull one incoming stream at a time through managed reader and destination handles.')
+partial('WebTransport', 'createUnidirectionalStream', 'create_sender', 'Creates a writable stream with default send options.')
+partial('WebTransport', 'incomingUnidirectionalStreams', 'accept_body', 'Pull a receive-only body. No raw stream handles.')
+partial('WebTransport', 'datagrams', 'send_datagram', 'Send and receive discrete messages with bounded sizes and default queue settings.')
+bound('WebTransport', 'close', 'end_transport', 'Accepts a code and UTF-8 reason. Release the handle separately after observing closure.')
+bound('WebTransport', 'closed', 'transport_closed', 'Reports the final code and reason or a network error.')
+bound('WebTransport', 'draining', 'transport_draining', 'Wait for the session draining signal where implemented.')
+partial('WebTransport', 'reliability congestionControl protocol', 'transport_info', 'Snapshot strings with empty values for unavailable browser properties.')
+partial('WebTransport', 'getStats', 'transport_stats', 'Reports sent and received bytes, lost packets and smoothed RTT.')
