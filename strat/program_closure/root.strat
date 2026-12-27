@@ -14,6 +14,7 @@ use backend.lowering.mentions
 use backend.lowering.statics
 use backend.lowering.structural_routines
 use backend.object
+use backend.routines
 use backend.runtime.browser
 use backend.runtime.wasi
 use backend.shapes
@@ -31,6 +32,7 @@ use mir.callee
 use mir.mir
 use mir.signature as callable
 use program_closure.checked_graphs
+use program_closure.compiled_unit
 use program_closure.implementations
 use program_closure.instance_facts
 use program_closure.method_tables as method_tables_module
@@ -38,6 +40,7 @@ use program_closure.runtime_routines
 use schedule
 use specialization
 use specialization.entries as entry_points
+use standard.binary
 use standard.ordering
 use standard.tasks
 use standard_library.well_known
@@ -50,6 +53,7 @@ public type Failure =
   | Unrecorded(definition: identity.DefinitionId)
   | Refused(function: String, error: emission.Defect)
   | Unavailable(function: identity.DefinitionId, system: system.System)
+  | Corrupt(symbol: symbol.Symbol)
 
 public type Provenance =
   | Written(definition: identity.DefinitionId, sites: symbol.Symbol, nodes: List[source.NodeId])
@@ -74,11 +78,12 @@ public type LoweredProgram[Code: Storable](
   facts: List[instance_facts.InstanceFacts],
   c_functions: List[identity.DefinitionId],
   failures: List[Failure],
+  unit_writes: List[compiled_unit.UnitWrite],
 )
 
 type Item =
   | Generated(generated: generated.Generated)
-  | Structural(routine: backend_callee.Routine)
+  | Structural(routine: compiled_unit.StoredRoutine)
   | Runtime(routine: runtime_routines.RuntimeRoutine)
 
 type ConstantOutcome =
@@ -99,11 +104,13 @@ fn describe_outcome(inputs: compilation.RunInputs, constant: identity.Definition
 type Contribution(
   origins: List[(symbol.Symbol, Origin)],
   fragments: List[object.Fragment],
+  texts: List[String],
   requests: List[Item],
   tables: List[method_tables_module.Table],
   called: List[identity.DefinitionId.Capability],
   c_functions: List[identity.DefinitionId],
   failures: List[Failure],
+  unit_writes: List[compiled_unit.UnitWrite],
 )
 
 type Draft(functions: List[LoweredFunction], contribution: Contribution)
@@ -111,7 +118,9 @@ type Draft(functions: List[LoweredFunction], contribution: Contribution)
 fn Draft.empty() -> Draft {
   Draft(
     functions: [],
-    contribution: Contribution(origins: [], fragments: [], requests: [], tables: [], called: [], c_functions: [], failures: []),
+    contribution: Contribution(
+      origins: [], fragments: [], texts: [], requests: [], tables: [], called: [], c_functions: [], failures: [], unit_writes: [],
+    ),
   )
 }
 
@@ -128,12 +137,19 @@ fn Draft.add_function(mut self, symbol: symbol.Symbol, origin: own Origin, funct
   }
 }
 
-fn Draft.add_lowered(mut self, provenance: own Provenance, name: own String, lowered: own lowered.Lowered) {
+fn Draft.add_lowered(
+  mut self, shapes: shapes.Shapes, provenance: own Provenance, name: own String, lowered: own lowered.Lowered,
+)
+  can panic
+{
   let (symbol, function, texts, generated: requested, routines, called, ..) = own lowered
   mut self.contribution.called.append(own called)
   for item in own requested { mut self.contribution.requests.push(Item.Generated(own item)) }
-  for routine in own routines { mut self.contribution.requests.push(Item.Structural(own routine)) }
-  for text in texts.contents() { mut self.contribution.fragments.push(data.render_text(text)) }
+  for routine in own routines { mut self.contribution.requests.push(Item.Structural(compiled_unit.to_stored(routine, shapes))) }
+  for text in texts.contents() {
+    mut self.contribution.texts.push(copy text)
+    mut self.contribution.fragments.push(data.render_text(text))
+  }
   mut self.add_function(symbol, Origin(own name, own provenance), own function)
 }
 
@@ -190,17 +206,15 @@ fn name_generated(definitions: core.Program, item: generated.Generated) -> Strin
 }
 
 fn Draft.lower_structural(
-  mut self, shapes: shapes.Shapes, callees: callable_table.CallableTable, routine: backend_callee.Routine, system: system.System,
+  mut self, shapes: shapes.Shapes, callees: callable_table.CallableTable, routine: compiled_unit.StoredRoutine, system: system.System,
 )
   can panic, run_forever
 {
-  let lowered = structural_routines.lower_structural(shapes, callees, routine, system)
+  let resolved = routine.to_routine(shapes)
+  let lowered = structural_routines.lower_structural(shapes, callees, resolved, system)
   let (symbol, function, routines) = own lowered
-  for next in own routines { mut self.contribution.requests.push(Item.Structural(own next)) }
-  let definition: identity.DefinitionId = match routine.find_definition(shapes) {
-    Some(named) => named
-    None => entries.initialize_seed
-  }
+  for next in own routines { mut self.contribution.requests.push(Item.Structural(compiled_unit.to_stored(next, shapes))) }
+  let definition = routine.owner()
   if routine.operation is Drop && definition is Type(_)
     && shapes.definitions.types.get(definition) is Some((shape: Foreign(resource), ..)) && !foreign.is_library(resource.header)
   {
@@ -248,7 +262,7 @@ fn Draft.lower_generated(
     UnfinishedConstant(constant) => {
       let Some(Todo(definition, node)) = evaluate(constant) else { panic("a finished constant reaches a todo") }
       let lowered = entries.lower_unfinished_constant(callees, name)
-      mut self.add_lowered(Provenance.Written(definition, sites: lowered.site_table, nodes: [node]), own shown, own lowered)
+      mut self.add_lowered(shapes, Provenance.Written(definition, sites: lowered.site_table, nodes: [node]), own shown, own lowered)
       return Ok(Unit)
     }
     MethodTable(provision) => {
@@ -282,7 +296,7 @@ fn Draft.lower_generated(
       shapes, callees, dispatch, sinks, name, capability,
     )
   }
-  mut self.add_lowered(Provenance.Wrapper(definition: find_wrapped(item)), own shown, own lowered)
+  mut self.add_lowered(shapes, Provenance.Wrapper(definition: find_wrapped(item)), own shown, own lowered)
   Ok(Unit)
 }
 
@@ -300,11 +314,11 @@ fn Draft.add_entries(
   if started is Reactor(library) {
     for handle in library.handles {
       let lowered = entries.lower_drop(shapes, callees, handle)
-      mut self.add_lowered(Provenance.Wrapper(definition: handle.definition), handle.drop_name(), own lowered)
+      mut self.add_lowered(shapes, Provenance.Wrapper(definition: handle.definition), handle.drop_name(), own lowered)
     }
     for entry in library.exports {
       let lowered = entries.lower_export(shapes, callees, entry)
-      mut self.add_lowered(Provenance.Wrapper(definition: entry.function), copy entry.name, own lowered)
+      mut self.add_lowered(shapes, Provenance.Wrapper(definition: entry.function), copy entry.name, own lowered)
     }
     return
   }
@@ -317,7 +331,7 @@ fn Draft.add_entries(
     mut self.functions.push(LoweredFunction(symbol: runtime_routines.find_start(started, system), own origin, own function))
   }
   let lowered = entries.lower_main(shapes, callees, main)
-  mut self.add_lowered(Provenance.Wrapper(definition: main), "runtime.run_program", own lowered)
+  mut self.add_lowered(shapes, Provenance.Wrapper(definition: main), "runtime.run_program", own lowered)
   if started is Tests(tests, time_limit) {
     let rows = tests.map(fn(test) {
       statics.TestRow(test, name: definitions.show(test), group: find_group(definitions, test))
@@ -332,7 +346,7 @@ fn Draft.close_seeds(mut self, shapes: shapes.Shapes, callees: callable_table.Ca
   let item = generated.Generated.SeedInitializer
   let shown = name_generated(shapes.definitions, item)
   let lowered = entries.lower_unread_seeds(callees)
-  mut self.add_lowered(Provenance.Wrapper(definition: find_main(started)), own shown, own lowered)
+  mut self.add_lowered(shapes, Provenance.Wrapper(definition: find_main(started)), own shown, own lowered)
 }
 
 fn find_main(started: entry_points.Entries) -> identity.DefinitionId {
@@ -359,6 +373,19 @@ type Input(
   evaluate: view fn(identity.DefinitionId) -> Option[ConstantOutcome],
 )
 
+type CacheConfig[Code: Storable](
+  cache: view compiled_unit.UnitCache[Code],
+  sinks_digest: Array[UInt8, 32],
+  concrete_digest: List[UInt8],
+)
+
+type UnitMeta(
+  key: compiled_unit.StoredKey,
+  digest: List[UInt8],
+  references: List[specialization.Instance],
+  facts: Option[instance_facts.InstanceFacts],
+)
+
 fn collect_functions(value: constant_value.ConstantValue, functions: mut List[specialization.Instance])
   can run_forever
 {
@@ -371,19 +398,80 @@ fn collect_functions(value: constant_value.ConstantValue, functions: mut List[sp
 }
 
 type Body[Info] =
-  | Checked(instance: specialization.Instance, graph: mir.CheckedGraph, info: Info)
-  | Foreign(instance: specialization.Instance)
+  | Checked(instance: specialization.Instance, graph: mir.CheckedGraph, info: Info, references: List[specialization.Instance], unit: Option[UnitMeta])
+  | Foreign(instance: specialization.Instance, unit: Option[UnitMeta])
 
-type Worker(number: UInt64, listing: mentions.Listing, requested: Set[specialization.Instance])
+type DecodedHit[Code: Storable](
+  functions: List[(symbol.Symbol, Code)],
+  origins: List[(symbol.Symbol, Origin)],
+  fragments: List[object.Fragment],
+  requests: List[Item],
+  called: List[identity.DefinitionId.Capability],
+  c_functions: List[identity.DefinitionId],
+  references: List[specialization.Instance],
+  facts: Option[instance_facts.InstanceFacts],
+)
 
-type Reached(
+type HitOutcome[Code: Storable] =
+  | Hit(decoded: DecodedHit[Code])
+  | MissingFacts
+  | Corrupt
+
+fn decode_hit[Code: Storable](
+  unit_cache: compiled_unit.UnitCache[Code],
+  stored: compiled_unit.StoredUnit,
+  require_facts: Bool,
+) -> HitOutcome[Code]
+  can panic
+{
+  let Some(unit) = compiled_unit.decode_unit(stored.unit) else { return HitOutcome.Corrupt }
+  if require_facts && unit.facts is None { return HitOutcome.MissingFacts }
+  var functions: List[(symbol.Symbol, Code)] = List.with_capacity(unit.parts.length())
+  var origins: List[(symbol.Symbol, Origin)] = List.with_capacity(unit.parts.length())
+  for part in own unit.parts {
+    let Some(fragment) = object.Fragment.decode(part.fragment) else { return HitOutcome.Corrupt }
+    mut functions.push((part.symbol, (unit_cache.from_fragment)(own fragment)))
+    mut origins.push((part.symbol, Origin(name: own part.name, provenance: own part.provenance)))
+  }
+  var fragments: List[object.Fragment] = List.with_capacity(unit.texts.length())
+  for text in unit.texts { mut fragments.push(data.render_text(text)) }
+  var requests: List[Item] = List.with_capacity(unit.generated.length() + unit.routines.length())
+  for item in own unit.generated { mut requests.push(Item.Generated(own item)) }
+  for routine in own unit.routines { mut requests.push(Item.Structural(own routine)) }
+  HitOutcome.Hit(DecodedHit(
+    own functions, own origins, own fragments, own requests,
+    called: own unit.called, c_functions: own unit.c_functions, references: own unit.references, facts: own unit.facts,
+  ))
+}
+
+fn DecodedHit[Code: Storable].into_lowered(own self) -> Lowered[Code] {
+  let (functions, origins, fragments, requests, called, c_functions, ..) = own self
+  Lowered(
+    own functions,
+    contribution: Contribution(
+      own origins, own fragments, texts: [], own requests, tables: [], own called, own c_functions, failures: [], unit_writes: [],
+    ),
+  )
+}
+
+type Worker(
+  number: UInt64,
+  listing: mentions.Listing,
+  requested: Set[specialization.Instance],
+  digests: compiled_unit.DigestCache,
+)
+
+type Reached[Code: Storable](
   body: Option[Body[mentions.GraphTypes]],
+  hit: Option[DecodedHit[Code]],
   references: List[specialization.Instance],
   signature: Option[(specialization.Instance, mentions.SignatureTypes)],
   facts: Option[instance_facts.InstanceFacts],
 )
 
-fn Reached.nothing() -> Reached { Reached(body: None, references: [], signature: None, facts: None) }
+fn Reached[Code: Storable].nothing() -> Reached[Code] {
+  Reached(body: None, hit: None, references: [], signature: None, facts: None)
+}
 
 fn Worker.list_new(mut self, definitions: core.Program, requested: List[specialization.Instance]) -> List[specialization.Instance]
   can panic
@@ -396,19 +484,23 @@ fn Worker.list_new(mut self, definitions: core.Program, requested: List[speciali
   own added
 }
 
-fn Reached.reach_constant(mut self, worker: mut Worker, input: Input, constant: identity.DefinitionId.Constant)
+fn Reached[Code: Storable].reach_constant(
+  mut self, worker: mut Worker, input: Input, constant: identity.DefinitionId.Constant, has_cache: Bool,
+)
   can panic, run_forever
 {
   var functions: List[specialization.Instance] = []
   if (input.evaluate)(constant) is Some(Value(value)) {
     collect_functions(value, mut functions)
   }
-  mut worker.listing.add_constant(constant)
+  if !has_cache { mut worker.listing.add_constant(constant) }
   if input.collect_facts { self.facts = Some(instance_facts.InstanceFacts.of_constant(constant, functions)) }
   self.references = mut worker.list_new(input.definitions, functions)
 }
 
-fn Reached.reach_body(mut self, worker: mut Worker, input: Input, instance: own specialization.Instance) -> Result[Unit, Failure]
+fn Reached[Code: Storable].reach_body(
+  mut self, worker: mut Worker, input: Input, instance: own specialization.Instance, unit: own Option[(compiled_unit.StoredKey, List[UInt8])],
+) -> Result[Unit, Failure]
   can panic, run_forever
 {
   let definitions = input.definitions
@@ -423,39 +515,70 @@ fn Reached.reach_body(mut self, worker: mut Worker, input: Input, instance: own 
       return Err(Failure.Unevaluated(constant: reference.definition, reason: copy reason))
     }
   }
-  self.references = mut worker.list_new(definitions, references)
+  let canonical_references = references.map(fn(reference) { specialization.canonicalize(definitions, reference) })
+  self.references = mut worker.list_new(definitions, canonical_references)
   let types = mut worker.listing.add_graph(definitions, checked.graph())
-  self.body = Some(Body.Checked(own instance, graph: own checked, info: own types))
+  let meta = match own unit {
+    Some((key, digest)) => Some(UnitMeta(key, own digest, references: copy canonical_references, facts: copy self.facts))
+    None => None
+  }
+  self.body = Some(Body.Checked(own instance, graph: own checked, info: own types, references: own canonical_references, unit: own meta))
   Ok(Unit)
 }
 
-fn Reached.reach_instance(mut self, worker: mut Worker, input: Input, instance: own specialization.Instance) -> Result[Unit, Failure]
+fn Reached[Code: Storable].reach_instance(
+  mut self, worker: mut Worker, input: Input, cached: Option[CacheConfig[Code]], instance: own specialization.Instance,
+) -> Result[Unit, Failure]
   can panic, run_forever
 {
   if instance.definition is Constant(_) {
-    mut self.reach_constant(mut worker, input, instance.definition)
+    mut self.reach_constant(mut worker, input, instance.definition, has_cache: cached is Some(_))
     return Ok(Unit)
+  }
+  let is_foreign = instance.definition is Function(_)
+    && input.definitions.functions.get(instance.definition) is Some((kind: Foreign(_), ..))
+  var unit: Option[(compiled_unit.StoredKey, List[UInt8])] = None
+  if cached is Some(config) {
+    let sym = callables.instance_symbol(instance)
+    let key = compiled_unit.StoredKey(owner: instance.definition.stable_key(), function: sym)
+    let digest = mut worker.digests.instance_digest(
+      input.definitions, config.cache.target_digest, config.sinks_digest, config.concrete_digest, instance, is_foreign,
+    )
+    if config.cache.stored.get(key) is Some(stored) && stored.digest == digest {
+      match own decode_hit(config.cache, stored, require_facts: input.collect_facts && !is_foreign) {
+        Hit(decoded) => {
+          self.references = mut worker.list_new(input.definitions, decoded.references)
+          self.hit = Some(own decoded)
+          return Ok(Unit)
+        }
+        Corrupt => return Err(Failure.Corrupt(sym))
+        MissingFacts => {}
+      }
+    }
+    unit = Some((key, own digest))
   }
   mut worker.listing.add_called(copy instance)
   self.signature = Some((copy instance, mut worker.listing.add_signature(callable.of_instance(input.definitions, instance))))
-  if instance.definition is Function(_) && input.definitions.functions.get(instance.definition) is Some((kind: Foreign(_), ..)) {
-    self.body = Some(Body.Foreign(own instance))
+  if is_foreign {
+    let meta = (own unit).map(fn((key, digest)) { UnitMeta(key, own digest, references: [], facts: None) })
+    self.body = Some(Body.Foreign(own instance, unit: own meta))
     return Ok(Unit)
   }
-  mut self.reach_body(mut worker, input, own instance)
+  mut self.reach_body(mut worker, input, own instance, own unit)
 }
 
-type Learned(
+type Learned[Code: Storable](
   worker: UInt64,
   listed_before: UInt64,
   news: mentions.News,
   body: Option[Body[mentions.GraphTypes]],
+  hit: Option[DecodedHit[Code]],
   signature: Option[(specialization.Instance, mentions.SignatureTypes)],
   facts: Option[instance_facts.InstanceFacts],
   outcome: Result[Unit, Failure],
 )
 
-type Finished(references: List[specialization.Instance], learned: Learned)
+type Finished[Code: Storable](references: List[specialization.Instance], learned: Learned[Code])
 
 let waiting_batches: UInt64 = 1024
 
@@ -463,20 +586,26 @@ fn resolve_body(body: own Body[mentions.GraphTypes], ids: List[tables.Id[shapes.
   can panic
 {
   match own body {
-    Checked(instance, graph, info: types) => Body.Checked(own instance, own graph, info: own types.resolve(ids))
-    Foreign(instance) => Body.Foreign(own instance)
+    Checked(instance, graph, info: types, references, unit) =>
+      Body.Checked(own instance, own graph, info: own types.resolve(ids), own references, own unit)
+    Foreign(instance, unit) => Body.Foreign(own instance, own unit)
   }
 }
 
-type ReachedProgram(
+type ReachedState[Code: Storable](
   shapes: shapes.ShapeTable,
-  callees: callable_table.CallableTable,
+  functions: Set[specialization.Instance],
+  methods: Set[identity.DefinitionId.Capability],
+  instances: Map[specialization.Instance, callables.Declared],
   bodies: List[Body[mentions.GraphShapes]],
+  hits: List[DecodedHit[Code]],
   facts: List[instance_facts.InstanceFacts],
   failures: List[Failure],
 )
 
-fn list_providers(definitions: core.Program, roots: List[specialization.Instance]) -> Set[types.Type]
+fn list_providers(
+  definitions: core.Program, roots: List[specialization.Instance], methods: mut Set[identity.DefinitionId.Capability],
+) -> Set[types.Type]
   can panic, run_forever
 {
   var providers: Set[types.Type] = []
@@ -484,7 +613,10 @@ fn list_providers(definitions: core.Program, roots: List[specialization.Instance
     if root.definition is Constant(_) { continue }
     let written = callable.of_instance(definitions, specialization.canonicalize(definitions, root))
     for provision in callable.list_default_provisions(definitions, written.uses) {
-      for method in provision.methods { mut providers.insert(mentions.find_provider_type(definitions, method)) }
+      for method in provision.methods {
+        mut providers.insert(mentions.find_provider_type(definitions, method))
+        mut methods.insert(method.capability)
+      }
     }
   }
   own providers
@@ -516,7 +648,9 @@ fn describe_callees(
   ))
 }
 
-fn reach_program(input: Input, roots: List[specialization.Instance], worker_count: UInt64) -> ReachedProgram
+fn reach_program[Code: Storable](
+  input: Input, cached: Option[CacheConfig[Code]], roots: List[specialization.Instance], worker_count: UInt64,
+) -> ReachedState[Code]
   can panic, run_forever, tasks.Run
 {
   let definitions = input.definitions
@@ -527,37 +661,30 @@ fn reach_program(input: Input, roots: List[specialization.Instance], worker_coun
   var methods: Set[identity.DefinitionId.Capability] = []
   var instances: Map[specialization.Instance, callables.Declared] = [:]
   var bodies: List[Body[mentions.GraphShapes]] = []
+  var hits: List[DecodedHit[Code]] = []
   var facts: List[instance_facts.InstanceFacts] = []
   var failures: List[Failure] = []
-  let mentioned = mention_roots(definitions, roots)
-  let news = mentioned.list_news(mentions.Listing.empty().lengths())
-  let (functions: root_functions, methods: root_methods, ..) = own news
-  for instance in own root_functions { mut functions.insert(own instance) }
-  for capability in own root_methods { mut methods.insert(own capability) }
-  var called: List[callable_table.Called] = []
-  for type in own list_providers(definitions, roots) {
-    let shape = mut known.add(definitions, type)
-    mut called.push(callable_table.Called.Provider(own type, shape))
-  }
   schedule.hand_on(
     waiting_batches,
-    produce: fn(handed: tasks.Channel[List[Learned]]) {
+    produce: fn(handed: tasks.Channel[List[Learned[Code]]]) {
       schedule.run_closure(
         roots.map(fn(root) { specialization.canonicalize(definitions, root) }), workers,
-        start: fn(number) { Worker(number, listing: mentions.Listing.empty(), requested: []) },
+        start: fn(number) {
+          Worker(number, listing: mentions.Listing.empty(), requested: [], digests: compiled_unit.DigestCache.empty())
+        },
         work: fn(worker: mut Worker, instance) {
           let lengths = worker.listing.lengths()
-          var reached = Reached.nothing()
-          let outcome = mut reached.reach_instance(mut worker, input, own instance)
-          let (body, references, signature, facts: described) = own reached
+          var reached = Reached[Code].nothing()
+          let outcome = mut reached.reach_instance(mut worker, input, cached, own instance)
+          let (body, hit, references, signature, facts: described) = own reached
           Finished(own references, learned: Learned(
             worker: worker.number, listed_before: lengths.types, news: worker.listing.list_news(lengths),
-            own body, own signature, facts: own described, own outcome,
+            own body, own hit, own signature, facts: own described, own outcome,
           ))
         },
         absorb: fn(finished) {
           var requested: List[specialization.Instance] = []
-          var batch: List[Learned] = List.with_capacity(finished.length())
+          var batch: List[Learned[Code]] = List.with_capacity(finished.length())
           for (references, learned) in own finished {
             mut requested.append(own references)
             mut batch.push(own learned)
@@ -567,12 +694,16 @@ fn reach_program(input: Input, roots: List[specialization.Instance], worker_coun
         },
       )
     },
-    consume: fn(batch) modifies known, ids, functions, methods, instances, bodies, facts, failures {
+    consume: fn(batch) modifies known, ids, functions, methods, instances, bodies, hits, facts, failures {
       for learned in own batch {
-        let (worker, listed_before, news, body, signature, facts: described, outcome) = own learned
+        let (worker, listed_before, news, body, hit, signature, facts: described, outcome) = own learned
         let (types: new_types, functions: new_functions, methods: new_methods, constants: new_constants) = own news
         if ids[worker].length() != listed_before { panic("the outputs of a worker are absorbed in another order than its work") }
         if own outcome is Err(failure) { mut failures.push(own failure) }
+        if own hit is Some(decoded) {
+          mut hits.push(own decoded)
+          continue
+        }
         for type in new_types { mut ids[worker].push(mut known.add(definitions, type)) }
         for constant in new_constants { mut known.add_constant(definitions, constant) }
         for instance in own new_functions { mut functions.insert(own instance) }
@@ -583,13 +714,7 @@ fn reach_program(input: Input, roots: List[specialization.Instance], worker_coun
       }
     },
   )
-  for capability in own methods {
-    let written = callable.of_instance(definitions, specialization.root(capability))
-    mut called.push(callable_table.Called.Method(own capability, declared: callables.declare(mut known, definitions, own written)))
-  }
-  mut called.append(callable_table.declare_closures(mut known, definitions))
-  let callees = describe_callees(shapes.Shapes(definitions, known), instances, own functions, own called, workers)
-  ReachedProgram(shapes: own known, own callees, own bodies, own facts, own failures)
+  ReachedState(shapes: own known, own functions, own methods, own instances, own bodies, own hits, own facts, own failures)
 }
 
 type Lowering(
@@ -601,27 +726,30 @@ type Lowering(
   evaluate: view fn(identity.DefinitionId) -> Option[ConstantOutcome],
 )
 
-fn Draft.lower_body(mut self, lowering: Lowering, body: own Body[mentions.GraphShapes]) -> Result[Unit, Failure]
+fn Draft.lower_body(mut self, lowering: Lowering, body: own Body[mentions.GraphShapes]) -> (Result[Unit, Failure], Option[UnitMeta])
   can panic, run_forever
 {
   let (system, shapes, callees, dispatch, sinks, evaluate) = lowering
   let definitions = shapes.definitions
   match own body {
-    Foreign(instance) => {
+    Foreign(instance, unit) => {
       let declared = if instance.definition is Function(_) { definitions.functions.get(instance.definition) } else { None }
       let Some(function) = declared else { panic("a foreign function has no declaration") }
       let Foreign(binding) = function.kind else { panic("a foreign function has a body") }
       let lowered = match foreign.read_source(binding.header).expect("a foreign function names no source") {
-        Library(library) => library_functions.lower(shapes, callees, instance, function, binding, library, system)
-          .ok_or(Failure.Unavailable(function: instance.definition, system: copy system))?
+        Library(library) => match library_functions.lower(shapes, callees, instance, function, binding, library, system) {
+          Some(lowered) => own lowered
+          None => return (Err(Failure.Unavailable(function: instance.definition, system: copy system)), None)
+        }
         Companion | Header(_) => {
           mut self.contribution.c_functions.push(instance.definition)
           foreign_functions.lower_foreign(shapes, callees, instance, function, binding)
         }
       }
-      mut self.add_lowered(Provenance.Wrapper(definition: instance.definition), definitions.show(instance.definition), own lowered)
+      mut self.add_lowered(shapes, Provenance.Wrapper(definition: instance.definition), definitions.show(instance.definition), own lowered)
+      (Ok(Unit), own unit)
     }
-    Checked(instance, graph, info: graph_shapes) => {
+    Checked(instance, graph, info: graph_shapes, unit, ..) => {
       let find_constant = fn(constant: identity.DefinitionId.Constant) {
         match evaluate(constant) {
           Some(Value(value, ..)) => Some(value)
@@ -631,37 +759,80 @@ fn Draft.lower_body(mut self, lowering: Lowering, body: own Body[mentions.GraphS
       let shown = definitions.show(instance.definition)
       let parts = bodies.lower_graph(shapes, callees, dispatch, sinks, instance, graph, graph_shapes, find_constant)
       for part in own parts {
-        mut self.add_lowered(Provenance.Written(definition: instance.definition, sites: part.site_table, nodes: copy part.positions), copy shown, own part)
+        mut self.add_lowered(shapes, Provenance.Written(definition: instance.definition, sites: part.site_table, nodes: copy part.positions), copy shown, own part)
       }
+      (Ok(Unit), own unit)
     }
   }
-  Ok(Unit)
 }
 
 fn Body[Info].weigh(self) -> UInt64 {
   match self {
     Checked(graph, ..) => graph.graph().root.blocks.length()
-    Foreign(_) => 1
+    Foreign(..) => 1
   }
 }
 
 type Lowered[Code: Storable](functions: List[(symbol.Symbol, Code)], contribution: Contribution)
 
 fn Draft.finish[Code: Storable](
-  own self, outcome: own Result[Unit, Failure], verify_declared: Bool, generate: (fn(own LoweredFunction) -> Code can panic, run_forever),
+  own self,
+  outcome: own Result[Unit, Failure],
+  unit: own Option[UnitMeta],
+  cached: Option[CacheConfig[Code]],
+  verify_declared: Bool,
+  generate: (fn(own LoweredFunction) -> Code can panic, run_forever),
 ) -> Lowered[Code]
   can panic, run_forever
 {
   var (functions: drafted, contribution) = own self
   if own outcome is Err(failure) { mut contribution.failures.push(own failure) }
   var functions: List[(symbol.Symbol, Code)] = List.with_capacity(drafted.length())
+  var compiled_parts: List[compiled_unit.CompiledPart] = []
+  var all_compiled = cached is Some(_) && unit is Some(_) && contribution.failures.is_empty() && !drafted.is_empty()
   for function in own drafted {
     if verify_declared && emission.verify_declared(function.function, function.symbol) is Err(error) {
       mut contribution.failures.push(Failure.Refused(function: own function.origin.name, own error))
+      all_compiled = false
       continue
     }
-    mut contribution.origins.push((function.symbol, copy function.origin))
-    mut functions.push((function.symbol, generate(own function)))
+    let sym = function.symbol
+    let origin = copy function.origin
+    let code = generate(own function)
+    if all_compiled && cached is Some(config) {
+      match (config.cache.to_fragment)(code) {
+        Some(fragment) => mut compiled_parts.push(compiled_unit.CompiledPart(
+          symbol: sym, name: copy origin.name, provenance: copy origin.provenance, own fragment,
+        ))
+        None => all_compiled = false
+      }
+    }
+    mut contribution.origins.push((sym, own origin))
+    mut functions.push((sym, own code))
+  }
+  if all_compiled && own unit is Some((key, digest, references, facts)) {
+    var requested_generated: List[generated.Generated] = []
+    var requested_routines: List[compiled_unit.StoredRoutine] = []
+    for request in contribution.requests {
+      match request {
+        Generated(item) => mut requested_generated.push(copy item)
+        Structural(routine) => mut requested_routines.push(copy routine)
+        Runtime(_) => {}
+      }
+    }
+    let compiled = compiled_unit.CompiledUnit(
+      parts: own compiled_parts,
+      own references,
+      texts: copy contribution.texts,
+      generated: own requested_generated,
+      routines: own requested_routines,
+      called: copy contribution.called,
+      c_functions: copy contribution.c_functions,
+      own facts,
+    )
+    mut contribution.unit_writes.push(compiled_unit.UnitWrite(
+      owner: key.owner, symbol: key.function, own digest, unit: binary.encode(compiled),
+    ))
   }
   Lowered(own functions, own contribution)
 }
@@ -684,8 +855,111 @@ fn Draft.lower_item(mut self, lowering: Lowering, item: Item) -> Result[Unit, Fa
   }
 }
 
+fn find_item_cache_entry[Code: Storable](
+  definitions: core.Program,
+  digests: mut compiled_unit.DigestCache,
+  config: CacheConfig[Code],
+  item: Item,
+) -> Option[(compiled_unit.StoredKey, List[UInt8])]
+  can panic, run_forever
+{
+  match item {
+    Runtime(routine) => Some((
+      compiled_unit.StoredKey(owner: routine.owner.stable_key(), function: routines.routine_symbol(routine.routine)),
+      compiled_unit.runtime_digest(config.cache.target_digest, routine),
+    ))
+    Structural(routine) => Some((
+      compiled_unit.StoredKey(owner: routine.owner().stable_key(), function: routine.symbol()),
+      mut digests.structural_digest(definitions, config.cache.target_digest, routine),
+    ))
+    Generated(requested) => mut digests.generated_cache_entry(
+      definitions, config.cache.target_digest, config.sinks_digest, requested,
+    )
+  }
+}
+
+type ResolvedItem[Code: Storable] =
+  | Hit(decoded: DecodedHit[Code])
+  | Table(table: method_tables_module.Table)
+  | Static(rendered: statics.RenderedStatic)
+  | Missed(item: Item)
+  | Corrupt(symbol: symbol.Symbol)
+  | Done
+
+fn resolve_cached_item[Code: Storable](
+  definitions: core.Program,
+  dispatch: callable.Dispatch,
+  digests: mut compiled_unit.DigestCache,
+  config: CacheConfig[Code],
+  item: own Item,
+) -> ResolvedItem[Code]
+  can panic, run_forever
+{
+  match item {
+    Generated(MethodTable(provision)) => {
+      if dispatch.find_only(provision.slot) is Some(only) && only != provision {
+        panic("a program provides a capability by a method that its calls do not expect")
+      }
+      return ResolvedItem.Table(generated.Generated.MethodTable(copy provision))
+    }
+    Generated(LockedTable(slot)) => {
+      if dispatch.find_only(slot) is Some(_) {
+        panic("a program locks a capability that its calls reach without the lock")
+      }
+      return ResolvedItem.Table(generated.Generated.LockedTable(slot))
+    }
+    Generated(SinkSlot(capability)) =>
+      return ResolvedItem.Static(statics.render_sink_slot(generated.Generated.SinkSlot(capability).symbol()))
+    Generated(TestIndex(_)) => return ResolvedItem.Done
+    _ => {}
+  }
+  let Some((key, digest)) = find_item_cache_entry(definitions, mut digests, config, item) else {
+    return ResolvedItem.Missed(own item)
+  }
+  if config.cache.stored.get(key) is Some(stored) && stored.digest == digest {
+    return match own decode_hit(config.cache, stored, require_facts: false) {
+      Hit(decoded) => ResolvedItem.Hit(own decoded)
+      Corrupt => ResolvedItem.Corrupt(key.function)
+      MissingFacts => ResolvedItem.Missed(own item)
+    }
+  }
+  ResolvedItem.Missed(own item)
+}
+
+fn lower_or_reuse_item[Code: Storable](
+  lowering: Lowering,
+  digests: mut compiled_unit.DigestCache,
+  cached: Option[CacheConfig[Code]],
+  verify_declared: Bool,
+  generate: (fn(own LoweredFunction) -> Code can panic, run_forever),
+  item: Item,
+) -> Lowered[Code]
+  can panic, run_forever
+{
+  var meta: Option[UnitMeta] = None
+  if cached is Some(config)
+    && find_item_cache_entry(lowering.shapes.definitions, mut digests, config, item) is Some((key, digest))
+  {
+    if config.cache.stored.get(key) is Some(stored) && stored.digest == digest {
+      match own decode_hit(config.cache, stored, require_facts: false) {
+        Hit(decoded) => return (own decoded).into_lowered()
+        Corrupt => {
+          var draft = Draft.empty()
+          return (own draft).finish(Err(Failure.Corrupt(key.function)), None, cached, verify_declared, generate)
+        }
+        MissingFacts => {}
+      }
+    }
+    meta = Some(UnitMeta(key, own digest, references: [], facts: None))
+  }
+  var draft = Draft.empty()
+  let outcome = mut draft.lower_item(lowering, item)
+  (own draft).finish(own outcome, own meta, cached, verify_declared, generate)
+}
+
 fn run_draft[Input, Code: Storable](
   input: own Input,
+  cached: Option[CacheConfig[Code]],
   verify_declared: Bool,
   generate: (fn(own LoweredFunction) -> Code can panic, run_forever),
   build: (fn(mut Draft, own Input) -> Result[Unit, Failure] can panic, run_forever),
@@ -694,7 +968,7 @@ fn run_draft[Input, Code: Storable](
 {
   var draft = Draft.empty()
   let outcome = build(mut draft, own input)
-  (own draft).finish(own outcome, verify_declared, generate)
+  (own draft).finish(own outcome, None, cached, verify_declared, generate)
 }
 
 fn LoweredProgram[Code: Storable].absorb(
@@ -705,17 +979,37 @@ fn LoweredProgram[Code: Storable].absorb(
   can panic
 {
   let (functions, contribution) = own lowered
-  let (origins, fragments, requests, tables: provided, called, c_functions, failures) = own contribution
+  let (origins, fragments, requests, tables: provided, called, c_functions, failures, unit_writes, ..) = own contribution
   for (name, code) in own functions { mut self.functions.insert(own name, own code) }
   for (name, origin) in own origins { mut self.origins.insert(own name, own origin) }
   for fragment in own fragments { mut self.fragments.insert(copy fragment.symbol, own fragment) }
   mut self.c_functions.append(own c_functions)
   mut self.failures.append(own failures)
+  mut self.unit_writes.append(own unit_writes)
   var requested = own requests
   let entries = mut tables.connect(own provided, called)
   for entry in own entries {
     mut requested.push(Item.Generated(own entry))
   }
+  own requested
+}
+
+fn LoweredProgram[Code: Storable].absorb_hit(
+  mut self,
+  tables: mut method_tables_module.MethodTables,
+  hit: own DecodedHit[Code],
+) -> List[Item]
+  can panic
+{
+  let (functions, origins, fragments, requests, called, c_functions, facts, ..) = own hit
+  for (name, code) in own functions { mut self.functions.insert(own name, own code) }
+  for (name, origin) in own origins { mut self.origins.insert(own name, own origin) }
+  for fragment in own fragments { mut self.fragments.insert(copy fragment.symbol, own fragment) }
+  mut self.c_functions.append(own c_functions)
+  if own facts is Some(fact) { mut self.facts.push(own fact) }
+  var requested = own requests
+  let entries = mut tables.connect([], called)
+  for entry in own entries { mut requested.push(Item.Generated(own entry)) }
   own requested
 }
 
@@ -738,6 +1032,50 @@ fn list_unfinished_constants(
   own unfinished
 }
 
+fn prepare_missed_items(
+  definitions: core.Program,
+  evaluate: fn(identity.DefinitionId) -> Option[ConstantOutcome],
+  known: mut shapes.ShapeTable,
+  functions: mut Set[specialization.Instance],
+  methods: mut Set[identity.DefinitionId.Capability],
+  missed_items: List[Item],
+)
+  can panic, run_forever
+{
+  for item in missed_items {
+    match item {
+      Structural(routine) => { let _ = mut known.add(definitions, copy routine.holder_type()) }
+      Generated(Constant(constant)) => {
+        mut known.add_constant(definitions, constant)
+        if evaluate(constant) is Some(Value(value)) {
+          var referenced: List[specialization.Instance] = []
+          collect_functions(value, mut referenced)
+          for function in own referenced { mut functions.insert(specialization.canonicalize(definitions, function)) }
+        }
+      }
+      Generated(Array(type, ..) | StaticMemory(type) | Literal(type, ..)) => { let _ = mut known.add(definitions, type) }
+      Generated(Adapter(instance, function_type)) => {
+        mut functions.insert(copy instance)
+        let _ = mut known.add(definitions, types.Type.Function(copy function_type))
+      }
+      Generated(CallbackEntry(function_type, ..)) => {
+        let _ = mut known.add(definitions, types.Type.Function(copy function_type))
+      }
+      Generated(MethodEntry(provision, capability)) => {
+        mut methods.insert(capability)
+        if provision.find_method(capability) is Some(provided) {
+          mut functions.insert(specialization.instantiate(definition: provided.method, arguments: copy provided.substitution))
+        }
+      }
+      Generated(LockedEntry(capability)) => mut methods.insert(capability)
+      Generated(SeedInitializer) => mut functions.insert(specialization.root(entries.initialize_seed))
+      Generated(TestEntry(test)) => mut functions.insert(specialization.root(test))
+      Generated(GroupEntry(group)) => mut functions.insert(specialization.root(group))
+      _ => {}
+    }
+  }
+}
+
 public fn lower[Code: Storable](
   inputs: compilation.RunInputs,
   start: Option[Start],
@@ -750,52 +1088,187 @@ public fn lower[Code: Storable](
 ) -> LoweredProgram[Code]
   can panic, run_forever, tasks.Run
 {
+  lower_with_cache(inputs, start, system, dispatch, collect_facts, verify_declared, worker_count, generate, cache: None)
+}
+
+public fn lower_cached[Code: Storable](
+  inputs: compilation.RunInputs,
+  start: Option[Start],
+  system: system.System,
+  dispatch: callable.Dispatch,
+  collect_facts: Bool,
+  verify_declared: Bool,
+  worker_count: UInt64,
+  cache: compiled_unit.UnitCache[Code],
+  generate: (fn(own LoweredFunction) -> Code can panic, run_forever),
+) -> LoweredProgram[Code]
+  can panic, run_forever, tasks.Run
+{
+  lower_with_cache(inputs, start, system, dispatch, collect_facts, verify_declared, worker_count, generate, cache: Some(cache))
+}
+
+fn lower_with_cache[Code: Storable](
+  inputs: compilation.RunInputs,
+  start: Option[Start],
+  system: system.System,
+  dispatch: callable.Dispatch,
+  collect_facts: Bool,
+  verify_declared: Bool,
+  worker_count: UInt64,
+  generate: (fn(own LoweredFunction) -> Code can panic, run_forever),
+  cache: Option[view compiled_unit.UnitCache[Code]],
+) -> LoweredProgram[Code]
+  can panic, run_forever, tasks.Run
+{
   let definitions = inputs.definitions
   let evaluate = fn(constant: identity.DefinitionId) { describe_outcome(inputs, constant) }
   let unfinished_constants = list_unfinished_constants(definitions, evaluate)
-  let input = Input(
-    definitions, recorded_ownership: inputs.recorded_ownership, unfinished_constants, target: find_target(system), collect_facts, evaluate,
-  )
-  let (shapes: reached_shapes, callees, bodies: reached_bodies, facts, failures) = own reach_program(input, inputs.roots, worker_count)
-  var known = own reached_shapes
-  if start is Some((entries: Reactor(library), ..)) {
-    for handle in library.handles { let _ = mut known.add(definitions, handle.type()) }
-  }
-  let shapes = shapes.Shapes(definitions, known)
   let sinks = match start {
     Some((entries: Program(main), ..)) => implementations.find_sinks(definitions, main)
     _ => callable.SinkTable.empty()
   }
-  let lowering = Lowering(system: copy system, shapes, callees, dispatch, sinks, evaluate)
+  let cached: Option[CacheConfig[Code]] = match cache {
+    Some(unit_cache) => {
+      let sinks_digest = sinks.digest()
+      let concrete = compiled_unit.concrete_digest(unit_cache.target_digest, sinks_digest)
+      Some(CacheConfig(cache: unit_cache, sinks_digest: own sinks_digest, concrete_digest: own concrete))
+    }
+    None => None
+  }
+  let input = Input(
+    definitions, recorded_ownership: inputs.recorded_ownership, unfinished_constants, target: find_target(system), collect_facts, evaluate,
+  )
+  let reached = reach_program(input, cached, inputs.roots, worker_count)
+  var (shapes: known, functions, methods, instances, bodies: reached_bodies, hits, facts, failures) = own reached
   var tables = method_tables_module.MethodTables.empty()
-  var program = LoweredProgram[Code](functions: [:], origins: [:], fragments: [:], own facts, c_functions: [], own failures)
+  var program = LoweredProgram[Code](
+    functions: [:], origins: [:], fragments: [:], own facts, c_functions: [], own failures, unit_writes: [],
+  )
   var items: List[Item] = []
+  for hit in own hits { mut items.append(mut program.absorb_hit(mut tables, own hit)) }
   if start is Some(program_start) {
-    let entry_lowered = run_draft(Unit, verify_declared, generate, fn(draft, _) {
+    for routine in runtime_routines.list_routines(program_start, system) { mut items.push(Item.Runtime(own routine)) }
+  }
+  var missed_items: List[Item] = []
+  var resolved_items: Set[Item] = []
+  if cached is Some(config) {
+    schedule.run_closure(
+      own items, worker_count,
+      start: fn(_) { compiled_unit.DigestCache.empty() },
+      work: fn(digests: mut compiled_unit.DigestCache, item) {
+        let resolved = resolve_cached_item(definitions, dispatch, mut digests, config, copy item)
+        (own item, own resolved)
+      },
+      absorb: fn(finished) modifies program, tables, missed_items, resolved_items {
+        var requested: List[Item] = []
+        for (item, resolved) in own finished {
+          match own resolved {
+            Hit(decoded) => {
+              mut resolved_items.insert(own item)
+              mut requested.append(mut program.absorb_hit(mut tables, own decoded))
+            }
+            Table(table) => {
+              mut resolved_items.insert(own item)
+              for entry in own (mut tables.connect([own table], [])) { mut requested.push(Item.Generated(own entry)) }
+            }
+            Static(rendered) => {
+              mut resolved_items.insert(own item)
+              let (fragments, generated: generated_items) = own rendered
+              for fragment in own fragments { mut program.fragments.insert(copy fragment.symbol, own fragment) }
+              for entry in own generated_items { mut requested.push(Item.Generated(own entry)) }
+            }
+            Corrupt(sym) => mut program.failures.push(Failure.Corrupt(sym))
+            Missed(missed) => mut missed_items.push(own missed)
+            Done => mut resolved_items.insert(own item)
+          }
+        }
+        own requested
+      },
+    )
+    items = own missed_items
+  }
+  let mentioned = mention_roots(definitions, inputs.roots)
+  let root_news = mentioned.list_news(mentions.Listing.empty().lengths())
+  let (functions: root_functions, methods: root_methods, ..) = own root_news
+  for instance in own root_functions { mut functions.insert(own instance) }
+  for capability in own root_methods { mut methods.insert(own capability) }
+  var called: List[callable_table.Called] = []
+  for type in own list_providers(definitions, inputs.roots, mut methods) {
+    let shape = mut known.add(definitions, type)
+    mut called.push(callable_table.Called.Provider(own type, shape))
+  }
+  if start is Some((entries: Reactor(library), ..)) {
+    for handle in library.handles { let _ = mut known.add(definitions, handle.type()) }
+  }
+  for body in reached_bodies {
+    if body is Checked(references, ..) {
+      for reference in references {
+        if reference.definition is Constant(_) { continue }
+        mut functions.insert(copy reference)
+        if reference.definition is Function(_)
+          && definitions.functions.get(reference.definition) is Some((kind: CapabilityMethod(implemented, ..), ..))
+        {
+          for capability in callable.Slot.of(implemented).list_methods() { mut methods.insert(capability) }
+        }
+      }
+    }
+  }
+  if cached is Some(_) {
+    prepare_missed_items(definitions, evaluate, mut known, mut functions, mut methods, items)
+  }
+  for instance in functions {
+    let canonical = specialization.canonicalize(definitions, instance)
+    if !instances.contains_key(canonical) {
+      let declared = callables.declare(mut known, definitions, callable.of_instance(definitions, canonical))
+      mut instances.insert(own canonical, own declared)
+    }
+  }
+  for capability in own methods {
+    let written = callable.of_instance(definitions, specialization.root(capability))
+    mut called.push(callable_table.Called.Method(own capability, declared: callables.declare(mut known, definitions, own written)))
+  }
+  mut called.append(callable_table.declare_closures(mut known, definitions))
+  let workers = ordering.max(worker_count, 1)
+  let shapes = shapes.Shapes(definitions, known)
+  let callees = describe_callees(shapes, instances, own functions, own called, workers)
+  let lowering = Lowering(system: copy system, shapes, callees, dispatch, sinks, evaluate)
+  if start is Some(program_start) {
+    let entry_lowered = run_draft(Unit, cached, verify_declared, generate, fn(draft, _) {
       mut draft.add_entries(shapes, callees, program_start.entries, system)
       Ok(Unit)
     })
-    mut items.append(mut program.absorb(mut tables, own entry_lowered))
-    for routine in runtime_routines.list_routines(program_start, system) { mut items.push(Item.Runtime(own routine)) }
+    for requested in own (mut program.absorb(mut tables, own entry_lowered)) {
+      if !resolved_items.contains(requested) { mut items.push(own requested) }
+    }
   }
   let lowered_bodies = schedule.run_each(own reached_bodies, worker_count, weigh: fn(body) { body.weigh() }, work: fn(body) {
-    run_draft(own body, verify_declared, generate, fn(draft, body) { mut draft.lower_body(lowering, own body) })
+    var draft = Draft.empty()
+    let (outcome, unit) = own (mut draft.lower_body(lowering, own body))
+    (own draft).finish(own outcome, own unit, cached, verify_declared, generate)
   })
-  for lowered in own lowered_bodies { mut items.append(mut program.absorb(mut tables, own lowered)) }
+  for lowered in own lowered_bodies {
+    for requested in own (mut program.absorb(mut tables, own lowered)) {
+      if !resolved_items.contains(requested) { mut items.push(own requested) }
+    }
+  }
   schedule.run_closure(
     own items, worker_count,
-    start: fn(_) { Unit },
-    work: fn(_: mut Unit, item) {
-      run_draft(own item, verify_declared, generate, fn(draft, item) { mut draft.lower_item(lowering, item) })
+    start: fn(_) { compiled_unit.DigestCache.empty() },
+    work: fn(digests: mut compiled_unit.DigestCache, item) {
+      lower_or_reuse_item(lowering, mut digests, cached, verify_declared, generate, item)
     },
     absorb: fn(finished) modifies program, tables {
       var requested: List[Item] = []
-      for lowered in own finished { mut requested.append(mut program.absorb(mut tables, own lowered)) }
+      for lowered in own finished {
+        for next in own (mut program.absorb(mut tables, own lowered)) {
+          if !resolved_items.contains(next) { mut requested.push(own next) }
+        }
+      }
       own requested
     },
   )
   if start is Some(program_start) && !program.functions.contains(generated.Generated.SeedInitializer.symbol()) {
-    let seed_lowered = run_draft(Unit, verify_declared, generate, fn(draft, _) {
+    let seed_lowered = run_draft(Unit, cached, verify_declared, generate, fn(draft, _) {
       mut draft.close_seeds(shapes, callees, program_start.entries)
       Ok(Unit)
     })

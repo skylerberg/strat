@@ -2,7 +2,6 @@ use backend.build
 use backend.c_objects.contents
 use backend.c_objects.resolution
 use backend.generation
-use backend.generation.stored_code
 use backend.linker
 use backend.object
 use backend.object.definitions as definitions_module
@@ -31,6 +30,7 @@ use mir.signature as callable
 use program_build.browser
 use program_build.installed
 use program_closure
+use program_closure.compiled_unit
 use program_closure.implementations as implementations_module
 use program_closure.instance_facts
 use program_closure.refusals
@@ -422,6 +422,7 @@ fn check_lowering(
       Unavailable(function, system: Wasm(_)) => mut unavailable.insert(function)
       Unavailable(function, system) => mut messages.push("`${definitions.show(function)}` requires a library unavailable on ${system.name()}")
       Refused(function, error) => mut messages.push(describe_invalid_body(function, error))
+      Corrupt(_) => return Err(Failure.Store(database.corrupt("Invalid fragment of machine code")))
     }
   }
   if messages.is_empty() { return Ok(own unavailable) }
@@ -434,6 +435,7 @@ type LoweredProgram[Code: Storable](
   origins: Map[symbol.Symbol, program_closure.Origin],
   static_data: Map[symbol.Symbol, object.Fragment],
   c_functions: List[identity.DefinitionId],
+  unit_writes: List[compiled_unit.UnitWrite],
 )
 
 type PreparedLink(
@@ -480,9 +482,9 @@ fn lower_program[Code: Storable](
   proof_graph: compilation.ProofGraph,
   target: target.Target,
   build_profile: profile.Profile,
-  verify_declared: Bool,
   worker_count: UInt64,
   generate: (fn(own program_closure.LoweredFunction) -> Code can panic, run_forever),
+  cache: Option[compiled_unit.UnitCache[Code]],
 ) -> Result[LoweredProgram[Code], Failure]
   can streams.Handles, panic, run_forever, tasks.Run
 {
@@ -495,15 +497,20 @@ fn lower_program[Code: Storable](
     _, _ => callable.Dispatch.empty()
   }
   let collect_facts = target.system is Wasm(_) || (build_profile is Release && !(start.entries is Tests(..)))
-  let (functions, origins, fragments: static_data, facts, c_functions, failures) = own program_closure.lower(
-    inputs, Some(own start), target.system, dispatch, collect_facts, verify_declared, worker_count, generate,
-  )
+  let (functions, origins, fragments: static_data, facts, c_functions, failures, unit_writes) = match cache {
+    Some(unit_cache) => own program_closure.lower_cached(
+      inputs, Some(own start), target.system, dispatch, collect_facts, verify_declared: true, worker_count, unit_cache, generate,
+    )
+    None => own program_closure.lower(
+      inputs, Some(own start), target.system, dispatch, collect_facts, verify_declared: true, worker_count, generate,
+    )
+  }
   var unavailable = check_lowering(definitions, failures)?
   if target.system is Wasm(_) {
     for function in c_functions { mut unavailable.insert(function) }
   }
   refuse_unshippable(mut store, definitions, files, proof_graph, facts, unavailable, started, target.system, build_profile)?
-  Ok(LoweredProgram(own functions, own origins, own static_data, own c_functions))
+  Ok(LoweredProgram(own functions, own origins, own static_data, own c_functions, own unit_writes))
 }
 
 fn prepare_linking[capability Finding](
@@ -537,8 +544,6 @@ fn prepare_linking[capability Finding](
   Ok(PreparedLink(own linking, own directories, own unresolved))
 }
 
-type StoredKey(owner: identity.StableKey, function: symbol.Symbol)
-
 fn list_code_owners(inputs: compilation.RunInputs) -> List[identity.StableKey] {
   inputs.reached.filter_map(fn(id) {
     match id {
@@ -552,66 +557,54 @@ fn list_code_owners(inputs: compilation.RunInputs) -> List[identity.StableKey] {
   })
 }
 
-fn load_stored_code(
+fn load_stored_units(
   store: mut database.Store, owners: List[identity.StableKey], system: system.System,
-) -> Result[Map[StoredKey, stored_code.StoredCode], kv.Error]
+) -> Result[Map[compiled_unit.StoredKey, compiled_unit.StoredUnit], kv.Error]
   can streams.Handles, panic, run_forever
 {
   let rows = mut store.list_machine_code(owners, system)?
-  var stored: Map[StoredKey, stored_code.StoredCode] = Map.with_capacity(rows.length())
+  var stored: Map[compiled_unit.StoredKey, compiled_unit.StoredUnit] = Map.with_capacity(rows.length())
   for row in own rows {
     let (owner, symbol: encoded, input_digest, fragment) = own row
     let decoded: Result[symbol.Symbol, binary.DecodeError] = binary.decode(encoded)
     let Ok(function) = own decoded else { return Err(database.corrupt("Invalid symbol of machine code")) }
-    mut stored.insert(StoredKey(owner, function), stored_code.StoredCode(own input_digest, own fragment))
+    mut stored.insert(compiled_unit.StoredKey(owner, function), compiled_unit.StoredUnit(digest: own input_digest, unit: own fragment))
   }
   Ok(own stored)
 }
 
-type OwnedCode(owner: identity.StableKey, compiled: stored_code.Compiled)
+type DevCode =
+  | Fragment(fragment: object.Fragment, encoded: Option[List[UInt8]])
+  | Refused(refusal: scheduling.Refusal)
 
 fn store_compiled(
   store: mut database.Store,
   files: locations.SourceMap,
   origins: Map[symbol.Symbol, program_closure.Origin],
-  functions: own Map[symbol.Symbol, OwnedCode],
+  functions: own Map[symbol.Symbol, DevCode],
+  unit_writes: own List[compiled_unit.UnitWrite],
   system: system.System,
 ) -> Result[List[object.Fragment], Failure]
   can streams.Handles, panic, run_forever
 {
-  var invalid: List[String] = []
   var refused: List[scheduling.Refusal] = []
   var fragments: List[object.Fragment] = List.with_capacity(functions.length())
-  var writes: List[database.MachineCode] = []
-  var corrupt = false
-  for (symbol, (owner, compiled)) in own functions {
+  for (_, compiled) in own functions {
     match own compiled {
-      Reused(fragment) => mut fragments.push(own fragment)
-      Corrupt => corrupt = true
-      Generated(fragment, code) => {
-        let (input_digest, fragment: encoded) = own code
-        mut fragments.push(own fragment)
-        mut writes.push(database.MachineCode(
-          owner, symbol: binary.encode(symbol), own input_digest, fragment: own encoded,
-        ))
-      }
+      Fragment(fragment, ..) => mut fragments.push(own fragment)
       Refused(refusal) => mut refused.push(own refusal)
-      Invalid(defect) => {
-        let name = match origins.get(symbol) {
-          Some(origin) => copy origin.name
-          None => printing.print_symbol(symbol)
-        }
-        mut invalid.push(describe_invalid_body(name, defect))
-      }
     }
   }
-  mut store.write_machine_code(system, writes).map_error(fn(error) { Failure.Store(own error) })?
-  if !invalid.is_empty() {
-    mut invalid.sort_unique()
-    return Err(Failure.FailedBuild(format.join(invalid, separator: "\n")))
+  if !unit_writes.is_empty() {
+    var writes: List[database.MachineCode] = List.with_capacity(unit_writes.length())
+    for (owner, symbol, digest, unit) in own unit_writes {
+      mut writes.push(database.MachineCode(
+        owner, symbol: binary.encode(symbol), input_digest: own digest, fragment: own unit,
+      ))
+    }
+    mut store.write_machine_code(system, writes).map_error(fn(error) { Failure.Store(own error) })?
   }
   if !refused.is_empty() { return Err(refuse_functions(files, origins, refused)) }
-  if corrupt { return Err(Failure.Store(database.corrupt("Invalid fragment of machine code"))) }
   Ok(own fragments)
 }
 
@@ -694,29 +687,46 @@ public fn build_executable[capability Finding](
   let (lowered_code, origins, static_data, c_functions) = match build_profile {
     Release => {
       progress.report_stage(progress.Stage.LowerSsa)
-      let (functions, origins, static_data, c_functions) = own lower_program(
-        mut store, inputs, started, files, proof_graph, target, build_profile, verify_declared: true, worker_count,
+      let no_cache: Option[compiled_unit.UnitCache[program_optimization.Definition]] = None
+      let (functions, origins, static_data, c_functions, ..) = own lower_program(
+        mut store, inputs, started, files, proof_graph, target, build_profile, worker_count,
         generate: fn(lowered) {
           program_optimization.Definition.of(program_optimization.Source(symbol: lowered.symbol, name: own lowered.origin.name), own lowered.function)
         },
+        cache: no_cache,
       )?
       (LoweredCode.ToOptimize(own functions), own origins, own static_data, own c_functions)
     }
     Development => {
-      let stored = load_stored_code(mut store, list_code_owners(inputs), target.system)
+      let stored = load_stored_units(mut store, list_code_owners(inputs), target.system)
         .map_error(fn(error) { Failure.Store(own error) })?
-      let target_digest = stored_code.target_digest(target)
-      progress.report_stage(progress.Stage.CompileFunctions)
-      let (functions, origins, static_data, c_functions) = own lower_program(
-        mut store, inputs, started, files, proof_graph, target, build_profile, verify_declared: false, worker_count,
-        generate: fn(lowered) {
-          let (symbol, owner) = (lowered.symbol, lowered.origin.provenance.definition().stable_key())
-          let known = stored.get(StoredKey(owner, function: symbol))
-          let source = program_optimization.Source(symbol, name: copy lowered.origin.name)
-          OwnedCode(owner, compiled: stored_code.compile_alone(target, target_digest, source, own lowered.function, known))
+      let unit_cache = compiled_unit.UnitCache[DevCode](
+        own stored,
+        target_digest: generation.target_digest(target),
+        from_fragment: fn(fragment) { DevCode.Fragment(own fragment, encoded: None) },
+        to_fragment: fn(code) {
+          match code {
+            Fragment(encoded: Some(bytes), ..) => Some(copy bytes)
+            Fragment(encoded: None, ..) | Refused(_) => None
+          }
         },
+      )
+      progress.report_stage(progress.Stage.CompileFunctions)
+      let (functions, origins, static_data, c_functions, unit_writes) = own lower_program(
+        mut store, inputs, started, files, proof_graph, target, build_profile, worker_count,
+        generate: fn(lowered) {
+          let source = program_optimization.Source(symbol: lowered.symbol, name: copy lowered.origin.name)
+          match own generation.generate_alone(target, source, own lowered.function) {
+            Ok(fragment) => {
+              let encoded = fragment.encode()
+              DevCode.Fragment(own fragment, encoded: Some(own encoded))
+            }
+            Err(refusal) => DevCode.Refused(own refusal)
+          }
+        },
+        cache: Some(own unit_cache),
       )?
-      let generated = store_compiled(mut store, files, origins, own functions, target.system)?
+      let generated = store_compiled(mut store, files, origins, own functions, own unit_writes, target.system)?
       (LoweredCode.Compiled(own generated), own origins, own static_data, own c_functions)
     }
   }
