@@ -7,7 +7,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA, observers, editing, hydration, templates and open shadow roots | Animation and fonts |
 | Forms and lifecycle | FormData, validation, native submission, selection, page events and history state | Multipart streaming |
 | HTTP | Buffered and streaming Fetch, incremental SSE, WebSocket messages | Upload streams, reconnect policy, WebTransport |
-| Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads | Offline caches and service workers |
+| Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads and offline caches | Cache policy belongs to the application |
 | Graphics | Canvas 2D, WebGL 1 and 2 drawing commands | OffscreenCanvas, ImageBitmap, WebGPU and more graphics operations |
 | Media | Playback, capture, Web Audio, worklets and recording | Screen sharing, WebRTC and codecs |
 | Workers | Dedicated and shared workers, MessageChannel, BroadcastChannel, transferable buffers and Web Locks | Pools and worker deployment policy belong to the application |
@@ -44,3 +44,11 @@ Use `attach_shadow` on a managed child to assign a node ID to an open shadow roo
 Grant `Forms` for validation, reset and ordered form data. Bind the form and its associated controls. Repeated field names remain separate. File entries carry Blob handles that the application should close. The host bounds a snapshot to 1,024 entries and 1 MiB of text and metadata. Grant `request_submit` separately for explicit same-origin native submission. Validation and submit listeners can still veto it.
 
 `watch_page` registers a passive window or document listener. Use `next_observation` or `try_next_observation` to receive a `Page` snapshot with visibility, connectivity, focus, pixel ratio and the persisted flag. Unsubscribe explicitly. These subscriptions survive unmount. `push_state` and `replace_state` accept at most 1 MiB of bytes. `history_state` returns `Invalid` for another application's incompatible state.
+
+## Offline applications
+
+Grant `register_service` to register a trusted service worker module from the `modules` option. The script directory determines the default scope. `release_service` releases a local handle. Only `unregister_service` removes the registration. Registration can persist beyond cancellation or teardown. Install, activate, fetch, push and background sync handlers run in the host service worker module.
+
+Use `CacheStorage` for explicit same-origin GET entries. Cache names use the storage namespace prefix `strat:<length>:<namespace>:`, with length in UTF-16 units. Cache values are limited to 16 MiB. Cache storage does not intercept network requests by itself. A service worker must decide which requests it can safely serve from cache.
+
+Request notification permission during a user gesture. Use an active registration to show notifications, request a user-visible push subscription or register a background sync tag. Pass the public application server key as bytes. Treat the resulting subscription JSON as private. Browser policy can deny any of these operations.

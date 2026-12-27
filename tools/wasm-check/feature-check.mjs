@@ -7,7 +7,7 @@ export async function checkFeatures(check) {
   const badge = document.createElement('template')
   badge.content.append(document.createElement('span'))
   badge.content.firstChild.textContent = 'Badge'
-  const modules = { compute: './worker-entry.mjs' }
+  const modules = { offline: './offline/app.mjs', compute: './worker-entry.mjs' }
   try {
     const api = await instantiate(await fetch('./features.wasm'), {
       root, signal: lifetime.signal, storageNamespace: 'features', modules, templates: { badge },
@@ -56,6 +56,7 @@ export async function checkFeatures(check) {
     const offline = api.watch()
     dispatchEvent(new Event('offline'))
     check(await offline, 'window subscription')
+    check(await api.offline_test(), 'registration and cache lifecycle')
   } finally {
     lifetime.abort()
     root.remove()
