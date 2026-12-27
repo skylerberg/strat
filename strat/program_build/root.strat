@@ -30,7 +30,6 @@ use packages.manifest
 use mir.signature as callable
 use program_build.browser
 use program_build.installed
-use program_build.preparation
 use program_closure
 use program_closure.implementations as implementations_module
 use program_closure.instance_facts
@@ -54,6 +53,113 @@ use support.source
 use workspace
 
 public type Output(path: files.Path, build_profile: profile.Profile)
+
+public type Failure =
+  | Store(error: kv.Error)
+  | Rejected(errors: workspace.Errors)
+  | FailedBuild(message: String)
+  | Refused(reasons: List[String])
+
+public type Prepared(
+  inputs: compilation.RunInputs,
+  entries: entries.Entries,
+  compiled_foreign: units.ForeignCode,
+  remaining_foreign: foreign_pass.Declarations,
+  files: locations.SourceMap,
+  proof_graph: compilation.ProofGraph,
+)
+
+fn describe_foreign_failure(files: locations.SourceMap, failure: own foreign_pass.Failure) -> Failure
+  can panic
+{
+  match own failure {
+    Store(error) => Failure.Store(own error)
+    Rejected(reported) => Failure.Rejected(workspace.render_errors(files, own reported))
+  }
+}
+
+fn find_first_reached(
+  declarations: foreign_pass.Declarations, reached: Set[identity.DefinitionId],
+) -> Option[identity.DefinitionId] {
+  for package in declarations.packages {
+    for function in package.functions { if reached.contains(function.definition) { return Some(function.definition) } }
+  }
+  None
+}
+
+fn compile_foreign[capability Finding](
+  store: mut database.Store,
+  files: mut locations.SourceMap,
+  find_compiler: (fn() -> Result[c_compiler.Compiler, String] can Finding),
+  target: target.Target,
+  build_profile: profile.Profile,
+  declarations: foreign_pass.Declarations,
+  reached: List[identity.DefinitionId],
+  earlier: own units.ForeignCode,
+) -> Result[units.ForeignCode, Failure]
+  can streams.Handles, environment.Read, files.Read, files.Write, panic, processes.Run, run_forever, tasks.Run, Finding
+{
+  if target.system is Wasm(_) { return Ok(own earlier) }
+  var ids: Set[identity.DefinitionId] = []
+  for definition in reached { mut ids.insert(definition) }
+  let Some(first) = find_first_reached(declarations, ids) else { return Ok(own earlier) }
+  let (c_compiler, linked): (c_compiler.Compiler, List[units.ForeignUnit]) = match own earlier {
+    Compiled(c_compiler, units: compiled) => (own c_compiler, own compiled)
+    Installed(file) => return Ok(units.ForeignCode.Installed(own file))
+    Absent => {
+      if installed.locate(declarations.packages, target.system) is Some(file) {
+        return Ok(units.ForeignCode.Installed(own file))
+      }
+      progress.report_stage(progress.Stage.CompileForeign)
+      let sought = foreign_pass.find_compiler(
+        mut store, mut files, declarations.definitions, needed_by: first, find: find_compiler,
+      ).map_error(fn(failure: own foreign_pass.Failure) { describe_foreign_failure(files, own failure) })?
+      (own sought, [])
+    }
+  }
+  progress.report_stage(progress.Stage.CompileForeign)
+  let compiled = foreign_pass.compile(
+    mut store, mut files, c_compiler, target, build_profile, declarations.definitions, declarations.packages, reached: Some(own ids), earlier: linked,
+  ).map_error(fn(failure: own foreign_pass.Failure) { describe_foreign_failure(files, own failure) })?
+  var all_units = own linked
+  mut all_units.append(own compiled)
+  Ok(units.ForeignCode.Compiled(own c_compiler, units: own all_units))
+}
+
+public fn prepare(
+  store: mut database.Store,
+  paths: own Map[identity.FileId, String],
+  proof_graph: own compilation.ProofGraph,
+  started: entries.Entries,
+  compiled_foreign: own units.ForeignCode,
+  remaining_foreign: foreign_pass.Declarations,
+) -> Result[Prepared, Failure]
+  can streams.Handles, environment.Read, panic, run_forever, tasks.Run
+{
+  var files = locations.SourceMap.default() with (own paths)
+  let worker_count = environment.platform().processor_count
+  progress.report_stage(progress.Stage.LoadProgram)
+  let inputs = compilation.load_run_inputs(mut store, mut files, started, worker_count)
+    .map_error(fn(error) { Failure.Store(own error) })?
+  if started is Reactor(library) {
+    for entry in library.exports {
+      let uses = callable.signature(inputs.definitions, entry.function).uses
+      for requirement in uses.members {
+        if requirement.capability is Named(capability) && callable.find_default_method(inputs.definitions, capability) is None {
+          return Err(Failure.FailedBuild("browser export `${entry.name}` has no provider for `${inputs.definitions.show(capability)}`"))
+        }
+      }
+    }
+  }
+  Ok(Prepared(
+    entries: compilation.order_entries(inputs.definitions, started),
+    own inputs,
+    own compiled_foreign,
+    remaining_foreign: copy remaining_foreign,
+    own files,
+    own proof_graph,
+  ))
+}
 
 fn describe_duplicate_symbol(duplicate: definitions_module.Duplicate) -> String {
   "compiler bug: two different definitions have the symbol ${printing.print_symbol(duplicate.symbol)}"
@@ -302,7 +408,7 @@ fn describe_invalid_body[Defect: Decomposable](function: String, defect: Defect)
 
 fn check_lowering(
   definitions: core.Program, failures: List[program_closure.Failure],
-) -> Result[Set[identity.DefinitionId], preparation.Failure]
+) -> Result[Set[identity.DefinitionId], Failure]
   can panic
 {
   var messages: List[String] = []
@@ -312,7 +418,7 @@ fn check_lowering(
       Unevaluated(constant, reason) =>
         mut messages.push("failed to evaluate constant `${definitions.show(constant)}`: ${reason}")
       Unrecorded(definition) =>
-        return Err(preparation.Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
+        return Err(Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
       Unavailable(function, system: Wasm(_)) => mut unavailable.insert(function)
       Unavailable(function, system) => mut messages.push("`${definitions.show(function)}` requires a library unavailable on ${system.name()}")
       Refused(function, error) => mut messages.push(describe_invalid_body(function, error))
@@ -320,7 +426,7 @@ fn check_lowering(
   }
   if messages.is_empty() { return Ok(own unavailable) }
   mut messages.sort_unique()
-  Err(preparation.Failure.FailedBuild(format.join(messages, separator: "\n")))
+  Err(Failure.FailedBuild(format.join(messages, separator: "\n")))
 }
 
 type LoweredProgram[Code: Storable](
@@ -346,7 +452,7 @@ fn refuse_unshippable(
   started: entries.Entries,
   system: system.System,
   build_profile: profile.Profile,
-) -> Result[Unit, preparation.Failure]
+) -> Result[Unit, Failure]
   can streams.Handles, panic, run_forever
 {
   if started is Tests(..) && !(system is Wasm(Browser)) { return Ok(Unit) }
@@ -358,8 +464,8 @@ fn refuse_unshippable(
   if refused.is_empty() { return Ok(Unit) }
   var named = core.Program.empty()
   let ways = refused.flat_map(fn(refusal) { refusal.way.map(fn(definition) { definition.stable_key() }) })
-  workspace.load_required(mut store, mut named, ways).map_error(fn(error) { preparation.Failure.Store(own error) })?
-  Err(preparation.Failure.Refused(refused.map(fn(refusal) { refusal.describe(named) })))
+  workspace.load_required(mut store, mut named, ways).map_error(fn(error) { Failure.Store(own error) })?
+  Err(Failure.Refused(refused.map(fn(refusal) { refusal.describe(named) })))
 }
 
 fn count_allocations(started: entries.Entries, build_profile: profile.Profile) -> Bool {
@@ -377,7 +483,7 @@ fn lower_program[Code: Storable](
   verify_declared: Bool,
   worker_count: UInt64,
   generate: (fn(own program_closure.LoweredFunction) -> Code can panic, run_forever),
-) -> Result[LoweredProgram[Code], preparation.Failure]
+) -> Result[LoweredProgram[Code], Failure]
   can streams.Handles, panic, run_forever, tasks.Run
 {
   let definitions = inputs.definitions
@@ -412,13 +518,13 @@ fn prepare_linking[capability Finding](
   c_functions: List[identity.DefinitionId],
   static_data: own Map[symbol.Symbol, object.Fragment],
   origins: Map[symbol.Symbol, program_closure.Origin],
-) -> Result[PreparedLink, preparation.Failure]
+) -> Result[PreparedLink, Failure]
   can streams.Handles, environment.Read, files.Read, files.Write, panic, processes.Run, run_forever, tasks.Run, Finding
 {
-  let foreign_code = preparation.compile_foreign(
+  let foreign_code = compile_foreign(
     mut store, mut files, find_compiler, target, build_profile, remaining_foreign, c_functions, own compiled_foreign,
   )?
-  let fail = fn(message: own String) { preparation.Failure.FailedBuild(own message) }
+  let fail = fn(message: own String) { Failure.FailedBuild(own message) }
   let (linkage, unresolved) = own (link_foreign(own foreign_code, origins).map_error(fail)?)
   let (definitions: linked, directories) = own linkage
   let distinct = list_distinct(origins, linked.list_fragments())
@@ -470,7 +576,7 @@ fn store_compiled(
   origins: Map[symbol.Symbol, program_closure.Origin],
   functions: own Map[symbol.Symbol, OwnedCode],
   system: system.System,
-) -> Result[List[object.Fragment], preparation.Failure]
+) -> Result[List[object.Fragment], Failure]
   can streams.Handles, panic, run_forever
 {
   var invalid: List[String] = []
@@ -499,13 +605,13 @@ fn store_compiled(
       }
     }
   }
-  mut store.write_machine_code(system, writes).map_error(fn(error) { preparation.Failure.Store(own error) })?
+  mut store.write_machine_code(system, writes).map_error(fn(error) { Failure.Store(own error) })?
   if !invalid.is_empty() {
     mut invalid.sort_unique()
-    return Err(preparation.Failure.FailedBuild(format.join(invalid, separator: "\n")))
+    return Err(Failure.FailedBuild(format.join(invalid, separator: "\n")))
   }
   if !refused.is_empty() { return Err(refuse_functions(files, origins, refused)) }
-  if corrupt { return Err(preparation.Failure.Store(database.corrupt("Invalid fragment of machine code"))) }
+  if corrupt { return Err(Failure.Store(database.corrupt("Invalid fragment of machine code"))) }
   Ok(own fragments)
 }
 
@@ -524,7 +630,7 @@ fn describe_step(step: malformed.Step) -> String
 
 fn refuse_functions(
   files: locations.SourceMap, origins: Map[symbol.Symbol, program_closure.Origin], refused: List[scheduling.Refusal],
-) -> preparation.Failure
+) -> Failure
   can panic
 {
   var defects: List[String] = []
@@ -558,9 +664,9 @@ fn refuse_functions(
       }
     }
   }
-  if !defects.is_empty() { return preparation.Failure.FailedBuild(format.join(defects, separator: "\n")) }
-  if reported.length() < refused.length() { return preparation.Failure.Refused(own unlocated) }
-  preparation.Failure.Rejected(workspace.render_errors(files, own reported))
+  if !defects.is_empty() { return Failure.FailedBuild(format.join(defects, separator: "\n")) }
+  if reported.length() < refused.length() { return Failure.Refused(own unlocated) }
+  Failure.Rejected(workspace.render_errors(files, own reported))
 }
 
 type LoweredCode =
@@ -569,21 +675,20 @@ type LoweredCode =
 
 public fn build_executable[capability Finding](
   store: mut database.Store,
-  prepared: own preparation.Prepared,
+  prepared: own Prepared,
   find_compiler: (fn() -> Result[c_compiler.Compiler, String] can Finding),
   target: target.Target,
   output: Output,
-) -> Result[Unit, preparation.Failure]
+) -> Result[Unit, Failure]
   can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run, Finding
 {
   let worker_count = environment.platform().processor_count
   let (path, build_profile) = output
-  let (program: loaded, files: known_files, proof_graph) = own prepared
-  let (inputs, entries: started, compiled_foreign, remaining_foreign) = own loaded
+  let (inputs, entries: started, compiled_foreign, remaining_foreign, files: known_files, proof_graph) = own prepared
   let exports = runtime_routines.list_exports(started, target.system, count_allocations(started, build_profile))
   let reactor: Option[entries.Library] = if started is Reactor(library) { Some(copy library) } else { None }
   if reactor is Some(_) && path.extension() != Some("wasm") {
-    return Err(preparation.Failure.FailedBuild("browser output requires a .wasm extension"))
+    return Err(Failure.FailedBuild("browser output requires a .wasm extension"))
   }
   var files = own known_files
   let (lowered_code, origins, static_data, c_functions) = match build_profile {
@@ -599,7 +704,7 @@ public fn build_executable[capability Finding](
     }
     Development => {
       let stored = load_stored_code(mut store, list_code_owners(inputs), target.system)
-        .map_error(fn(error) { preparation.Failure.Store(own error) })?
+        .map_error(fn(error) { Failure.Store(own error) })?
       let target_digest = stored_code.target_digest(target)
       progress.report_stage(progress.Stage.CompileFunctions)
       let (functions, origins, static_data, c_functions) = own lower_program(
@@ -640,16 +745,16 @@ public fn build_executable[capability Finding](
   unlinked.files = copy site_tables.files
   unlinked.frames = site_tables.trace(code, origins, worker_count)
   mut unlinked.definitions.define_all(own code)
-    .map_error(fn(duplicate) { preparation.Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
+    .map_error(fn(duplicate) { Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
   progress.report_stage(progress.Stage.Link)
   let imports = build.link_executable(
     path, target.container, target.facts.code_unit_bytes, own unlinked, directories, own exports,
     include_names: !(target.system is Wasm(Browser) && build_profile is Release),
     fold: build_profile is Release,
   )
-    .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
+    .map_error(fn(error) { Failure.FailedBuild(describe_build_error(error, unresolved)) })?
   if reactor is Some(library) {
-    browser.write(path, library, imports).map_error(fn(message) { preparation.Failure.FailedBuild(own message) })?
+    browser.write(path, library, imports).map_error(fn(message) { Failure.FailedBuild(own message) })?
   }
   Ok(Unit)
 }
