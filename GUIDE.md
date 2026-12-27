@@ -785,7 +785,10 @@ or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
   borrowed owner stays exclusively locked until the borrow's last use.
 - **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
   or `mut` parameter, and cannot escape its owner. A mutable borrow of a slice
-  permits element changes without changing its length.
+  permits element changes without changing its length. Disjoint record fields
+  and non-overlapping slices (such as `mut items[0..mid]` and
+  `mut items[mid..]`) can be borrowed mutably at the same time when the prover
+  establishes disjointness.
 - **Narrowing borrow sources (`views`):** by default, a returned view or
   mutable borrow borrows every eligible input. Add `views self`,
   `views self.field`, `views in source`, or `views nothing` to restrict what
@@ -810,14 +813,14 @@ test "returning a mutable borrow" {
 }
 ```
 
-### Moving out of places and `match own`
+### Moving out of places, `match own`, and `match mut`
 
 You may move a field out of a value or move out of a `mut` parameter with `own`,
 provided it is reinitialized before use or return (`Option.take` uses this).
 
 Patterns bind views of the scrutinee's fields by default. Write `match own`,
 `if own x is ...`, or `let own ... else` to move fields out of an owned
-scrutinee:
+scrutinee, and `match mut` to bind mutable borrows to matched fields in place:
 
 ```strat
 type Entry =
@@ -831,10 +834,22 @@ fn into_name(entry: own Entry) -> Option[String] {
   }
 }
 
-test "moving out of places and scrutinees" {
+fn increment_count(entry: mut Entry)
+  can panic
+{
+  match mut entry {
+    Empty => {}
+    Named(count, ..) => count += 1
+  }
+}
+
+test "moving out of places and scrutinees" can panic {
   var slot = Some("draft")
   assert mut slot.take() == Some("draft") && slot == None
-  assert into_name(Entry.Named(name: "Ada", count: 1)) == Some("Ada")
+  var named = Entry.Named(name: "Ada", count: 1)
+  increment_count(mut named)
+  assert named == Entry.Named(name: "Ada", count: 2)
+  assert into_name(own named) == Some("Ada")
   assert into_name(Entry.Empty) == None
 }
 ```
@@ -914,7 +929,10 @@ test "lists" {
   units.
 - **Escapes and raw strings:** `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\${`,
   `\u{e9}`. Triple-quoted `"""..."""` raw strings ignore escapes and strip
-  common leading indentation when multiline.
+  common leading indentation when multiline. Prefix a raw string with one or
+  more `$` signs (`$"""..."""`, `$$"""..."""`) to enable interpolation only
+  with the matching number of `$` signs (`$${expr}`), leaving single `$`
+  characters literal.
 - **Parsing:** numeric types provide `parse` returning `Result`.
 
 ```strat
@@ -1384,7 +1402,8 @@ test "file handle" can panic, run_forever {
 
 ### Custom and narrowing capabilities
 
-`capability fn` declares an operation without a body, and
+`capability fn` declares an operation without a body, `capability name`
+declares a marker capability (like `run_forever`), and
 `capability Name = first, second` groups operations or sets into a set. A type
 implements an operation in its defining module with
 `capability fn Type.method(self) implements operation` (using `self` or
@@ -1605,6 +1624,10 @@ fixtures = []
   external packages via `[paths]` (such as `lexer = "../toolchain/lexer"`).
 - **Dependency cycles:** packages may depend on each other, though `strat-lint`
   warns on production dependency cycles.
+- **Standard library overview:** `standard` includes `json`, `toml`, `csv`,
+  `html`, `http`, `tls`, `sqlite`, `cryptography`, `regex`, `compression`,
+  `arguments`, `time`, `math`, `url`, `uuid`, and `log`. Run
+  `strat-show standard` to explore modules and signatures.
 
 ## 8. Generics, Reflection, and SIMD
 
@@ -1651,6 +1674,7 @@ test "generics" {
 | Bound | Operations | How a type satisfies the bound |
 |---|---|---|
 | `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `ordering.compare`, `min`, `max`, `clamp`, `hashing.hash`, map keys and set elements | Structural equality, ordering, and hashing |
+| `Storable` | Stored in channels, cells, or shared across tasks | Contains no escaping views or borrows |
 | `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
 | `Constructible` | Initialize fields, elements, or a base with `construct` | Each field, each element, or the base is constructible and construction can check the invariants |
 
@@ -1991,8 +2015,9 @@ other tasks run.
 - **`standard.tasks` primitives:** `Channel` (message passing; `send`/`receive`
   use `run_forever`), `Cell` (synchronized value; terminates), `Shared` (value
   that every copy views and none changes; copying it takes constant time), `Counter`
-  (atomic-like counter; terminates), `Limiter` (concurrency cap), and `Pool`
-  (resource reuse).
+  (atomic-like counter; terminates), `Limiter` (concurrency cap), `Pool`
+  (resource reuse), and `with_timeout(limit, work)` (cancels work after a
+  `Duration`).
 - **Shared mutable capabilities:** when `tasks.Run` is in scope, a provider
   with a `mut self` method serializes its calls automatically with a lock (and
   its operations cannot take effectful callbacks). Read-only providers need no
@@ -2036,12 +2061,23 @@ fn produce_and_consume() -> List[Int64]
   received
 }
 
+fn double_all(numbers: mut List[Int64])
+  can tasks.Run, panic
+{
+  concurrent for number in mut numbers {
+    number *= 2
+  }
+}
+
 test "concurrent reads and channels" can panic, run_forever {
   var disk = files.MemoryFiles.new()
     .with_text(files.Path.new("a"), contents: "abc")
     .with_text(files.Path.new("b"), contents: "de")
   assert (provide files.Read from mut disk, tasks.Run from tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
   assert (provide tasks.Run from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
+  var numbers = [1, 2, 3]
+  provide tasks.Run from tasks.SeededTasks.new(3) { double_all(mut numbers) }
+  assert numbers == [2, 4, 6]
 }
 ```
 
@@ -2101,6 +2137,7 @@ Clauses, invariants, and proofs use Strat's specification language:
 | `forall i in 0..n => P(i)` | Universal quantifier over a range or collection (also executable in code) |
 | `exists x in xs => P(x)` | Existential quantifier over a range or collection (also executable in code) |
 | `forall x: Int64 => P(x)` | Universal quantifier over a type (specifications only) |
+| `forall x: Node in tree => P(x)` | Universal quantifier over subterms of a value (specifications only) |
 | `A ==> B` | Logical implication |
 | `old(expr)` | Entry value of `expr` in `ensures` and `cost` |
 | `identical(a, b)` | Value identity for any type |
@@ -2108,10 +2145,11 @@ Clauses, invariants, and proofs use Strat's specification language:
 
 A quantifier in code evaluates its collection once, before the first element.
 
-Collection equality agrees with equality of the models. A `Sequence` compares
-elements in order. A `FiniteSet` compares elements regardless of order. A
-`FiniteMap` compares both keys and mapped values regardless of insertion order.
-Use `identical` when a proof needs identity instead of logical equality.
+Collection equality agrees with equality of the models. `Sequence` supports
+indexing, slicing, `length`, `append`, `concatenate`, `reversed`, `contains`,
+and `is_permutation_of`; `FiniteSet` supports `size`, `contains`, `insert`, and
+`remove`; `FiniteMap` supports `size`, `contains_key`, `get`, `insert`, and
+`keys`. Use `identical` when a proof needs identity instead of logical equality.
 
 Arithmetic in specifications uses exact `Integer` (no overflow, mixed integer
 comparisons allowed). Only `proof fn` declarations and pure terminating
@@ -2123,8 +2161,9 @@ in specifications.
 A `proof fn` is a specification-only function that is never compiled. Its body
 is a specification (with exact `Integer` arithmetic, type-domain quantifiers,
 and proof-only types such as `Integer`, `Sequence`, `FiniteSet`, and
-`FiniteMap`). A `proof fn` can be called or used as a value only in
-specifications and proofs.
+`FiniteMap`). By default, callers see only a `proof fn`'s `ensures` contract;
+prefix with `transparent proof fn` to expose its defining body directly to the
+prover.
 
 | Declaration | Compiled | Body | Use for |
 |---|---|---|---|
@@ -2307,7 +2346,8 @@ iteration (nested loops over `visited`).
 | `cost allocated_bytes <= n` | At most `n` bytes allocated |
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
 | `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
-| `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
+| `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `type Meter(credit: UInt32) cost potential credit`), or a function with a `mut`/`own` parameter of such a type |
+| `cost expected time O(f)` | Expected-case bound for randomized functions (paired with a worst-case bound) |
 
 ```strat
 fn halvings(value: UInt64) -> UInt64
@@ -2572,17 +2612,19 @@ export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
   lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
   (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
-  `linux-arm64`, or `macos-arm64`. For foreign code, which the standard
-  library has too, the C compiler must be `clang`, and `STRAT_CFLAGS` must
-  name the target's headers and libraries, with `-isysroot` for macOS or
-  `--sysroot` for Linux.
-- **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
-  override the C compiler, the flags of foreign code, and the Z3 path. Builds
-  keep frame pointers and the names of functions; set the x86-64 CPU level under
-  `[build]` in `strat.toml`.
+  `linux-arm64`, `macos-arm64`, `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
+  or `wasm32-browser` (using `[browser]` `types`/`exports` in `strat.toml` and
+  `standard.browser.fetch`). For native foreign code, the C compiler must be
+  `clang`, and `STRAT_CFLAGS` must name the target's headers and libraries,
+  with `-isysroot` for macOS or `--sysroot` for Linux.
+- **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, `STRAT_Z3`, and
+  `STRAT_WASM_RUNNER` override the C compiler, foreign C flags, Z3 path, and
+  WASI runner. Builds keep frame pointers and the names of functions; set the
+  x86-64 CPU level under `[build]` in `strat.toml`.
 - **Companion tools:** `strat-show PATH...` prints signatures for any module,
   type, or definition (for example, `strat-show List`, `strat-show String.split`,
   `strat-show standard.json`; accepts `--body`, `--json`, and `-C DIRECTORY`).
-  `strat-format` formats Strat source files, and `strat-lint` reports unused
+  `strat-format` formats Strat source files, `strat-lint` reports unused
   bindings, imports, capabilities, dependencies, unreachable code, and `todo`
-  holes.
+  holes, `strat-doc` generates HTML API documentation, and `strat-diff` lists
+  public API changes between Git revisions.
