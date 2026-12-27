@@ -215,14 +215,80 @@ fn list_unchanged_files(
   own unchanged
 }
 
-fn hash_definition(text: List[UInt8], imports: List[names.ImportEntry], referenced_names: Set[String]) -> List[UInt8] {
+fn write_normalized_list[Element](items: List[Element], skip_test_body: Bool, sink: mut binary.Encoder) {
+  mut sink.variable_uint64(items.length())
+  for element in items { write_normalized(element, skip_test_body, mut sink) }
+}
+
+fn write_normalized[Value](value: Value, skip_test_body: Bool, sink: mut binary.Encoder) {
+  reflect Value {
+    Unit => mut sink.uint8(0)
+    Character => binary.write_unsigned(value.code(), sink: mut sink)
+    Bool => binary.write_boolean(value, sink: mut sink)
+    Int8 => binary.write_signed(value, sink: mut sink)
+    Int16 => binary.write_signed(value, sink: mut sink)
+    Int32 => binary.write_signed(value, sink: mut sink)
+    Int64 => binary.write_signed(value, sink: mut sink)
+    UInt8 => binary.write_unsigned(value, sink: mut sink)
+    UInt16 => binary.write_unsigned(value, sink: mut sink)
+    UInt32 => binary.write_unsigned(value, sink: mut sink)
+    UInt64 => binary.write_unsigned(value, sink: mut sink)
+    Float32 => binary.write_float32(value, sink: mut sink)
+    Float64 => binary.write_float64(value, sink: mut sink)
+    String => binary.write_text(value, sink: mut sink)
+    Option[Inner] => match value {
+      None => mut sink.uint8(0)
+      Some(inner) => {
+        mut sink.uint8(1)
+        write_normalized(inner, skip_test_body, mut sink)
+      }
+    }
+    List[Element] => write_normalized_list(value, skip_test_body, mut sink)
+    Set[Element] => {
+      mut sink.variable_uint64(value.length())
+      for element in value { write_normalized(element, skip_test_body, mut sink) }
+    }
+    Map[Key, Member] => {
+      mut sink.variable_uint64(value.length())
+      for (entry_key, entry_value) in value {
+        write_normalized(entry_key, skip_test_body, mut sink)
+        write_normalized(entry_value, skip_test_body, mut sink)
+      }
+    }
+    Record(fields) => {
+      let is_member_test = Value.name == "MemberTest"
+      let is_test_definition = Value.name == "TestDefinition"
+      for field in fields {
+        if !(is_test_definition && skip_test_body && field.name == "body") {
+          write_normalized(field.get(value), skip_test_body: is_member_test || (skip_test_body && !is_test_definition), mut sink)
+        }
+      }
+    }
+    Sum(variants) => {
+      for variant in variants {
+        if variant.matches(value) {
+          mut sink.variable_uint64(variant.index)
+          for field in variant.fields {
+            write_normalized(field.get(value), skip_test_body: false, mut sink)
+          }
+        }
+      }
+    }
+    Refinement(base) => write_normalized(base.get(value), skip_test_body, mut sink)
+    Tuple(elements) => for element in elements { write_normalized(element.get(value), skip_test_body, mut sink) }
+    Array(elements) => write_normalized_list(elements.get(value), skip_test_body, mut sink)
+    _ => {}
+  }
+}
+
+fn hash_encoded_definition(encoded: List[UInt8], imports: List[names.ImportEntry], referenced_names: Set[String]) -> List[UInt8] {
   var bindings = imports.filter_map(fn(entry) {
     if referenced_names.contains(entry.alias) { Some(ImportBinding(alias: entry.alias, module_path: entry.module_path)) } else { None }
   })
-  if bindings.is_empty() { return workspace.sha256_bytes(text) }
+  if bindings.is_empty() { return workspace.sha256_bytes(encoded) }
   mut bindings.sort_unique()
   var encoder = binary.Encoder.new()
-  workspace.write_length_prefixed_bytes(mut encoder, text)
+  workspace.write_length_prefixed_bytes(mut encoder, encoded)
   for (alias, module_path) in bindings {
     binary.write_text(alias, sink: mut encoder)
     identity.write_hash_module_path(mut encoder, module_path)
@@ -230,30 +296,31 @@ fn hash_definition(text: List[UInt8], imports: List[names.ImportEntry], referenc
   workspace.sha256_bytes(own encoder.finish())
 }
 
-fn test_group_text(
-  group: syntax.TestDefinition, start: UInt64, stop: UInt64, source_bytes: List[UInt8],
-) -> List[UInt8] can panic {
-  var text: List[UInt8] = []
-  var position = start
-  for member in walk.list_member_tests(group.body) {
-    let body = member.positions.locate(member.definition.syntax.body.id)
-    mut text.append_items(source_bytes[position..body.start])
-    position = body.stop
+fn encode_normalized[Value](value: Value) -> List[UInt8] {
+  var encoder = binary.Encoder.new()
+  write_normalized(value, skip_test_body: false, mut encoder)
+  own encoder.finish()
+}
+
+fn encode_function_signature(definition: syntax.Definition) -> Option[List[UInt8]] {
+  match definition {
+    Function(visibility, definition: function) if function.signature.kind is Runtime | Proof =>
+      Some(encode_normalized((false, visibility, function.signature)))
+    CapabilityMethod(visibility, implemented, definition: function) if function.signature.kind is Runtime | Proof =>
+      Some(encode_normalized((true, visibility, implemented, function.signature)))
+    _ => None
   }
-  mut text.append_items(source_bytes[position..stop])
-  own text
 }
 
 fn declaration_hashes(
   definition: syntax.Node[syntax.Definition],
   positions: source.Positions,
-  span: source.Span,
-  source_bytes: List[UInt8],
   imports: List[names.ImportEntry],
 ) -> (List[UInt8], List[UInt8]) can panic {
-  let signature_stop = match definition.syntax {
-    Function(definition: function, ..) | CapabilityMethod(definition: function, ..) if function.signature.kind is Runtime | Proof => positions.locate(function.body.id).start
-    _ => span.stop
+  let signature_stop: Option[UInt64] = match definition.syntax {
+    Function(definition: function, ..) | CapabilityMethod(definition: function, ..) if function.signature.kind is Runtime | Proof =>
+      Some(positions.locate(function.body.id).start)
+    _ => None
   }
   var names: Set[String] = []
   var signature_names: Set[String] = []
@@ -261,20 +328,16 @@ fn declaration_hashes(
     walk.walk_definition(fn(node) modifies names, signature_names {
       if node is Name(name) | Reference(name, ..) {
         mut names.insert(copy name.syntax.text)
-        if signature_stop != span.stop && positions.locate(name.id).start < signature_stop {
+        if signature_stop is Some(stop) && positions.locate(name.id).start < stop {
           mut signature_names.insert(copy name.syntax.text)
         }
       }
     }, definition)
   }
-  let text_hash = match definition.syntax {
-    TestGroup(definition: group) => hash_definition(test_group_text(group, span.start, span.stop, source_bytes), imports, names)
-    _ => hash_definition(source_bytes[span.start..span.stop], imports, names)
-  }
-  let signature_text_hash = if signature_stop == span.stop {
-    copy text_hash
-  } else {
-    hash_definition(source_bytes[span.start..signature_stop], imports, signature_names)
+  let text_hash = hash_encoded_definition(encode_normalized(definition.syntax), imports, names)
+  let signature_text_hash = match encode_function_signature(definition.syntax) {
+    Some(encoded) => hash_encoded_definition(encoded, imports, signature_names)
+    None => copy text_hash
   }
   (own text_hash, own signature_text_hash)
 }
@@ -290,7 +353,6 @@ fn build_package_file_inputs(
     if !affected.contains(entry.file_id) { continue }
     let program_file = file_table.sources.read_file(entry.file_id)
     let imports = file_table.imports[entry.file_id]
-    let source_bytes = program_file.file_source.text.bytes()
     var declaration_inputs: List[database.DeclarationInput] = List.with_capacity(program_file.definitions.length())
     var definitions: Map[identity.StableKey, locations.DefinitionLocation] = Map.with_capacity(program_file.definitions.length())
     for definition_id in program_file.definitions {
@@ -298,7 +360,7 @@ fn build_package_file_inputs(
       let location = file_table.sources.definition_locations[definition_id.stable_key()]
       let definition = file_table.read_definition(definition_id)
       let positions = file_table.sources.read_positions(definition_id)
-      let (text_hash, signature_text_hash) = declaration_hashes(definition, positions, location.span, source_bytes, imports)
+      let (text_hash, signature_text_hash) = declaration_hashes(definition, positions, imports)
       mut declaration_inputs.push(database.DeclarationInput(
         definition_id,
         syntax_kind: declaration.kind,
