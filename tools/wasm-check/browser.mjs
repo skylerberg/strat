@@ -1,7 +1,8 @@
+import { checkHandles } from './handles.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -209,7 +210,19 @@ try {
   const parallel = await left.parallel()
   const nested = await right.nested()
   const cancelled = await right.cancel_first()
-  const passed = cancelled && parallel && nested && timer instanceof Promise && blocked && left.identity(5) === 5
+  const handles = await import('./delayed.mjs')
+  const counter = await handles.instantiate(await fetch('./delayed.wasm'))
+  const app = counter.App.new(4, 'app')
+  const pending = app.delay()
+  let refused = false
+  try { app.dispose() } catch (error) { refused = /Reentrant/.test(error.message) }
+  await pending
+  const moved = await app.move_later()
+  let consumed = false
+  try { app.render() } catch (error) { consumed = /Disposed/.test(error.message) }
+  const rendered = moved.render()
+  moved.dispose()
+  const passed = refused && consumed && rendered === 'app 7' && cancelled && parallel && nested && timer instanceof Promise && blocked && left.identity(5) === 5
     && String(received) === '1,2,3' && limited.length === 0 && left.paint(received) === 1
     && String(first) === '255,127,0' && String(second) === '1'
     && fallback.identity(7) === 7 && image.browser() && typeof image.random_word() === 'bigint'
@@ -228,6 +241,8 @@ async function chromium() {
       case '/': return send('text/html', page)
       case '/other': return send('application/octet-stream', Buffer.from([4, 5]))
       case '/data': return send('application/octet-stream', Buffer.from([1, 2, 3]))
+      case '/delayed.mjs': return send('text/javascript', readFileSync(file('_build/handles/delayed.mjs')))
+      case '/delayed.wasm': return send('application/wasm', readFileSync(file('_build/handles/delayed.wasm')))
       case '/async.mjs': return send('text/javascript', readFileSync(file('async.mjs')))
       case '/async.wasm': return send('application/wasm', readFileSync(file('async.wasm')))
       case '/app.mjs': return send('text/javascript', readFileSync(file('app.mjs')))
@@ -376,6 +391,9 @@ try {
   } else {
     await assert.rejects(asyncLibrary.instantiate(asyncModule), /JSPI/)
   }
+  const handles = file('_build/handles')
+  mkdirSync(handles, { recursive: true })
+  await checkHandles(compiler, handles)
   await chromium()
   checkStack()
   writeFileSync(file('root.tests.strat'), `
