@@ -282,8 +282,9 @@ quantifies over a collection.
 A lowercase keyword can name a field or method, as in `item.view` and
 `pattern.match(text)`. Use an explicit label in a pattern to bind a field
 to a different name, as in `let (view: contents) = item`. A keyword can also
-name a package, as in `use match` and `match.one()`. Use an import alias when
-the name already denotes a value, as in `use true as flags`.
+appear in an import path. If the last component is a reserved keyword,
+give it an alias, as in `use match as patterns` and `patterns.one()`.
+The import `use match.tools` needs no alias because it introduces `tools`.
 
 ### Functions and control flow
 
