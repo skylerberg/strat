@@ -159,8 +159,6 @@ test "variables and constants" {
 }
 ```
 
-Strat has no mutable globals: `var` is local to functions.
-
 ### Primitive types and conversions
 
 Integer literals default to `Int64` unless given an expected type, as in
@@ -303,15 +301,10 @@ test "overflow handling" {
 }
 ```
 
-- **State what an overflow means; never clamp it away to satisfy the prover.**
-  Use `requires` when the caller must guarantee the bound. Use `checked_*` or
-  an `if` guard when the failure is part of the result. Use
-  `can panic unless <bound>` when a crash is the right outcome: callers that
-  prove the bound need no `panic`. Plain `can panic` propagates to every
-  caller and disables the proofs of that function's failing operations.
-- **Use `saturating_*` and `wrapping_*` only when the clamped or modular value
-  is the intended result**, as in `add_clamped`, or as the specification of a
-  hash or a codec requires.
+- Use `requires` when the caller must guarantee the bound, `checked_*` or an
+  `if` guard when failure is part of the result, `can panic unless <bound>`
+  when crashing is appropriate (callers proving the bound need no `panic`), and
+  `saturating_*`/`wrapping_*` when clamping or modular arithmetic is intended.
 - **Arithmetic in contracts is exact** (`Integer`), so `left + right <= UInt8.maximum`
   cannot itself overflow.
 
@@ -336,6 +329,22 @@ test "overflow handling" {
   type `(Int64, Bool)`. Tuple patterns require parentheses:
   `let (number, flag) = pair` binds the components in order, and `_` discards a
   component.
+
+```strat
+type Rectangle(width: UInt32, height: UInt32)
+type Config(retries: UInt64, verbose: Bool)
+type UserId(number: UInt64)
+
+let Config.quiet: Config = Config(retries: 0, verbose: false)
+
+test "records and tuples" {
+  let frame = Rectangle(width: 30, height: 50)
+  assert (frame with (width: 60)) == Rectangle(height: 50, width: 60)
+  assert Config.quiet.retries == 0 && UserId(7) == UserId(number: 7)
+  let (x, flag) = (2, true)
+  assert x == 2 && flag
+}
+```
 
 ### Methods
 
@@ -386,10 +395,10 @@ A fieldless variant omits parentheses in its declaration, construction, and
 patterns. For `type Signal = Stop | Go`, construct `Signal.Stop` and match
 `Stop`. Empty records keep their parentheses.
 
-Strat has no null. The prelude defines `Option[Value]` (`Some(value)` / `None`)
-and `Result[Value, Error]` (`Ok(value)` / `Err(error)`), whose variants are
-written unqualified. Postfix `?` unwraps `Some`/`Ok` or returns `None`/`Err`
-early from the enclosing function:
+The prelude defines `Option[Value]` (`Some(value)` / `None`) and
+`Result[Value, Error]` (`Ok(value)` / `Err(error)`), whose variants are written
+unqualified. Postfix `?` unwraps `Some`/`Ok` or returns `None`/`Err` early from
+the enclosing function:
 
 ```strat
 use standard.numbers.integers
@@ -484,18 +493,6 @@ related fields together, use a `with` expression or a call taking multiple
 `mut` arguments so the invariant is checked once on the combined result.
 
 ```strat
-type Rectangle(width: UInt32, height: UInt32)
-
-type Config(retries: UInt64, verbose: Bool)
-
-fn Config.default() -> Config {
-  Config(retries: 3, verbose: false)
-}
-
-let Config.quiet: Config = Config(retries: 0, verbose: false)
-
-type UserId(number: UInt64)
-
 type Span(start: UInt64, end: UInt64)
   invariant start <= end
 
@@ -515,12 +512,7 @@ fn width(span: Span) -> UInt64 {
   high - low
 }
 
-test "records and invariants" {
-  let frame = Rectangle(width: 30, height: 50)
-  assert (frame with (width: 60)) == Rectangle(height: 50, width: 60)
-  assert (Config.default() with (verbose: true)) == Config(retries: 3, verbose: true)
-  assert Config.quiet.retries == 0
-  assert UserId(7) == UserId(number: 7)
+test "type invariants" {
   assert width(Span(start: 2, end: 7)) == 5
   assert Percent.new(30).map(fn(p) { p.complement().value }) == Some(70)
   assert Percent.new(130).is_none()
@@ -1204,8 +1196,8 @@ checking because `power` could be `0`.
 
 ### Recoverable errors with `Result`
 
-Strat has no exceptions. Recoverable failures return `Result[Value, Error]`,
-typically with a custom sum type for `Error`:
+Recoverable failures return `Result[Value, Error]`, typically with a custom sum
+type for `Error`:
 
 ```strat
 type SettingError =
@@ -1245,8 +1237,8 @@ errors explicitly with `map_error`, or convert `Option` to `Result` with
 execute.
 
 `panic` is a capability: code can crash only if its signature declares
-`can panic`. Panics cannot be caught (catching could expose broken invariants)
-and exit with status 101 plus a stack trace.
+`can panic`. Panics cannot be caught and exit with status 101 plus a stack
+trace.
 
 - `option.expect(message)` / `result.expect(message)` declare
   `can panic unless self is Some(_)` / `Ok(_)`: callers that prove presence
@@ -1467,8 +1459,6 @@ what it received.
 use standard.console
 
 sink capability fn advance(activity: String, completed: UInt64, total: UInt64)
-sink capability fn finish_stage()
-sink capability Progress = advance, finish_stage
 
 fn sum(numbers: List[Int64]) -> Int64
   can panic
@@ -1478,7 +1468,6 @@ fn sum(numbers: List[Int64]) -> Int64
     advance("adding", completed: index, total: numbers.length())
     total += numbers[index]
   }
-  finish_stage()
   total
 }
 
@@ -1491,17 +1480,10 @@ capability fn Printed.advance(self, activity: String, completed: UInt64, total: 
   if !self.is_quiet { console.print_error("${activity} ${completed}/${total}") }
 }
 
-capability fn Printed.finish_stage(self)
-  implements finish_stage
-  can console.print_error
-{
-  if !self.is_quiet { console.print_error("done") }
-}
-
 fn main()
   can console.Write, panic
 {
-  provide Progress from Printed(is_quiet: false) {
+  provide advance from Printed(is_quiet: false) {
     console.print_line("${sum([1, 2, 3])}")
   }
 }
@@ -1562,11 +1544,12 @@ needs no capability, and emits output only when `main` provides `log.record`
   `measure` into scope, and `use geometry.measure as distance` binds it as
   `distance`. Two imports in one file cannot introduce the same name. Modules
   in a package may import cyclically.
-- **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
-  `String`, `ExitCode`, core bounds (`Comparable`, `Copyable`, `Plain`), and standard capabilities are always
-  in scope and cannot be redefined. Other types and bounds (`core.Range`,
-  `files.Path`, `binary.Encoder`, `text.FromTemplate`) are referenced through
-  their module.
+- **Prelude:** primitive types, `Option`, `Result`, `List`, `Map`, `Set`,
+  `String`, `ExitCode`, core bounds (`Comparable`, `Copyable`, `Plain`,
+  `Storable`, `Decomposable`, `Constructible`), and `panic`/`run_forever` are
+  always in scope and cannot be redefined. Other types and capabilities
+  (`files.Path`, `binary.Encoder`, `time.now`) are imported through their
+  module.
 
 #### Visibility
 
@@ -1845,14 +1828,6 @@ use standard.json
 type Account(owner: String, balance: Int64)
   invariant balance >= 0
 
-type Cents(amount: Int64)
-
-fn Cents.add(self, other: Cents) -> Cents
-  can panic unless Int64.minimum <= self.amount + other.amount && self.amount + other.amount <= Int64.maximum
-{
-  Cents(self.amount + other.amount)
-}
-
 test "JSON checks the account invariant" {
   let account = Account(owner: "Ada", balance: 10)
   assert json.encode(account) is Ok(text) && {
@@ -1861,10 +1836,6 @@ test "JSON checks the account invariant" {
   }
   let overdrawn: Result[Account, json.Error] = json.decode("""{"owner": "Ada", "balance": -5}""")
   assert overdrawn.is_err()
-}
-
-test "cent amounts support addition and structural ordering" {
-  assert Cents(250).add(Cents(100)) == Cents(350) && Cents(1) < Cents(2)
 }
 ```
 
@@ -2150,44 +2121,23 @@ in specifications.
 
 ### Proof functions
 
-A `proof fn` is a specification-only function that is never compiled. Its body
-is a specification (with exact `Integer` arithmetic, type-domain quantifiers,
-and proof-only types such as `Integer`, `Sequence`, `FiniteSet`, and
-`FiniteMap`). By default, callers see only a `proof fn`'s `ensures` contract;
-prefix with `transparent proof fn` to expose its defining body directly to the
-prover.
+A `proof fn` is an erased specification function that can use exact `Integer`
+arithmetic, type-domain quantifiers, and proof-only types (`Sequence`,
+`FiniteSet`, `FiniteMap`). Callers see only its `ensures` contract unless it is
+marked `transparent proof fn`, which exposes its body directly to the prover.
 
 | Declaration | Compiled | Body | Use for |
 |---|---|---|---|
 | Pure `fn` | Yes | Runtime code | Computations called at runtime and in specifications |
-| `proof fn` | No | Specification | Specification predicates, mathematical helpers over runtime or proof-only types, and specification methods such as `model` |
-| `theorem` | No | Proof | Lemmas that establish an `ensures` postcondition from `requires` preconditions, including proofs by induction |
-
-A `proof fn` may accept and return runtime types, proof-only types, or both.
-Plain `fn` declarations, `let` constants, and `type` fields cannot mention
-proof-only types, and runtime code cannot call a `proof fn` or use one as a
-value.
-
-A method declared with `proof fn` can describe a type's mathematical model.
-The `model` method below exposes the counter's value as an `Integer` in
-contracts.
+| `proof fn` | No | Specification | Specification predicates, mathematical helpers, and `model` methods |
+| `theorem` | No | Proof | Lemmas proved from `requires` to `ensures`, including by induction |
 
 ```strat
 type BoundedCounter(value: UInt64, limit: UInt64)
   invariant self.value <= self.limit
 
-proof fn BoundedCounter.model(self) -> Integer
-  ensures result == self.value
-{
+transparent proof fn BoundedCounter.model(self) -> Integer {
   self.value
-}
-
-proof fn is_sorted(items: List[Int64]) -> Bool
-  ensures result == (forall index in 0..items.length() =>
-    index == 0 || items[index - 1] <= items[index])
-{
-  forall index in 0..items.length() =>
-    index == 0 || items[index - 1] <= items[index]
 }
 
 fn BoundedCounter.increment(mut self)
@@ -2197,21 +2147,10 @@ fn BoundedCounter.increment(mut self)
   self.value += 1
 }
 
-fn ordered_pair(first: Int64, second: Int64) -> List[Int64]
-  ensures is_sorted(result)
-{
-  if first <= second {
-    [first, second]
-  } else {
-    [second, first]
-  }
-}
-
 test "proof functions" {
   var counter = BoundedCounter(value: 0, limit: 3)
   mut counter.increment()
   assert counter.value == 1
-  assert ordered_pair(5, 2) == [2, 5]
 }
 ```
 
@@ -2333,7 +2272,7 @@ iteration (nested loops over `visited`).
 
 | Clause | Guarantee |
 |---|---|
-| `cost time O(f)` | At most `c * f + d` steps for constants `c`, `d` |
+| `cost time O(f)` | Asymptotic time bound |
 | `cost allocations == 0` | Zero heap allocations |
 | `cost allocated_bytes <= n` | At most `n` bytes allocated |
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
@@ -2403,9 +2342,7 @@ test "cost bounds" {
 ## 12. Calling C
 
 Foreign declarations bind C functions, constants, and types to Strat signatures.
-Reserve them for OS APIs and native libraries that Strat cannot reach directly:
-the compiler does not verify C code, and an invalid pointer can corrupt the
-program.
+The compiler does not verify foreign C code.
 
 ### Foreign functions and constants
 
