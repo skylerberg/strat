@@ -8,8 +8,7 @@
     'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply',
     'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light',
     'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity']
-  host.web_dom_canvas_draw = operation(reader => {
-    const context = drawing(reader)
+  function drawCommands(context, reader) {
     const { number, double, text, flag } = reader
     const values = count => {
       if (count > 65536) throw tooLarge
@@ -84,11 +83,21 @@
           context.shadowOffsetX = double()
           context.shadowOffsetY = double()
           break
+        case 39: context.fill(new Path2D(text()), rule()); break
+        case 40: context.stroke(new Path2D(text())); break
+        case 41: context.clip(new Path2D(text()), rule()); break
+        case 42: {
+          const bitmap = bitmaps.get(number())
+          if (!bitmap) return closed
+          context.drawImage(bitmap, ...values(4))
+          break
+        }
         default: return invalid
       }
     }
     return 0
-  })
+  }
+  host.web_dom_canvas_draw = operation(reader => drawCommands(drawing(reader), reader))
   host.web_dom_canvas_measure = operation(reader => {
     const metrics = drawing(reader).measureText(reader.text())
     return [doubles(metrics.width, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxRight,

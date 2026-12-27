@@ -3,286 +3,357 @@ use kv.page_store
 use standard.binary
 use standard.numbers.integers
 
-internal let maximum_inline_length: UInt64 = 512
+let order: binary.ByteOrder = binary.ByteOrder.LittleEndian
+let header: UInt64 = 11
+let slot_size: UInt64 = 2
+let cell_header: UInt64 = 4
+let capacity: UInt64 = page_store.page_size - header
+let maximum_cell: UInt64 = capacity / 2
+internal let maximum_inline_length: UInt64 = maximum_cell - slot_size - cell_header - kv.maximum_key_length
 
-let header_length: UInt64 = 9
-let maximum_cell_length: UInt64 = 1027
-let leaf_tag: UInt8 = 1
-let branch_tag: UInt8 = 2
-let inline_tag: UInt8 = 0
-let overflow_tag: UInt8 = 1
-
-internal type Value =
-  | Inline(bytes: List[UInt8])
-  | Overflow(first: UInt64, length: UInt64)
-
-internal type Entry(key: List[UInt8], value: Value)
-  invariant key.length() <= kv.maximum_key_length
-  invariant match value {
-    Inline(bytes) => bytes.length() <= maximum_inline_length
-    Overflow(..) => true
-  }
-
-internal type Child(key: List[UInt8], page: UInt64)
-  invariant key.length() <= kv.maximum_key_length
-
-internal type Node =
-  | Leaf(entries: List[Entry])
-  | Branch(children: List[Child])
-
+internal type Kind = Leaf | Branch
+internal type Value = Inline(bytes: view List[UInt8]) | Overflow(first: UInt64, length: UInt64) | Child(page: UInt64)
+internal type Cell(key: view List[UInt8], value: Value)
 internal type Split(separator: List[UInt8], right: Node)
-  invariant separator.length() <= kv.maximum_key_length
+internal type Node(kind: Kind, bytes: List[UInt8], count: UInt64, bottom: UInt64, used: UInt64)
+  invariant bytes.length() == page_store.page_size
+  invariant count <= capacity / slot_size
+  invariant header + count * slot_size <= bottom && bottom <= page_store.page_size
+  invariant used <= capacity
 
-fn Entry.cell_length(self) -> UInt64
-  ensures result <= maximum_cell_length
+internal fn Node.new(kind: Kind) -> Node {
+  var bytes: List[UInt8] = List.filled(0, count: page_store.page_size)
+  bytes[8] = if kind is Leaf { 1 } else { 2 }
+  Node(kind, own bytes, count: 0, bottom: page_store.page_size, used: 0)
+}
+
+fn Node.offset(self, index: UInt64) -> UInt64
+  requires index < self.count
+  ensures result <= UInt16.maximum
+  cost time O(1)
   cost allocations == 0
 {
-  match self.value {
-    Inline(bytes) => 5 + self.key.length() + bytes.length()
-    Overflow(..) => 19 + self.key.length()
-  }
+  integers.from_integer(binary.read_uint16(self.bytes, offset: header + slot_size * index, order))
 }
 
-fn Child.cell_length(self) -> UInt64
-  ensures result <= maximum_cell_length
+fn Node.key_at(self, offset: UInt64) -> Option[view List[UInt8]]
+  views self
+  ensures !(result is Some(key) && (key.length() > kv.maximum_key_length || offset + cell_header + key.length() > page_store.page_size))
+  cost time O(1)
   cost allocations == 0
 {
-  10 + self.key.length()
+  if offset < self.bottom || offset > page_store.page_size - cell_header { return None }
+  let length: UInt64 = integers.from_integer(binary.read_uint16(self.bytes, offset, order))
+  let start = offset + cell_header
+  if length > kv.maximum_key_length || length > page_store.page_size - start { return None }
+  Some(self.bytes[start..start + length])
 }
 
-internal fn Node.count(self) -> UInt64
+internal fn Node.cell(self, index: UInt64) -> Option[Cell]
+  views self
+  ensures !(result is Some(cell) && (cell.key.length() > kv.maximum_key_length || cell.value.size() > maximum_inline_length))
   cost allocations == 0
 {
-  match self {
-    Leaf(entries) => entries.length()
-    Branch(children) => children.length()
+  if index >= self.count { return None }
+  let offset = self.offset(index)
+  let key = self.key_at(offset)?
+  let start = offset + cell_header + key.length()
+  let size = binary.read_uint16(self.bytes, offset: offset + 2, order)
+  if self.kind is Branch {
+    if size != 8 || start > page_store.page_size - 8 { return None }
+    let page = binary.read_uint64(self.bytes, offset: start, order)
+    if page < 2 { return None }
+    return Some(Cell(key, value: Value.Child(page)))
   }
+  if size == UInt16.maximum {
+    if start > page_store.page_size - 16 { return None }
+    let first = binary.read_uint64(self.bytes, offset: start, order)
+    let length = binary.read_uint64(self.bytes, offset: start + 8, order)
+    if first < 2 || length <= maximum_inline_length { return None }
+    return Some(Cell(key, value: Value.Overflow(first, length)))
+  }
+  let length: UInt64 = integers.from_integer(size)
+  if length > maximum_inline_length || length > page_store.page_size - start { return None }
+  Some(Cell(key, value: Value.Inline(self.bytes[start..start + length])))
 }
 
-fn Node.cell_length(self, index: UInt64) -> UInt64
-  ensures result <= maximum_cell_length
-{
-  match self {
-    Leaf(entries) => entries.get(index).map(fn(entry) { entry.cell_length() }).unwrap_or(0)
-    Branch(children) => children.get(index).map(fn(child) { child.cell_length() }).unwrap_or(0)
-  }
-}
-
-type Prefix(count: UInt64, length: UInt64)
-
-fn Node.prefix_beyond(self, limit: UInt64) -> Prefix
-  requires limit <= page_store.page_size
-  ensures result.length <= page_store.page_size + maximum_cell_length
-{
-  var length = header_length
-  let count = self.count()
-  for index in 0..count
-    invariant length <= limit || length == header_length
-  {
-    length += self.cell_length(index)
-    if length > limit {
-      return Prefix(count: index + 1, length)
-    }
-  }
-  Prefix(count, length)
-}
-
-internal fn Node.used_length(self) -> UInt64
-  ensures result <= page_store.page_size + maximum_cell_length
-{
-  self.prefix_beyond(page_store.payload_capacity).length
-}
-
-internal fn Node.split(mut self, is_append: Bool) -> Option[Split] {
-  let count = self.count()
-  if count < 2 || self.used_length() <= page_store.payload_capacity {
-    return None
-  }
-  let balanced = self.prefix_beyond(page_store.payload_capacity / 2).count
-  let position = if is_append || balanced >= count { count - 1 } else { balanced }
-  match mut self {
-    Leaf(entries) => {
-      if position >= entries.length() {
-        return None
-      }
-      let key = copy entries[position].key
-      Some(Split(separator: own key, right: Node.Leaf(entries: mut entries.split_off(position))))
-    }
-    Branch(children) => {
-      if position >= children.length() {
-        return None
-      }
-      let key = copy children[position].key
-      Some(Split(separator: own key, right: Node.Branch(children: mut children.split_off(position))))
-    }
-  }
-}
-
-internal fn Node.append(mut self, right: own Node, separator: own List[UInt8]) -> Result[Unit, kv.Error]
-  requires separator.length() <= kv.maximum_key_length
-{
-  match own right {
-    Leaf(entries: appended) => {
-      let Leaf(entries) = mut self else {
-        return Err(page_store.corrupt("adjacent nodes have different depths"))
-      }
-      mut entries.append(own appended)
-    }
-    Branch(children: appended) => {
-      let Branch(children) = mut self else {
-        return Err(page_store.corrupt("adjacent nodes have different depths"))
-      }
-      var moved = own appended
-      if mut moved.get_mut(0) is Some(first) {
-        first.key = own separator
-      }
-      mut children.append(own moved)
-    }
-  }
-  Ok(Unit)
-}
-
-fn partition_index(count: UInt64, is_before: (fn(index: UInt64) -> Bool requires index < count)) -> UInt64
-  ensures result <= count
+internal fn Node.position(self, key: List[UInt8]) -> Option[UInt64]
+  ensures !(result is Some(index) && index > self.count)
+  cost time O(log(self.count) * (1 + key.length()))
+  cost allocations == 0
 {
   var low: UInt64 = 0
-  var high = count
+  var high = self.count
   while low < high
-    invariant low <= high
-    invariant high <= count
+    invariant low <= high && high <= self.count
     decreases high - low
+    cost time O((log(self.count) - log(high - low)) * (1 + key.length()))
+    cost allocations == 0
   {
     let middle = low + (high - low) / 2
-    if is_before(middle) {
+    let candidate = self.key_at(self.offset(middle))?
+    let before = if self.kind is Branch { key >= candidate } else { key > candidate }
+    if before {
       low = middle + 1
     } else {
       high = middle
     }
   }
-  low
+  if self.kind is Branch && low > 0 { Some(low - 1) } else { Some(low) }
 }
 
-internal fn find_child(children: List[Child], key: List[UInt8]) -> UInt64
-  ensures children.length() > 0 ==> result < children.length()
+internal fn Node.child(self, index: UInt64) -> Option[UInt64]
+  cost allocations == 0
 {
-  let after = partition_index(children.length(), is_before: fn(index) { children[index].key <= key })
-  if after == 0 { 0 } else { after - 1 }
+  let cell = self.cell(index)?
+  if cell.value is Child(page) { Some(page) } else { None }
 }
 
-internal fn find_entry(entries: List[Entry], key: List[UInt8]) -> Result[UInt64, UInt64]
-  ensures match result {
-    Ok(index) => index < entries.length()
-    Err(index) => index <= entries.length()
+fn Value.size(self) -> UInt64
+  ensures match self {
+    Inline(bytes) => result == bytes.length()
+    Overflow(..) => result == 16
+    Child(_) => result == 8
   }
+  cost allocations == 0
 {
-  let position = partition_index(entries.length(), is_before: fn(index) { entries[index].key < key })
-  if position < entries.length() && entries[position].key == key { Ok(position) } else { Err(position) }
-}
-
-internal fn Node.encode(self) -> List[UInt8] {
-  let order = binary.ByteOrder.LittleEndian
-  var encoder = binary.Encoder.new()
   match self {
-    Leaf(entries) => {
-      mut encoder.uint8(leaf_tag)
-      mut encoder.uint64(entries.length(), order)
-      for entry in entries {
-        mut encoder.uint16(integers.from_integer(entry.key.length()), order)
-        match entry.value {
-          Inline(bytes) => {
-            mut encoder.uint8(inline_tag)
-            mut encoder.uint16(integers.from_integer(bytes.length()), order)
-            mut encoder.bytes(entry.key)
-            mut encoder.bytes(bytes)
-          }
-          Overflow(first, length) => {
-            mut encoder.uint8(overflow_tag)
-            mut encoder.uint64(first, order)
-            mut encoder.uint64(length, order)
-            mut encoder.bytes(entry.key)
-          }
-        }
-      }
-    }
-    Branch(children) => {
-      mut encoder.uint8(branch_tag)
-      mut encoder.uint64(children.length(), order)
-      for child in children {
-        mut encoder.uint16(integers.from_integer(child.key.length()), order)
-        mut encoder.uint64(child.page, order)
-        mut encoder.bytes(child.key)
-      }
-    }
+    Inline(bytes) => bytes.length()
+    Overflow(..) => 16
+    Child(_) => 8
   }
-  own encoder.finish()
 }
 
-fn decode_key(decoder: mut binary.Decoder, length: UInt16) -> Result[List[UInt8], binary.DecodeError]
-  ensures !(result is Ok(key) && key.length() > kv.maximum_key_length)
+fn Cell.size(self) -> UInt64
+  requires self.key.length() <= kv.maximum_key_length && self.value.size() <= maximum_inline_length
+  ensures result == slot_size + cell_header + self.key.length() + self.value.size()
+  ensures result <= maximum_cell
 {
-  let count: UInt64 = integers.from_integer(length)
-  if count > kv.maximum_key_length {
-    return Err(binary.DecodeError.InvalidValue(message: "a key of ${count} bytes is too long"))
-  }
-  Ok(copy mut decoder.bytes(count)?)
+  slot_size + cell_header + self.key.length() + self.value.size()
 }
 
-fn decode_entry(decoder: mut binary.Decoder) -> Result[Entry, binary.DecodeError] {
-  let order = binary.ByteOrder.LittleEndian
-  let key_length = mut decoder.uint16(order)?
-  let tag = mut decoder.uint8()?
-  if tag == inline_tag {
-    let length: UInt64 = integers.from_integer(mut decoder.uint16(order)?)
-    if length > maximum_inline_length {
-      return Err(binary.DecodeError.InvalidValue(message: "an inline value of ${length} bytes is too long"))
-    }
-    let key = decode_key(mut decoder, length: key_length)?
-    let bytes = mut decoder.bytes(length)?
-    return Ok(Entry(own key, value: Value.Inline(copy bytes)))
-  }
-  if tag != overflow_tag {
-    return Err(binary.DecodeError.InvalidDiscriminant)
-  }
-  let first = mut decoder.uint64(order)?
-  let length = mut decoder.uint64(order)?
-  Ok(Entry(key: decode_key(mut decoder, length: key_length)?, value: Value.Overflow(first, length)))
+internal fn invalid() -> kv.Error {
+  page_store.corrupt("invalid tree cell")
 }
 
-fn decode_child(decoder: mut binary.Decoder) -> Result[Child, binary.DecodeError] {
-  let order = binary.ByteOrder.LittleEndian
-  let key_length = mut decoder.uint16(order)?
-  let page = mut decoder.uint64(order)?
-  Ok(Child(key: decode_key(mut decoder, length: key_length)?, page))
+let words: UInt64 = page_store.page_size / 64
+
+fn claim(occupied: mut Array[UInt64, words], start: UInt64, end: UInt64) -> Bool
+  requires start < end && end <= page_store.page_size
+  cost allocations == 0
+{
+  let first = start / 64
+  let last = (end - 1) / 64
+  for index in first..=last {
+    let low = if index == first { start % 64 } else { 0 }
+    let high = if index == last { 63 - (end - 1) % 64 } else { 0 }
+    let mask = (UInt64.maximum << low) & (UInt64.maximum >> high)
+    if (occupied[index] & mask) != 0 { return false }
+    occupied[index] = occupied[index] | mask
+  }
+  true
 }
 
-fn decode_cells(payload: List[UInt8]) -> Result[Node, binary.DecodeError] {
-  var decoder = binary.Decoder.new(payload)
-  let tag = mut decoder.uint8()?
-  let count = mut decoder.uint64(order: binary.ByteOrder.LittleEndian)?
-  if tag == leaf_tag {
-    var entries: List[Entry] = []
-    for _ in 0..count {
-      mut entries.push(decode_entry(mut decoder)?)
-    }
-    return Ok(Node.Leaf(own entries))
+internal fn Node.decode(page: UInt64, bytes: own List[UInt8]) -> Result[Node, kv.Error] {
+  if page_store.unseal(page, bytes)?.length() != page_store.payload_capacity || bytes.length() != page_store.page_size {
+    return Err(invalid())
   }
-  if tag == branch_tag && count > 0 {
-    var children: List[Child] = []
-    for _ in 0..count {
-      mut children.push(decode_child(mut decoder)?)
-    }
-    return Ok(Node.Branch(own children))
+  let kind = match bytes[8] {
+    1 => Kind.Leaf
+    2 => Kind.Branch
+    _ => return Err(invalid())
   }
-  Err(binary.DecodeError.InvalidDiscriminant)
+  let count: UInt64 = integers.from_integer(binary.read_uint16(bytes, offset: 9, order))
+  if count == 0 || count > capacity / (slot_size + cell_header) { return Err(invalid()) }
+  let lower = header + count * slot_size
+  var node = Node(kind, own bytes, count, bottom: lower, used: 0)
+  var occupied: Array[UInt64, words] = Array.filled(0)
+  var bottom = page_store.page_size
+  var used: UInt64 = 0
+  for index in 0..count
+    invariant node.count == count
+    invariant lower <= bottom && bottom <= page_store.page_size
+    invariant used <= capacity
+  {
+    let Some(cell) = node.cell(index) else { return Err(invalid()) }
+    let offset = node.offset(index)
+    if index > 0 {
+      let Some(previous) = node.key_at(node.offset(index - 1)) else { return Err(invalid()) }
+      if previous >= cell.key { return Err(invalid()) }
+    }
+    let size = cell.size()
+    if size > capacity - used || offset < lower || offset > page_store.page_size { return Err(invalid()) }
+    let end = offset + size - slot_size
+    if end > page_store.page_size || !claim(mut occupied, start: offset, end) {
+      return Err(page_store.corrupt("overlapping or truncated cells on page ${page}"))
+    }
+    used += size
+    if offset < bottom { bottom = offset }
+  }
+  node.bottom = bottom
+  node.used = used
+  Ok(own node)
 }
 
-internal fn Node.decode(page: UInt64, payload: List[UInt8]) -> Result[Node, kv.Error] {
-  match own decode_cells(payload) {
-    Ok(node) => Ok(own node)
-    Err(error) => {
-      var message = "page ${page} is not a tree node: "
-      error.display(mut message)
-      Err(page_store.corrupt(message))
+fn store_cell(bytes: mut List[UInt8], offset: UInt64, cell: Cell)
+  requires cell.key.length() <= kv.maximum_key_length && cell.value.size() <= maximum_inline_length
+  requires offset + cell_header + cell.key.length() + cell.value.size() <= bytes.length()
+  ensures bytes.length() == old(bytes.length())
+{
+  let key = cell.key
+  binary.write_uint16(mut bytes, offset, value: integers.from_integer(key.length()), order)
+  let size: UInt16 = if cell.value is Overflow(..) { UInt16.maximum } else { integers.from_integer(cell.value.size()) }
+  binary.write_uint16(mut bytes, offset: offset + 2, value: size, order)
+  let start = offset + cell_header
+  let end = start + key.length()
+  mut bytes[start..end].copy_from(key)
+  match cell.value {
+    Inline(value) => mut bytes[end..end + value.length()].copy_from(value)
+    Overflow(first, length) => {
+      binary.write_uint64(mut bytes, offset: end, value: first, order)
+      binary.write_uint64(mut bytes, offset: end + 8, value: length, order)
+    }
+    Child(page) => binary.write_uint64(mut bytes, offset: end, value: page, order)
+  }
+}
+
+fn Node.place(mut self, index: UInt64, cell: Cell) -> Result[Unit, kv.Error] {
+  if index > self.count || cell.key.length() > kv.maximum_key_length || cell.value.size() > maximum_inline_length {
+    return Err(invalid())
+  }
+  let size = cell.size()
+  if size > self.bottom - (header + slot_size * self.count) || size > capacity - self.used {
+    return Err(invalid())
+  }
+  let offset = self.bottom - (size - slot_size)
+  for distance in 0..self.count - index
+    invariant self.count == old(self.count)
+    invariant self.bottom == old(self.bottom)
+    invariant self.used == old(self.used)
+  {
+    let position = self.count - distance
+    let moved = self.offset(position - 1)
+    binary.write_uint16(mut self.bytes, offset: header + slot_size * position, value: integers.from_integer(moved), order)
+  }
+  binary.write_uint16(mut self.bytes, offset: header + slot_size * index, value: integers.from_integer(offset), order)
+  store_cell(mut self.bytes, offset, cell)
+  self.bottom = offset
+  self.count += 1
+  self.used += size
+  Ok(Unit)
+}
+
+internal fn Node.replace(mut self, index: UInt64, entry: Cell) -> Result[Option[Split], kv.Error] {
+  if index >= self.count || entry.key.length() > kv.maximum_key_length || entry.value.size() > maximum_inline_length {
+    return Err(invalid())
+  }
+  let Some(previous) = self.cell(index) else { return Err(invalid()) }
+  if previous.size() != entry.size() {
+    mut self.remove(index)?
+    return mut self.insert(index, cell: entry)
+  }
+  let offset = self.offset(index)
+  if offset + entry.size() - slot_size > page_store.page_size { return Err(invalid()) }
+  store_cell(mut self.bytes, offset, cell: entry)
+  Ok(None)
+}
+
+internal fn Node.remove(mut self, index: UInt64) -> Result[Unit, kv.Error] {
+  if index >= self.count { return Err(invalid()) }
+  let Some(cell) = self.cell(index) else { return Err(invalid()) }
+  let size = cell.size()
+  let offset = self.offset(index)
+  if size > self.used || offset > page_store.page_size || offset + size - slot_size > page_store.page_size {
+    return Err(invalid())
+  }
+  let end = offset + size - slot_size
+  mut self.bytes[offset..end].fill(0)
+  for position in index + 1..self.count
+    invariant self.count == old(self.count)
+    invariant self.bottom == old(self.bottom)
+    invariant self.used == old(self.used)
+  {
+    let moved = self.offset(position)
+    binary.write_uint16(mut self.bytes, offset: header + slot_size * (position - 1), value: integers.from_integer(moved), order)
+  }
+  self.count -= 1
+  self.used -= size
+  if self.bottom == offset { self.bottom = end }
+  Ok(Unit)
+}
+
+internal fn Node.set_child(mut self, index: UInt64, page: UInt64) -> Result[Unit, kv.Error] {
+  if !(self.kind is Branch) || index >= self.count { return Err(invalid()) }
+  let offset = self.offset(index)
+  let Some(key) = self.key_at(offset) else { return Err(invalid()) }
+  let start = offset + cell_header + key.length()
+  if start > page_store.page_size - 8 { return Err(invalid()) }
+  binary.write_uint64(mut self.bytes, offset: start, value: page, order)
+  Ok(Unit)
+}
+
+internal fn Node.insert(mut self, index: UInt64, cell: Cell) -> Result[Option[Split], kv.Error] {
+  if index > self.count || cell.key.length() > kv.maximum_key_length || cell.value.size() > maximum_inline_length {
+    return Err(invalid())
+  }
+  let size = cell.size()
+  if size <= self.bottom - (header + slot_size * self.count) {
+    mut self.place(index, cell)?
+    return Ok(None)
+  }
+  let split = size > capacity - self.used
+  if split && index == self.count {
+    var right = Node.new(self.kind)
+    mut right.place(0, cell)?
+    return Ok(Some(Split(separator: copy cell.key, own right)))
+  }
+  var left = Node.new(self.kind)
+  var right: Option[Node] = None
+  for position in 0..=self.count {
+    let next = if position == index {
+      cell
+    } else {
+      let previous = if position < index { position } else { position - 1 }
+      let Some(stored) = self.cell(previous) else { return Err(invalid()) }
+      stored
+    }
+    if split && left.used > maximum_cell && right is None { right = Some(Node.new(self.kind)) }
+    if mut right is Some(sibling) {
+      mut sibling.place(sibling.count, next)?
+    } else {
+      mut left.place(left.count, next)?
     }
   }
+  self = own left
+  let Some(sibling) = own right else { return Ok(None) }
+  let Some(first) = sibling.cell(0) else { return Err(invalid()) }
+  let separator = copy first.key
+  Ok(Some(Split(own separator, right: own sibling)))
+}
+
+internal fn Node.merge(self, right: Node, separator: List[UInt8]) -> Result[Option[Node], kv.Error] {
+  if self.kind != right.kind { return Err(invalid()) }
+  if self.used + right.used > capacity { return Ok(None) }
+  var merged = Node.new(self.kind)
+  for index in 0..self.count {
+    let Some(cell) = self.cell(index) else { return Err(invalid()) }
+    mut merged.place(merged.count, cell)?
+  }
+  for index in 0..right.count {
+    let Some(cell) = right.cell(index) else { return Err(invalid()) }
+    if index == 0 && self.kind is Branch {
+      if separator.length() > cell.key.length() && separator.length() - cell.key.length() > capacity - self.used - right.used {
+        return Ok(None)
+      }
+      mut merged.place(merged.count, cell: Cell(key: separator, value: cell.value))?
+    } else {
+      mut merged.place(merged.count, cell)?
+    }
+  }
+  Ok(Some(own merged))
+}
+
+internal fn Node.seal(mut self) {
+  binary.write_uint16(mut self.bytes, offset: 9, value: integers.from_integer(self.count), order)
+  page_store.update_checksum(mut self.bytes)
 }

@@ -6,7 +6,7 @@ use standard.binary
 use standard.files
 
 let maximum_depth: UInt64 = 64
-let maximum_cached_nodes: UInt64 = 16384
+let maximum_cached_pages: UInt64 = 16384
 let overflow_capacity: UInt64 = 4080
 let free_list_capacity: UInt64 = 500
 
@@ -27,12 +27,9 @@ type Chunk(next: UInt64, bytes: List[UInt8])
 
 type FreeList(next: UInt64, pages: List[UInt64])
 
-type Inserted(page: UInt64, sibling: Option[node.Child])
-
-type Step(position: UInt64, page: UInt64)
-
-type Siblings(position: UInt64, left: UInt64, right: UInt64)
-  invariant position < UInt64.maximum
+type Child(key: List[UInt8], page: UInt64)
+type Inserted(page: UInt64, sibling: Option[Child])
+type Step(position: UInt64, child: Option[UInt64])
 
 public fn CowBTreeKv.open(schema: own kv.Schema, access: kv.Access) -> Result[CowBTreeKv, kv.Error]
   can page_store.PageStore
@@ -105,11 +102,11 @@ fn read_payload[Payload: Storable](
   }
 }
 
-fn Chunk.encode(self) -> List[UInt8] {
-  var encoder = binary.Encoder.new()
+fn Chunk.encode(self) -> binary.Encoder {
+  var encoder = page_store.page_encoder()
   mut encoder.uint64(self.next, order: binary.ByteOrder.LittleEndian)
   mut encoder.bytes(self.bytes)
-  own encoder.finish()
+  own encoder
 }
 
 fn decode_chunk(payload: List[UInt8]) -> Option[Chunk] {
@@ -118,67 +115,96 @@ fn decode_chunk(payload: List[UInt8]) -> Option[Chunk] {
   Some(Chunk(next, bytes: copy decoder.remaining()))
 }
 
-fn FreeList.encode(self) -> List[UInt8] {
-  var encoder = binary.Encoder.new()
+fn FreeList.encode(self) -> binary.Encoder {
+  var encoder = page_store.page_encoder()
   mut encoder.uint64(self.next, order: binary.ByteOrder.LittleEndian)
   for page in self.pages {
     mut encoder.uint64(page, order: binary.ByteOrder.LittleEndian)
   }
-  own encoder.finish()
+  own encoder
 }
 
 fn decode_free_list(payload: List[UInt8]) -> Option[FreeList] {
   var decoder = binary.Decoder.new(payload)
   let next = mut decoder.uint64(order: binary.ByteOrder.LittleEndian).ok()?
-  var pages: List[UInt64] = []
-  for _ in 0..payload.length() / 8 {
-    if decoder.is_at_end() {
-      break
-    }
-    mut pages.push(mut decoder.uint64(order: binary.ByteOrder.LittleEndian).ok()?)
+  let length = decoder.remaining().length()
+  if length % 8 != 0 || length / 8 > free_list_capacity { return None }
+  var pages: List[UInt64] = List.with_capacity(length / 8)
+  var seen: Set[UInt64] = []
+  for _ in 0..length / 8 {
+    let page = mut decoder.uint64(order: binary.ByteOrder.LittleEndian).ok()?
+    if page < 2 || page == next || !mut seen.insert_new(page) { return None }
+    mut pages.push(page)
   }
   Some(FreeList(next, own pages))
 }
 
-fn load_chunk(chunks: Map[UInt64, Chunk], page: UInt64) -> Result[Chunk, kv.Error]
-  can page_store.PageStore
-{
-  match chunks.get(page) {
-    Some(chunk) => Ok(copy chunk)
-    None => read_payload(page, decode_chunk)
-  }
-}
-
 fn visit_chunks(
-  chunks: Map[UInt64, Chunk],
+  chunks: mut Map[UInt64, Chunk],
+  page_count: UInt64,
   first: UInt64,
   length: UInt64,
   visit: (fn(page: UInt64, bytes: List[UInt8]) modifies captures),
 ) -> Result[Unit, kv.Error]
   can page_store.PageStore
 {
+  if page_count < 3 || length == 0 || (length - 1) / overflow_capacity >= page_count - 2 {
+    return Err(page_store.corrupt("the overflow value exceeds the database size"))
+  }
   var page = first
   var remaining = length
   while remaining > 0
     decreases remaining
   {
-    let chunk = load_chunk(chunks, page)?
-    if chunk.bytes.is_empty() || chunk.bytes.length() > remaining {
+    if page < 2 || page >= page_count {
+      return Err(page_store.corrupt("overflow page ${page} is outside the database"))
+    }
+    let loaded: Option[Chunk] = if chunks.contains(page) {
+      None
+    } else {
+      Some(read_payload(page, decode_chunk)?)
+    }
+    let chunk = match loaded {
+      Some(chunk) => chunk
+      None => match chunks.get(page) {
+        Some(chunk) => chunk
+        None => return Err(missing_node(page))
+      }
+    }
+    let expected = if remaining < overflow_capacity { remaining } else { overflow_capacity }
+    if chunk.bytes.length() != expected || (chunk.next == 0) != (expected == remaining) {
       return Err(page_store.corrupt("page ${page} holds ${chunk.bytes.length()} of ${remaining} remaining bytes"))
     }
     visit(page, chunk.bytes)
     remaining -= chunk.bytes.length()
-    page = chunk.next
+    let next = chunk.next
+    if chunks.length() < maximum_cached_pages && own loaded is Some(decoded) {
+      mut chunks.insert(page, value: own decoded)
+    }
+    page = next
   }
   Ok(Unit)
 }
 
-fn read_overflow(chunks: Map[UInt64, Chunk], first: UInt64, length: UInt64) -> Result[List[UInt8], kv.Error]
+fn read_overflow(
+  chunks: mut Map[UInt64, Chunk],
+  page_count: UInt64,
+  first: UInt64,
+  length: UInt64,
+  read: (fn(List[UInt8]) -> kv.Control modifies captures),
+) -> Result[kv.Control, kv.Error]
   can page_store.PageStore
 {
+  if length <= overflow_capacity {
+    var control = kv.Control.Continue
+    visit_chunks(mut chunks, page_count, first, length, visit: fn(_, bytes) modifies control, read {
+      control = read(bytes)
+    })?
+    return Ok(control)
+  }
   var value: List[UInt8] = []
-  visit_chunks(chunks, first, length, visit: fn(_, bytes) modifies value { mut value.append_items(bytes) })?
-  Ok(own value)
+  visit_chunks(mut chunks, page_count, first, length, visit: fn(_, bytes) modifies value { mut value.append_items(bytes) })?
+  Ok(read(value))
 }
 
 fn Storage.root(self, table: UInt64) -> UInt64 {
@@ -197,9 +223,12 @@ fn Storage.set_root(mut self, table: UInt64, page: UInt64) {
 fn Storage.load(mut self, page: UInt64) -> Result[Unit, kv.Error]
   can page_store.PageStore
 {
+  if page < 2 || page >= self.superblock.page_count {
+    return Err(page_store.corrupt("tree page ${page} is outside the database"))
+  }
   if !self.nodes.contains(page) {
     let bytes = page_store.read_page(page)?
-    mut self.nodes.insert(page, value: node.Node.decode(page, payload: page_store.unseal(page, bytes)?)?)
+    mut self.nodes.insert(page, value: node.Node.decode(page, own bytes)?)
   }
   Ok(Unit)
 }
@@ -218,19 +247,32 @@ fn Storage.allocate(mut self) -> Result[UInt64, kv.Error]
 {
   if self.reusable.is_empty() && self.superblock.free_list != 0 {
     let head = self.superblock.free_list
+    if head < 2 || head >= self.superblock.page_count || self.released.contains(head) {
+      return Err(page_store.corrupt("invalid free list page ${head}"))
+    }
     let free_list = read_payload(head, decode_free_list)?
+    if free_list.next == head || free_list.pages.contains(head) {
+      return Err(page_store.corrupt("free list page ${head} refers to itself"))
+    }
     self.superblock.free_list = free_list.next
     self.reusable = own free_list.pages
     mut self.released.push(head)
   }
-  let page = match mut self.reusable.try_pop() {
-    Some(reused) => reused
-    None => mut self.extend()?
-  }
+  let page = mut self.reserve_page()?
+  mut self.fresh.insert(page)
+  Ok(page)
+}
+
+fn Storage.reserve_page(mut self) -> Result[UInt64, kv.Error] {
+  let Some(page) = mut self.reusable.try_pop() else { return mut self.extend() }
   if page < 2 || page >= self.superblock.page_count {
     return Err(page_store.corrupt("the free list holds page ${page} of ${self.superblock.page_count}"))
   }
-  mut self.fresh.insert(page)
+  if self.fresh.contains(page) || self.nodes.contains(page) || self.chunks.contains(page)
+    || page == self.superblock.free_list || self.superblock.roots.any(fn(root) { root.page == page })
+  {
+    return Err(page_store.corrupt("the free list contains live page ${page}"))
+  }
   Ok(page)
 }
 
@@ -248,10 +290,8 @@ fn Storage.release(mut self, page: UInt64) {
 fn Storage.touch(mut self, page: UInt64) -> Result[UInt64, kv.Error]
   can page_store.PageStore
 {
+  if self.fresh.contains(page) { return Ok(page) }
   mut self.load(page)?
-  if self.fresh.contains(page) {
-    return Ok(page)
-  }
   let copied = mut self.allocate()?
   let Some(moved) = mut self.nodes.take(page) else {
     return Err(missing_node(page))
@@ -269,13 +309,11 @@ fn Storage.add_node(mut self, added: own node.Node) -> Result[UInt64, kv.Error]
   Ok(page)
 }
 
-fn Storage.make_entry(mut self, key: List[UInt8], value: List[UInt8]) -> Result[node.Entry, kv.Error]
+fn Storage.make_value(mut self, value: List[UInt8]) -> Result[node.Value, kv.Error]
+  views value
   can page_store.PageStore
-  requires key.length() <= kv.maximum_key_length
 {
-  if value.length() <= node.maximum_inline_length {
-    return Ok(node.Entry(key: copy key, value: node.Value.Inline(bytes: copy value)))
-  }
+  if value.length() <= node.maximum_inline_length { return Ok(node.Value.Inline(value)) }
   var next: UInt64 = 0
   var end = value.length()
   while end > 0
@@ -288,229 +326,136 @@ fn Storage.make_entry(mut self, key: List[UInt8], value: List[UInt8]) -> Result[
     next = page
     end = start
   }
-  Ok(node.Entry(key: copy key, value: node.Value.Overflow(first: next, length: value.length())))
+  Ok(node.Value.Overflow(first: next, length: value.length()))
 }
 
-fn Storage.release_value(mut self, value: node.Value) -> Result[Unit, kv.Error]
+fn Storage.release_overflow(mut self, first: UInt64, length: UInt64) -> Result[Unit, kv.Error]
   can page_store.PageStore
 {
-  let Overflow(first, length) = value else {
-    return Ok(Unit)
-  }
   var pages: List[UInt64] = []
-  visit_chunks(self.chunks, first, length, visit: fn(page, _) modifies pages { mut pages.push(page) })?
-  for page in pages {
-    mut self.release(page)
+  visit_chunks(mut self.chunks, page_count: self.superblock.page_count, first, length, visit: fn(page, _) modifies pages { mut pages.push(page) })?
+  for page in pages { mut self.release(page) }
+  Ok(Unit)
+}
+
+fn Storage.locate(self, page: UInt64, key: List[UInt8]) -> Result[Step, kv.Error] {
+  let Some(current) = self.nodes.get(page) else { return Err(missing_node(page)) }
+  let Some(position) = current.position(key) else { return Err(node.invalid()) }
+  if current.kind is Leaf { return Ok(Step(position, child: None)) }
+  let Some(child) = current.child(position) else { return Err(node.invalid()) }
+  Ok(Step(position, child: Some(child)))
+}
+
+fn Storage.insert(mut self, page: UInt64, entry: node.Cell, levels: UInt64) -> Result[Inserted, kv.Error]
+  can page_store.PageStore
+  decreases levels
+{
+  if levels == 0 { return Err(too_deep()) }
+  let copied = mut self.touch(page)?
+  let step = self.locate(copied, key: entry.key)?
+  let split = match step.child {
+    Some(child) => {
+      let inserted = mut self.insert(child, entry, levels: levels - 1)?
+      let Some(parent) = mut self.nodes.get_mut(copied) else { return Err(missing_node(copied)) }
+      mut parent.set_child(step.position, page: inserted.page)?
+      let Some(sibling) = inserted.sibling else { return Ok(Inserted(page: copied, sibling: None)) }
+      if step.position >= parent.count { return Err(node.invalid()) }
+      mut parent.insert(step.position + 1, cell: node.Cell(key: sibling.key, value: node.Value.Child(page: sibling.page)))?
+    }
+    None => {
+      let Some(leaf) = self.nodes.get(copied) else { return Err(missing_node(copied)) }
+      let replace = if step.position < leaf.count {
+        let Some(previous) = leaf.cell(step.position) else { return Err(node.invalid()) }
+        previous.key == entry.key
+      } else {
+        false
+      }
+      if replace { mut self.release_cell(copied, index: step.position)? }
+      let Some(changed) = mut self.nodes.get_mut(copied) else { return Err(missing_node(copied)) }
+      if replace { mut changed.replace(step.position, entry)? } else { mut changed.insert(step.position, cell: entry)? }
+    }
+  }
+  let Some(half) = own split else { return Ok(Inserted(page: copied, sibling: None)) }
+  let sibling = Child(key: own half.separator, page: mut self.add_node(own half.right)?)
+  Ok(Inserted(page: copied, sibling: Some(own sibling)))
+}
+
+fn Storage.release_cell(mut self, page: UInt64, index: UInt64) -> Result[Unit, kv.Error]
+  can page_store.PageStore
+{
+  let Some(leaf) = self.nodes.get(page) else { return Err(missing_node(page)) }
+  let Some(cell) = leaf.cell(index) else { return Err(node.invalid()) }
+  if cell.value is Overflow(first, length) {
+    mut self.release_overflow(first, length)?
   }
   Ok(Unit)
 }
 
-fn Storage.child_at(self, page: UInt64, key: List[UInt8]) -> Result[Option[Step], kv.Error] {
-  match self.nodes.get(page) {
-    Some(Branch(children)) => {
-      let position = node.find_child(children, key)
-      match children.get(position) {
-        Some(child) => Ok(Some(Step(position, page: child.page)))
-        None => Err(missing_node(page))
-      }
-    }
-    Some(Leaf(_)) => Ok(None)
-    None => Err(missing_node(page))
-  }
-}
-
-fn Storage.find_leaf(mut self, table: UInt64, key: List[UInt8]) -> Result[Option[UInt64], kv.Error]
-  can page_store.PageStore
-{
-  var page = self.root(table)
-  if page == 0 {
-    return Ok(None)
-  }
-  for _ in 0..maximum_depth {
-    mut self.load(page)?
-    let Some(step) = self.child_at(page, key)? else {
-      return Ok(Some(page))
-    }
-    page = step.page
-  }
-  Err(too_deep())
-}
-
-fn Storage.find_value(self, leaf: UInt64, key: List[UInt8]) -> Option[view node.Value]
-  views self
-{
-  if self.nodes.get(leaf) is Some(Leaf(entries)) && node.find_entry(entries, key) is Ok(position) {
-    Some(entries[position].value)
-  } else {
-    None
-  }
-}
-
-fn Storage.insert_entry(mut self, leaf: UInt64, entry: own node.Entry) -> Result[Bool, kv.Error]
-  can page_store.PageStore
-{
-  var replaced: Option[node.Value] = None
-  var is_append = false
-  match mut self.nodes.get_mut(leaf) {
-    Some(Leaf(entries)) => match node.find_entry(entries, entry.key) {
-      Ok(position) => {
-        replaced = Some(copy entries[position].value)
-        entries[position] = own entry
-      }
-      Err(position) => {
-        is_append = position == entries.length()
-        mut entries.insert_at(position, item: own entry)
-      }
-    }
-    _ => return Err(missing_node(leaf))
-  }
-  if replaced is Some(value) {
-    mut self.release_value(value)?
-  }
-  Ok(is_append)
-}
-
-fn Storage.link_child(mut self, branch: UInt64, position: UInt64, inserted: own Inserted) -> Result[Bool, kv.Error] {
-  match mut self.nodes.get_mut(branch) {
-    Some(Branch(children)) if position < children.length() => {
-      children[position].page = inserted.page
-      let Some(sibling) = own inserted.sibling else {
-        return Ok(false)
-      }
-      let is_append = position + 1 == children.length()
-      mut children.insert_at(position + 1, item: own sibling)
-      Ok(is_append)
-    }
-    _ => Err(missing_node(branch))
-  }
-}
-
-fn Storage.split_node(mut self, page: UInt64, is_append: Bool) -> Result[Option[node.Child], kv.Error]
-  can page_store.PageStore
-{
-  let half = match mut self.nodes.get_mut(page) {
-    Some(full) => mut full.split(is_append)
-    None => return Err(missing_node(page))
-  }
-  match own half {
-    Some(split) => Ok(Some(node.Child(key: own split.separator, page: mut self.add_node(own split.right)?)))
-    None => Ok(None)
-  }
-}
-
-fn Storage.insert(mut self, page: UInt64, entry: own node.Entry, levels: UInt64) -> Result[Inserted, kv.Error]
+fn Storage.remove(mut self, page: UInt64, key: List[UInt8], levels: UInt64) -> Result[Option[UInt64], kv.Error]
   can page_store.PageStore
   decreases levels
 {
-  if levels == 0 {
-    return Err(too_deep())
-  }
-  let copied = mut self.touch(page)?
-  let is_append = match self.child_at(copied, key: entry.key)? {
-    Some(step) => {
-      let inserted = mut self.insert(step.page, own entry, levels: levels - 1)?
-      mut self.link_child(copied, step.position, own inserted)?
+  if levels == 0 { return Err(too_deep()) }
+  mut self.load(page)?
+  let step = self.locate(page, key)?
+  match step.child {
+    Some(child) => {
+      let Some(changed) = mut self.remove(child, key, levels: levels - 1)? else { return Ok(None) }
+      let copied = mut self.touch(page)?
+      let Some(parent) = mut self.nodes.get_mut(copied) else { return Err(missing_node(copied)) }
+      mut parent.set_child(step.position, page: changed)?
+      mut self.merge_child(copied, position: step.position)?
+      Ok(Some(copied))
     }
-    None => mut self.insert_entry(copied, own entry)?
-  }
-  Ok(Inserted(page: copied, sibling: mut self.split_node(copied, is_append)?))
-}
-
-fn Storage.remove_entry(mut self, leaf: UInt64, key: List[UInt8]) -> Result[Unit, kv.Error]
-  can page_store.PageStore
-{
-  let removed = match mut self.nodes.get_mut(leaf) {
-    Some(Leaf(entries)) => match node.find_entry(entries, key) {
-      Ok(position) => mut entries.remove_at(position)
-      Err(_) => return Err(missing_node(leaf))
+    None => {
+      let Some(leaf) = self.nodes.get(page) else { return Err(missing_node(page)) }
+      if step.position >= leaf.count { return Ok(None) }
+      let Some(cell) = leaf.cell(step.position) else { return Err(node.invalid()) }
+      if cell.key != key { return Ok(None) }
+      let copied = mut self.touch(page)?
+      mut self.release_cell(copied, index: step.position)?
+      let Some(changed) = mut self.nodes.get_mut(copied) else { return Err(missing_node(copied)) }
+      mut changed.remove(step.position)?
+      Ok(Some(copied))
     }
-    _ => return Err(missing_node(leaf))
   }
-  mut self.release_value(removed.value)
-}
-
-fn Storage.remove(mut self, page: UInt64, key: List[UInt8], levels: UInt64) -> Result[UInt64, kv.Error]
-  can page_store.PageStore
-  decreases levels
-{
-  if levels == 0 {
-    return Err(too_deep())
-  }
-  let copied = mut self.touch(page)?
-  match self.child_at(copied, key)? {
-    Some(step) => {
-      let changed = mut self.remove(step.page, key, levels: levels - 1)?
-      let _ = mut self.link_child(copied, step.position, inserted: Inserted(page: changed, sibling: None))?
-      mut self.merge_child(copied, step.position)?
-    }
-    None => mut self.remove_entry(copied, key)?
-  }
-  Ok(copied)
-}
-
-fn Storage.used_length(self, page: UInt64) -> UInt64
-  ensures result <= 2 * page_store.page_size
-{
-  match self.nodes.get(page) {
-    Some(present) => present.used_length()
-    None => 0
-  }
-}
-
-fn Storage.find_siblings(self, branch: UInt64, position: UInt64) -> Option[Siblings] {
-  let Some(Branch(children)) = self.nodes.get(branch) else {
-    return None
-  }
-  let right: UInt64 = if position == 0 { 1 } else { position }
-  if right >= children.length() {
-    return None
-  }
-  Some(Siblings(position: right - 1, left: children[right - 1].page, right: children[right].page))
 }
 
 fn Storage.merge_child(mut self, branch: UInt64, position: UInt64) -> Result[Unit, kv.Error]
   can page_store.PageStore
 {
-  let Some(Branch(children)) = self.nodes.get(branch) else {
-    return Err(missing_node(branch))
-  }
-  let Some(child) = children.get(position) else {
-    return Err(missing_node(branch))
-  }
-  let page = child.page
-  if self.used_length(page) > page_store.payload_capacity / 4 {
-    return Ok(Unit)
-  }
-  let Some(siblings) = self.find_siblings(branch, position) else {
-    if self.nodes.get(page) is Some(only) && only.count() == 0 {
-      mut self.release(page)
-      let _ = mut self.unlink_child(branch, position)?
+  let Some(parent) = self.nodes.get(branch) else { return Err(missing_node(branch)) }
+  let Some(page) = parent.child(position) else { return Err(node.invalid()) }
+  let Some(child) = self.nodes.get(page) else { return Err(missing_node(page)) }
+  if child.used > page_store.payload_capacity / 4 { return Ok(Unit) }
+  if child.count == 0 {
+    mut self.release(page)
+    let Some(changed) = mut self.nodes.get_mut(branch) else { return Err(missing_node(branch)) }
+    if position == 0 && changed.count > 1 {
+      let Some(next) = changed.child(1) else { return Err(node.invalid()) }
+      mut changed.set_child(0, page: next)?
+      return mut changed.remove(1)
     }
-    return Ok(Unit)
+    return mut changed.remove(position)
   }
-  mut self.load(siblings.left)?
-  mut self.load(siblings.right)?
-  if self.used_length(siblings.left) + self.used_length(siblings.right) > page_store.payload_capacity {
-    return Ok(Unit)
-  }
-  let left = mut self.touch(siblings.left)?
-  let Some(right) = mut self.nodes.take(siblings.right) else {
-    return Err(missing_node(siblings.right))
-  }
-  mut self.release(siblings.right)
-  let unlinked = mut self.unlink_child(branch, position: siblings.position + 1)?
-  let _ = mut self.link_child(branch, position: siblings.position, inserted: Inserted(page: left, sibling: None))?
-  match mut self.nodes.get_mut(left) {
-    Some(node) => mut node.append(own right, separator: own unlinked.key)
-    None => Err(missing_node(left))
-  }
-}
-
-fn Storage.unlink_child(mut self, branch: UInt64, position: UInt64) -> Result[node.Child, kv.Error] {
-  match mut self.nodes.get_mut(branch) {
-    Some(Branch(children)) if position < children.length() => Ok(mut children.remove_at(position))
-    _ => Err(missing_node(branch))
-  }
+  if parent.count < 2 { return Ok(Unit) }
+  let right: UInt64 = if position == 0 { 1 } else { position }
+  let Some(left_page) = parent.child(right - 1) else { return Err(node.invalid()) }
+  let Some(right_page) = parent.child(right) else { return Err(node.invalid()) }
+  if left_page == right_page { return Err(node.invalid()) }
+  mut self.load(left_page)?
+  mut self.load(right_page)?
+  let Some(loaded) = self.nodes.get(branch) else { return Err(missing_node(branch)) }
+  let Some(separator) = loaded.cell(right) else { return Err(node.invalid()) }
+  let Some(left_node) = self.nodes.get(left_page) else { return Err(missing_node(left_page)) }
+  let Some(right_node) = self.nodes.get(right_page) else { return Err(missing_node(right_page)) }
+  let Some(merged) = left_node.merge(right_node, separator: separator.key)? else { return Ok(Unit) }
+  let left = mut self.touch(left_page)?
+  mut self.nodes.insert(left, value: own merged)
+  mut self.release(right_page)
+  let Some(changed) = mut self.nodes.get_mut(branch) else { return Err(missing_node(branch)) }
+  mut changed.remove(right)?
+  mut changed.set_child(right - 1, page: left)
 }
 
 fn Storage.collapse_root(mut self, table: UInt64) -> Result[Unit, kv.Error]
@@ -518,61 +463,21 @@ fn Storage.collapse_root(mut self, table: UInt64) -> Result[Unit, kv.Error]
 {
   for _ in 0..maximum_depth {
     let page = self.root(table)
-    if page == 0 {
-      return Ok(Unit)
-    }
+    if page == 0 { return Ok(Unit) }
     mut self.load(page)?
-    let replacement: UInt64 = match self.nodes.get(page) {
-      Some(Branch(children)) => match children.length() {
-        0 => 0
-        1 => children[0].page
-        _ => return Ok(Unit)
-      }
-      Some(Leaf(entries)) => if entries.is_empty() { 0 } else { return Ok(Unit) }
-      None => return Err(missing_node(page))
+    let Some(root) = self.nodes.get(page) else { return Err(missing_node(page)) }
+    let replacement: UInt64 = if root.count == 0 {
+      0
+    } else if root.kind is Branch && root.count == 1 {
+      let Some(child) = root.child(0) else { return Err(node.invalid()) }
+      child
+    } else {
+      return Ok(Unit)
     }
     mut self.release(page)
     mut self.set_root(table, page: replacement)
   }
   Err(too_deep())
-}
-
-fn Storage.visit_leaf(
-  self,
-  leaf: UInt64,
-  start: kv.Bound,
-  end: kv.Bound,
-  visit: (fn(key: List[UInt8], value: List[UInt8]) -> kv.Control modifies captures),
-) -> Result[kv.Control, kv.Error]
-  can page_store.PageStore
-{
-  let Some(Leaf(entries)) = self.nodes.get(leaf) else {
-    return Err(missing_node(leaf))
-  }
-  let first: UInt64 = match start {
-    Unbounded => 0
-    Included(key) => match node.find_entry(entries, key) {
-      Ok(position) | Err(position) => position
-    }
-    Excluded(key) => match node.find_entry(entries, key) {
-      Ok(position) => position + 1
-      Err(position) => position
-    }
-  }
-  for position in first..entries.length() {
-    let entry = entries[position]
-    if is_beyond(entry.key, end) {
-      return Ok(kv.Control.Stop)
-    }
-    let control = match entry.value {
-      Inline(bytes) => visit(entry.key, bytes)
-      Overflow(first, length) => visit(entry.key, read_overflow(self.chunks, first, length)?)
-    }
-    if control is Stop {
-      return Ok(kv.Control.Stop)
-    }
-  }
-  Ok(kv.Control.Continue)
 }
 
 fn is_beyond(key: List[UInt8], end: kv.Bound) -> Bool {
@@ -581,21 +486,6 @@ fn is_beyond(key: List[UInt8], end: kv.Bound) -> Bool {
     Included(last) => key > last
     Excluded(limit) => key >= limit
   }
-}
-
-fn list_children(children: List[node.Child], start: kv.Bound, end: kv.Bound) -> List[UInt64] {
-  let first: UInt64 = match start {
-    Unbounded => 0
-    Included(key) | Excluded(key) => node.find_child(children, key)
-  }
-  var pages: List[UInt64] = []
-  for position in first..children.length() {
-    if position > first && is_beyond(children[position].key, end) {
-      break
-    }
-    mut pages.push(children[position].page)
-  }
-  own pages
 }
 
 fn Storage.visit_range(
@@ -609,18 +499,40 @@ fn Storage.visit_range(
   can page_store.PageStore
   decreases levels
 {
-  if levels == 0 {
-    return Err(too_deep())
-  }
+  if levels == 0 { return Err(too_deep()) }
   mut self.load(page)?
-  let pages = match self.nodes.get(page) {
-    Some(Branch(children)) => list_children(children, start, end)
-    _ => return self.visit_leaf(page, start, end, visit)
-  }
-  for child in pages {
-    if mut self.visit_range(child, start, end, visit, levels: levels - 1)? is Stop {
-      return Ok(kv.Control.Stop)
+  let Some(current) = self.nodes.get(page) else { return Err(missing_node(page)) }
+  let first: UInt64 = match start {
+    Unbounded => 0
+    Included(key) | Excluded(key) => {
+      let Some(index) = current.position(key) else { return Err(node.invalid()) }
+      index
     }
+  }
+  if current.kind is Leaf {
+    for position in first..current.count {
+      let Some(cell) = current.cell(position) else { return Err(node.invalid()) }
+      if is_beyond(cell.key, end) { return Ok(kv.Control.Stop) }
+      if position == first && start is Excluded(key) && key == cell.key { continue }
+      let control = match cell.value {
+        Inline(bytes) => visit(cell.key, bytes)
+        Overflow(first, length) => read_overflow(
+          mut self.chunks, page_count: self.superblock.page_count, first, length,
+          read: fn(bytes) modifies visit { visit(cell.key, bytes) },
+        )?
+        Child(_) => return Err(node.invalid())
+      }
+      if control is Stop { return Ok(kv.Control.Stop) }
+    }
+    return Ok(kv.Control.Continue)
+  }
+  let count = current.count
+  for position in first..count {
+    let Some(parent) = self.nodes.get(page) else { return Err(missing_node(page)) }
+    let Some(cell) = parent.cell(position) else { return Err(node.invalid()) }
+    if position > first && is_beyond(cell.key, end) { return Ok(kv.Control.Stop) }
+    let Child(child) = cell.value else { return Err(node.invalid()) }
+    if mut self.visit_range(child, start, end, visit, levels: levels - 1)? is Stop { return Ok(kv.Control.Stop) }
   }
   Ok(kv.Control.Continue)
 }
@@ -635,19 +547,40 @@ capability fn Storage.read_value(
   can page_store.PageStore
 {
   let index = self.schema.locate_key(table, key)?
-  let Some(leaf) = mut self.find_leaf(index, key)? else {
+  var page = self.root(index)
+  if page == 0 {
     read(None)
     return Ok(Unit)
   }
-  match self.find_value(leaf, key) {
-    Some(Inline(bytes)) => read(Some(bytes))
-    Some(Overflow(first, length)) => {
-      let bytes = read_overflow(self.chunks, first, length)?
-      read(Some(bytes))
+  for _ in 0..maximum_depth {
+    mut self.load(page)?
+    let Some(current) = self.nodes.get(page) else { return Err(missing_node(page)) }
+    let Some(position) = current.position(key) else { return Err(node.invalid()) }
+    if position == current.count {
+      read(None)
+      return Ok(Unit)
     }
-    None => read(None)
+    let Some(cell) = current.cell(position) else { return Err(node.invalid()) }
+    if cell.value is Child(child) {
+      page = child
+      continue
+    }
+    if cell.key != key {
+      read(None)
+    } else if cell.value is Inline(bytes) {
+      read(Some(bytes))
+    } else if cell.value is Overflow(first, length) {
+      let _ = read_overflow(
+        mut self.chunks, page_count: self.superblock.page_count, first, length,
+        read: fn(bytes) modifies read {
+          read(Some(bytes))
+          kv.Control.Continue
+        },
+      )?
+    }
+    return Ok(Unit)
   }
-  Ok(Unit)
+  Err(too_deep())
 }
 
 capability fn Storage.scan_range(
@@ -673,18 +606,23 @@ capability fn Storage.put(mut self, table: kv.Table, key: List[UInt8], value: Li
 {
   let index = self.schema.locate_key(table, key)?
   self.has_changes = true
-  let entry = mut self.make_entry(key, value)?
+  let value_bytes = mut self.make_value(value)?
+  let entry = node.Cell(key, value: value_bytes)
   let root = self.root(index)
   if root == 0 {
-    let leaf = mut self.add_node(node.Node.Leaf(entries: [own entry]))?
-    mut self.set_root(index, page: leaf)
+    var leaf = node.Node.new(node.Kind.Leaf)
+    let _ = mut leaf.insert(0, cell: entry)?
+    let page = mut self.add_node(own leaf)?
+    mut self.set_root(index, page)
     return Ok(Unit)
   }
-  let inserted = mut self.insert(root, own entry, levels: maximum_depth)?
-  let page = match own inserted.sibling {
+  let inserted = mut self.insert(root, entry, levels: maximum_depth)?
+  let page = match inserted.sibling {
     Some(sibling) => {
-      let children = [node.Child(key: [], page: inserted.page), own sibling]
-      mut self.add_node(node.Node.Branch(own children))?
+      var branch = node.Node.new(node.Kind.Branch)
+      let _ = mut branch.insert(0, cell: node.Cell(key: [], value: node.Value.Child(page: inserted.page)))?
+      let _ = mut branch.insert(1, cell: node.Cell(key: sibling.key, value: node.Value.Child(page: sibling.page)))?
+      mut self.add_node(own branch)?
     }
     None => inserted.page
   }
@@ -697,15 +635,10 @@ capability fn Storage.delete(mut self, table: kv.Table, key: List[UInt8]) -> Res
   can page_store.PageStore
 {
   let index = self.schema.locate_key(table, key)?
-  let Some(leaf) = mut self.find_leaf(index, key)? else {
-    return Ok(false)
-  }
-  if self.find_value(leaf, key) is None {
-    return Ok(false)
-  }
-  self.has_changes = true
   let root = self.root(index)
-  let changed = mut self.remove(root, key, levels: maximum_depth)?
+  if root == 0 { return Ok(false) }
+  let Some(changed) = mut self.remove(root, key, levels: maximum_depth)? else { return Ok(false) }
+  self.has_changes = true
   mut self.set_root(index, page: changed)
   mut self.collapse_root(index)?
   Ok(true)
@@ -718,7 +651,7 @@ fn Storage.begin(mut self, mode: page_store.LockMode) -> Result[Unit, kv.Error]
   match own superblock.read_latest() {
     Ok(latest) => {
       if latest.transaction != self.superblock.transaction {
-        mut self.nodes.clear()
+        mut self.clear_cache()
       }
       self.superblock = own latest
       Ok(Unit)
@@ -730,38 +663,47 @@ fn Storage.begin(mut self, mode: page_store.LockMode) -> Result[Unit, kv.Error]
   }
 }
 
+fn Storage.clear_cache(mut self) {
+  mut self.nodes.clear()
+  mut self.chunks.clear()
+}
+
 fn Storage.finish(mut self)
   can page_store.PageStore
 {
-  mut self.chunks.clear()
   mut self.fresh.clear()
   mut self.reusable.clear()
   mut self.released.clear()
   self.has_changes = false
-  if self.nodes.length() > maximum_cached_nodes {
-    mut self.nodes.clear()
+  if self.nodes.length() > maximum_cached_pages || self.chunks.length() > maximum_cached_pages {
+    mut self.clear_cache()
   }
   page_store.unlock()
 }
 
-fn count_free_lists(released: UInt64, reusable: UInt64) -> UInt64 {
+fn count_free_lists(released: UInt64, reusable: UInt64) -> UInt64
+  ensures result * free_list_capacity >= released + reusable
+  ensures result * free_list_capacity < released + reusable + free_list_capacity
+  cost allocations == 0
+{
   let partial = released % free_list_capacity + reusable % free_list_capacity
   released / free_list_capacity
     + reusable / free_list_capacity
     + (partial + free_list_capacity - 1) / free_list_capacity
 }
 
-fn Storage.reserve_free_lists(mut self) -> Result[List[UInt64], kv.Error] {
+fn Storage.reserve_free_lists(mut self) -> Result[List[UInt64], kv.Error]
+  ensures !(result is Ok(pages) && pages.length() > count_free_lists(old(self.released.length()), old(self.reusable.length())))
+{
   var reserved: List[UInt64] = []
   let maximum_needed = count_free_lists(self.released.length(), self.reusable.length())
-  for _ in 0..maximum_needed {
+  for index in 0..maximum_needed
+    invariant reserved.length() == index
+  {
     if reserved.length() >= count_free_lists(self.released.length(), self.reusable.length()) {
       break
     }
-    mut reserved.push(match mut self.reusable.try_pop() {
-      Some(page) => page
-      None => mut self.extend()?
-    })
+    mut reserved.push(mut self.reserve_page()?)
   }
   Ok(own reserved)
 }
@@ -770,7 +712,8 @@ fn Storage.write_free_lists(mut self) -> Result[Unit, kv.Error]
   can page_store.PageStore
 {
   let reserved = mut self.reserve_free_lists()?
-  mut self.released.append_items(self.reusable)
+  mut self.released.append(own self.reusable)
+  self.reusable = []
   for page in reserved {
     let count = self.released.length()
     let start = if count > free_list_capacity { count - free_list_capacity } else { 0 }
@@ -788,14 +731,14 @@ fn Storage.commit(mut self) -> Result[Unit, kv.Error]
     return Ok(Unit)
   }
   for page in self.fresh {
-    let payload = match self.nodes.get(page) {
-      Some(changed) => changed.encode()
-      None => match self.chunks.get(page) {
-        Some(chunk) => chunk.encode()
-        None => return Err(missing_node(page))
-      }
+    if mut self.nodes.get_mut(page) is Some(changed) {
+      mut changed.seal()
+      page_store.write_page(page, bytes: changed.bytes)?
+    } else if self.chunks.get(page) is Some(chunk) {
+      page_store.write_page(page, bytes: page_store.seal(chunk.encode())?)?
+    } else {
+      return Err(missing_node(page))
     }
-    page_store.write_page(page, bytes: page_store.seal(payload)?)?
   }
   mut self.write_free_lists()?
   page_store.synchronize()?
@@ -841,7 +784,7 @@ public fn CowBTreeKv.write_transaction[Output: Storable](
     Err(error) => Err(own error)
   }
   if outcome is Err(_) {
-    mut self.storage.nodes.clear()
+    mut self.storage.clear_cache()
   }
   mut self.storage.finish()
   own outcome

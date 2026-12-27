@@ -14,7 +14,7 @@
     const name = tag.toLowerCase()
     requireDom(!name.includes(':') && !activeTags.has(name))
     if (!namespace) {
-      requireDom(!name.includes('-'))
+      requireDom(!name.includes('-') || (platform.elements?.includes(name) && customElements.get(name)))
       requireDom(resources || name !== 'link')
     }
   }

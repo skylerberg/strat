@@ -1,14 +1,15 @@
-  function inbox(maxBytes, { notify, detach, onEnd } = {}) {
+  function inbox(maxBytes, { notify, detach, onEnd, onTake } = {}) {
     const entries = []
     let bytes = 0, waiter, terminal, pending = false
-    function take(task, poll) {
+    function take(task, poll, completion) {
       const entry = entries.shift()
       if (entry) {
         bytes -= entry.size
+        onTake?.(entry.owner)
         return supply(task, poll ? [unsigned(1), ...entry.parts] : entry.parts)
       }
       if (!terminal) return supply(task, [unsigned(0)])
-      const result = supply(task, terminal.result)
+      const result = supply(task, completion?.() ?? terminal.result)
       onEnd?.()
       return result
     }
@@ -68,14 +69,14 @@
     function poll(task) {
       return waiter ? busy : take(task, true)
     }
-    function wait(task) {
+    function wait(task, completion) {
       if (waiter) return Promise.resolve(busy)
-      if (entries.length || terminal) return Promise.resolve(take(task, false))
+      if (entries.length || terminal) return Promise.resolve(take(task, false, completion))
       return new Promise(resolve => {
         function settle(cancelled) {
           waiter = undefined
           task.cancel = undefined
-          resolve(cancelled ? -3 : take(task, false))
+          resolve(cancelled ? -3 : take(task, false, completion))
         }
         waiter = () => settle(false)
         task.cancel = () => settle(true)

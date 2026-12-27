@@ -1,3 +1,5 @@
+import { checkFeatures } from './feature-check.mjs'
+import { checkPersistence } from './persistence-check.mjs'
 import { checkPolling, checkWaits, checkSocketEnd } from './subscription-check.mjs'
 import { checkBlobUrls, checkDownloads } from './file-check.mjs'
 import { checkStreams } from './stream-check.mjs'
@@ -20,6 +22,7 @@ async function until(condition, message) {
 export async function checkPlatform() {
   const root = document.createElement('main')
   document.body.append(root)
+  await checkFeatures(check)
   await checkPolling(sync, root, check, until)
   let key
   const app = await sync.instantiate(await fetch('./sync.wasm'), {
@@ -69,11 +72,13 @@ export async function checkPlatform() {
     get exports() { return raw = super.exports }
   }
   try {
-    api = await board.instantiate(source, { root, signal: controller.signal })
+    api = await board.instantiate(source, { root, storageNamespace: 'records', signal: controller.signal })
   } finally {
     WebAssembly.Instance = Original
   }
   const baseline = raw.strat_live_blocks()
+  await checkPersistence(api, board.instantiate, source, check)
+  check(raw.strat_live_blocks() === baseline, 'persistence allocations')
   await checkWaits(api, root, check)
   await checkSocketEnd(api, check)
   check(raw.strat_live_blocks() === baseline, 'subscription allocations')

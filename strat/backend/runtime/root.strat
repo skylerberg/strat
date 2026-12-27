@@ -512,7 +512,7 @@ internal fn Body.load_field(mut self, base: tables.Id[ssa.Node], field: records.
   mut self.read(mut self.locate(base, field))
 }
 
-fn Body.load_atomic(mut self, address: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+internal fn Body.load_atomic(mut self, address: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
   mut self.builder.access_atomically(ssa.AtomicOperator.Load, [address])
 }
 
@@ -672,6 +672,7 @@ fn describe_machine_routine(routine: symbol.MachineRoutine) -> signature.Signatu
     SwitchStack => describe_unknown_code(signature.Convention.Native, [pointer, pointer], returned: None)
     StartStack => describe_unknown_code(signature.Convention.Native, [pointer, pointer, pointer], returned: Some(pointer))
     ReadFramePointer | ReadThreadPointer => describe_unknown_code(signature.Convention.Native, [], returned: Some(pointer))
+    TryCrc32c => routines.describe_crc32c()
     GrowMemory => describe_unknown_code(signature.Convention.Native, [word], returned: Some(pointer))
   }
 }
@@ -1173,7 +1174,7 @@ public fn lower_routine(
       allocator.drain_bins(mut body, thread)
       mut body.builder.return_values([])
     }
-    HandleFault | RestoreSignalStack | DestroyThread | InstallSignals | MeasureStack | AcquireStack | ReleaseStack | LockRuntime | UnlockRuntime => {
+    RecordSignal | HandleFault | RestoreSignalStack | DestroyThread | InstallSignals | MeasureStack | AcquireStack | ReleaseStack | LockRuntime | UnlockRuntime => {
       let Posix(posix) = system else { return Err(RoutineError.Unavailable) }
       process.lower_routine(mut body, posix, routine)
     }
@@ -1197,6 +1198,30 @@ public fn lower_routine(
     EnterFiber => lower_fiber_entry(mut body)
     RunRoot => lower_root_run(mut body)
     InstallHooks => lower_hook_installation(mut body)
+    PrepareThread => {
+      let slot = mut body.to_pointer(mut body.parameter())
+      mut body.store_hook(slot, objects.thread_entry)
+      mut body.return_address(routines.Routine.RunThread)
+    }
+    RunThread => {
+      let slot = mut body.parameter()
+      mut body.call_hook(slot, objects.thread_entry, [], [])
+      mut body.builder.return_values([mut body.null()])
+    }
+    SignalHandler => {
+      let writer = mut body.static_address(routines.StaticObject.SignalWriter)
+      let _ = mut body.update(ssa.AtomicOperator.Exchange, writer, mut body.widen(mut body.parameter()))
+      mut body.return_address(routines.Routine.RecordSignal)
+    }
+    InterruptHandler => mut body.return_address(routines.Routine.IgnoreInterrupt)
+    IgnoreInterrupt => {
+      let _ = mut body.parameter()
+      mut body.builder.return_values([])
+    }
+    PendingSignals => {
+      let bits = mut body.static_address(routines.StaticObject.SignalBits)
+      mut body.builder.return_values([mut body.to_word(bits)])
+    }
     BeginBlocking => lower_blocking(mut body, objects.hook_table.begin)
     EndBlocking => lower_blocking(mut body, objects.hook_table.end)
     EnterThread => {
@@ -1212,7 +1237,11 @@ public fn lower_routine(
     }
     CountTests => return_from_table(mut body, program_tables.test_table.test_count)
     ReadTimeLimit => return_from_table(mut body, program_tables.test_table.time_limit)
-    FindTestName => return_from_row(mut body, program_tables.test_row.name)
+    FindTestName => {
+      let row = mut body.locate_test(mut body.parameter())
+      let name = mut body.load_field(row, program_tables.test_row.name)
+      mut body.builder.return_values([mut body.to_word(name)])
+    }
     FindTestGroup => return_from_row(mut body, program_tables.test_row.group)
     RunTest => lower_test_run(mut body)
     RunTestGroup => lower_group_run(mut body)
@@ -1316,6 +1345,7 @@ fn describe_contents(static_object: routines.StaticObject, system: system.System
     StackCache => StaticContents.Zeroed(stack_cache_capacity * 8)
     SeedParts => StaticContents.Zeroed(routines.seed_part_count * 8)
     Hooks => StaticContents.Zeroed(objects.hook_table.size)
+    SignalWriter | SignalBits => StaticContents.Zeroed(8)
     StackBytes => if system is Wasm(_) {
       StaticContents.Written(wasm_module.stack_bytes.to_little_endian_bytes().to_list())
     } else {
@@ -1494,7 +1524,22 @@ fn lower_fiber_owner(body: mut Body) {
 }
 
 fn Body.run_hook(mut self, hook: objects.Hook, arguments: List[tables.Id[ssa.Node]], parameters: List[scalar.Scalar]) {
-  let hooks = mut self.static_address(routines.StaticObject.Hooks)
+  mut self.call_hook(mut self.static_address(routines.StaticObject.Hooks), hook, arguments, parameters)
+}
+
+fn Body.return_address(mut self, routine: routines.Routine) {
+  let address = mut self.symbol_address(routines.routine_symbol(routine))
+  mut self.builder.return_values([mut self.to_word(address)])
+}
+
+fn Body.store_hook(mut self, hooks: tables.Id[ssa.Node], hook: objects.Hook) {
+  mut self.store_field(hooks, hook.code, value: mut self.parameter())
+  mut self.store_field(hooks, hook.context, value: mut self.parameter())
+}
+
+fn Body.call_hook(
+  mut self, hooks: tables.Id[ssa.Node], hook: objects.Hook, arguments: List[tables.Id[ssa.Node]], parameters: List[scalar.Scalar],
+) {
   let code = mut self.load_field(hooks, hook.code)
   let context = mut self.load_field(hooks, hook.context)
   var passed = [context]
@@ -1545,7 +1590,6 @@ fn lower_root_run(body: mut Body) {
 }
 
 fn lower_hook_installation(body: mut Body) {
-  let supplied = mut body.parameter()
   mut body.lock_runtime()
   let hooks = mut body.builder.branch(mut body.lacks_hooks())
   mut body.builder.resume(hooks.no)
@@ -1554,9 +1598,7 @@ fn lower_hook_installation(body: mut Body) {
   let installed = mut body.static_address(routines.StaticObject.Hooks)
   let table = objects.hook_table
   for hook in [table.finish, table.begin, table.end, table.root] {
-    for field in [hook.code, hook.context] {
-      mut body.store_field(installed, field, value: mut body.load_field(supplied, field))
-    }
+    mut body.store_hook(installed, hook)
   }
   let flag = mut body.static_address(routines.StaticObject.HasHooks)
   let one = mut body.builder.word(1)

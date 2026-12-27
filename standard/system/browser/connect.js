@@ -43,7 +43,10 @@
       socket.onopen = () => {
         clearTimeout(timer)
         socket.onopen = null
-        socket.onclose = event => queue.finish(event.wasClean ? [unsigned(0)] : -11)
+        socket.onclose = event => {
+          state.end = [unsigned(0), unsigned(event.code), ...field(event.reason ?? ''), unsigned(+event.wasClean)]
+          queue.finish(event.wasClean ? [unsigned(0)] : -11)
+        }
         socket.onmessage = event => {
           const text = typeof event.data === 'string'
           if (text && event.data.length > limit) return queue.stop(-2)

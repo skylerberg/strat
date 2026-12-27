@@ -13,8 +13,12 @@
       const targetId = state.identities.get(event.target)
       if (targetId === undefined) parts.push(unsigned(0))
       else parts.push(unsigned(1), unsigned(targetId))
-      if (kind === 'input' || kind === 'change') {
-        const value = state.root.contains(event.target) ? event.target.value ?? '' : ''
+      if (kind === 'beforeinput') {
+        parts.push(unsigned(7), ...field(event.inputType ?? ''), unsigned(+(event.data != null)))
+        if (event.data != null) parts.push(...field(event.data))
+        parts.push(unsigned(+!!event.isComposing))
+      } else if (kind === 'input' || kind === 'change') {
+        const value = targetId !== undefined ? event.target.value ?? '' : ''
         if (value.length > 1048576) return state.queue.stop(overflow)
         parts.push(unsigned(1), ...field(String(value)), unsigned(+!!event.target.checked), unsigned(+!!event.isComposing))
       } else if (kind === 'keydown' || kind === 'keyup') {
@@ -58,7 +62,7 @@
       }
       return node
     }
-    const parent = node => parents.has(node) ? parents.get(node) : node.parentNode
+    const parent = node => parents.has(node) ? parents.get(node) : managedParent(state, node)
     function lookup(id) {
       const node = created.get(id) ?? nodes.get(id)
       requireDom(node)
@@ -101,12 +105,13 @@
       }
       const node = lookup(id)
       if (command === 4) {
-        requireDom(node !== root)
+        requireDom(node !== root && node.nodeType !== 11)
         removed.add(node)
         operations.push(() => {
           const stack = [node]
           while (stack.length) {
             const descendant = stack.pop()
+            if (descendant.shadowRoot && state.hosts.has(descendant.shadowRoot)) stack.push(descendant.shadowRoot)
             for (const child of descendant.childNodes) stack.push(child)
             for (const key of subscriptions.get(descendant) ?? []) listeners.get(key)()
             state.queue.remove(descendant)
@@ -128,10 +133,10 @@
         operations.push(() => { node.data = text })
         continue
       }
-      requireDom(node.nodeType === 1)
+      requireDom(node.nodeType === 1 || (node.nodeType === 11 && (command === 2 || command === 3)))
       if (command === 2 || command === 3) {
         const child = lookup(reader.number())
-        requireDom(child !== root)
+        requireDom(child !== root && child.nodeType !== 11)
         const reference = command === 3 ? lookup(reader.number()) : null
         requireDom(!reference || parent(reference) === node)
         ancestors(node, ancestor => requireDom(ancestor !== child))

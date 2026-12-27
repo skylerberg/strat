@@ -55,9 +55,9 @@ and ARM64) and macOS (ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
 override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
 Systems with musl, such as Alpine, are unsupported.
 
-A release includes the native code of the standard library and test runner.
-Programs using these on the release target need no C compiler.
-`standard.sqlite` uses the system SQLite shared library. Packages that supply
+Strat compiles the scheduler and test runner directly on each native target.
+Neither requires a C compiler. Each release includes the native bindings for
+`standard.sqlite`, which uses the system SQLite shared library. Packages that supply
 C code or bind C headers require `clang` or `cc` on `PATH` (override with
 `STRAT_CC`).
 
@@ -690,12 +690,13 @@ test "parameter modes" {
 The compiler infers copying from a type's runtime fields. A generic function
 can require `Plain` or `Copyable` when it needs to copy a value.
 
-- **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
-  `Character`, and records/sum types/arrays built solely from `Plain` types).
-  `Plain` values copy implicitly.
-- **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
-  containing them). Write `copy value` to copy one explicitly.
-- **Non-`Copyable`**: unique resources such as open file handles.
+- **`Plain`** values copy implicitly. Numbers, `Bool`, and `Character` are
+  `Plain`. Tuples, records, and inline sums can be `Plain` when all their
+  runtime fields are `Plain`.
+- **`Copyable`** includes `Plain` types, `String`, and collections of `Copyable`
+  elements. Arrays are never `Plain`. If the element type is `Copyable`,
+  `copy array` makes an independent copy.
+- **Non-`Copyable`** values include unique resources such as open file handles.
 
 The prefix in `copy item.name` copies the field; use `(copy item).name` to
 copy the record first.
@@ -725,9 +726,9 @@ test "copy and move" {
 
 ### Views and mutable borrows
 
-Reading a `Plain` value copies it (unless it contains an array), so reading an
-integer out of a list leaves the list free to mutate; reading a heap-owning
-value or a slice borrows its storage as a *view*. Write `view T` when returning
+Reading a `Plain` value copies it, so reading an integer out of a list leaves
+the list free to mutate. Reading an array, a heap-owning value, or a slice
+borrows its storage as a *view*. Write `view T` when returning
 a view from a function or storing one in a record field or `var`
 (`view List[Int64]`, `view String`).
 
@@ -1672,8 +1673,8 @@ test "generics" {
 |---|---|---|
 | `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `ordering.compare`, `min`, `max`, `clamp`, `hashing.hash`, map keys and set elements | Structural equality, ordering, and hashing |
 | `Storable` | Stored in channels, cells, or shared across tasks | Contains no escaping views or borrows |
-| `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
-| `Constructible` | Initialize fields, elements, or a base with `construct` | Each field, each element, or the base is constructible and construction can check the invariants |
+| `Decomposable` | Traverse every runtime component with exhaustive `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
+| `Constructible` | Recursively construct a value from its runtime components | Each field, each element, or the base is constructible and construction can check the invariants |
 
 The compiler infers `Copyable`, `Plain`, `Storable`, `Comparable`,
 `Decomposable`, and `Constructible` from a type's runtime fields.
@@ -1755,7 +1756,7 @@ names a variant union is a refinement of that union without an invariant.
 type Percent: UInt8
   invariant self <= 100
 
-fn describe[T: Decomposable](value: T) -> String {
+fn describe[T](value: T) -> String {
   reflect T {
     UInt8 => "${value}"
     Refinement(base) => "${T.name} ${describe(base.get(value))}"
@@ -1807,12 +1808,26 @@ test "a tuple and an array are reflected" can panic {
 }
 ```
 
+A reflected constructor checks the target's own fields and invariants.
+An initializer can supply any value of the required type, including a
+function or an existing record with proof fields. The constructor cannot
+supply an erased proof field or check a specification-only invariant.
+For a sum, these restrictions apply to every variant in the reflected
+domain. Reflect a variant union to restrict that domain.
+
+A generic record, sum or refinement arm needs `Constructible` to guarantee
+that the target can be built. For a tuple or array arm, `Storable` also
+suffices because the target cannot be a view and these shapes have no
+proof fields or declared invariants. The initializer still needs to
+produce each element. A decoder that constructs the elements recursively
+can rely on `Constructible` for that stronger guarantee.
+
 `construct` initializes a tuple or an array in a loop over its elements. The
 initializer runs once for each element, in order. An array's `element.index` is
 its position.
 
 ```strat
-fn parse_all[Value: Constructible](words: List[String]) -> Option[Value]
+fn parse_all[Value: Storable](words: List[String]) -> Option[Value]
   views nothing
 {
   reflect Value {
@@ -1823,7 +1838,7 @@ fn parse_all[Value: Constructible](words: List[String]) -> Option[Value]
   }
 }
 
-fn parse_word[Value: Constructible](word: String) -> Option[Value]
+fn parse_word[Value](word: String) -> Option[Value]
   views nothing
 {
   reflect Value {
@@ -1921,6 +1936,40 @@ repeatable function by read-only borrow, or move it with `own`.
   every runtime capture. Use `views` (such as `views nothing` or
   `views in callback`) on a function type or return signature when bounding
   borrow dependencies.
+
+#### Lending closures
+
+Use `(fn() -> view String views self)` for a repeatable function that
+can return a view of a string it owns. The clause permits the result to
+borrow the callable's storage and the loans in its environment. A method's
+own `views self` still refers to its receiver.
+
+For example, `let read: (fn() -> view String views self) = fn() own text { text }`
+moves an owned string into a reader. The caller can invoke `read()`
+again while an earlier view remains live. The owner must stay in place
+through the last use of each view. This move happens too early.
+
+```text
+let seen = read()
+let moved = own read
+seen.length()
+```
+
+A helper taking `source: (fn() -> view String views self)` can return
+`source()` under `views source`. If the helper takes an explicit view
+of the function, `views in source` suffices. Taking ownership and then
+dropping the reader would invalidate the result.
+
+List all permitted sources. A callback of type
+`(fn(input: String) -> view String views self, input)` can return
+either string. Omitting the clause keeps the ordinary rules for inputs
+and borrowed captures. It excludes a view of private storage.
+`views nothing` excludes both the environment and the arguments.
+
+A lender can satisfy `Storable` while its returned view borrows the
+owner. Lending requires a read-only environment and a result free of
+exclusive borrows for every instantiation. A lender cannot convert
+to a one-shot callback. Use `view T` for a generic shared result.
 
 #### Storable closures
 

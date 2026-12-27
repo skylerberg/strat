@@ -86,14 +86,6 @@ fn Mutex.position(self) -> UInt64
   intrinsic.discriminant(self)
 }
 
-type ThreadRole = Worker | Monitor | Poller
-
-fn ThreadRole.start(self) -> Bool
-  can system.foreign_io
-{
-  start_thread(intrinsic.discriminant(self))
-}
-
 type WaitSlotWord =
   | Wakes
   | FirstWaiter
@@ -127,13 +119,15 @@ type SchedulerWord =
   | PollerDescriptors
   | SignalsStarted
   | SignalsHandled
-  | SignalsPending
+  | SignalReader
+  | SignalWriter
+  | SignalHandler
   | MainThreadMutex
   | HeldTask
   | IsEntered
   | CallerKey
 
-let scheduler_word_count: UInt64 = 21
+let scheduler_word_count: UInt64 = 23
 
 fn SchedulerWord.position(self) -> UInt64
   ensures result < scheduler_word_count
@@ -288,18 +282,7 @@ foreign nonblocking fn install_hooks(
   begin: (fn() can system.foreign_io),
   end: (fn() can system.foreign_io),
   finish_root: (fn(UInt64, Bool) can system.foreign_io, run_forever),
-)
-  can system.foreign_io
-
-foreign nonblocking fn install_threads(
-  worker: (fn() can system.foreign_io, run_forever),
-  monitor: (fn() can system.foreign_io, run_forever),
-  poller: (fn() can system.foreign_io, run_forever),
-)
-  can system.foreign_io
-
-foreign nonblocking fn start_thread(role: UInt64) -> Bool
-  requires role < 3
+) = "strat_runtime_install_hooks"
   can system.foreign_io
 
 foreign nonblocking fn enter_thread() = "strat_runtime_enter_thread"
@@ -308,22 +291,21 @@ foreign nonblocking fn enter_thread() = "strat_runtime_enter_thread"
 foreign nonblocking fn is_testing() -> Bool = "strat_runtime_is_testing"
   can system.foreign_io
 
-foreign nonblocking fn handle_interrupts() -> Bool
+foreign nonblocking fn interrupt_handler() -> UInt64 = "strat_runtime_interrupt_handler"
   can system.foreign_io
 
-foreign nonblocking fn install_signal_pipe(reader: Int32, writer: Int32)
+foreign nonblocking fn signal_handler(writer: Int32) -> UInt64 = "strat_runtime_signal_handler"
   can system.foreign_io
 
-foreign nonblocking fn handle_signals(wanted: UInt64, pending: UInt64) -> UInt64
+foreign nonblocking fn pending_signals() -> UInt64 = "strat_runtime_pending_signals"
   can system.foreign_io
 
-foreign nonblocking fn notify_poller()
+foreign nonblocking fn notify(descriptor: Int32, byte: Array[UInt8, 1], length: UInt64) -> Int64 = "write" from "libc"
+  requires length == 1
   can system.foreign_io
 
-foreign nonblocking fn drain_signal_pipe()
-  can system.foreign_io
-
-foreign nonblocking fn unblock_signals()
+foreign nonblocking fn drain(descriptor: Int32, bytes: mut Array[UInt8, 64], length: UInt64) -> Int64 = "read" from "libc"
+  requires length == 64
   can system.foreign_io
 
 let running: UInt64 = 0
@@ -449,7 +431,7 @@ fn ensure_monitor()
   can system.foreign_io
 {
   start_once(scheduler_word(SchedulerWord.MonitorStarted), fn() {
-    if !handle_interrupts() || !ThreadRole.Monitor.start() {
+    if !calls.install_handler(threads.interrupt_signal(), interrupt_handler(), restart: false) || !threads.Entry.Monitor.start() {
       intrinsic.out_of_memory("cannot start the scheduler monitor")
     }
   })
@@ -656,7 +638,7 @@ fn supply_worker()
   if intrinsic.atomic_load(scheduler_word(SchedulerWord.WaitingThreads)) != 0 {
     threads.signal(Mutex.Pool.condition())
   } else if thread_count < count_workers() + maximum_spare_threads {
-    if ThreadRole.Worker.start() {
+    if threads.Entry.Worker.start() {
       increment(scheduler_word(SchedulerWord.StartedThreads))
     } else if thread_count == 1 {
       intrinsic.out_of_memory("cannot start a spare worker")
@@ -812,7 +794,9 @@ fn install()
     threads.prepare_condition(locate_condition(position))
   }
   store(scheduler_word(SchedulerWord.CallerKey), threads.create_key())
-  install_threads(worker, monitor, poller)
+  threads.Entry.Worker.install(worker)
+  threads.Entry.Monitor.install(monitor)
+  threads.Entry.Poller.install(poller)
   install_hooks(finish: finish_task, begin: blocking_begin, end: blocking_end, finish_root: finish_root)
 }
 
@@ -869,7 +853,7 @@ fn ensure_pool()
     let requested = worker_limit()
     Mutex.Pool.acquire()
     for index: UInt64 in 1..maximum_workers {
-      if index >= requested || !ThreadRole.Worker.start() {
+      if index >= requested || !threads.Entry.Worker.start() {
         break
       }
       increment(scheduler_word(SchedulerWord.StartedWorkers))
@@ -1437,7 +1421,7 @@ fn ensure_poller()
       intrinsic.out_of_memory("cannot open the event poller")
     }
     store(scheduler_word(SchedulerWord.PollerDescriptors), opened.pack())
-    if !ThreadRole.Poller.start() {
+    if !threads.Entry.Poller.start() {
       intrinsic.out_of_memory("cannot start the event poller")
     }
   })
@@ -1477,32 +1461,52 @@ internal fn install_signals(wanted: UInt64) -> UInt64
     if reader < 0 || calls.without_blocking(reader) is Err(_) || calls.without_blocking(calls.number_of(writing)) is Err(_) {
       intrinsic.out_of_memory("cannot make the signal pipe nonblocking")
     }
-    install_signal_pipe(intrinsic.descriptor_into_number(own reading), intrinsic.descriptor_into_number(own writing))
+    let writer = intrinsic.descriptor_into_number(own writing)
+    store(scheduler_word(SchedulerWord.SignalReader), intrinsic.convert(intrinsic.descriptor_into_number(own reading).to_unsigned_bits()))
+    store(scheduler_word(SchedulerWord.SignalWriter), intrinsic.convert(writer.to_unsigned_bits()))
+    store(scheduler_word(SchedulerWord.SignalHandler), signal_handler(writer))
     if !shared_poller().watch(reader, key: signal_key, is_shared: false, is_writing: false) {
       intrinsic.out_of_memory("cannot receive signals")
     }
   })
   let handled_signals = scheduler_word(SchedulerWord.SignalsHandled)
-  let pending = scheduler_word(SchedulerWord.SignalsPending)
+  let handler = intrinsic.atomic_load(scheduler_word(SchedulerWord.SignalHandler))
   Mutex.Signals.acquire()
   let previous = intrinsic.atomic_load(handled_signals)
-  let handled = previous | handle_signals(wanted & ~previous, pending)
+  var handled = previous
+  for number: UInt64 in 1..64 {
+    let one: UInt64 = 1
+    let bit = one << number
+    if (wanted & ~previous & bit) != 0 && calls.install_handler(intrinsic.convert(number), handler, restart: true) {
+      handled = handled | bit
+    }
+  }
   store(handled_signals, handled)
   Mutex.Signals.release()
   if previous != handled {
-    notify_poller()
+    let _ = notify(signal_descriptor(SchedulerWord.SignalWriter), [0], length: 1)
   }
-  pending
+  pending_signals()
+}
+
+fn signal_descriptor(word: SchedulerWord) -> Int32
+  can system.foreign_io
+{
+  let bits = intrinsic.atomic_load(scheduler_word(word))
+  if bits > 2147483647 { intrinsic.out_of_memory("invalid signal pipe descriptor") }
+  intrinsic.convert(bits)
 }
 
 fn receive_signal_notifications()
   can system.foreign_io, run_forever
 {
-  drain_signal_pipe()
+  let reader = signal_descriptor(SchedulerWord.SignalReader)
+  var bytes: Array[UInt8, 64] = intrinsic.array_filled(0)
+  while drain(reader, mut bytes, length: 64) > 0 {}
   Mutex.Signals.acquire()
-  unblock_signals()
+  threads.unblock_signals(intrinsic.atomic_load(scheduler_word(SchedulerWord.SignalsHandled)))
   Mutex.Signals.release()
-  wake_key(scheduler_word(SchedulerWord.SignalsPending), single: false)
+  wake_key(pending_signals(), single: false)
 }
 
 let unlocked: UInt64 = 0

@@ -1,20 +1,35 @@
   const graphics = new WeakMap()
-  function graphicsContext(reader) {
+  function graphicsContext(reader, inspect = false) {
     const canvas = surface(reader)
     const version = reader.flag() ? 'webgl2' : 'webgl'
     const cached = graphics.get(canvas)
     if (cached) {
       if (cached.version !== version) throw invalid
-      if (cached.gl.isContextLost()) throw contextLost
+      if (!inspect && cached.gl.isContextLost()) throw contextLost
       return cached
     }
     const gl = canvas.getContext(version)
     if (!gl) throw unsupported
     if (gl.isContextLost()) throw contextLost
     const programs = new Map(), buffers = new Map(), textures = new Map()
-    const state = { version, gl, programs, buffers, textures, current: null }
+    const arrays = new Map(), framebuffers = new Map()
+    const shaders = new Map()
+    const renderbuffers = new Map()
+    const queries = new Map()
+    const samplers = new Map()
+    const syncs = new Map()
+    const feedbacks = new Map()
+    const state = { arrays, feedbacks, syncs, samplers, queries, renderbuffers, shaders, framebuffers, version, gl, programs, buffers, textures, current: null }
     graphics.set(canvas, state)
     function clear() {
+      shaders.clear()
+      renderbuffers.clear()
+      queries.clear()
+      samplers.clear()
+      syncs.clear()
+      feedbacks.clear()
+      arrays.clear()
+      framebuffers.clear()
       programs.clear()
       buffers.clear()
       textures.clear()
@@ -25,6 +40,14 @@
       canvas.removeEventListener('webglcontextlost', clear)
       graphics.delete(canvas)
       gl.useProgram(null)
+      for (const value of shaders.values()) gl.deleteShader(value)
+      for (const value of renderbuffers.values()) gl.deleteRenderbuffer(value)
+      for (const value of queries.values()) gl.deleteQuery(value)
+      for (const value of samplers.values()) gl.deleteSampler(value)
+      for (const value of syncs.values()) gl.deleteSync(value)
+      for (const value of feedbacks.values()) gl.deleteTransformFeedback(value)
+      for (const array of arrays.values()) gl.deleteVertexArray(array)
+      for (const target of framebuffers.values()) gl.deleteFramebuffer(target)
       for (const program of programs.values()) gl.deleteProgram(program)
       for (const buffer of buffers.values()) gl.deleteBuffer(buffer)
       for (const texture of textures.values()) gl.deleteTexture(texture)
@@ -98,6 +121,7 @@
     try {
       for (; index < count; index++) {
         const command = number()
+        if ([18, 19, 20, 23].includes(command) && state.version !== 'webgl2') return unsupported
         switch (command) {
           case 0: gl.viewport(number(), number(), number(), number()); break
           case 1:
@@ -194,6 +218,27 @@
             textures.delete(id)
             break
           }
+          case 18: gl.bindVertexArray(flag() ? resource(state.arrays, number(), () => gl.createVertexArray()) : null); break
+          case 19: gl.vertexAttribDivisor(number(), number()); break
+          case 20: gl.drawArraysInstanced(primitive(), number(), number(), number()); break
+          case 21: gl.bindFramebuffer(gl.FRAMEBUFFER, flag() ? resource(state.framebuffers, number(), () => gl.createFramebuffer()) : null); break
+          case 22:
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, resource(textures, number()), 0)
+            if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Incomplete framebuffer')
+            break
+          case 23: {
+            const id = number()
+            gl.deleteVertexArray(resource(state.arrays, id))
+            state.arrays.delete(id)
+            break
+          }
+          case 24: {
+            const id = number()
+            gl.deleteFramebuffer(resource(state.framebuffers, id))
+            state.framebuffers.delete(id)
+            break
+          }
+          case 25: glOperation(state, reader, false); break
           default: return invalid
         }
         const error = gl.getError()

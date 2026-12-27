@@ -1,8 +1,19 @@
   let mount
-  function mountedElement(id) {
+  function managedParent(state, node) {
+    return node.parentNode ?? state.hosts.get(node)
+  }
+  function mountedNode(id) {
     if (!mount) throw closed
     const node = mount.nodes.get(id)
-    if (node?.nodeType !== 1 || !mount.root.contains(node) || mount.trusted.has(node)) throw invalid
+    for (let current = node; current; current = managedParent(mount, current)) {
+      if (mount.trusted.has(current)) throw invalid
+      if (current === mount.root) return node
+    }
+    throw invalid
+  }
+  function mountedElement(id) {
+    const node = mountedNode(id)
+    if (node.nodeType !== 1) throw invalid
     return node
   }
   function onRemoval(node, release) {
@@ -33,21 +44,27 @@
     root.replaceChildren()
     return 0
   }
-  function preventSubmission(event) { event.preventDefault() }
+  let submitting
+  function preventSubmission(event) {
+    if (submitting !== event.target) event.preventDefault()
+  }
   lifetime.signal.addEventListener('abort', unmount)
   host.web_dom_unmount = unmount
-  host.web_dom_mount = () => {
+  function mountRoot(bind) {
     const root = platform.root
     if (!globalThis.Element || !(root instanceof Element) || root.ownerDocument !== document) return unavailable
     if (root.closest('script, style, iframe, object, embed, template, title, textarea')) return invalid
     if (mount) return busy
-    if (root.closest('form') || root.childNodes.length) return invalid
+    if (root.closest('form') || (!bind && root.childNodes.length)) return invalid
     const queue = inbox(1048576, { notify: platform.onEvents })
-    root.addEventListener('submit', preventSubmission, true)
-    mount = {
-      root, queue, resources: new Map(), identities: new WeakMap([[root, 0]]), trusted: new WeakSet(),
+    const state = {
+      root, queue, hosts: new WeakMap(), resources: new Map(), identities: new WeakMap([[root, 0]]), trusted: new WeakSet(),
       nodes: new Map([[0, root]]), listeners: new Map(), subscriptions: new Map(),
       drops: new WeakMap(), events: new WeakMap(), drag: new WeakMap(), clipboard: new WeakMap(), effects: new WeakMap()
     }
+    bind?.(state)
+    root.addEventListener('submit', preventSubmission, true)
+    mount = state
     return 0
   }
+  host.web_dom_mount = () => mountRoot()
