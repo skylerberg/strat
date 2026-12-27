@@ -8,6 +8,7 @@
       case 'NotFoundError':
       case 'NotReadableError':
       case 'InvalidStateError': return unavailable
+      case 'QuotaExceededError': return -10
       case 'AbortError': return -3
       default: return invalid
     }

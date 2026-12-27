@@ -1,5 +1,8 @@
   function pending(run) {
-    return runtime.suspend((address, length) => new Promise(resolve => {
+    return suspendOperation((request, address, length) => run(input(address, length), request))
+  }
+  function suspendOperation(run) {
+    return runtime.suspend((...args) => new Promise(resolve => {
       const task = active
       let done = false, detach, cancel
       function finish(parts) {
@@ -26,7 +29,7 @@
         }
       }
       try {
-        Promise.resolve(run(input(address, length), request)).then(finish, error => finish(webError(error)))
+        Promise.resolve(run(request, ...args)).then(finish, error => finish(webError(error)))
       } catch (error) {
         finish(webError(error))
       }
