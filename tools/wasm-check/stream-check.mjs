@@ -28,6 +28,16 @@ export async function checkStreams(api, check) {
     check(await partial.read(2) === 'Ac' && pulls === 1, 'compact suffix before another pull')
     check(await partial.read(2) === 'A' && pulls === 2, 'EOF after suffix')
     partial.dispose()
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(Uint8Array.of(97))
+        controller.enqueue(Uint8Array.of(98))
+        controller.close()
+      },
+    }))
+    const limited = await api.download_stream('/partial', 1n, 5000)
+    check(await limited.read(1) === 'Aa' && await limited.read(1) === 'limit', 'cumulative byte limit')
+    limited.dispose()
   } finally {
     globalThis.fetch = original
   }
@@ -43,9 +53,6 @@ export async function checkStreams(api, check) {
   check(text === 'abcdef' && await stream.read(1) === 'closed', 'exact limit and EOF')
   check(await stream.close() && await stream.close(), 'idempotent close')
   stream.dispose()
-  const limited = await api.download_stream('/letters', 1n, 5000)
-  check(await limited.read(6) === 'limit', 'cumulative byte limit')
-  limited.dispose()
   const stalled = await api.download_stream('/stall', 100n, 5000)
   const waiting = stalled.read(32)
   check(await stalled.read(1) === 'busy', 'single reader')
