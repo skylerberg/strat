@@ -4,7 +4,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 
 | Area | Available | Remaining |
 |---|---|---|
-| DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA and element observers | Editing, hydration, templates, shadow roots, animation and fonts |
+| DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA, observers, editing, hydration, templates and open shadow roots | Animation and fonts |
 | Forms and lifecycle | Values, control properties, selection, keyboard and composition events | Validation, form data and page lifecycle |
 | HTTP | Buffered and streaming Fetch, incremental SSE, WebSocket messages | Upload streams, reconnect policy, WebTransport |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads | Offline caches and service workers |
@@ -30,3 +30,11 @@ Open an audio context on a user gesture. Use `run_audio` to resume or suspend it
 `load_worklet` loads a host-approved processor module by name. Run deadline-sensitive processing inside the processor. The application controls its graph from Strat. No Strat invocation runs on the audio render thread.
 
 `record_audio` records a graph node. `record_capture` records an existing capture with a separate grant. Neither starts the microphone. Choose a MIME type and a positive chunk interval in milliseconds. Read the returned body concurrently with capture, or pass it to `copy_to`. Call `stop_recording` and drain to EOF to keep the final chunks. Closing the body abandons them. A slow consumer can receive `Overflow` after 4 MiB of queued data or 64 pending conversions.
+
+## Hydration and editing
+
+Give `hydrate` a list of bindings for existing markup. Each path is a nonempty list of zero-based child node indexes relative to the root. Whitespace text nodes count. Set the expected name to the element local name or `#text`. The library checks all paths before claiming the root. A mismatch returns `Invalid` without clearing content or resetting form values. Successful hydration gives the instance ownership of the entire subtree until unmount.
+
+Use `attach_shadow` on a managed child to assign a node ID to an open shadow root. Append children there or clone a host-supplied trusted template from the `templates` option. Template paths are relative to its fragment. For custom elements, register the definition in the host and supply its name in the `elements` option. Only enable elements whose constructors and callbacks the host trusts.
+
+`Editing` covers contenteditable modes, selection endpoints, range text and rectangles, and text replacement within a single text node. Use UTF-16 offsets for text and child indexes for elements. Read selections only when both endpoints have managed IDs. Browser edits can create new nodes without IDs. Use `text_content` to resynchronize. Listen to `beforeinput` with a named listener for typed edit data. Group computed-style and scroll reads before mutations to avoid repeated layout.

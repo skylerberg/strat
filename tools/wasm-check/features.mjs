@@ -62,5 +62,33 @@ public fn audio_test() -> Bool can browser.Audio, browser.record_audio, browser.
   while browser.read_into(recording.body, mut bytes, max_bytes: 1).expect("audio read") != 0 {}
   browser.close_audio(context).is_ok() && browser.audio_time(context) is Err(Closed) && bytes == [1, 2, 3]
 }
+
+public fn edit_test() -> Bool can browser.hydrate, browser.Editing, browser.LayoutAccess, browser.clone_template,
+  browser.attach_shadow, browser.text_content, browser.read_value, browser.unmount, panic {
+  let editor = browser.NodeId(1)
+  let text = browser.NodeId(2)
+  let control = browser.NodeId(3)
+  let host = browser.NodeId(4)
+  let shadow = browser.NodeId(5)
+  let caption = browser.NodeId(6)
+  if !(browser.hydrate([browser.Binding(id: editor, path: [0], expected: "button")]) is Err(Invalid)) { return false }
+  browser.hydrate([
+    browser.Binding(id: editor, path: [0], expected: "div"),
+    browser.Binding(id: text, path: [0, 0], expected: "#text"),
+    browser.Binding(id: control, path: [1], expected: "input"),
+    browser.Binding(id: host, path: [2], expected: "section"),
+  ]).expect("hydrate")
+  browser.editable(editor, browser.Editable.PlainText).expect("editable")
+  let range = browser.Selection(anchor: browser.Point(node: text, offset: 3), focus: browser.Point(node: text, offset: 1))
+  browser.select_range(range).expect("select")
+  if browser.range_text(range) != Ok("bc") || browser.selection() != Ok(Some(range)) { return false }
+  browser.replace_text(text, start: 1, end: 3, text: "d").expect("edit")
+  browser.attach_shadow(host, shadow).expect("shadow")
+  browser.clone_template("badge", shadow, [browser.Binding(id: caption, path: [0], expected: "span")]).expect("clone")
+  browser.text_content(caption) == Ok("Badge") && browser.read_value(control) == Ok("draft") &&
+    browser.text_content(editor) == Ok("ad") && browser.computed_style(editor, "display") == Ok("block")
+}
+
+public fn detach() -> Bool can browser.unmount { browser.unmount().is_ok() }
 `
-export const featureExports = ['audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
