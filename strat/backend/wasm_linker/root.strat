@@ -88,6 +88,7 @@ fn number_all(graph: resolution.Graph, retained: List[UInt64]) -> Result[Numberi
   }
   for index in retained {
     let count = graph.targets[index].length()
+    if count == 0 { continue }
     let imported_types = index_imported_types(graph.fragments[index])
     var resolved: List[Numbered] = List.with_capacity(count)
     for position in 0..count { mut resolved.push(mut numbering.number(graph, index, position, imported_types)?) }
@@ -135,9 +136,10 @@ fn build_trace_table(
 ) -> Result[TraceTable, linker.LinkError]
   can panic
 {
-  let table_fragment = copy symbol_indices.get(sites.trace_table_symbol())
+  let Some(table_index) = copy symbol_indices.get(sites.trace_table_symbol()) else {
+    return Ok(TraceTable(table_fragment: None, row_codes: []))
+  }
   var row_codes: List[UInt64] = List.filled(0, count: graph.fragments.length())
-  let Some(table_index) = table_fragment else { return Ok(TraceTable(table_fragment: None, own row_codes)) }
   var traces = sites.Traces.create(own files)
   var rows: List[sites.Row] = []
   var next_code: UInt64 = 1
@@ -182,25 +184,6 @@ fn Writer.resolve_destination(self, target: Numbered) -> UInt64
   }
 }
 
-fn Writer.write_fragment(self, index: UInt64) -> Result[List[UInt8], linker.LinkError]
-  can panic
-  ensures result is Ok(bytes) ==> bytes.length() == self.graph.fragments[index].bytes.length()
-{
-  let fragment = self.graph.fragments[index]
-  var bytes = copy fragment.bytes
-  for (position, (offset, field, target, addend, ..)) in fragment.references.enumerate()
-    invariant bytes.length() == fragment.bytes.length()
-  {
-    let destination = self.resolve_destination(self.numbering.targets[index][position])
-    let width = field.width()
-    let unlinked = relocation.read_word(bytes, offset, width)
-    let word = relocation.encode_field(field, unlinked, address: self.data.addresses[index] + offset, destination, addend)
-      .map_error(fn(cause) { refuse(cause, target, fragment) })?
-    relocation.write_word(mut bytes, offset, width, word)
-  }
-  Ok(own bytes)
-}
-
 type Patch(offset: UInt64, value: UInt64, is_signed: Bool)
 
 fn add_wasm_offset(destination: UInt64, addend: Int64) -> Option[UInt64] {
@@ -225,8 +208,7 @@ fn Writer.write_function(mut self, index: UInt64) -> Result[wasm_module.Function
     }
     mut patches.push(Patch(offset, value, is_signed: !(field is WasmFunctionIndex)))
   }
-  for position in 0..function.type_indexes.length() {
-    let (offset, type) = function.type_indexes[position]
+  for (offset, type) in function.type_indexes {
     let destination = mut self.numbering.types.intern(copy type)
     if destination > 0xFFFF_FFFF { return Err(linker.LinkError.TooLarge) }
     mut patches.push(Patch(offset, value: destination, is_signed: false))
@@ -258,9 +240,21 @@ fn Writer.write_data(self) -> Result[List[UInt8], linker.LinkError]
   can panic
 {
   var bytes: List[UInt8] = List.with_capacity(self.data.written.length)
-  for (fragment, offset) in self.data.written.slots {
+  for (fragment: index, offset) in self.data.written.slots {
     for _ in bytes.length()..offset { mut bytes.push(0) }
-    mut bytes.append(self.write_fragment(fragment)?)
+    let fragment = self.graph.fragments[index]
+    let base = bytes.length()
+    mut bytes.append_items(fragment.bytes)
+    for (position, (offset: ref_offset, field, target, addend, ..)) in fragment.references.enumerate()
+      invariant bytes.length() == base + fragment.bytes.length()
+    {
+      let destination = self.resolve_destination(self.numbering.targets[index][position])
+      let width = field.width()
+      let unlinked = relocation.read_word(bytes, base + ref_offset, width)
+      let word = relocation.encode_field(field, unlinked, address: self.data.addresses[index] + ref_offset, destination, addend)
+        .map_error(fn(cause) { refuse(cause, target, fragment) })?
+      relocation.write_word(mut bytes, base + ref_offset, width, word)
+    }
   }
   Ok(own bytes)
 }
@@ -271,25 +265,27 @@ fn Writer.list_exports(
 ) -> Map[String, wasm_module.Exported]
   can panic
 {
-  var exported: Map[String, wasm_module.Exported] = [copy memory_name: wasm_module.Exported.Memory]
-  var named = copy exports
+  let export_function = fn(entry: symbol.Symbol) {
+    let resolved = symbol_indices.get(entry).expect("an entry is resolved")
+    let position = self.numbering.functions.index_of(representatives[resolved]).expect("an entry is a function")
+    wasm_module.Exported.Function(self.find_function(position))
+  }
+  var exported: Map[String, wasm_module.Exported] = Map.with_capacity(exports.length() + (if overlapping { 7 } else { 1 }))
+  mut exported.insert(copy memory_name, wasm_module.Exported.Memory)
   if overlapping {
     for imported in self.numbering.imports {
       if imported.import.library == libraries.browser_host && imported.import.name.text == "prepare_task" {
         mut exported.insert("task_table", wasm_module.Exported.Table)
+        break
       }
     }
-    mut named.insert("strat_alloc", routines.allocate_buffer)
-    mut named.insert("strat_free", routines.free_buffer)
+    mut exported.insert("strat_alloc", export_function(routines.allocate_buffer))
+    mut exported.insert("strat_free", export_function(routines.free_buffer))
     mut exported.insert("stack_pointer", wasm_module.Exported.Global(0))
     mut exported.insert("frame_pointer", wasm_module.Exported.Global(1))
     mut exported.insert("stack_limit", wasm_module.Exported.Global(2))
   }
-  for (name, entry) in named {
-    let resolved = symbol_indices.get(entry).expect("an entry is resolved")
-    let position = self.numbering.functions.index_of(representatives[resolved]).expect("an entry is a function")
-    mut exported.insert(copy name, wasm_module.Exported.Function(self.find_function(position)))
-  }
+  for (name, entry) in exports { mut exported.insert(copy name, export_function(entry)) }
   own exported
 }
 
@@ -353,17 +349,17 @@ fn bindings(
   Ok(own bindings)
 }
 
-public fn link(
+public fn link_with(
   defined: own definitions.Definitions, system: system.System, exports: Map[String, symbol.Symbol], distinct: Set[symbol.Symbol],
-  files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]], include_names: Bool,
+  files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]], include_names: Bool, fold_identical: Bool,
 ) -> Result[Linked, linker.LinkError]
   can panic, run_forever
 {
   var definitions = own defined
   let _ = mut definitions.define(linker.hold_trace_table([]))
-  var entries: List[symbol.Symbol] = []
+  var entries: List[symbol.Symbol] = List.with_capacity(exports.length())
   for entry in exports.values() { mut entries.push(entry) }
-  var merged = linker.merge(own definitions, system, entries, distinct)?
+  var merged = linker.merge_with(own definitions, system, entries, distinct, fold_identical)?
   let retained = merged.list_retained()
   var symbol_indices: Map[symbol.Symbol, UInt64] = Map.with_capacity(merged.graph.fragments.length())
   for (index, fragment) in merged.graph.fragments.enumerate() {
@@ -416,7 +412,7 @@ public fn link(
     bindings(writer.graph, writer.numbering.functions, writer.numbering.entries, module, overlapping)?
   } else { browser.Bindings.empty() }
   if !linked.suspending.is_empty() {
-    var renamed: Map[String, wasm_module.Exported] = [:]
+    var renamed: Map[String, wasm_module.Exported] = Map.with_capacity(module.exports.length())
     for (key, value) in module.exports {
       let async = key.contains(":") && linked.suspending.contains(key)
       mut renamed.insert(browser.export_name(key, async), value)
@@ -425,4 +421,13 @@ public fn link(
   }
   let encoded = encoding.encode(module, include_names).map_error(fn(_) { linker.LinkError.TooLarge })?
   Ok(Linked(bytes: own encoded, imports: own linked))
+}
+
+public fn link(
+  defined: own definitions.Definitions, system: system.System, exports: Map[String, symbol.Symbol], distinct: Set[symbol.Symbol],
+  files: own List[String], frames: Map[symbol.Symbol, List[sites.Frame]], include_names: Bool,
+) -> Result[Linked, linker.LinkError]
+  can panic, run_forever
+{
+  link_with(own defined, system, exports, distinct, own files, frames, include_names, fold_identical: true)
 }

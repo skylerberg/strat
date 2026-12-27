@@ -14,17 +14,26 @@ use standard.numbers.integers
 use support.tables
 
 let compare_immediate: UInt32 = 0x7100_001F
-let compare_negated_immediate: UInt32 = 0x3100_001F
 let compare_singles: UInt32 = 0x1E20_2000
 let compare_doubles: UInt32 = 0x1E60_2000
 let compare_with_zero: UInt32 = 0x0000_0008
 
-fn encode_comparison_immediate(value: UInt64, size: machine.OperandSize) -> Option[UInt32] {
-  if machine.encode_arithmetic_immediate(value) is Some(immediate) {
-    return Some(size.bits() | compare_immediate | immediate)
-  }
-  let negated = machine.encode_arithmetic_immediate(meaning.truncate(machine.size_width(size), integers.wrapping_subtract(0, value)))?
-  Some(size.bits() | compare_negated_immediate | negated)
+fn encode_immediate_sum(constant: UInt64, is_subtraction: Bool, size: machine.OperandSize) -> Option[UInt32] {
+  let direct = if is_subtraction { machine.subtract_small_immediate } else { machine.add_small_immediate }
+  if machine.encode_arithmetic_immediate(constant) is Some(immediate) { return Some(direct | immediate) }
+  let negated = meaning.truncate(machine.size_width(size), integers.wrapping_subtract(0, constant))
+  let opposite = if is_subtraction { machine.add_small_immediate } else { machine.subtract_small_immediate }
+  Some(opposite | machine.encode_arithmetic_immediate(negated)?)
+}
+
+internal fn test_upper_bits(
+  code: mut List[machine.Instruction], register: registers.VirtualRegister, bound: UInt64, size: machine.OperandSize,
+) -> Bool {
+  if bound == 0 || bound >= meaning.maximum_of(machine.size_width(size)) || (bound & (bound + 1)) != 0 { return false }
+  let mask = meaning.truncate(machine.size_width(size), ~bound)
+  let Some(immediate) = machine.encode_logical_immediate(mask, size) else { return false }
+  mut code.push(machine.compare_with_immediate(size.bits() | machine.test_immediate | immediate, register))
+  true
 }
 
 internal fn compare_with_constant(
@@ -33,8 +42,8 @@ internal fn compare_with_constant(
   constant: UInt64,
   size: machine.OperandSize,
 ) {
-  if encode_comparison_immediate(constant, size) is Some(bits) {
-    mut code.push(machine.compare_with_immediate(bits, register))
+  if encode_immediate_sum(constant, is_subtraction: true, size) is Some(bits) {
+    mut code.push(machine.compare_with_immediate(size.bits() | set_flags | bits | machine.zero_register, register))
   } else {
     let second = operands.load_integer(mut demand, mut code, bits: constant)
     mut code.push(machine.compare_registers(size.bits() | machine.compare_integers, first: register, second))
@@ -86,16 +95,7 @@ internal fn encode_sum_immediate(
 ) -> Option[UInt32]
   can panic
 {
-  let constant = point.constant(value)?
-  let unit = if arithmetic.is_narrow(width) { scalar.Width.Bits32 } else { width }
-  let negated = meaning.truncate(unit, integers.wrapping_subtract(0, constant))
-  let direct = if is_subtraction { machine.subtract_small_immediate } else { machine.add_small_immediate }
-  let opposite = if is_subtraction { machine.add_small_immediate } else { machine.subtract_small_immediate }
-  match machine.encode_arithmetic_immediate(constant), machine.encode_arithmetic_immediate(negated) {
-    Some(immediate), _ => Some(direct | immediate)
-    None, Some(immediate) => Some(opposite | immediate)
-    None, None => None
-  }
+  encode_immediate_sum(point.constant(value)?, is_subtraction, machine.operand_size(width))
 }
 
 internal let set_flags: UInt32 = 0x2000_0000
@@ -229,7 +229,14 @@ fn select_integer_comparison(
       }
     }
     let register = operands.use_extended(point, mut demand, mut code, signedness, width, value: first)
-    compare_with_constant(mut demand, mut code, register, constant: machine.extend_constant(width, is_signed, constant), size)
+    let extended = machine.extend_constant(width, is_signed, constant)
+    if comparison is Less(Unsigned) | LessOrEqual(Unsigned) && encode_immediate_sum(extended, is_subtraction: true, size) is None {
+      let strict = (comparison is Less(Unsigned)) != is_reversed
+      if (!strict || extended > 0) && test_upper_bits(mut code, register, bound: if strict { extended - 1 } else { extended }, size) {
+        return if is_reversed { machine.not_equal } else { machine.equal }
+      }
+    }
+    compare_with_constant(mut demand, mut code, register, constant: extended, size)
     return condition
   }
   let register = operands.use_extended(point, mut demand, mut code, signedness, width, value: first)
@@ -559,19 +566,6 @@ fn select_zero_test(
   machine.Test.OnZero(register: operands.use_value(point, mut demand, mut code, value), size: machine.operand_size(width), is_zero)
 }
 
-fn select_sign_test(
-  point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], comparison: ssa.Node,
-) -> Option[machine.Test[registers.VirtualRegister]]
-  can panic
-{
-  let (operator, operands: compared) = comparison
-  let Compare(comparison: OfIntegers(comparison: order, width)) = operator else { return None }
-  let (value, is_negative) = sign_tests.find_sign_test(point, order, width, compared[0], compared[1])?
-  let register = operands.use_value(point, mut demand, mut code, value)
-  let bit: UInt32 = integers.from_integer(arithmetic.bit_count(width) - 1)
-  Some(machine.Test.OnBit(register, bit, is_set: is_negative))
-}
-
 type NarrowCarry(sum: tables.Id[ssa.Node], operation: computations.IntegerOperation, is_set: Bool)
   invariant operation.width is Bits8 | Bits16
 
@@ -612,18 +606,19 @@ internal fn select_test(
   can panic
 {
   if read_flags(point, mut demand, code, comparison: condition) is Some(tested) { return machine.Test.OnFlags(tested) }
-  if point.node(condition).operator is Compare(comparison) {
-    if repeats_comparison(point, condition) {
-      if match_narrow_carry(point, condition) is Some(carry) { return select_narrow_carry(point, mut demand, mut code, carry) }
-      if match_zero_test(point, condition) is Some(tested) { return select_zero_test(point, mut demand, mut code, tested) }
-      if select_sign_test(point, mut demand, mut code, point.node(condition)) is Some(tested) { return tested }
-      return machine.Test.OnFlags(select_comparison(point, mut demand, mut code, node: condition, comparison))
+  if point.node(condition).operator is Compare(comparison) && repeats_comparison(point, condition) {
+    if match_narrow_carry(point, condition) is Some(carry) { return select_narrow_carry(point, mut demand, mut code, carry) }
+    if match_zero_test(point, condition) is Some(tested) { return select_zero_test(point, mut demand, mut code, tested) }
+    if comparison is OfIntegers(comparison: order, width) {
+      let compared = point.node(condition).operands
+      if sign_tests.find_sign_test(point, order, width, compared[0], compared[1]) is Some((value, is_negative)) {
+        let register = operands.use_value(point, mut demand, mut code, value)
+        return machine.Test.OnBit(register, bit: integers.from_integer(arithmetic.bit_count(width) - 1), is_set: is_negative)
+      }
     }
-  } else if select_joined_tests(point, mut demand, mut code, node: condition) is Some(joined) {
-    return machine.Test.OnFlags(joined)
+    return machine.Test.OnFlags(select_comparison(point, mut demand, mut code, node: condition, comparison))
   }
-  let register = operands.use_value(point, mut demand, mut code, condition)
-  machine.Test.OnZero(register, size: machine.OperandSize.Word32, is_zero: false)
+  select_zero_test(point, mut demand, mut code, ZeroTest(value: condition, width: scalar.Width.Bits8, is_zero: false))
 }
 
 fn emit_sum(

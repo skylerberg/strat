@@ -1,5 +1,5 @@
 use backend.meaning
-use backend.optimization.counted_loops
+use backend.optimization.evolution
 use backend.optimization.loops
 use backend.scalar
 use backend.ssa
@@ -9,8 +9,8 @@ use backend.ssa.drafts
 use backend.ssa.exposure
 use backend.ssa.frequencies
 use backend.ssa.graph
-use backend.ssa.latest_changes
 use backend.ssa.memory
+use backend.ssa.memory_ssa
 use backend.ssa.operators
 use backend.symbol
 use standard.numbers.integers
@@ -66,7 +66,7 @@ fn describe_round(
     round.outermost_left = ordering.min(round.outermost_left, outermost_left)
     if stops_inside || outermost_left <= depth { mut round.end_at(function, header) }
   }
-  if loop.enclosing is Some(_) && !round.may_stop { round.may_stop = !counted_loops.is_known_to_end(function, loop) }
+  if loop.enclosing is Some(_) && !round.may_stop { round.may_stop = !evolution.is_known_to_end(function, loop) }
   round
 }
 
@@ -76,23 +76,35 @@ fn runs_each_round(
   rounds.get(header) is Some((last, ..)) && dominates(function.flow(), block, last)
 }
 
-type Changes(
+type MemoryAccesses(
   exposures: Option[exposure.Exposures],
-  of_contents: Option[latest_changes.LatestChanges],
-  of_life: Option[latest_changes.LatestChanges],
+  graph: Option[(memory_ssa.MemorySSA, memory_ssa.Walker)],
 )
 
-fn Changes.before(mut self, function: ssa.Function, effect: tables.Id[ssa.Node], area: memory.Area, only_life: Bool) -> Option[latest_changes.Change]
-  can panic
-{
+fn MemoryAccesses.ensure_exposures(mut self, function: ssa.Function) -> exposure.Exposures {
   if self.exposures is None { self.exposures = Some(exposure.Exposures.of(function)) }
-  let exposures = copy self.exposures?
-  if only_life {
-    if self.of_life is None { self.of_life = Some(latest_changes.find_latest_changes(function, own exposures, fn(kind) { kind is Begin | End })) }
-    if self.of_life is Some(of_life) { of_life.before(effect, area) } else { None }
-  } else {
-    if self.of_contents is None { self.of_contents = Some(latest_changes.find_latest_changes(function, own exposures, fn(kind) { !(kind is Read) })) }
-    if self.of_contents is Some(of_contents) { of_contents.before(effect, area) } else { None }
+  match self.exposures {
+    Some(exposures) => copy exposures
+    None => exposure.Exposures.of(function)
+  }
+}
+
+fn MemoryAccesses.known_since(
+  mut self, function: ssa.Function, effect: tables.Id[ssa.Node], area: memory.Area, only_life: Bool,
+) -> Option[definitions.Point] {
+  if self.graph is None {
+    let exposures = mut self.ensure_exposures(function)
+    let mssa = memory_ssa.MemorySSA.of(function, own exposures)
+    let walker = mssa.walker()
+    self.graph = Some((own mssa, own walker))
+  }
+  let Some((mssa, walker)) = mut self.graph else { return None }
+  let start = mssa.before_effect(effect)?
+  let clobber = mut walker.clobber(function, mssa, start, area, only_life)
+  match mssa.describe(clobber) {
+    LiveOnEntry => Some(definitions.Point(block: 0, position: 0))
+    Phi(block) => Some(definitions.Point(block: block.index, position: 0))
+    Def(node) => if function.nodes().has(node) && function.definition(node) is From(point) { Some(point) } else { None }
   }
 }
 
@@ -160,20 +172,19 @@ type Movable(operands: definitions.Definition, reads: Option[Reading])
 type Reading(area: memory.Area, alive_since: definitions.Point, unchanged_since: definitions.Point, can_be_early: Bool)
 
 fn describe_movable(
-  function: ssa.Function, changes: mut Changes, effect: tables.Id[ssa.Node], operands: definitions.Definition,
+  function: ssa.Function, accesses: mut MemoryAccesses, effect: tables.Id[ssa.Node], operands: definitions.Definition,
 ) -> Option[Movable]
   requires function.nodes().knows(effect)
-  can panic
 {
   if !loops.is_read_only_effect(function, effect) { return None }
   let operator = function.nodes().at(effect).operator
   if !(operator is Load(..) | Assume(_)) { return Some(Movable(operands, reads: None)) }
   let area = find_known_bytes(function, effect)?
-  let alive_since = (mut changes.before(function, effect, area, only_life: true))?.known_since(function)?
+  let alive_since = mut accesses.known_since(function, effect, area, only_life: true)?
   let unchanged_since = if operator is Assume(claim) && claim.spare() is None {
     alive_since
   } else {
-    (mut changes.before(function, effect, area, only_life: false))?.known_since(function)?
+    mut accesses.known_since(function, effect, area, only_life: false)?
   }
   Some(Movable(operands, reads: Some(Reading(own area, alive_since, unchanged_since, can_be_early: !(operator is Assume(_))))))
 }
@@ -218,7 +229,7 @@ fn find_departure(
 }
 
 fn find_leaving_effects(
-  function: ssa.Function, listed: List[loops.Loop], known: frequencies.Frequencies,
+  function: ssa.Function, listed: List[loops.Loop], known: frequencies.Frequencies, accesses: mut MemoryAccesses,
 ) -> Map[tables.Id[ssa.Block], List[Leaving]]
   requires known.block_count() == function.blocks().length()
   can panic
@@ -229,7 +240,6 @@ fn find_leaving_effects(
   var rounds: Map[tables.Id[ssa.Block], Round] = Map.with_capacity(listed.length())
   for loop in listed.reversed() { mut rounds.insert(loop.header, describe_round(function, loop, first_stops, rounds)) }
   var witnesses: Option[Map[Base, List[Witness]]] = None
-  var changes = Changes(exposures: None, of_contents: None, of_life: None)
   let (nodes, flow) = (function.nodes(), function.flow())
   let nest = flow.loops()
   var leaving: Map[tables.Id[ssa.Block], List[Leaving]] = [:]
@@ -248,7 +258,7 @@ fn find_leaving_effects(
       && function.blocks().has(tables.Id(point.block))
       && nest.innermost_loop(tables.Id(point.block)) is Some(innermost)
       && !loops.stands_in(function, innermost, operands)
-      && describe_movable(function, mut changes, node, operands) is Some(movable)
+      && describe_movable(function, mut accesses, node, operands) is Some(movable)
     {
       let stands_before_stop = !(first_stops.get(point.block) is Some(Some(stop)) && stop + 1 < point.position)
       find_departure(function, known, rounds, mut witnesses, movable, tables.Id(point.block), stands_before_stop)
@@ -268,7 +278,9 @@ fn find_leaving_effects(
   own leaving
 }
 
-fn hoist_read_only_effects(function: own ssa.Function, itself: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
+fn hoist_read_only_effects(
+  function: own ssa.Function, itself: symbol.Symbol, accesses: mut MemoryAccesses,
+) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
   let listed = loops.list_loops(function)
@@ -281,7 +293,7 @@ fn hoist_read_only_effects(function: own ssa.Function, itself: symbol.Symbol) ->
   }) {
     return Ok(drafts.Edited.Unchanged(own function))
   }
-  let leaving = find_leaving_effects(function, listed, known: frequencies.measure_blocks(function, itself))
+  let leaving = find_leaving_effects(function, listed, known: frequencies.measure_blocks(function, itself), mut accesses)
   if leaving.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var draft = (own function).edit()
   var removed: Set[tables.Id[ssa.Node]] = []
@@ -319,9 +331,8 @@ type StoreSite(node: tables.Id[ssa.Node], block: tables.Id[ssa.Block], position:
 
 fn check_store_candidate(
   function: ssa.Function, loop: loops.Loop, latch: tables.Id[ssa.Block], exits: List[graph.IncomingEdge], exposures: exposure.Exposures,
-  changes: mut Changes, witnesses: mut Option[Map[Base, List[Witness]]], site: StoreSite,
+  accesses: mut MemoryAccesses, witnesses: mut Option[Map[Base, List[Witness]]], site: StoreSite,
 ) -> Option[PromotedStore]
-  can panic
 {
   let flow = function.flow()
   if !dominates(flow, site.block, latch) || exits.any(fn(exit) { exit.source != loop.header && !dominates(flow, site.block, exit.source) }) { return None }
@@ -345,7 +356,7 @@ fn check_store_candidate(
     }
   }
   if loads.is_empty() { return None }
-  let alive_since = (mut changes.before(function, site.node, area, only_life: true))?.known_since(function)?
+  let alive_since = mut accesses.known_since(function, site.node, area, only_life: true)?
   if loops.stands_in(function, loop.header, definitions.Definition.From(alive_since)) { return None }
   let preheader_loaded = match certain_loaded {
     Some(loaded) => loaded
@@ -355,10 +366,8 @@ fn check_store_candidate(
   Some(PromotedStore(address: site.address, type: site.type, store: site.node, store_block: site.block, stored_value: site.value, own loads, preheader_loaded))
 }
 
-fn find_promoted_stores(function: ssa.Function, listed: List[loops.Loop]) -> List[LoopPromotion]
-  can panic
+fn find_promoted_stores(function: ssa.Function, listed: List[loops.Loop], accesses: mut MemoryAccesses) -> List[LoopPromotion]
 {
-  var changes = Changes(exposures: None, of_contents: None, of_life: None)
   var witnesses: Option[Map[Base, List[Witness]]] = None
   var promoted_blocks: Set[tables.Id[ssa.Block]] = []
   var promotions: List[LoopPromotion] = []
@@ -384,12 +393,11 @@ fn find_promoted_stores(function: ssa.Function, listed: List[loops.Loop]) -> Lis
       }
     }
     if has_return || sites.is_empty() { continue }
-    if changes.exposures is None { changes.exposures = Some(exposure.Exposures.of(function)) }
-    let Some(exposures) = copy changes.exposures else { continue }
+    let exposures = mut accesses.ensure_exposures(function)
     let (source: latch, position: latch_position) = loop.back_edges[0]
     var stores: List[PromotedStore] = []
     for site in sites {
-      if check_store_candidate(function, loop, latch, exits, exposures, mut changes, mut witnesses, site) is Some(promoted) { mut stores.push(own promoted) }
+      if check_store_candidate(function, loop, latch, exits, exposures, mut accesses, mut witnesses, site) is Some(promoted) { mut stores.push(own promoted) }
     }
     if stores.is_empty() { continue }
     for block in loop.blocks { mut promoted_blocks.insert(block) }
@@ -412,10 +420,10 @@ fn add_carried_parameter(
   parameter
 }
 
-fn promote_loop_stores(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
+fn promote_loop_stores(function: own ssa.Function, accesses: mut MemoryAccesses) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
-  let promotions = find_promoted_stores(function, loops.list_loops(function))
+  let promotions = find_promoted_stores(function, loops.list_loops(function), mut accesses)
   if promotions.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var draft = (own function).edit()
   var removed: Set[tables.Id[ssa.Node]] = []
@@ -469,10 +477,14 @@ fn promote_loop_stores(function: own ssa.Function) -> Result[drafts.Edited, chec
 public fn hoist_effects(function: own ssa.Function, itself: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
-  match own (hoist_read_only_effects(own function, itself)?) {
-    Changed(updated) => Ok(drafts.Edited.Changed(match own (promote_loop_stores(own updated)?) {
-      Changed(promoted) | Unchanged(promoted) => own promoted
-    }))
-    Unchanged(original) => promote_loop_stores(own original)
+  var accesses = MemoryAccesses(exposures: None, graph: None)
+  match own (hoist_read_only_effects(own function, itself, mut accesses)?) {
+    Changed(updated) => {
+      var fresh = MemoryAccesses(exposures: None, graph: None)
+      Ok(drafts.Edited.Changed(match own (promote_loop_stores(own updated, mut fresh)?) {
+        Changed(promoted) | Unchanged(promoted) => own promoted
+      }))
+    }
+    Unchanged(original) => promote_loop_stores(own original, mut accesses)
   }
 }
