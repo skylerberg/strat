@@ -1,3 +1,5 @@
+use backend.meaning
+use backend.scalar
 use backend.signature
 use backend.ssa
 use backend.ssa.operators
@@ -56,13 +58,27 @@ transparent proof fn leads_back(path: Path, position: UInt64) -> Bool {
   }
 }
 
-public opaque type Paths(of_nodes: tables.Table[ssa.Node, Path])
-  invariant forall key: tables.Id[ssa.Node] => of_nodes.knows(key) ==> leads_back(of_nodes.at(key), key.index)
+type IndexInfo =
+  | Constant(bits: UInt64)
+  | Displaced(base: tables.Id[ssa.Node], offset: UInt64)
+  | Other
+
+type NodeEntry(path: Path, index: IndexInfo)
+
+type ElementKey(start: tables.Id[ssa.Node], base: tables.Id[ssa.Node], index: Option[tables.Id[ssa.Node]], stride: UInt64)
+
+type ElementEntry(canonical: tables.Id[ssa.Node], offset: UInt64)
+
+public opaque type Paths(
+  of_nodes: tables.Table[ssa.Node, NodeEntry],
+  elements: Map[ElementKey, ElementEntry],
+)
+  invariant forall key: tables.Id[ssa.Node] => of_nodes.knows(key) ==> leads_back(of_nodes.at(key).path, key.index)
 
 public fn Paths.with_room(node_count: UInt64) -> Paths
   ensures result.length() == 0
 {
-  Paths(of_nodes: tables.Table.from(List.with_capacity(node_count)))
+  Paths(of_nodes: tables.Table.from(List.with_capacity(node_count)), elements: [:])
 }
 
 public fn Paths.length(self) -> UInt64
@@ -78,9 +94,48 @@ fn Paths.locate(self, node: tables.Id[ssa.Node]) -> Place
   ensures result.start.index <= node.index && result.base.index <= node.index
   cost allocations == 0
 {
-  match self.of_nodes.at(node) {
+  match self.of_nodes.at(node).path {
     Within(place) => place
     LoadedBuffer(..) => Place(start: node, base: node, offset: 0)
+  }
+}
+
+fn displace_index(of_nodes: tables.Table[ssa.Node, NodeEntry], node: tables.Id[ssa.Node], offset: UInt64) -> IndexInfo
+  cost allocations == 0
+{
+  if of_nodes.has(node) {
+    match of_nodes.at(node).index {
+      Constant(bits) => IndexInfo.Constant(integers.wrapping_add(bits, offset))
+      Displaced(base, offset: earlier) => IndexInfo.Displaced(base, offset: integers.wrapping_add(earlier, offset))
+      Other => IndexInfo.Displaced(base: node, offset)
+    }
+  } else {
+    IndexInfo.Displaced(base: node, offset)
+  }
+}
+
+fn describe_index(of_nodes: tables.Table[ssa.Node, NodeEntry], operator: ssa.Operator, operands: List[tables.Id[ssa.Node]]) -> IndexInfo
+  cost allocations == 0
+{
+  match operator {
+    Constant(type: Integer(Bits64), bits) => IndexInfo.Constant(bits)
+    Binary(operator: OnIntegers(operator: Add, width: Bits64)) if operands.length() == 2 => {
+      if of_nodes.has(operands[1]) && of_nodes.at(operands[1]).index is Constant(bits) {
+        displace_index(of_nodes, operands[0], bits)
+      } else if of_nodes.has(operands[0]) && of_nodes.at(operands[0]).index is Constant(bits) {
+        displace_index(of_nodes, operands[1], bits)
+      } else {
+        IndexInfo.Other
+      }
+    }
+    Binary(operator: OnIntegers(operator: Subtract, width: Bits64)) if operands.length() == 2 => {
+      if of_nodes.has(operands[1]) && of_nodes.at(operands[1]).index is Constant(bits) {
+        displace_index(of_nodes, operands[0], integers.wrapping_subtract(0, bits))
+      } else {
+        IndexInfo.Other
+      }
+    }
+    _ => IndexInfo.Other
   }
 }
 
@@ -89,25 +144,59 @@ public fn Paths.add(mut self, node: ssa.Node)
 {
   let key: tables.Id[ssa.Node] = tables.Id(self.of_nodes.length())
   let (operator, operands) = node
+  let index_info = describe_index(self.of_nodes, operator, operands)
   let beneath = if operands.length() > 0 && self.of_nodes.has(operands[0]) { Some(self.locate(operands[0])) } else { None }
   let path = match operator {
     FieldAddress(distance) if beneath is Some(place) =>
       Path.Within(place with (offset: integers.wrapping_add(place.offset, distance.to_unsigned_bits())))
-    ElementAddress(_) if beneath is Some((start, ..)) => Path.Within(Place(start, base: key, offset: 0))
-    Load(Outward) if beneath is Some((start: holder, ..)) => match self.of_nodes.at(holder) {
+    ElementAddress(stride) if beneath is Some((start, base, offset)) => {
+      if operands.length() >= 2 {
+        let (index_base, index_offset): (Option[tables.Id[ssa.Node]], UInt64) = if self.of_nodes.has(operands[1]) {
+          match self.of_nodes.at(operands[1]).index {
+            Constant(bits) => (None, bits)
+            Displaced(base: root_index, offset: displaced) => (Some(root_index), displaced)
+            Other => (Some(operands[1]), 0)
+          }
+        } else {
+          (Some(operands[1]), 0)
+        }
+        let element_offset = integers.wrapping_add(offset, integers.wrapping_multiply(stride, index_offset))
+        let element_key = ElementKey(start, base, index: index_base, stride)
+        match self.elements.get(element_key) {
+          Some((canonical, offset: canonical_offset)) if canonical.index < key.index =>
+            Path.Within(Place(start, base: canonical, offset: integers.wrapping_subtract(element_offset, canonical_offset)))
+          _ => {
+            let _ = mut self.elements.insert(element_key, ElementEntry(canonical: key, offset: element_offset))
+            Path.Within(Place(start, base: key, offset: 0))
+          }
+        }
+      } else {
+        Path.Within(Place(start, base: key, offset: 0))
+      }
+    }
+    Load(Outward) if beneath is Some((start: holder, ..)) => match self.of_nodes.at(holder).path {
       LoadedBuffer(root, ..) => Path.LoadedBuffer(root, holder: Some(holder))
       Within(_) => Path.LoadedBuffer(root: holder, holder: None)
     }
     SymbolAddress(offset, ..) => Path.Within(Place(start: key, base: key, offset))
     _ => Path.Within(Place(start: key, base: key, offset: 0))
   }
-  let _ = mut self.of_nodes.add(path)
+  let _ = mut self.of_nodes.add(NodeEntry(path, index: index_info))
 }
 
 public fn Paths.truncate(mut self, count: UInt64)
   ensures self.length() == (if count < old(self.length()) { count } else { old(self.length()) })
 {
-  mut self.of_nodes.truncate(count)
+  if count < self.of_nodes.length() {
+    mut self.of_nodes.truncate(count)
+    if !self.elements.is_empty() {
+      var retained: Map[ElementKey, ElementEntry] = [:]
+      for (key, entry) in self.elements {
+        if entry.canonical.index < count { let _ = mut retained.insert(key, entry) }
+      }
+      self.elements = own retained
+    }
+  }
 }
 
 fn name_root(node: ssa.Node, key: tables.Id[ssa.Node]) -> Root
@@ -128,7 +217,7 @@ public fn Paths.describe(self, nodes: tables.Table[ssa.Node, ssa.Node], node: ta
   cost allocations == 0
 {
   let (start, base, offset) = self.locate(node)
-  let object = match self.of_nodes.at(start) {
+  let object = match self.of_nodes.at(start).path {
     LoadedBuffer(root, holder) => Object(root: name_root(nodes.at(root), root), held: Some(Held(pointer: Some(start), holder)))
     Within(_) => name_root(nodes.at(start), start).whole()
   }

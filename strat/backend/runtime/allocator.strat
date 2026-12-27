@@ -80,6 +80,14 @@ fn store_short(body: mut runtime.Body, base: tables.Id[ssa.Node], field: records
   mut body.store_field(base, field, value: mut body.convert(meaning.Conversion.TruncateInteger(source: scalar.Width.Bits64, target: scalar.Width.Bits16), value))
 }
 
+fn load_room(body: mut runtime.Body, room: runtime.Cell) -> tables.Id[ssa.Node] {
+  mut body.convert(meaning.Conversion.ZeroExtend(source: scalar.Width.Bits16, target: scalar.Width.Bits64), mut body.read(room))
+}
+
+fn store_room(body: mut runtime.Body, room: runtime.Cell, value: tables.Id[ssa.Node]) {
+  mut body.write(room, value: mut body.convert(meaning.Conversion.TruncateInteger(source: scalar.Width.Bits64, target: scalar.Width.Bits16), value))
+}
+
 fn round_to_granules(body: mut runtime.Body, bytes: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
   mut body.shift_right(mut body.increase(bytes, granule_bytes - 1), amount: granule_shift)
 }
@@ -307,52 +315,70 @@ internal fn lower_run_allocation(body: mut runtime.Body) {
   mut body.builder.return_values([find_run(mut body, entry)])
 }
 
-internal fn lower_heap_purge(body: mut runtime.Body) {
-  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+fn collect_dirty_runs(body: mut runtime.Body, heap: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
   let zero = mut body.builder.word(0)
   let one = mut body.builder.word(1)
   let top_bit = mut body.builder.word(63)
   let target = mut body.shift_right(retained_budget(mut body, heap), amount: 1)
-  let initial_dirty = mut body.load_field(heap, objects.heap.dirty_granules)
   let occupied = mut body.load_field(heap, objects.heap.run_classes)
-  let classes = mut body.builder.start_loop([occupied, initial_dirty], [word, word])
+  let classes = mut body.builder.start_loop([occupied, mut body.null()], [word, pointer])
   let remaining = classes.parameters[0]
-  let dirty_total = classes.parameters[1]
-  mut body.return_when(mut body.is_zero(scalar.Width.Bits64, remaining), fn(empty) {
-    mut empty.store_field(heap, objects.heap.dirty_granules, value: zero)
-    []
-  })
+  let pending = classes.parameters[1]
+  let more_classes = mut body.builder.branch(mut body.is_zero(scalar.Width.Bits64, remaining))
+  mut body.builder.resume(more_classes.yes)
+  let exhausted = mut body.builder.leave([pending])
+  mut body.builder.resume(more_classes.no)
   let zeros = measure_bits(mut body, meaning.IntegerUnary.LeadingZeros, remaining)
   let class = mut body.subtract(top_bit, zeros)
   let first = mut body.read(locate_runs(mut body, heap, class))
-  let runs = mut body.builder.start_loop([first, dirty_total], [pointer, word])
+  let runs = mut body.builder.start_loop([first, pending], [pointer, pointer])
   let entry = runs.parameters[0]
-  let current_dirty = runs.parameters[1]
+  let collected = runs.parameters[1]
   let visits = mut body.builder.branch(mut body.is_null(entry))
   mut body.builder.resume(visits.no)
-  let dirty = mut body.load_field(entry, objects.entry.dirty_granules)
-  let next_dirty = mut body.choose(
-    mut body.is_zero(scalar.Width.Bits64, dirty),
-    word,
-    on_yes: fn(_) { current_dirty },
-    on_no: fn(purging) {
-      let granules = load_short(mut purging, entry, objects.entry.free_length)
-      services.purge_pages(mut purging, start: find_run(mut purging, entry), bytes: mut purging.shift_left(granules, granule_shift))
-      mut purging.store_field(entry, objects.entry.dirty_granules, value: zero)
-      let reduced = mut purging.subtract(current_dirty, dirty)
-      mut purging.return_unless(mut purging.is_less(target, reduced), fn(done) {
-        mut done.store_field(heap, objects.heap.dirty_granules, value: reduced)
-        []
-      })
-      reduced
-    },
-  )
   let next = mut body.load_field(entry, objects.entry.next)
-  mut body.builder.repeat(runs.loop, [next, next_dirty])
+  let dirty = mut body.load_field(entry, objects.entry.dirty_granules)
+  let is_clean = mut body.builder.branch(mut body.is_zero(scalar.Width.Bits64, dirty))
+  mut body.builder.resume(is_clean.yes)
+  mut body.builder.repeat(runs.loop, [next, collected])
+  mut body.builder.resume(is_clean.no)
+  let granules = load_short(mut body, entry, objects.entry.free_length)
+  let _ = mut body.call_routine(routines.Routine.RemoveRun, [entry, granules])
+  store_free_length(mut body, entry, granules, free_length: zero)
+  mut body.store_field(entry, objects.entry.dirty_granules, value: granules)
+  mut body.store_field(entry, objects.entry.next, value: collected)
+  let current_dirty = mut body.load_field(heap, objects.heap.dirty_granules)
+  let above_target = mut body.builder.branch(mut body.is_less(target, current_dirty))
+  mut body.builder.resume(above_target.yes)
+  mut body.builder.repeat(runs.loop, [next, entry])
+  mut body.builder.resume(above_target.no)
+  let reached_target = mut body.builder.leave([entry])
   mut body.builder.resume(visits.yes)
   let bit = mut body.binary(meaning.IntegerBinary.ShiftLeft, left: one, right: class)
   let others = mut body.binary(meaning.IntegerBinary.ExclusiveOr, left: remaining, right: bit)
-  mut body.builder.repeat(classes.loop, [others, current_dirty])
+  mut body.builder.repeat(classes.loop, [others, collected])
+  let done = mut body.builder.join([own exhausted, own reached_target], [pointer])
+  done[0]
+}
+
+internal fn lower_heap_purge(body: mut runtime.Body) {
+  let heap = mut body.static_address(routines.StaticObject.RunHeap)
+  let pending = collect_dirty_runs(mut body, heap)
+  mut body.unless(mut body.is_null(pending), fn(purging) {
+    let lock = mut purging.locate_block(heap, objects.heap.lock)
+    services.unlock(mut purging, lock)
+    mut purging.walk_list(pending, objects.entry.next, fn(releasing, entry) {
+      let granules = mut releasing.load_field(entry, objects.entry.dirty_granules)
+      services.purge_pages(mut releasing, start: find_run(mut releasing, entry), bytes: mut releasing.shift_left(granules, granule_shift))
+    })
+    services.lock(mut purging, lock)
+    let zero = mut purging.builder.word(0)
+    mut purging.walk_list(pending, objects.entry.next, fn(reinserting, entry) {
+      let granules = mut reinserting.load_field(entry, objects.entry.dirty_granules)
+      insert_merged_run(mut reinserting, entry, granules, dirty: zero)
+    })
+  })
+  mut body.builder.return_values([])
 }
 
 type Released(entry: tables.Id[ssa.Node], granules: tables.Id[ssa.Node], dirty: tables.Id[ssa.Node])
@@ -388,13 +414,19 @@ fn merge_neighbor(body: mut runtime.Body, released: Released, side: Side) -> Rel
   Released(entry: joined[0], granules: joined[1], dirty: joined[2])
 }
 
+fn insert_merged_run(
+  body: mut runtime.Body, entry: tables.Id[ssa.Node], granules: tables.Id[ssa.Node], dirty: tables.Id[ssa.Node],
+) {
+  let released = Released(entry, granules, dirty)
+  let merged = merge_neighbor(mut body, merge_neighbor(mut body, released, Side.Before), Side.After)
+  mut body.run_routine(routines.Routine.InsertRun, [merged.entry, merged.granules, merged.dirty])
+}
+
 internal fn lower_run_free(body: mut runtime.Body) {
   let address = mut body.parameter()
   let granules = mut body.parameter()
   with_heap_lock(mut body, fn(locked, heap) {
-    let released = Released(entry: find_entry(mut locked, address), granules, dirty: granules)
-    let merged = merge_neighbor(mut locked, merge_neighbor(mut locked, released, Side.Before), Side.After)
-    mut locked.run_routine(routines.Routine.InsertRun, [merged.entry, merged.granules, merged.dirty])
+    insert_merged_run(mut locked, entry: find_entry(mut locked, address), granules, dirty: granules)
     let dirty = mut locked.load_field(heap, objects.heap.dirty_granules)
     mut locked.when(exceeds_retained(mut locked, dirty), fn(purging) { mut purging.run_routine(routines.Routine.PurgeHeap, []) })
   })
@@ -544,7 +576,7 @@ internal fn lower_chain_acquisition(body: mut runtime.Body) {
   let from_reserved = mut body.builder.leave([linked.head, linked.length])
 
   let acquired = mut body.builder.join([own from_depot, own from_span, own from_reserved], [pointer, word])
-  mut body.write(room, value: mut body.subtract(batch, acquired[1]))
+  store_room(mut body, room, value: mut body.subtract(batch, acquired[1]))
   mut body.builder.return_values([acquired[0]])
 }
 
@@ -552,7 +584,7 @@ fn push_block(body: mut runtime.Body, bin: Bin, block: tables.Id[ssa.Node], room
   let head = mut body.read(bin.head)
   mut body.store_field(block, objects.free_block.next, value: head)
   mut body.write(bin.head, value: block)
-  mut body.write(bin.room, value: mut body.decrease(room, 1))
+  store_room(mut body, bin.room, value: mut body.decrease(room, 1))
 }
 
 type ThreadBin(bin: Bin, absences: List[emission.Arrival])
@@ -571,7 +603,7 @@ fn return_block(body: mut runtime.Body, class: BlockClass) {
   mut body.return_unless(mut body.is_null(block), fn(popping) {
     let next = mut popping.load_field(block, objects.free_block.next)
     mut popping.write(bin.head, value: next)
-    mut popping.write(bin.room, value: mut popping.increase(mut popping.read(bin.room), 1))
+    store_room(mut popping, bin.room, value: mut popping.increase(load_room(mut popping, bin.room), 1))
     [block]
   })
   mut absences.push(mut body.builder.leave([]))
@@ -609,7 +641,7 @@ fn require_class(body: mut runtime.Body, block: tables.Id[ssa.Node], class: Bloc
 fn take_back_block(body: mut runtime.Body, block: tables.Id[ssa.Node], class: BlockClass, counts_blocks: Bool) {
   var (bin, absences) = own find_bin(mut body, class)
   if counts_blocks { require_class(mut body, block, class) }
-  let room = mut body.read(bin.room)
+  let room = load_room(mut body, bin.room)
   mut body.return_unless(mut body.is_zero(scalar.Width.Bits64, room), fn(pushing) {
     push_block(mut pushing, bin, block, room)
     []
@@ -677,7 +709,7 @@ internal fn lower_slow_block_allocation(body: mut runtime.Body) {
   let head = mut body.read(bin.head)
   let bins = mut body.builder.branch(mut body.is_null(head))
   mut body.builder.resume(bins.no)
-  let from_bin = mut body.builder.leave([head, mut body.increase(mut body.read(bin.room), 1)])
+  let from_bin = mut body.builder.leave([head, mut body.increase(load_room(mut body, bin.room), 1)])
 
   mut body.builder.resume(bins.yes)
   let spare = locate_spare(mut body, thread, class)
@@ -689,19 +721,19 @@ internal fn lower_slow_block_allocation(body: mut runtime.Body) {
 
   mut body.builder.resume(spares.yes)
   let acquired = mut body.call(runtime.Target.Routine(routines.Routine.AcquireChain), [class.index, bin.room.address])
-  let from_depot = mut body.builder.leave([acquired, mut body.increase(mut body.read(bin.room), 1)])
+  let from_depot = mut body.builder.leave([acquired, mut body.increase(load_room(mut body, bin.room), 1)])
 
   let popped = mut body.builder.join([own from_bin, own from_spare, own from_depot], [pointer, word])
   let block = popped[0]
   mut body.write(bin.head, value: mut body.load_field(block, objects.free_block.next))
-  mut body.write(bin.room, value: popped[1])
+  store_room(mut body, bin.room, value: popped[1])
   mut body.builder.return_values([block])
 }
 
 fn empty_bin(body: mut runtime.Body, bin: Bin, room: tables.Id[ssa.Node]) {
   let null = mut body.null()
   mut body.write(bin.head, value: null)
-  mut body.write(bin.room, value: room)
+  store_room(mut body, bin.room, value: room)
 }
 
 fn park_chain(body: mut runtime.Body, thread: tables.Id[ssa.Node], class: BlockClass, bin: Bin) {
@@ -736,10 +768,10 @@ internal fn lower_slow_block_free(body: mut runtime.Body) {
   let class = BlockClass(index: mut body.parameter())
   let thread = adopt_thread(mut body)
   let bin = locate_bin(mut body, thread, class)
-  mut body.when(mut body.is_zero(scalar.Width.Bits64, mut body.read(bin.room)), fn(parking) {
+  mut body.when(mut body.is_zero(scalar.Width.Bits64, load_room(mut body, bin.room)), fn(parking) {
     park_chain(mut parking, thread, class, bin)
   })
-  push_block(mut body, bin, block, room: mut body.read(bin.room))
+  push_block(mut body, bin, block, room: load_room(mut body, bin.room))
   mut body.builder.return_values([])
 }
 

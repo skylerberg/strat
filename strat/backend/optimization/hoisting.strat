@@ -1,5 +1,7 @@
+use backend.meaning
 use backend.optimization.counted_loops
 use backend.optimization.loops
+use backend.scalar
 use backend.ssa
 use backend.ssa.checking
 use backend.ssa.definitions
@@ -304,7 +306,7 @@ fn weaken_load(draft: mut drafts.Draft, effect: tables.Id[ssa.Node]) -> tables.I
   load
 }
 
-public fn hoist_effects(function: own ssa.Function, itself: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
+fn hoist_read_only_effects(function: own ssa.Function, itself: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
   let listed = loops.list_loops(function)
@@ -323,4 +325,200 @@ public fn hoist_effects(function: own ssa.Function, itself: symbol.Symbol) -> Re
     if draft.blocks().has(entrance) { mut draft.append_effects(entrance, own entering) }
   }
   (own draft).finish()
+}
+
+type ExitEdge(source: tables.Id[ssa.Block], position: UInt64)
+
+type PromotedStore(
+  address: tables.Id[ssa.Node], type: scalar.Scalar, store: tables.Id[ssa.Node], store_block: tables.Id[ssa.Block],
+  stored_value: tables.Id[ssa.Node], loads: List[tables.Id[ssa.Node]], preheader_loaded: ssa.Loaded,
+)
+
+type LoopPromotion(
+  loop: loops.Loop, latch: tables.Id[ssa.Block], latch_position: UInt64, exits: List[ExitEdge], stores: List[PromotedStore],
+)
+
+fn find_loop_exits(function: ssa.Function, loop: loops.Loop) -> Option[List[ExitEdge]] {
+  var exits: List[ExitEdge] = []
+  for block in loop.blocks {
+    if !function.blocks().has(block) { return None }
+    let exit = function.block(block).exit
+    if exit.kind is Return | TailCall(..) { return None }
+    for (position, edge) in exit.edges.enumerate() {
+      if !loop.contains(function, edge.target) { mut exits.push(ExitEdge(source: block, position)) }
+    }
+  }
+  Some(own exits)
+}
+
+fn check_store_candidate(
+  function: ssa.Function, loop: loops.Loop, latch: tables.Id[ssa.Block], exits: List[ExitEdge], first_stops: List[Option[UInt64]],
+  exposures: exposure.Exposures, changes: mut Changes, witnesses: mut Option[Map[Base, List[Witness]]],
+  store_node: tables.Id[ssa.Node], store_block: tables.Id[ssa.Block], store_position: UInt64, type: scalar.Scalar,
+  address: tables.Id[ssa.Node], stored_value: tables.Id[ssa.Node],
+) -> Option[PromotedStore]
+  can panic
+{
+  let flow = function.flow()
+  if !(store_block.index < flow.block_count() && latch.index < flow.block_count() && flow.dominators().dominates(store_block, block: latch)) { return None }
+  for (source, ..) in exits {
+    if source != loop.header && !(source.index < flow.block_count() && flow.dominators().dominates(store_block, block: source)) { return None }
+  }
+  if !function.nodes().has(address) { return None }
+  let area = memory.Area.Bytes(address: function.describe_address(address), count: type.bytes())
+  var loads: List[tables.Id[ssa.Node]] = []
+  var certain_loaded: Option[ssa.Loaded] = None
+  for block in loop.blocks {
+    if !function.blocks().has(block) { return None }
+    for (position, effect) in function.block(block).effects.enumerate() {
+      if effect == store_node { continue }
+      if !function.nodes().has(effect) { return None }
+      let (operator, operands) = function.node(effect)
+      if operator is Load(loaded) && operands.first() == Some(address) && loaded.scalar() == type {
+        if !((block == store_block && position < store_position) || (block == loop.header && store_block != loop.header)) { return None }
+        mut loads.push(effect)
+        if block == loop.header && !(first_stops.get(block.index) is Some(Some(stop)) && stop < position) { certain_loaded = Some(loaded) }
+        continue
+      }
+      if memory.list_accesses(function, effect).any(fn(access) { exposures.may_meet(access.area, area) }) { return None }
+    }
+  }
+  if loads.is_empty() { return None }
+  let alive_since = (mut changes.before(function, store_node, area, only_life: true))?.known_since(function)?
+  if loops.stands_in(function, loop.header, definitions.Definition.From(alive_since)) { return None }
+  let preheader_loaded = match certain_loaded {
+    Some(loaded) => loaded
+    None => {
+      if !is_readable_before(function, loop.header, mut witnesses, area, alive_since) { return None }
+      ssa.Loaded.weakest(type)
+    }
+  }
+  Some(PromotedStore(address, type, store: store_node, store_block, stored_value, own loads, preheader_loaded))
+}
+
+fn find_promoted_stores(function: ssa.Function, listed: List[loops.Loop]) -> List[LoopPromotion]
+  can panic
+{
+  var changes = Changes(exposures: None, of_contents: None, of_life: None)
+  var witnesses: Option[Map[Base, List[Witness]]] = None
+  var first_stops: Option[List[Option[UInt64]]] = None
+  var promoted_blocks: Set[tables.Id[ssa.Block]] = []
+  var promotions: List[LoopPromotion] = []
+  for loop in listed {
+    if !loop.is_innermost() || loop.back_edges.length() != 1 || loop.entries.any(fn(edge) { promoted_blocks.contains(edge.source) }) { continue }
+    let has_store = loop.blocks.any(fn(block) {
+      function.blocks().has(block) && function.block(block).effects.any(fn(effect) {
+        function.nodes().has(effect) && function.node(effect) is (operator: Store(_), operands)
+          && operands.length() == 2 && !loop.varies(function, operands[0])
+      })
+    })
+    if !has_store { continue }
+    let Some(exits) = find_loop_exits(function, loop) else { continue }
+    if changes.exposures is None { changes.exposures = Some(exposure.Exposures.of(function)) }
+    let Some(exposures) = copy changes.exposures else { continue }
+    if first_stops is None { first_stops = Some(list_first_stops(function)) }
+    let Some(stops) = first_stops else { continue }
+    let (source: latch, position: latch_position) = loop.back_edges[0]
+    var stores: List[PromotedStore] = []
+    for block in loop.blocks {
+      if !function.blocks().has(block) { continue }
+      for (position, effect) in function.block(block).effects.enumerate() {
+        if !function.nodes().has(effect) { continue }
+        let (operator: Store(type), operands) = function.node(effect) else { continue }
+        if operands.length() != 2 || loop.varies(function, operands[0]) { continue }
+        if check_store_candidate(
+          function, loop, latch, exits, stops, exposures, mut changes, mut witnesses, effect, block, position, type, operands[0], operands[1],
+        ) is Some(promoted) {
+          mut stores.push(own promoted)
+        }
+      }
+    }
+    if stores.is_empty() { continue }
+    for block in loop.blocks { mut promoted_blocks.insert(block) }
+    mut promotions.push(LoopPromotion(loop: copy loop, latch, latch_position, own exits, own stores))
+  }
+  own promotions
+}
+
+fn promote_loop_stores(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
+  can panic
+{
+  let listed = loops.list_loops(function)
+  let promotions = find_promoted_stores(function, listed)
+  if promotions.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
+  var draft = (own function).edit()
+  var removed: Set[tables.Id[ssa.Node]] = []
+  for promotion in promotions {
+    for promoted in promotion.stores {
+      mut removed.insert(promoted.store)
+      for load in promoted.loads { mut removed.insert(load) }
+    }
+  }
+  mut draft.remove_effects(removed)
+  for (loop, latch, latch_position, exits, stores) in promotions {
+    let entrance = loop.enter_once(mut draft).block
+    if !draft.blocks().has(entrance) || !draft.blocks().has(loop.header) || !draft.blocks().has(latch) { continue }
+    for promoted in stores {
+      let initial_load = mut draft.compute(ssa.Operator.Load(promoted.preheader_loaded), [promoted.address])
+      mut draft.append_effects(entrance, [initial_load])
+      let param = mut draft.add_apart(ssa.Node(operator: ssa.Operator.Parameter(promoted.type), operands: []))
+      mut draft.add_parameter(loop.header, param)
+      for load in promoted.loads { mut draft.replace(load, param) }
+      let next_value = draft.resolve(promoted.stored_value)
+      let _ = mut draft.pass_along(entrance, position: 0, argument: initial_load)
+      let _ = mut draft.pass_along(latch, position: latch_position, argument: next_value)
+      let needs_dirty = exits.any(fn(exit) {
+        let flow = draft.original_flow()
+        !(promoted.store_block.index < flow.block_count() && exit.source.index < flow.block_count()
+          && flow.dominators().dominates(promoted.store_block, block: exit.source))
+      })
+      let dirty: Option[tables.Id[ssa.Node]] = if needs_dirty {
+        let flag = mut draft.add_apart(ssa.Node(operator: ssa.Operator.Parameter(meaning.truth), operands: []))
+        let not_stored = mut draft.compute(ssa.Operator.Constant(type: meaning.truth, bits: 0), [])
+        let was_stored = mut draft.compute(ssa.Operator.Constant(type: meaning.truth, bits: 1), [])
+        mut draft.add_parameter(loop.header, flag)
+        let _ = mut draft.pass_along(entrance, position: 0, argument: not_stored)
+        let _ = mut draft.pass_along(latch, position: latch_position, argument: was_stored)
+        Some(flag)
+      } else {
+        None
+      }
+      for (source, position) in exits {
+        if !draft.blocks().has(source) { continue }
+        let Some((target, arguments: passed)) = copy draft.blocks().at(source).exit.edges.get(position) else { continue }
+        let after_store = promoted.store_block.index < draft.original_flow().block_count() && source.index < draft.original_flow().block_count()
+          && draft.original_flow().dominators().dominates(promoted.store_block, block: source)
+        let value = if after_store { next_value } else { param }
+        let stored = mut draft.compute(ssa.Operator.Store(promoted.type), [promoted.address, value])
+        let exit_store = mut draft.add_block(ssa.Block(
+          parameters: [], effects: [stored], exit: ssa.Exit(kind: ssa.ExitKind.Jump, operands: [], edges: [ssa.Edge(target, arguments: copy passed)]),
+        ))
+        let redirected = if !after_store && dirty is Some(flag) {
+          mut draft.add_block(ssa.Block(
+            parameters: [], effects: [],
+            exit: ssa.Exit(kind: ssa.ExitKind.Branch, operands: [flag], edges: [ssa.Edge(target: exit_store, arguments: []), ssa.Edge(target, arguments: own passed)]),
+          ))
+        } else {
+          exit_store
+        }
+        let _ = mut draft.lead_edge(source, position, target: redirected)
+        let _ = mut draft.pass_nothing(source, position)
+      }
+    }
+  }
+  (own draft).finish()
+}
+
+public fn hoist_effects(function: own ssa.Function, itself: symbol.Symbol) -> Result[drafts.Edited, checking.Defect]
+  can panic
+{
+  let first = own (hoist_read_only_effects(own function, itself)?)
+  let (was_changed, current) = match own first {
+    Changed(updated) => (true, own updated)
+    Unchanged(original) => (false, own original)
+  }
+  match own (promote_loop_stores(own current)?) {
+    Changed(updated) => Ok(drafts.Edited.Changed(own updated))
+    Unchanged(original) => Ok(if was_changed { drafts.Edited.Changed(own original) } else { drafts.Edited.Unchanged(own original) })
+  }
 }
