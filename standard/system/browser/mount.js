@@ -42,11 +42,7 @@
     if (root.closest('script, style, iframe, object, embed, template, title, textarea')) return invalid
     if (mount) return busy
     if (root.closest('form') || root.childNodes.length) return invalid
-    const queue = inbox(1048576, () => {
-      if (mount?.queue !== queue || !platform.onEvents) return
-      if (active) setTimeout(() => { if (mount?.queue === queue) platform.onEvents() }, 0)
-      else platform.onEvents()
-    })
+    const queue = inbox(1048576, { notify: platform.onEvents })
     root.addEventListener('submit', preventSubmission, true)
     mount = {
       root, queue, resources: new Map(), identities: new WeakMap([[root, 0]]), trusted: new WeakSet(),

@@ -1,3 +1,4 @@
+import { checkPolling, checkWaits, checkSocketEnd } from './subscription-check.mjs'
 import { checkBlobUrls, checkDownloads } from './file-check.mjs'
 import { checkStreams } from './stream-check.mjs'
 import { checkWeb } from './web-check.mjs'
@@ -19,6 +20,7 @@ async function until(condition, message) {
 export async function checkPlatform() {
   const root = document.createElement('main')
   document.body.append(root)
+  await checkPolling(sync, root, check, until)
   let key
   const app = await sync.instantiate(await fetch('./sync.wasm'), {
     root, storageNamespace: 'tests', onEvents() { key = app.poll() }
@@ -72,6 +74,9 @@ export async function checkPlatform() {
     WebAssembly.Instance = Original
   }
   const baseline = raw.strat_live_blocks()
+  await checkWaits(api, root, check)
+  await checkSocketEnd(api, check)
+  check(raw.strat_live_blocks() === baseline, 'subscription allocations')
   await checkDownloads(api, check)
   check(raw.strat_live_blocks() === baseline, 'download allocations')
   await checkStreams(api, check)

@@ -28,7 +28,7 @@
       } else if (event.dataTransfer || event.clipboardData) {
         if (!transferDetail(state, node, event, parts)) return state.queue.stop(overflow)
       } else parts.push(unsigned(0))
-      state.queue.push(parts, capture, ['pointermove', 'resize', 'scroll'].includes(kind))
+      state.queue.push(parts, capture, ['pointermove', 'resize', 'scroll'].includes(kind), event.target, event.pointerId)
     }
     target.addEventListener(kind, capture, { passive, capture: capturing, once })
     if (!state.subscriptions.has(node)) state.subscriptions.set(node, new Set())
@@ -109,12 +109,14 @@
             const descendant = stack.pop()
             for (const child of descendant.childNodes) stack.push(child)
             for (const key of subscriptions.get(descendant) ?? []) listeners.get(key)()
+            state.queue.remove(descendant)
             releaseNode(state, descendant)
             state.drops.delete(descendant)
             state.drag.delete(descendant)
             state.clipboard.delete(descendant)
             state.effects.delete(descendant)
             nodes.delete(state.identities.get(descendant))
+            state.identities.delete(descendant)
           }
           node.remove()
         })
