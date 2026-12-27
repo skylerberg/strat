@@ -1619,6 +1619,13 @@ escape the loop. To consume the result of a method call, bind it to a local
 and use `for item in own items`, or write `for item in own (source.items())`.
 In `own source.items()`, the `own` applies to the receiver.
 
+A transformation that can reuse its input storage should take `own self`.
+For example, `sorted` and `sorted_unique` consume the list and allocate
+nothing. Chain them directly on a temporary, as in
+`names.map(fn(name) { name.length() }).sorted()`. Use `own numbers.sorted()`
+to consume a named list, `(copy numbers).sorted()` to preserve the original,
+or `mut numbers.sort()` to sort in place.
+
 `List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`,
 `any`, and `all`. A callback passed to `map`/`filter` knows only that its
 argument is an element of the collection (unless caller `requires` bounds
@@ -1645,7 +1652,7 @@ test "lists" {
   mut numbers.push(1)
   mut numbers.insert_at(0, item: 9)
   assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == 1
-  assert numbers.sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
+  assert (copy numbers).sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
   assert [1, 2, 3, 4].filter(fn(n) { n % 2 == 0 }) == [2, 4]
   assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
   let longest_word: UInt64 = ["ab", "cde"].fold(0, combine: fn(acc, w) {
