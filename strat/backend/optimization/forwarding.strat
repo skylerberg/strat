@@ -155,12 +155,8 @@ fn dead_object_at(function: ssa.Function, node: ssa.Node) -> Option[memory.Objec
   match node.operator {
     End(slot) => Some(memory.Root.Slot(slot).whole())
     Free(_) if node.operands.first() is Some(address) && function.nodes().has(address) => {
-      let described = function.describe_address(address)
-      if described.object is (root: Allocated(_), held: None) && described.element is None && described.offset == 0 {
-        Some(described.object)
-      } else {
-        None
-      }
+      let (object, element, offset) = function.describe_address(address)
+      if object is (root: Allocated(_), held: None) && element is None && offset == 0 { Some(object) } else { None }
     }
     _ => None
   }
@@ -193,9 +189,7 @@ fn find_dead_stores(
     var overwritten: List[memory.Area] = []
     if block.exit.kind is Return {
       for effect in block.effects {
-        if !nodes.has(effect) { continue }
-        let node = nodes.at(effect)
-        if node.operator is Store(_) && node.operands.first() is Some(address) && nodes.has(address) {
+        if nodes.has(effect) && nodes.at(effect) is (operator: Store(_), operands) && operands.first() is Some(address) && nodes.has(address) {
           let object = function.describe_address(address).object
           if object is (root: Slot(_), held: None) { add_overwritten(mut overwritten, memory.Area.Part(object)) }
         }
@@ -206,24 +200,17 @@ fn find_dead_stores(
       let node = nodes.at(effect)
       if node.operator is Store(type) {
         let area = bytes_area(function, node.operands[0], type)
-        if overwritten.any(fn(later) { area_covers(later, area) }) {
-          mut dead.insert(effect)
-        } else {
-          add_overwritten(mut overwritten, own area)
-        }
+        if overwritten.any(fn(later) { area_covers(later, area) }) { mut dead.insert(effect) } else { add_overwritten(mut overwritten, own area) }
       } else if dead_object_at(function, node) is Some(object) {
         add_overwritten(mut overwritten, memory.Area.Part(object))
-      } else if is_barrier(nodes, effect) {
-        mut overwritten.retain(fn(later) { later.object().slot() is Some(_) && exposures.is_unseen(later.object()) })
-        invalidate_reads(function, exposures, effect, mut overwritten)
-      } else if node.operator is Copy {
-        if operators.constant_operand(nodes, node.operands, position: 2) is Some(bytes) && bytes > 0
+      } else if !(node.operator is Load(..) && removed_loads.contains(effect)) {
+        if is_barrier(nodes, effect) {
+          mut overwritten.retain(fn(later) { later.object().slot() is Some(_) && exposures.is_unseen(later.object()) })
+        } else if node.operator is Copy && operators.constant_operand(nodes, node.operands, position: 2) is Some(bytes) && bytes > 0
           && node.operands.first() is Some(destination) && nodes.has(destination)
         {
           add_overwritten(mut overwritten, memory.Area.Bytes(address: function.describe_address(destination), count: bytes))
         }
-        invalidate_reads(function, exposures, effect, mut overwritten)
-      } else if !(node.operator is Load(..) && removed_loads.contains(effect)) {
         invalidate_reads(function, exposures, effect, mut overwritten)
       }
     }
@@ -266,16 +253,12 @@ fn find_preloaded(
   if block.index >= flow.block_count() { return None }
   let incoming = flow.incoming(block)
   if incoming.length() < 2 || !flow.back_edges(block).is_empty() || !function.nodes().has(load) { return None }
-  var passed: List[(graph.IncomingEdge, tables.Id[ssa.Node])] = List.with_capacity(incoming.length())
-  var available: List[Option[tables.Id[ssa.Node]]] = List.with_capacity(incoming.length())
-  for edge in incoming
-    invariant available.length() == visited.length()
-  {
-    let value = find_available_at_end(function, changes, exposures, readings, edge.source, loaded)
-    if value is Some(node) { mut passed.push((edge, node)) }
-    mut available.push(value)
+  let available = incoming.map(fn(edge) { find_available_at_end(function, changes, exposures, readings, edge.source, loaded) })
+  if available.all(fn(value) { value is Some(_) }) {
+    var passed: List[(graph.IncomingEdge, tables.Id[ssa.Node])] = List.with_capacity(incoming.length())
+    for (edge, value) in incoming.zip(available) { if value is Some(node) { mut passed.push((edge, node)) } }
+    return Some(Source.Merged(block, type: loaded.type, own passed))
   }
-  if passed.length() == incoming.length() { return Some(Source.Merged(block, type: loaded.type, own passed)) }
   if incoming.length() != 2 || incoming[0].source == incoming[1].source { return None }
   let address = copy function.node(load).operands.first()?
   for position: UInt64 in 0..2 {
@@ -399,7 +382,6 @@ fn find_loop_carried(
     if !header_effects.any(fn(effect) { nodes.has(effect) && nodes.at(effect).operator is Load(..) && !already_forwarded.contains(effect) }) { continue }
     let loop_counters = counters.find_counters(function, loop)
     if loop_counters.is_empty() { continue }
-    let other_blocks = if back_edge.source == loop.header { [] } else { (copy loop.blocks).filter(fn(block) { block != loop.header }) }
     var writes_before: List[memory.Area] = []
     for effect in header_effects {
       if !nodes.has(effect) { break }
@@ -420,11 +402,9 @@ fn find_loop_carried(
       let Some(start) = entry_edge.find_argument(blocks.entries(), indexed.position) else { continue }
       if !nodes.has(start) { continue }
       let next_value = find_next_value_in(function, exposures, loop, loop_counters, back_edge.source, type, indexed, extra_blocks: []).or_else(fn() {
-        if back_edge.source != loop.header {
-          find_next_value_in(function, exposures, loop, loop_counters, loop.header, type, indexed, extra_blocks: other_blocks)
-        } else {
-          None
-        }
+        if back_edge.source == loop.header { return None }
+        let other_blocks = (copy loop.blocks).filter(fn(block) { block != loop.header })
+        find_next_value_in(function, exposures, loop, loop_counters, loop.header, type, indexed, extra_blocks: other_blocks)
       })
       let Some(value) = next_value else { continue }
       mut forwardings.push(Forwarding(
@@ -469,12 +449,10 @@ public fn forward_loads(function: own ssa.Function) -> Result[drafts.Edited, che
   let exposures = exposure.Exposures.of(function)
   var forwardings = if has_loads { find_forwardings(function, exposures) } else { [] }
   if has_loads && function.flow().loops().has_loops() {
-    var forwarded: Set[tables.Id[ssa.Node]] = []
-    for (load, ..) in forwardings { mut forwarded.insert(load) }
+    let forwarded = Set.from_elements(forwardings.map(fn((load, ..)) { load }))
     mut forwardings.append(find_loop_carried(function, exposures, forwarded))
   }
-  var removed_loads: Set[tables.Id[ssa.Node]] = []
-  for (load, source) in forwardings { if !(source is Moved(..)) { mut removed_loads.insert(load) } }
+  let removed_loads: Set[tables.Id[ssa.Node]] = Set.from_elements(forwardings.filter_map(fn((load, source)) { if source is Moved(..) { None } else { Some(load) } }))
   let dead_stores = if has_stores { find_dead_stores(function, exposures, removed_loads) } else { [] }
   if forwardings.is_empty() && dead_stores.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var draft = (own function).edit()
