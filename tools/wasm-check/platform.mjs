@@ -192,7 +192,7 @@ strat = "0.1"
 types = ${JSON.stringify(exports.includes("connect") ? ["Connection"] : [])}
 exports = ${JSON.stringify(exports)}
 `)
-    execFileSync(compiler, ['build', '--skip-proofs', '--dev', '--target', 'wasm32-browser', '-C', directory,
+    execFileSync(compiler, ['build', '--skip-proofs', '--target', 'wasm32-browser', '-C', directory,
       '-o', join(directory, name + '.wasm')], { stdio: ['ignore', 'pipe', 'inherit'] })
   }
   build('sync', ['render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
