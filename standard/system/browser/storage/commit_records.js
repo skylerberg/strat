@@ -1,9 +1,13 @@
   host.web_async_idb_commit_records = transaction('readwrite', reader => {
     const edits = batch(reader, input => {
       const kind = input.number(), key = recordKey(input)
-      if (kind > $$browserRecordEdit.Expect$$) throw invalid
-      const value = kind < $$browserRecordEdit.Remove$$ || (kind === $$browserRecordEdit.Expect$$ && input.flag()) ? input.data().slice() : undefined
-      return { kind, key, value }
+      switch (kind) {
+        case $$browserRecordEdit.Put$$:
+        case $$browserRecordEdit.Insert$$: return { kind, key, value: input.data().slice() }
+        case $$browserRecordEdit.Remove$$: return { kind, key }
+        case $$browserRecordEdit.Expect$$: return { kind, key, value: input.flag() ? input.data().slice() : undefined }
+        default: throw invalid
+      }
     })
     return (store, receive) => {
       let index = 0

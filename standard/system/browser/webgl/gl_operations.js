@@ -54,7 +54,6 @@
     }
     const command = number()
     if (inspect) {
-      if (command >= $$webglInspection.GetBufferSubData$$ && command <= $$webglInspection.IsVertexArray$$ && state.version !== 'webgl2') throw unsupported
       switch (command) {
         case $$webglInspection.DrawingBufferWidth$$: return property(gl.drawingBufferWidth)
         case $$webglInspection.DrawingBufferHeight$$: return property(gl.drawingBufferHeight)
@@ -93,6 +92,11 @@
         case $$webglInspection.IsRenderbuffer$$: return gl.isRenderbuffer(state.renderbuffers.get(number()) ?? null)
         case $$webglInspection.IsShader$$: return gl.isShader(state.shaders.get(number()) ?? null)
         case $$webglInspection.IsTexture$$: return gl.isTexture(state.textures.get(number()) ?? null)
+        case $$webglInspection.Constant$$: return constant(text())
+        case $$webglInspection.Canvas$$: return gl.canvas
+      }
+      if (state.version !== 'webgl2') throw unsupported
+      switch (command) {
         case $$webglInspection.GetBufferSubData$$: return bufferBytes(number(), number(), number())
         case $$webglInspection.GetInternalformatParameter$$: return gl.getInternalformatParameter(number(), number(), number())
         case $$webglInspection.GetFragDataLocation$$: return gl.getFragDataLocation(lookup(state.programs), text())
@@ -113,12 +117,9 @@
         case $$webglInspection.GetActiveUniformBlockParameter$$: return gl.getActiveUniformBlockParameter(lookup(state.programs), number(), number())
         case $$webglInspection.GetActiveUniformBlockName$$: return gl.getActiveUniformBlockName(lookup(state.programs), number())
         case $$webglInspection.IsVertexArray$$: return gl.isVertexArray(state.arrays.get(number()) ?? null)
-        case $$webglInspection.Constant$$: return constant(text())
-        case $$webglInspection.Canvas$$: return gl.canvas
         default: throw invalid
       }
     }
-    if (((command >= $$webglAction.CopyBufferSubData$$ && command <= $$webglAction.UniformBlockBinding$$) || command === $$webglAction.CreateVertexArray$$) && state.version !== 'webgl2') throw unsupported
     switch (command) {
       case $$webglAction.DrawingBufferStorage$$: if (!gl.drawingBufferStorage) throw unsupported; gl.drawingBufferStorage(number(), number(), number()); break
       case $$webglAction.AttachShader$$: gl.attachShader(lookup(state.programs), lookup(state.shaders)); break
@@ -185,74 +186,10 @@
       case $$webglAction.Uniform2iv$$: gl.uniform2iv(location(), list(integer)); break
       case $$webglAction.Uniform3iv$$: gl.uniform3iv(location(), list(integer)); break
       case $$webglAction.Uniform4iv$$: gl.uniform4iv(location(), list(integer)); break
-      case $$webglAction.CopyBufferSubData$$: gl.copyBufferSubData(number(), number(), number(), number(), number()); break
-      case $$webglAction.BlitFramebuffer$$: gl.blitFramebuffer(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), number(), number()); break
-      case $$webglAction.FramebufferTextureLayer$$: gl.framebufferTextureLayer(number(), number(), flag() ? lookup(state.textures) : null, integer(), integer()); break
-      case $$webglAction.InvalidateFramebuffer$$: gl.invalidateFramebuffer(number(), list(number)); break
-      case $$webglAction.InvalidateSubFramebuffer$$: gl.invalidateSubFramebuffer(number(), list(number), integer(), integer(), number(), number()); break
-      case $$webglAction.ReadBuffer$$: gl.readBuffer(number()); break
-      case $$webglAction.RenderbufferStorageMultisample$$: gl.renderbufferStorageMultisample(number(), number(), number(), number(), number()); break
-      case $$webglAction.TexStorage2D$$: gl.texStorage2D(number(), number(), number(), number(), number()); break
-      case $$webglAction.TexStorage3D$$: gl.texStorage3D(number(), number(), number(), number(), number(), number()); break
-      case $$webglAction.TexImage3D$$: gl.texImage3D(number(), integer(), integer(), number(), number(), number(), integer(), number(), number(), reader.data()); break
-      case $$webglAction.TexSubImage3D$$: gl.texSubImage3D(number(), integer(), integer(), integer(), integer(), number(), number(), number(), number(), number(), reader.data()); break
-      case $$webglAction.CopyTexSubImage3D$$: gl.copyTexSubImage3D(number(), integer(), integer(), integer(), integer(), integer(), integer(), number(), number()); break
-      case $$webglAction.CompressedTexImage3D$$: gl.compressedTexImage3D(number(), integer(), number(), number(), number(), number(), integer(), reader.data()); break
-      case $$webglAction.CompressedTexSubImage3D$$: gl.compressedTexSubImage3D(number(), integer(), integer(), integer(), integer(), number(), number(), number(), number(), reader.data()); break
-      case $$webglAction.Uniform1ui$$: gl.uniform1ui(location(), number()); break
-      case $$webglAction.Uniform2ui$$: gl.uniform2ui(location(), number(), number()); break
-      case $$webglAction.Uniform3ui$$: gl.uniform3ui(location(), number(), number(), number()); break
-      case $$webglAction.Uniform4ui$$: gl.uniform4ui(location(), number(), number(), number(), number()); break
-      case $$webglAction.Uniform1uiv$$: gl.uniform1uiv(location(), list(number)); break
-      case $$webglAction.Uniform2uiv$$: gl.uniform2uiv(location(), list(number)); break
-      case $$webglAction.Uniform3uiv$$: gl.uniform3uiv(location(), list(number)); break
-      case $$webglAction.Uniform4uiv$$: gl.uniform4uiv(location(), list(number)); break
-      case $$webglAction.UniformMatrix3x2fv$$: gl.uniformMatrix3x2fv(location(), flag(), floatArray(reader)); break
-      case $$webglAction.UniformMatrix4x2fv$$: gl.uniformMatrix4x2fv(location(), flag(), floatArray(reader)); break
-      case $$webglAction.UniformMatrix2x3fv$$: gl.uniformMatrix2x3fv(location(), flag(), floatArray(reader)); break
-      case $$webglAction.UniformMatrix4x3fv$$: gl.uniformMatrix4x3fv(location(), flag(), floatArray(reader)); break
-      case $$webglAction.UniformMatrix2x4fv$$: gl.uniformMatrix2x4fv(location(), flag(), floatArray(reader)); break
-      case $$webglAction.UniformMatrix3x4fv$$: gl.uniformMatrix3x4fv(location(), flag(), floatArray(reader)); break
-      case $$webglAction.VertexAttribI4i$$: gl.vertexAttribI4i(number(), integer(), integer(), integer(), integer()); break
-      case $$webglAction.VertexAttribI4iv$$: gl.vertexAttribI4iv(number(), list(integer)); break
-      case $$webglAction.VertexAttribI4ui$$: gl.vertexAttribI4ui(number(), number(), number(), number(), number()); break
-      case $$webglAction.VertexAttribI4uiv$$: gl.vertexAttribI4uiv(number(), list(number)); break
-      case $$webglAction.VertexAttribIPointer$$: gl.vertexAttribIPointer(number(), integer(), number(), number(), number()); break
-      case $$webglAction.DrawElementsInstanced$$: gl.drawElementsInstanced(number(), number(), number(), number(), number()); break
-      case $$webglAction.DrawRangeElements$$: gl.drawRangeElements(number(), number(), number(), number(), number(), number()); break
-      case $$webglAction.DrawBuffers$$: gl.drawBuffers(list(number)); break
-      case $$webglAction.ClearBufferfv$$: gl.clearBufferfv(number(), integer(), floatArray(reader)); break
-      case $$webglAction.ClearBufferiv$$: gl.clearBufferiv(number(), integer(), list(integer)); break
-      case $$webglAction.ClearBufferuiv$$: gl.clearBufferuiv(number(), integer(), list(number)); break
-      case $$webglAction.ClearBufferfi$$: gl.clearBufferfi(number(), integer(), single(), integer()); break
-      case $$webglAction.CreateQuery$$: create(state.queries, () => gl.createQuery()); break
-      case $$webglAction.DeleteQuery$$: remove(state.queries, value => gl.deleteQuery(value)); break
-      case $$webglAction.BeginQuery$$: gl.beginQuery(number(), lookup(state.queries)); break
-      case $$webglAction.EndQuery$$: gl.endQuery(number()); break
-      case $$webglAction.CreateSampler$$: create(state.samplers, () => gl.createSampler()); break
-      case $$webglAction.DeleteSampler$$: remove(state.samplers, value => gl.deleteSampler(value)); break
-      case $$webglAction.BindSampler$$: gl.bindSampler(number(), flag() ? lookup(state.samplers) : null); break
-      case $$webglAction.SamplerParameteri$$: gl.samplerParameteri(lookup(state.samplers), number(), integer()); break
-      case $$webglAction.SamplerParameterf$$: gl.samplerParameterf(lookup(state.samplers), number(), single()); break
-      case $$webglAction.FenceSync$$: create(state.syncs, () => gl.fenceSync(number(), number())); break
-      case $$webglAction.DeleteSync$$: remove(state.syncs, value => gl.deleteSync(value)); break
-      case $$webglAction.WaitSync$$: gl.waitSync(lookup(state.syncs), number(), double()); break
-      case $$webglAction.CreateTransformFeedback$$: create(state.feedbacks, () => gl.createTransformFeedback()); break
-      case $$webglAction.DeleteTransformFeedback$$: remove(state.feedbacks, value => gl.deleteTransformFeedback(value)); break
-      case $$webglAction.BindTransformFeedback$$: gl.bindTransformFeedback(number(), flag() ? lookup(state.feedbacks) : null); break
-      case $$webglAction.BeginTransformFeedback$$: gl.beginTransformFeedback(number()); break
-      case $$webglAction.EndTransformFeedback$$: gl.endTransformFeedback(); break
-      case $$webglAction.TransformFeedbackVaryings$$: gl.transformFeedbackVaryings(lookup(state.programs), list(text), number()); break
-      case $$webglAction.PauseTransformFeedback$$: gl.pauseTransformFeedback(); break
-      case $$webglAction.ResumeTransformFeedback$$: gl.resumeTransformFeedback(); break
-      case $$webglAction.BindBufferBase$$: gl.bindBufferBase(number(), number(), flag() ? lookup(state.buffers) : null); break
-      case $$webglAction.BindBufferRange$$: gl.bindBufferRange(number(), number(), flag() ? lookup(state.buffers) : null, number(), number()); break
-      case $$webglAction.UniformBlockBinding$$: gl.uniformBlockBinding(lookup(state.programs), number(), number()); break
       case $$webglAction.CreateProgram$$: create(state.programs, () => gl.createProgram()); break
       case $$webglAction.CreateTexture$$: create(state.textures, () => gl.createTexture()); break
       case $$webglAction.CreateBuffer$$: create(state.buffers, () => gl.createBuffer()); break
       case $$webglAction.CreateFramebuffer$$: create(state.framebuffers, () => gl.createFramebuffer()); break
-      case $$webglAction.CreateVertexArray$$: create(state.arrays, () => gl.createVertexArray()); break
       case $$webglAction.BindBuffer$$: gl.bindBuffer(number(), flag() ? lookup(state.buffers) : null); break
       case $$webglAction.BindTexture$$: gl.bindTexture(number(), flag() ? lookup(state.textures) : null); break
       case $$webglAction.BindFramebuffer$$: gl.bindFramebuffer(number(), flag() ? lookup(state.framebuffers) : null); break
@@ -268,7 +205,77 @@
       case $$webglAction.BlendFunc$$: gl.blendFunc(number(), number()); break
       case $$webglAction.Viewport$$: gl.viewport(integer(), integer(), number(), number()); break
       case $$webglAction.Scissor$$: gl.scissor(integer(), integer(), number(), number()); break
-      default: throw invalid
+      default: return applyWebGL2()
+    }
+    function applyWebGL2() {
+      if (state.version !== 'webgl2') throw unsupported
+      switch (command) {
+        case $$webglAction.CreateVertexArray$$: create(state.arrays, () => gl.createVertexArray()); break
+        case $$webglAction.CopyBufferSubData$$: gl.copyBufferSubData(number(), number(), number(), number(), number()); break
+        case $$webglAction.BlitFramebuffer$$: gl.blitFramebuffer(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), number(), number()); break
+        case $$webglAction.FramebufferTextureLayer$$: gl.framebufferTextureLayer(number(), number(), flag() ? lookup(state.textures) : null, integer(), integer()); break
+        case $$webglAction.InvalidateFramebuffer$$: gl.invalidateFramebuffer(number(), list(number)); break
+        case $$webglAction.InvalidateSubFramebuffer$$: gl.invalidateSubFramebuffer(number(), list(number), integer(), integer(), number(), number()); break
+        case $$webglAction.ReadBuffer$$: gl.readBuffer(number()); break
+        case $$webglAction.RenderbufferStorageMultisample$$: gl.renderbufferStorageMultisample(number(), number(), number(), number(), number()); break
+        case $$webglAction.TexStorage2D$$: gl.texStorage2D(number(), number(), number(), number(), number()); break
+        case $$webglAction.TexStorage3D$$: gl.texStorage3D(number(), number(), number(), number(), number(), number()); break
+        case $$webglAction.TexImage3D$$: gl.texImage3D(number(), integer(), integer(), number(), number(), number(), integer(), number(), number(), reader.data()); break
+        case $$webglAction.TexSubImage3D$$: gl.texSubImage3D(number(), integer(), integer(), integer(), integer(), number(), number(), number(), number(), number(), reader.data()); break
+        case $$webglAction.CopyTexSubImage3D$$: gl.copyTexSubImage3D(number(), integer(), integer(), integer(), integer(), integer(), integer(), number(), number()); break
+        case $$webglAction.CompressedTexImage3D$$: gl.compressedTexImage3D(number(), integer(), number(), number(), number(), number(), integer(), reader.data()); break
+        case $$webglAction.CompressedTexSubImage3D$$: gl.compressedTexSubImage3D(number(), integer(), integer(), integer(), integer(), number(), number(), number(), number(), reader.data()); break
+        case $$webglAction.Uniform1ui$$: gl.uniform1ui(location(), number()); break
+        case $$webglAction.Uniform2ui$$: gl.uniform2ui(location(), number(), number()); break
+        case $$webglAction.Uniform3ui$$: gl.uniform3ui(location(), number(), number(), number()); break
+        case $$webglAction.Uniform4ui$$: gl.uniform4ui(location(), number(), number(), number(), number()); break
+        case $$webglAction.Uniform1uiv$$: gl.uniform1uiv(location(), list(number)); break
+        case $$webglAction.Uniform2uiv$$: gl.uniform2uiv(location(), list(number)); break
+        case $$webglAction.Uniform3uiv$$: gl.uniform3uiv(location(), list(number)); break
+        case $$webglAction.Uniform4uiv$$: gl.uniform4uiv(location(), list(number)); break
+        case $$webglAction.UniformMatrix3x2fv$$: gl.uniformMatrix3x2fv(location(), flag(), floatArray(reader)); break
+        case $$webglAction.UniformMatrix4x2fv$$: gl.uniformMatrix4x2fv(location(), flag(), floatArray(reader)); break
+        case $$webglAction.UniformMatrix2x3fv$$: gl.uniformMatrix2x3fv(location(), flag(), floatArray(reader)); break
+        case $$webglAction.UniformMatrix4x3fv$$: gl.uniformMatrix4x3fv(location(), flag(), floatArray(reader)); break
+        case $$webglAction.UniformMatrix2x4fv$$: gl.uniformMatrix2x4fv(location(), flag(), floatArray(reader)); break
+        case $$webglAction.UniformMatrix3x4fv$$: gl.uniformMatrix3x4fv(location(), flag(), floatArray(reader)); break
+        case $$webglAction.VertexAttribI4i$$: gl.vertexAttribI4i(number(), integer(), integer(), integer(), integer()); break
+        case $$webglAction.VertexAttribI4iv$$: gl.vertexAttribI4iv(number(), list(integer)); break
+        case $$webglAction.VertexAttribI4ui$$: gl.vertexAttribI4ui(number(), number(), number(), number(), number()); break
+        case $$webglAction.VertexAttribI4uiv$$: gl.vertexAttribI4uiv(number(), list(number)); break
+        case $$webglAction.VertexAttribIPointer$$: gl.vertexAttribIPointer(number(), integer(), number(), number(), number()); break
+        case $$webglAction.DrawElementsInstanced$$: gl.drawElementsInstanced(number(), number(), number(), number(), number()); break
+        case $$webglAction.DrawRangeElements$$: gl.drawRangeElements(number(), number(), number(), number(), number(), number()); break
+        case $$webglAction.DrawBuffers$$: gl.drawBuffers(list(number)); break
+        case $$webglAction.ClearBufferfv$$: gl.clearBufferfv(number(), integer(), floatArray(reader)); break
+        case $$webglAction.ClearBufferiv$$: gl.clearBufferiv(number(), integer(), list(integer)); break
+        case $$webglAction.ClearBufferuiv$$: gl.clearBufferuiv(number(), integer(), list(number)); break
+        case $$webglAction.ClearBufferfi$$: gl.clearBufferfi(number(), integer(), single(), integer()); break
+        case $$webglAction.CreateQuery$$: create(state.queries, () => gl.createQuery()); break
+        case $$webglAction.DeleteQuery$$: remove(state.queries, value => gl.deleteQuery(value)); break
+        case $$webglAction.BeginQuery$$: gl.beginQuery(number(), lookup(state.queries)); break
+        case $$webglAction.EndQuery$$: gl.endQuery(number()); break
+        case $$webglAction.CreateSampler$$: create(state.samplers, () => gl.createSampler()); break
+        case $$webglAction.DeleteSampler$$: remove(state.samplers, value => gl.deleteSampler(value)); break
+        case $$webglAction.BindSampler$$: gl.bindSampler(number(), flag() ? lookup(state.samplers) : null); break
+        case $$webglAction.SamplerParameteri$$: gl.samplerParameteri(lookup(state.samplers), number(), integer()); break
+        case $$webglAction.SamplerParameterf$$: gl.samplerParameterf(lookup(state.samplers), number(), single()); break
+        case $$webglAction.FenceSync$$: create(state.syncs, () => gl.fenceSync(number(), number())); break
+        case $$webglAction.DeleteSync$$: remove(state.syncs, value => gl.deleteSync(value)); break
+        case $$webglAction.WaitSync$$: gl.waitSync(lookup(state.syncs), number(), double()); break
+        case $$webglAction.CreateTransformFeedback$$: create(state.feedbacks, () => gl.createTransformFeedback()); break
+        case $$webglAction.DeleteTransformFeedback$$: remove(state.feedbacks, value => gl.deleteTransformFeedback(value)); break
+        case $$webglAction.BindTransformFeedback$$: gl.bindTransformFeedback(number(), flag() ? lookup(state.feedbacks) : null); break
+        case $$webglAction.BeginTransformFeedback$$: gl.beginTransformFeedback(number()); break
+        case $$webglAction.EndTransformFeedback$$: gl.endTransformFeedback(); break
+        case $$webglAction.TransformFeedbackVaryings$$: gl.transformFeedbackVaryings(lookup(state.programs), list(text), number()); break
+        case $$webglAction.PauseTransformFeedback$$: gl.pauseTransformFeedback(); break
+        case $$webglAction.ResumeTransformFeedback$$: gl.resumeTransformFeedback(); break
+        case $$webglAction.BindBufferBase$$: gl.bindBufferBase(number(), number(), flag() ? lookup(state.buffers) : null); break
+        case $$webglAction.BindBufferRange$$: gl.bindBufferRange(number(), number(), flag() ? lookup(state.buffers) : null, number(), number()); break
+        case $$webglAction.UniformBlockBinding$$: gl.uniformBlockBinding(lookup(state.programs), number(), number()); break
+        default: throw invalid
+      }
     }
   }
   function glValue(state, value) {

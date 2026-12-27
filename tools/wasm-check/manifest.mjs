@@ -9,7 +9,8 @@ const directory = new URL('../../standard/system/browser/', import.meta.url)
 function serviceName(path) {
   return relative(fileURLToPath(directory), path).split(sep).join('/')
 }
-const files = readdirSync(directory, { recursive: true }).filter(name => name.endsWith('.js')).sort()
+const files = readdirSync(directory, { recursive: true })
+  .filter(name => name.endsWith('.js')).map(name => name.split(sep).join('/')).sort()
 const program = ts.createProgram(files.map(name => fileURLToPath(new URL(name, directory))), { allowJs: true, noLib: true })
 const checker = program.getTypeChecker()
 const consumers = new Map(files.map(name => [name, new Set()]))
@@ -17,13 +18,17 @@ const imports = new Set()
 for (const source of program.getSourceFiles()) {
   const file = serviceName(source.fileName)
   function visit(node) {
+    if (ts.isElementAccessExpression(node) && node.expression.text === 'host') {
+      throw new Error(file + ' indexes host. Use a named service assignment instead')
+    }
     if (ts.isPropertyAccessExpression(node) && node.expression.text === 'host' && node.name.text.startsWith('web_')) {
       const name = node.name.text
-      if (node.parent.left === node) {
-        if (imports.has(name)) throw new Error('Duplicate service ' + name)
-        imports.add(name)
-        consumers.get(file).add(name)
+      if (node.parent.left !== node || node.parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
+        throw new Error(file + ' reads host.' + name + '. Call a shared function instead')
       }
+      if (imports.has(name)) throw new Error('Duplicate service ' + name)
+      imports.add(name)
+      consumers.get(file).add(name)
     }
     if (ts.isIdentifier(node)) {
       const symbol = ts.isShorthandPropertyAssignment(node.parent)

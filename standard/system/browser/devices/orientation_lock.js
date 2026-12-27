@@ -4,6 +4,6 @@
       'portrait-primary', 'portrait-secondary'][reader.number()]
     await screen.orientation.lock(mode)
     screenLocked = true
-    if (request.stopped) host.web_device_unlock_screen()
+    if (request.stopped) unlockScreen()
     return 0
   })

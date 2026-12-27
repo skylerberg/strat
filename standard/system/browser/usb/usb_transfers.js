@@ -25,7 +25,7 @@
       const limit = control ? 65535 : 1048576
       if (payload) {
         if (payload.length > limit) return tooLarge
-        args.push(payload.slice())
+        args.push(payload)
       }
       if (timed) {
         const count = reader.number()

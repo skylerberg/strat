@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-function services(files, bindings, lifetime = new AbortController()) {
+function services(files, bindings, lifetime = new AbortController(), runtime = {}) {
   const source = files.map(file => readFileSync(new URL(`../../standard/system/browser/${file}.js`, import.meta.url), 'utf8')).join('\n')
-  return Function('host', 'platform', 'lifetime', source + '\nreturn { ' + bindings + ' }')({}, {}, lifetime)
+  return Function('host', 'platform', 'lifetime', 'view', 'active', source + '\nreturn { ' + bindings + ' }')({}, {}, lifetime, runtime.view, runtime.active)
 }
 
 function portLifetime(drain) {
@@ -30,10 +30,24 @@ function portLifetime(drain) {
   assert.equal(ports.get(port), undefined)
 }
 
+function failedTransfer() {
+  const { host, transfers, remaining } = services(['budget', 'codec', 'operations', 'resources', 'workers/ports'],
+    'host, transfers, remaining: () => availableBytes', new AbortController(), {
+      view: () => Uint8Array.of(42),
+      active: { set headers(value) { throw new Error('delivery failed') } }
+    })
+  const capacity = remaining()
+  assert.equal(host.web_workers_transfer_buffer(0, 1), -16)
+  assert.equal(transfers.get(1), undefined)
+  assert.equal(remaining(), capacity)
+}
+
 export function checkServices() {
+  failedTransfer()
   const { webError } = services(['codec', 'operations'], 'webError')
   assert.equal(webError(new Error('unexpected')), -16)
   assert.equal(webError(42), -16)
+  assert.equal(webError(new TypeError()), -4)
   assert.equal(webError(new DOMException('offline', 'NetworkError')), -11)
   const { inbox, overflow, remaining } = services(['budget', 'codec', 'queue'],
     'inbox, overflow, remaining: () => availableBytes')

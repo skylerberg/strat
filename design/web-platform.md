@@ -58,7 +58,7 @@ each change and check that unrelated applications omit the new code.
 
 ## Workers and communication
 
-Resource IDs identify entries in one instance. Copies share the same lifetime. Treat all packages with access to a resource operation in that instance as trusted to use it. An opaque record does not isolate mutually untrusted packages. Give separate instances their own host options when authority differs. An unexpected host exception or malformed result yields `HostFailure`.
+Resource IDs identify entries in one instance. Copies share the same lifetime. Treat all packages with access to a resource operation in that instance as trusted to use it. An opaque record does not isolate mutually untrusted packages. Give separate instances their own host options when authority differs. An unrecognized host exception or malformed result yields `HostFailure`. The host maps `TypeError` to `Invalid` for argument errors. An internal JavaScript bug that throws the same exception can also surface as `Invalid`.
 
 Replace the former `modules` option with separate maps of trusted same-origin URLs by name. Use `workers` for dedicated and shared workers, `audioWorklets` for processors and `serviceWorkers` for registrations. Each grant applies only to that map. The host controls the worker entry point and the capabilities supplied to its own instance. No callbacks, DOM root, namespace or Wasm memory are inherited. The [example bootstrap](../tools/wasm-check/worker-entry.mjs) loads a Strat module for both worker kinds.
 

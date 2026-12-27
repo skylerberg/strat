@@ -12,35 +12,29 @@ export function generated(file, source) {
 
 function provider(name, parameters, result, service) {
   const names = [...parameters.matchAll(/(\w+): /g)].map(match => match[1])
-  let payload
-  if (name === 'submit_packet') {
-    names.splice(1, 1, 'packet.key', 'packet.timestamp_us', 'packet.duration_us')
-    payload = 'packet.bytes'
-  } else if (name === 'send_report') {
-    names[1] = 'report.id'
-    payload = 'report.bytes'
-  } else if (!['seal', 'unseal'].includes(name)) {
-    payload = parameters.match(/(\w+): List\[UInt8\]/)?.[1]
-    if (payload) names.splice(names.indexOf(payload), 1)
-  }
-  const args = names.length === 1 ? names[0] : '(' + names.join(', ') + ')'
+  const payloads = [...parameters.matchAll(/(\w+): List\[UInt8\](?=,|$)/g)]
+  if (payloads.length > 1) throw new Error('Multiple payloads require a handwritten provider for ' + name)
+  const payload = payloads[0]?.[1]
+  if (payload) names.splice(names.indexOf(payload), 1)
   const decode = result === 'Result[Unit, Error]' ? 'outcome' : 'decoded'
-  let inputs = '', requirements = '', body = decode + '(' + service + '())'
-  if (names.length) {
-    inputs = 'input: intrinsic.Storage[UInt8], length: UInt64'
-    requirements = '  requires length <= intrinsic.storage_length(input)\n'
-    const bytes = payload ? 'metadata' : 'bytes'
-    let storage = bytes + '.storage, intrinsic.storage_length(' + bytes + '.storage)'
-    if (payload) {
-      inputs += ', payload: intrinsic.Storage[UInt8], size: UInt64'
-      requirements += '  requires size <= intrinsic.storage_length(payload)\n'
-      storage = '\n        ' + storage + ', ' + payload + '.storage, intrinsic.storage_length(' + payload + '.storage),\n      '
-    }
-    body = `{
-      let ${bytes} = binary.encode(${args})
-      ${decode}(${service}(${storage}))
-    }`
+  const encoded = payload ? 'metadata' : 'bytes'
+  const buffers = []
+  if (names.length) buffers.push(encoded)
+  if (payload) buffers.push(payload)
+  let inputs = buffers.length ? 'input: intrinsic.Storage[UInt8], length: UInt64' : ''
+  let requirements = buffers.length ? '  requires length <= intrinsic.storage_length(input)\n' : ''
+  const storage = buffers.map(buffer => `${buffer}.storage, intrinsic.storage_length(${buffer}.storage)`).join(', ')
+  const bulk = buffers.length === 2
+  if (bulk) {
+    inputs += ', payload: intrinsic.Storage[UInt8], size: UInt64'
+    requirements += '  requires size <= intrinsic.storage_length(payload)\n'
   }
+  const call = `${decode}(${service}(${bulk ? '\n        ' + storage + ',\n      ' : storage}))`
+  const args = names.length === 1 ? names[0] : '(' + names.join(', ') + ')'
+  const body = names.length ? `{
+      let ${encoded} = binary.encode(${args})
+      ${call}
+    }` : call
   const signature = '(' + (parameters ? 'self, ' + parameters : 'self') + ') -> ' + result
   const qualified = signature.replace(/(?<!\.)\b[A-Z]\w*/g, type => types.has(type) ? 'browser.' + type : type)
   return `foreign nonblocking fn ${service}(${inputs}) -> Int32 from "strat_browser"
@@ -95,7 +89,8 @@ export function commandTags(sources) {
     }
   }
   const lines = []
-  for (const [name, variants] of used) {
+  for (const name of [...used.keys()].sort()) {
+    const variants = used.get(name)
     const [, module, type] = /^([a-z]+)([A-Z]\w*)$/.exec(name)
     const source = module === 'browser' ? api : readFileSync(new URL('browser/' + module + '.strat', standard), 'utf8')
     const declaration = source.split('public type ' + type + ' =')[1].split(/\n(?=[a-z])/)[0]

@@ -22,10 +22,11 @@
     changes = queue
     return queue
   }
-  host.web_navigation_stop_changes = () => {
+  function stopChanges() {
     changes?.stop(closed)
     changes = undefined
     return 0
   }
-  lifetime.signal.addEventListener('abort', host.web_navigation_stop_changes)
+  host.web_navigation_stop_changes = stopChanges
+  lifetime.signal.addEventListener('abort', stopChanges)
   host.web_navigation_try_next_change = () => globalThis.history ? navigationChanges().poll(active) : unsupported

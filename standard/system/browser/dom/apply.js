@@ -161,7 +161,7 @@
         case $$browserCommand.RemoveAttribute$$:
         case $$browserCommand.AttributeNs$$:
         case $$browserCommand.RemoveAttributeNs$$: {
-          const namespaced = command >= $$browserCommand.AttributeNs$$
+          const namespaced = command === $$browserCommand.AttributeNs$$ || command === $$browserCommand.RemoveAttributeNs$$
           const namespace = namespaced ? reader.text() : null
           const name = reader.text()
           const remove = command === $$browserCommand.RemoveAttribute$$ || command === $$browserCommand.RemoveAttributeNs$$

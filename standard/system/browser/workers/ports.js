@@ -77,13 +77,19 @@
     } catch (error) { return webError(error) }
   }
   host.web_workers_transfer_buffer = (address, length) => {
-    const bytes = view(address, length)
-    if (bytes.length > messageLimit) return tooLarge
-    if (bytes.length > availableBytes) return overflow
-    const id = transfers.add({ buffer: bytes.slice().buffer, size: bytes.length })
-    if (id < 0) return id
-    availableBytes -= bytes.length
-    return supply(active, [unsigned(id)])
+    let id
+    try {
+      const bytes = view(address, length)
+      if (bytes.length > messageLimit) return tooLarge
+      if (bytes.length > availableBytes) return overflow
+      id = transfers.add({ buffer: bytes.slice().buffer, size: bytes.length })
+      if (id < 0) return id
+      availableBytes -= bytes.length
+      return supply(active, [unsigned(id)])
+    } catch (error) {
+      transfers.close(id)
+      return webError(error)
+    }
   }
   host.web_workers_transfer = operation(reader => {
     const entry = ports.get(reader.number()), id = reader.number()

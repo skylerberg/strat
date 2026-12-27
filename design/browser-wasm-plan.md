@@ -456,7 +456,9 @@ the selected exports.
 
 The public capability names stay in `standard.browser`. The default
 provider and its methods share one module, as required by Strat.
-Host implementations live in domain directories. Shared queue, lifetime,
+Host implementations live in domain directories. Each service assigns its
+entry point to `host`. Call shared functions directly so the manifest
+generator can follow their definitions. Shared queue, lifetime,
 encoding and request helpers live at the root.
 
 The [manifest](../standard/system/browser/services.txt) lists command
@@ -471,7 +473,9 @@ Name a synchronous service `web_<domain>_<capability>` and a suspending
 service `web_async_<domain>_<capability>`. The [binding generator](../tools/wasm-check/bindings.mjs)
 writes the regular provider methods after the `SystemBrowser` declaration.
 Keep handwritten providers above that declaration for custom calling
-conventions. A bulk payload travels separately from encoded metadata.
+conventions. A single byte list travels as storage and length. Other
+arguments travel as encoded metadata. Handwrite providers that need
+multiple byte lists or a custom record layout.
 A service that retains bytes across suspension must first copy them out
 of Wasm memory.
 
