@@ -1,3 +1,4 @@
+import { buildPlatform, servePlatform } from './platform.mjs'
 import { checkOverlap } from './overlap.mjs'
 import { checkCallbacks } from './callbacks.mjs'
 import { checkHandles } from './handles.mjs'
@@ -248,6 +249,8 @@ try {
   try { app.render() } catch (error) { consumed = /Disposed/.test(error.message) }
   const rendered = moved.render()
   moved.dispose()
+  const { checkPlatform } = await import('./platform-check.mjs')
+  await checkPlatform()
   const passed = refused && consumed && rendered === 'app 7' && cancelled && parallel && nested && timer instanceof Promise && independent === 0 && left.identity(5) === 5
     && String(received) === '1,2,3' && limited.length === 0 && left.paint(received) === 1
     && String(first) === '255,127,0' && String(second) === '1'
@@ -263,6 +266,7 @@ async function chromium() {
     ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome')
   const server = createServer((request, response) => {
     const send = (type, body) => response.writeHead(200, { 'Content-Type': type }).end(body)
+    if (platform(request, response)) return
     switch (request.url) {
       case '/': return send('text/html', page)
       case '/other': return send('application/octet-stream', Buffer.from([4, 5]))
@@ -285,6 +289,7 @@ async function chromium() {
         server.emit('verdict', decodeURIComponent(request.url))
     }
   })
+  const platform = servePlatform(server, file('_build/platform'))
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const browser = spawn(chrome, ['--headless', '--disable-gpu', '--no-first-run',
@@ -309,6 +314,7 @@ try {
   assert.equal(WebAssembly.Module.customSections(scalar, 'name').length, 1)
   assert.deepEqual(WebAssembly.Module.imports(scalar), [])
   const loader = pathToFileURL(file('app.mjs'))
+  assert.doesNotMatch(readFileSync(file('app.mjs'), 'utf8'), /dom_apply|WebSocket|localStorage|requestAnimationFrame/)
   const first = await import(loader)
   const api = await first.instantiate(scalar)
   assert.deepEqual(Object.keys(api), ['identity'])
@@ -461,8 +467,9 @@ try {
     const answer: Promise<number> = api.query(1)
     const id: number = api.identity(2)
   `)
+  buildPlatform(compiler, file('_build/platform'))
   execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022',
-    file('consumer.mts'), file('application.mts'), file('callback.mts'), join(handles, 'handles.d.mts')], { stdio: 'inherit' })
+    file('_build/platform/board.d.mts'), file('consumer.mts'), file('application.mts'), file('callback.mts'), join(handles, 'handles.d.mts')], { stdio: 'inherit' })
   const overlapping = file('_build/overlap')
   mkdirSync(overlapping, { recursive: true })
   await checkOverlap(compiler, overlapping)
