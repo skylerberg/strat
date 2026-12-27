@@ -89,55 +89,133 @@ so the checker and [specialization](../strat/specialization/root.strat)
 can both use it without a dependency back to the frontend.
 
 Check a known target immediately. Keep a generic `CheckedConstruct` in
-Core until substitution identifies its target. For an ineligible generic
-instantiation, produce the ordinary typed `Option.None` for that expression
-before expanding the initializer. Preserve its origin and target dependency.
-Do not create a candidate, execute effects or call an invariant in this
-case. A missing declaration is a loading error, never evidence of
-ineligibility. Keep the successful path, array prefix cleanup and runtime
-checks from the local construction change.
+Core until substitution identifies its target. Missing declarations are
+loading errors. Keep the existing array prefix cleanup and runtime checks
+for eligible targets.
 
-Verify the same behavior in constant evaluation, MIR, ownership and the
-prover. An abstract proof must account for a skipped initializer and may
-assume the target invariant only on success. Test an initializer that
-mutates a counter and one that can return early. Check that a failed
-construction leaves the counter unchanged when the declaration itself
-prevents construction. Keep the [Core form](../strat/CORE_SYNTAX.md)
-unchanged. If it cannot represent this behavior, stop for the required
-Core review with a minimal example.
+- In [specialization](../strat/specialization/root.strat), construct the
+  typed `Option.None` directly for an ineligible instantiation before
+  expanding its initializer. Preserve the original expression origin.
+  Use the same decision in constant evaluation. In [instantiation](../strat/specialization/instantiation.strat)
+  and [proof call edges](../strat/prover/call_edges.strat), retain the
+  target dependency but skip the invariant call for a known rejection.
+  A generic target may still require that call after substitution.
+  `invariant_check` already defers parameters and distinguishes
+  specification invariants. Also check proof fields, which can coexist
+  with a runtime predicate.
+- In [verification](../strat/prover/lowering/verify.strat) and
+  [pre-specialization MIR](../strat/mir/builder.strat), split control flow
+  before `Base` or `ForFields` when eligibility is unknown. The rejected
+  edge returns `None` with the incoming state. Only the eligible edge
+  evaluates the initializer. Keep zero iterations possible for a field
+  loop. Join all continuing paths, including the rejected edge when the
+  initializer always returns early. Apply the same rule to
+  [size-change analysis](../strat/prover/size_change.strat).
+- At the join, a write or move on one path cannot establish definite
+  initialization on both. Retain possible moves and loans. Charge costs
+  and apply mutations only on paths that execute them. Assume the
+  invariant only for a successful result. Check the eligible path even
+  if all currently known instantiations reject construction.
 
-### Proofs and invalidation
+Test both initializer forms with a counter, an early return and a move.
+A specification-only invariant skips the counter increment. A failing
+runtime invariant preserves it. A caller must not prove an unconditional
+increment or treat subsequent code as unreachable. Check that a type with
+both a proof field and a runtime predicate schedules no predicate on the
+rejected path. Keep the [Core form](../strat/CORE_SYNTAX.md) unchanged.
+If it cannot represent the decision, stop for Core review with a minimal
+example and the affected consumer.
 
-Audit [parametric input and return reasoning](../strat/prover/occurrences.strat)
-and [size change](../strat/prover/size_change.strat) before deleting the
-two exclusions. A function can use reflection to manufacture a fresh
-value of its parameter type. Its result need not come from an input.
-Test that a reflected constructor cannot justify a false decrease, including
-through a helper or callback. Keep positive proofs of recursive codecs
-that consume input or descend through a valid structural measure.
+### Establish rank facts before removing the bounds
+
+**Decision.** A generic signature alone cannot establish the origin of
+a returned value or an argument passed to a callback. This is already
+true for unbounded parameters. Reflection can produce a fresh list.
+Removing the two bounds broadens the problem.
+
+Start with the existing [reflected list regression](../integration-tests/prover/termination/prover.termination-a_generic_function_that_reflects_its_type_can_return_a_larger_value_than_its_argument.strat).
+Add a helper that passes a freshly constructed value to a callback,
+then repeat both cases through a forwarding function in another module.
+Keep the [named callback](../integration-tests/prover/termination/recursive_function_passed_as_callback_to_generic_list_helper_proves.strat)
+and [lambda](../integration-tests/prover/termination/recursive_lambda_passed_to_generic_list_helper_proves.strat)
+proofs for traversal of actual children.
+
+1. Disable the two signature-only inferences in a development build.
+   Inventory the proofs that lose a decrease. Keep the negative cases
+   rejected and preserve the positive claims. Do this before changing
+   codec signatures so failures have a single cause.
+2. Use [occurrence classification](../strat/prover/occurrences.strat)
+   only to identify candidate inputs. Establish the rank relation from
+   checked Core using the existing size-change analysis. Track each
+   direct result, projected result with its variant guard, and callback
+   argument position separately. A strict relation requires a proper
+   subvalue on every relevant path. A forwarded whole input permits
+   equality. Preserve alternative sources across branches. A fresh
+   value, unknown origin or invalidating write loses that inference.
+3. Follow direct calls with their substitutions and compose only
+   established relations. A local scan for `reflect` misses wrappers.
+   For an unknown indirect call, unavailable implementation or unresolved
+   recursive relation, infer nothing unless a verified contract suffices.
+   Start recursive groups with no assumed facts. Never justify a
+   termination proof with the relation that proof is establishing.
+4. Require this evidence in both
+   [`emit_parametric_rank_axioms`](../strat/prover/lowering/contracts.strat)
+   and [`list_function_argument_alternatives`](../strat/prover/size_change.strat).
+   Without evidence, emit no rank axiom or size relation. Keep the
+   call site and every possible recursive path in the graph, even when
+   a path carries no size relation. Retain explicit measures and
+   independently verified postconditions.
+   Where the conservative rule loses a valid proof, supply the missing
+   evidence at the helper or caller. Do not restore a blanket assumption.
+
+Keep this analysis in the prover. Use the existing proof input traversal
+to request bodies before verification. Record a direct
+[`ProofBody` dependency](../strat/DEPENDENCIES.md#propagation) from the
+consuming proof to **every** implementation used, including transitive
+helpers. Body invalidation follows that edge directly. A dependency on
+the first wrapper alone is insufficient. Record contract dependencies
+for facts justified by contract. Keep source interfaces stable and avoid
+a second persistent summary until measurements justify it.
+
+Change a helper body from forwarding to manufacturing a value while
+leaving its signature and wrapper unchanged. Verify that the caller loses
+the decrease on an incremental check and regains it after reverting.
+Repeat for a callback. Check clean, reloaded and incremental results.
+Require these tests and existing compiler and library termination proofs
+to pass before deleting either exclusion.
+
+### Construction invalidation
 
 Record dependencies when specialization chooses either outcome. Edit a
 nested field from data to a callback, add and remove a proof field, and
-change a runtime invariant to a specification-only one. Compare clean,
-reloaded and incremental results in both directions. Check that wrapping
-an existing component remains valid while decoding it changes behavior.
+change a runtime invariant to a specification-only one. Check that
+wrapping an existing component remains valid while decoding it changes
+behavior. Compare clean and incremental checks in both edit directions.
 
 ## Codec and caller migration
 
 ### Binary
 
-In [standard.binary](../standard/binary.strat), give the generic writer
-one fallible implementation. Use `try_encode[T](value: T)` returning
-`Result[List[UInt8], EncodeError]` and `try_write_value[T]` returning
-`Result[Unit, EncodeError]`. Migrate the generic list, optional and map
-writers consistently. Keep primitive writes infallible. Preserve the
-byte-list fast path, tag indices, field order and existing length prefixes.
+Keep the public names `binary.encode`, `binary.write_value`,
+`binary.write_list`, `binary.write_optional` and `binary.write_map`.
+Like JSON and TOML, [binary](../standard/binary.strat) reports encoding
+failure in its result. The final signature of `encode[T]` returns
+`Result[List[UInt8], EncodeError]`. The four generic writers return
+`Result[Unit, EncodeError]`. The `try_*` names exist only during bootstrap.
 
-A public write into an existing encoder must preserve the bytes present
-at entry on failure. Save the initial length and truncate back to it at
-the outer write boundary. Recursive writes propagate the first failure.
-Include the failing component in the error. Test failure after a prefix
-and a successful subsequent write to the same encoder.
+Use one traversal. Keep primitive writes infallible. Preserve the byte-list
+fast path, tag indices, field order and existing length prefixes.
+Each public generic writer saves the initial encoder length before
+writing anything. A shared rollback operation truncates to that length
+on error. Internal recursive writes propagate the first failure without
+starting another public transaction. Include the failing component in
+the error.
+
+Test each public writer directly against an encoder with existing bytes.
+Fail after a record field, a list length, an optional tag and a map key.
+Assert exact preservation of the original prefix and a successful
+subsequent write. Also test a nested failure after earlier siblings
+have succeeded.
 
 Reuse the existing decoder result. An unsupported shape reports a decode
 error. A failed `construct` means the value could not be constructed.
@@ -149,7 +227,12 @@ Do not promise to rewind a decoder after failure.
 
 Use the first-error path already present in
 [`TreeWriter`](../standard/serialization.strat) and preserve reader paths.
-Ensure a failed child cannot leave a successful partial tree. Exercise
+In `write_map`, handle `Err(error)` from `key_writer.finish()` separately
+from a successfully encoded but non-scalar key. The current combined arm
+already fails the outer sink but loses the cause. Forward the original
+error with map-key context, preserve any earlier failure, and stop before
+writing a substitute key or its value. Test both failures and confirm
+that `finish()` never returns a partial tree. Exercise
 [JSON](../standard/json.strat), [TOML](../standard/toml.strat), HTTP,
 JWT, browser batches and [browser persistence](../standard/system/browser.strat).
 A failed batch must never be submitted. Preserve existing result types
@@ -166,14 +249,32 @@ tooling as well as direct calls.
 - [Interface comparison](../strat/pipeline/frontend.strat) must distinguish
   absent interfaces from failed encoding. Two errors must never count as
   equal interfaces. Stop publication on failure.
-- Audit [definition keys](../strat/core/identity.strat), backend symbols,
-  proof inputs, object caches and installed archives. Use existing typed
-  primitive writers for fixed formats where possible. Propagate failure
-  through fallible boundaries. Never hash a prefix or substitute a
-  default digest. Compare representative keys and bytes across releases.
-- Migrate [variant enumeration](../strat/support/variants.strat) and
-  `strat-lint` reporting. Check that expected compiler variants cannot
-  silently disappear after a failed construction.
+- Keep small fixed formats infallible. In [module path keys](../strat/core/identity.strat),
+  write the existing list count followed by each text component using
+  primitive writers. Compare the exact bytes and derived IDs across releases.
+- For compiler-owned, closed types used only to derive symbols or digests,
+  an unsupported component is a compiler defect. Use `can panic` and
+  `.expect(...)` at the narrowest derivation boundary. Reuse the generic
+  encoder for [routine names](../strat/backend/callables/callee.strat),
+  [instance symbols](../strat/backend/callables/root.strat) and
+  [linker slots](../strat/backend/linker/resolution.strat). Propagate the
+  capability explicitly where required. If a caller must stay pure, move
+  encoding to a fallible or panic-capable caller and pass the derived
+  identity. Do not hand-code a second serialization of compiler IR.
+- For storage, archives, caches and external data, propagate `Result`
+  through the existing error channel. This includes
+  [object fragments](../strat/backend/object/root.strat),
+  [grant encoding](../strat/pipeline/frontend_database.strat) and
+  [dependency changes](../strat/database/sync.strat). Classify each use
+  by its destination. Never hash a prefix, substitute a digest or panic
+  on an unsupported user value. Test representative compiler values,
+  including nested types and specialization arguments.
+- [Plain variant enumeration](../strat/support/variants.strat) already
+  declares `can panic`. After selecting a zero-runtime-field variant,
+  require construction to succeed or report the violated compiler
+  invariant. Test that proof fields cannot silently shrink a compiler
+  enumeration. Continue excluding payload variants intentionally.
+  Migrate `strat-lint` reporting through its existing error path.
 
 ## Bootstrap and deletion order
 
@@ -182,23 +283,28 @@ first learn an API used by the checkout. The installed release supplies
 its own standard library. Changing `binary.encode` in place would make the
 same compiler source expect both a byte list and a result.
 
-1. **Publish the fallible signatures.** Introduce the final `try_*` entry
-   points under today's bounds. They can return `Ok` around the existing
-   bounded implementation. Keep one traversal. Include the generic
+1. **Publish the fallible signatures.** Introduce temporary
+   `try_encode`, `try_write_value`, `try_write_list`, `try_write_optional`
+   and `try_write_map` under today's bounds. Return `Ok` around the
+   existing bounded implementation. Keep one traversal. Include the generic
    construction and proof changes that are compatible with existing
    callers. Verify bootstrap and release this version before compiler
    code calls the new entry points.
 2. **Migrate callers and release unbounded codecs.** Move all compiler
    writers to the released fallible signatures. Keep the annotations
    required by the bootstrap library in compiler source during this step.
-   Make the checkout's fallible writers perform the traversal, add fallback
-   errors and remove the superseded infallible generic API. Move decoders
-   to ownership-based signatures. Shared compiler source must satisfy both
+   Give the original names their final fallible signatures and the
+   single traversal with fallback errors. Reverse the temporary adapters
+   so `try_*` delegates to those names. Keep the compiler on `try_*` for
+   both builds. Migrate standard-library clients to the final names.
+   Move decoders to ownership-based signatures. Shared compiler source must satisfy both
    library versions. Build and prove both stages before releasing this
    version. Keep the old bound names available until this release can
    compile compiler source that omits them.
-3. **Delete the bounds.** Build with the preceding release. Remove the
-   last compiler annotations, both [bound variants](../strat/support/language.strat),
+3. **Delete the bounds.** The preceding release now provides the final
+   names and signatures. Switch the compiler to them and delete every
+   temporary adapter in the same change. Remove the last compiler
+   annotations, both [bound variants](../strat/support/language.strat),
    [builtin registrations](../strat/standard_library/well_known.strat),
    implications, recursive constraint branches, reflection propagation
    and prover exceptions. Keep the field enumeration used for homogeneous
