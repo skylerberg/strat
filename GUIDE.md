@@ -208,6 +208,58 @@ test "primitives and conversions" {
 }
 ```
 
+### Functions and control flow
+
+- A call supplies every argument in parameter order. Arguments evaluate from
+  left to right. A label on an argument is optional and must name the
+  parameter at its position, as in `resize(image, width: 800, 600)`.
+- An assignment evaluates the indices of its target, then its value, and then
+  selects the element that it writes. `place += value` reads `place` before it
+  evaluates `value`.
+- Clauses (`can`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
+  between the signature and `{`.
+- Definition order in a file does not matter. Functions cannot be overloaded.
+- `if` is an expression (both branches must share a type when used as a value;
+  `if` without `else` has type `Unit`).
+- `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
+  `break` and `continue`; `while true` with no `break` has type `Never`.
+- `match` must be exhaustive (`_` is the wildcard).
+- Operator precedence is a partial order: bitwise operators, `&&`/`||`, and
+  comparisons do not mix or chain without explicit parentheses.
+
+```strat
+fn greeting(name: String, punctuation: String) -> String {
+  "Hello, ${name}${punctuation}"
+}
+
+fn describe_count(count: UInt64) -> String {
+  match count {
+    0 => "none"
+    1 => "one"
+    2..=9 => "a few"
+    _ => "many"
+  }
+}
+
+test "functions and control flow" {
+  assert greeting("Ada", "!") == "Hello, Ada!"
+  assert greeting("Ada", punctuation: "?") == "Hello, Ada?"
+  assert describe_count(5) == "a few"
+  var count = 0
+  while count < 3 {
+    count += 1
+  }
+  assert count == 3
+  var seen: List[UInt64] = []
+  for value: UInt64 in 1..=5 {
+    if value == 2 { continue }
+    if value == 5 { break }
+    mut seen.push(value)
+  }
+  assert seen == [1, 3, 4]
+}
+```
+
 ### Integer overflow
 
 The compiler proves that no integer operation overflows, divides by zero, or
@@ -266,58 +318,6 @@ test "overflow handling" {
 - **Arithmetic in contracts is exact** (`Integer`), so `left + right <= UInt8.maximum`
   cannot itself overflow.
 
-### Functions and control flow
-
-- A call supplies every argument in parameter order. Arguments evaluate from
-  left to right. A label on an argument is optional and must name the
-  parameter at its position, as in `resize(image, width: 800, 600)`.
-- An assignment evaluates the indices of its target, then its value, and then
-  selects the element that it writes. `place += value` reads `place` before it
-  evaluates `value`.
-- Clauses (`can`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
-  between the signature and `{`.
-- Definition order in a file does not matter. Functions cannot be overloaded.
-- `if` is an expression (both branches must share a type when used as a value;
-  `if` without `else` has type `Unit`).
-- `while` and `for` (`0..n` exclusive, `1..=n` inclusive) are statements with
-  `break` and `continue`; `while true` with no `break` has type `Never`.
-- `match` must be exhaustive (`_` is the wildcard).
-- Operator precedence is a partial order: bitwise operators, `&&`/`||`, and
-  comparisons do not mix or chain without explicit parentheses.
-
-```strat
-fn greeting(name: String, punctuation: String) -> String {
-  "Hello, ${name}${punctuation}"
-}
-
-fn describe_count(count: UInt64) -> String {
-  match count {
-    0 => "none"
-    1 => "one"
-    2..=9 => "a few"
-    _ => "many"
-  }
-}
-
-test "functions and control flow" {
-  assert greeting("Ada", "!") == "Hello, Ada!"
-  assert greeting("Ada", punctuation: "?") == "Hello, Ada?"
-  assert describe_count(5) == "a few"
-  var count = 0
-  while count < 3 {
-    count += 1
-  }
-  assert count == 3
-  var seen: List[UInt64] = []
-  for value: UInt64 in 1..=5 {
-    if value == 2 { continue }
-    if value == 5 { break }
-    mut seen.push(value)
-  }
-  assert seen == [1, 3, 4]
-}
-```
-
 ## 2. Types, Invariants, and Pattern Matching
 
 ### Records and tuples
@@ -339,57 +339,6 @@ test "functions and control flow" {
   type `(Int64, Bool)`. Tuple patterns require parentheses:
   `let (number, flag) = pair` binds the components in order, and `_` discards a
   component.
-
-### Type invariants
-
-A type's `invariant` is proven at construction, after each assignment, and when
-a mutable borrow ends, and is assumed on every received value. To update
-related fields together, use a `with` expression or a call taking multiple
-`mut` arguments so the invariant is checked once on the combined result.
-
-```strat
-type Rectangle(width: UInt32, height: UInt32)
-
-type Config(retries: UInt64, verbose: Bool)
-
-fn Config.default() -> Config {
-  Config(retries: 3, verbose: false)
-}
-
-let Config.quiet: Config = Config(retries: 0, verbose: false)
-
-type UserId(number: UInt64)
-
-type Span(start: UInt64, end: UInt64)
-  invariant start <= end
-
-type Percent(value: UInt8)
-  invariant value <= 100
-
-fn Percent.new(value: UInt8) -> Option[Percent] {
-  if value <= 100 { Some(Percent(value)) } else { None }
-}
-
-fn Percent.complement(self) -> Percent {
-  Percent(100 - self.value)
-}
-
-fn width(span: Span) -> UInt64 {
-  let (start: low, end: high) = span
-  high - low
-}
-
-test "records and invariants" {
-  let frame = Rectangle(width: 30, height: 50)
-  assert (frame with (width: 60)) == Rectangle(height: 50, width: 60)
-  assert (Config.default() with (verbose: true)) == Config(retries: 3, verbose: true)
-  assert Config.quiet.retries == 0
-  assert UserId(7) == UserId(number: 7)
-  assert width(Span(start: 2, end: 7)) == 5
-  assert Percent.new(30).map(fn(p) { p.complement().value }) == Some(70)
-  assert Percent.new(130).is_none()
-}
-```
 
 ### Methods
 
@@ -526,6 +475,57 @@ test "patterns, is, and let else" {
 }
 ```
 
+### Type invariants
+
+A type's `invariant` is proven at construction, after each assignment, and when
+a mutable borrow ends, and is assumed on every received value. To update
+related fields together, use a `with` expression or a call taking multiple
+`mut` arguments so the invariant is checked once on the combined result.
+
+```strat
+type Rectangle(width: UInt32, height: UInt32)
+
+type Config(retries: UInt64, verbose: Bool)
+
+fn Config.default() -> Config {
+  Config(retries: 3, verbose: false)
+}
+
+let Config.quiet: Config = Config(retries: 0, verbose: false)
+
+type UserId(number: UInt64)
+
+type Span(start: UInt64, end: UInt64)
+  invariant start <= end
+
+type Percent(value: UInt8)
+  invariant value <= 100
+
+fn Percent.new(value: UInt8) -> Option[Percent] {
+  if value <= 100 { Some(Percent(value)) } else { None }
+}
+
+fn Percent.complement(self) -> Percent {
+  Percent(100 - self.value)
+}
+
+fn width(span: Span) -> UInt64 {
+  let (start: low, end: high) = span
+  high - low
+}
+
+test "records and invariants" {
+  let frame = Rectangle(width: 30, height: 50)
+  assert (frame with (width: 60)) == Rectangle(height: 50, width: 60)
+  assert (Config.default() with (verbose: true)) == Config(retries: 3, verbose: true)
+  assert Config.quiet.retries == 0
+  assert UserId(7) == UserId(number: 7)
+  assert width(Span(start: 2, end: 7)) == 5
+  assert Percent.new(30).map(fn(p) { p.complement().value }) == Some(70)
+  assert Percent.new(130).is_none()
+}
+```
+
 ### Variant types and variant unions
 
 Each variant of a sum also declares its own type (such as `Message.Move` or
@@ -649,44 +649,6 @@ Every variable owns its value, and no two names alias a mutable value. Values
 are freed when their owner goes out of scope. There is no garbage collector, no
 stored references, and no lifetime annotations.
 
-### Copying and moving
-
-The compiler infers copying from a type's runtime fields. A generic function
-can require `Plain` or `Copyable` when it needs to copy a value.
-
-- **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
-  `Character`, and records/sum types/arrays built solely from `Plain` types).
-  `Plain` values copy implicitly.
-- **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
-  containing them). Write `copy value` to copy one explicitly.
-- **Non-`Copyable`**: unique resources such as open file handles.
-
-The prefix in `copy item.name` copies the field; use `(copy item).name` to
-copy the record first.
-
-Storing a value in a `var`, an `own` parameter, a record field, a collection
-element, or a return value requires ownership. A temporary such as a literal
-or call result already provides an owned value, and a field of a fresh owned
-record transfers directly. For a non-`Plain` place (a variable, field, or
-element), write `own` to move the value or `copy` to copy it.
-
-```strat
-fn collect_names(first: own String, second: own String) -> List[String] {
-  var names: List[String] = []
-  mut names.push(own first)
-  mut names.push(own second)
-  names
-}
-
-test "copy and move" {
-  var first: List[Int64] = [1, 2]
-  var second = copy first
-  mut second.push(3)
-  assert first == [1, 2] && second == [1, 2, 3]
-  assert collect_names("Ada", second: "Grace") == ["Ada", "Grace"]
-}
-```
-
 ### Parameter modes
 
 Every parameter has one of three modes, repeated at the call site for every
@@ -726,6 +688,44 @@ test "parameter modes" {
   assert has_negative(numbers) && !has_negative(numbers[2..])
   reset(mut numbers)
   assert numbers == [0, 0, 0]
+}
+```
+
+### Copying and moving
+
+The compiler infers copying from a type's runtime fields. A generic function
+can require `Plain` or `Copyable` when it needs to copy a value.
+
+- **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
+  `Character`, and records/sum types/arrays built solely from `Plain` types).
+  `Plain` values copy implicitly.
+- **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
+  containing them). Write `copy value` to copy one explicitly.
+- **Non-`Copyable`**: unique resources such as open file handles.
+
+The prefix in `copy item.name` copies the field; use `(copy item).name` to
+copy the record first.
+
+Storing a value in a `var`, an `own` parameter, a record field, a collection
+element, or a return value requires ownership. A temporary such as a literal
+or call result already provides an owned value, and a field of a fresh owned
+record transfers directly. For a non-`Plain` place (a variable, field, or
+element), write `own` to move the value or `copy` to copy it.
+
+```strat
+fn collect_names(first: own String, second: own String) -> List[String] {
+  var names: List[String] = []
+  mut names.push(own first)
+  mut names.push(own second)
+  names
+}
+
+test "copy and move" {
+  var first: List[Int64] = [1, 2]
+  var second = copy first
+  mut second.push(3)
+  assert first == [1, 2] && second == [1, 2, 3]
+  assert collect_names("Ada", second: "Grace") == ["Ada", "Grace"]
 }
 ```
 
@@ -1646,6 +1646,22 @@ test "generics" {
 }
 ```
 
+### Standard bounds and operators
+
+| Bound | Operations | How a type satisfies the bound |
+|---|---|---|
+| `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `ordering.compare`, `min`, `max`, `clamp`, `hashing.hash`, map keys and set elements | Structural equality, ordering, and hashing |
+| `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
+| `Constructible` | Initialize fields, elements, or a base with `construct` | Each field, each element, or the base is constructible and construction can check the invariants |
+
+The compiler infers `Copyable`, `Plain`, `Storable`, `Comparable`,
+`Decomposable`, and `Constructible` from a type's runtime fields.
+
+Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
+`-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
+`Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`,
+`SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
+
 ### Structural operations and named methods
 
 Strat infers `Comparable` for records, tuples, and sums from their runtime
@@ -1673,22 +1689,6 @@ arguments and never add methods. Use `standard.ordering` for `compare`, `min`,
 for `signed.absolute`, and `standard.numbers.float_math` for
 `float_math.absolute`. String interpolation accepts `String` and primitive
 values; custom types format themselves through ordinary methods.
-
-### Standard bounds and operators
-
-| Bound | Operations | How a type satisfies the bound |
-|---|---|---|
-| `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `ordering.compare`, `min`, `max`, `clamp`, `hashing.hash`, map keys and set elements | Structural equality, ordering, and hashing |
-| `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
-| `Constructible` | Initialize fields, elements, or a base with `construct` | Each field, each element, or the base is constructible and construction can check the invariants |
-
-The compiler infers `Copyable`, `Plain`, `Storable`, `Comparable`,
-`Decomposable`, and `Constructible` from a type's runtime fields.
-
-Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
-`-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
-`Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`,
-`SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
 
 ### SIMD vectors
 
@@ -2184,89 +2184,6 @@ test "proof functions" {
 }
 ```
 
-### Cost bounds
-
-A `cost` clause proves resource bounds from the body and callees' `cost`
-clauses (every function called from a cost-bounded function must also state a
-`cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
-(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
-`potential(value)`, and `time(callback)`.
-
-A function's `cost` clause reads state as `ensures` does: a `mut` parameter
-names its value at return, and `old(...)` names its value at entry. Without a
-loop `cost` clause, the prover multiplies the loop's iteration bound by a
-single-iteration bound; add a loop `cost` clause (stating cumulative cost so
-far) when that estimate is too loose (such as halving loops) or varies per
-iteration (nested loops over `visited`).
-
-| Clause | Guarantee |
-|---|---|
-| `cost time O(f)` | At most `c * f + d` steps for constants `c`, `d` |
-| `cost allocations == 0` | Zero heap allocations |
-| `cost allocated_bytes <= n` | At most `n` bytes allocated |
-| `cost calls(visit) == items.length()` | Exact callback invocation count |
-| `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
-| `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
-
-```strat
-fn halvings(value: UInt64) -> UInt64
-  cost time O(log(value))
-{
-  var remaining = value
-  var count: UInt64 = 0
-  while remaining > 0
-    invariant count + remaining <= value
-    decreases remaining
-    cost time O(log(value) - log(remaining))
-  {
-    remaining = remaining / 2
-    count += 1
-  }
-  count
-}
-
-type Reader(text: String, position: UInt64)
-  invariant position <= text.length()
-
-fn Reader.skip_digits(mut self)
-  modifies self.position
-  ensures old(self.position) <= self.position
-  cost time O(self.position - old(self.position))
-{
-  while self.position < self.text.length() && self.text.byte(self.position).is_ascii_digit()
-    invariant old(self.position) <= self.position
-    cost time O(self.position - old(self.position))
-  {
-    self.position += 1
-  }
-}
-
-test "cost bounds" {
-  assert halvings(0) == 0 && halvings(12) == 4
-  var reader = Reader(text: "12ab", position: 0)
-  mut reader.skip_digits()
-  assert reader.position == 2
-}
-```
-
-#### Generic, callback, and amortized costs
-
-- **Type-parameter costs:** `Comparable[Element].time` and `Copyable[T].time`
-  (plus `allocations` and `allocated_bytes`) bound per-element operations in
-  generic code (such as `O(items.length() * Comparable[Element].time)`).
-- **Callback costs:** use `time(visit)`, `allocations(visit)`, or
-  `allocated_bytes(visit)` for a uniform bound, `cost time O(1) + total_time(visit)`
-  to separate local from delegated work, or `calls(visit, weight: fn(call) { ... })`
-  (reading `call.entry.<param>`, `call.exit.<param>`, and `call.result`) for
-  weighted call sums. Callback types may also state input-dependent costs such
-  as `(fn(inner: mut Cursor) cost time O(old(inner.remaining) - inner.remaining))`.
-- **Amortized costs:** `cost amortized time O(...)` accounts for potential
-  stored in `mut` and `own` values; callers observe it as an ordinary `O(...)`
-  bound (so calling `List.push` once per item satisfies plain
-  `cost time O(items.length())`). Mutually recursive functions can append a
-  literal phase to `decreases` (such as `decreases remaining, 1`) when handing
-  off between phases.
-
 ### Theorems, `proof` blocks, `by bit_vector`, and `by evaluation`
 
 - **`theorem`**: an erased lemma (`requires` assumptions, `ensures`
@@ -2367,6 +2284,89 @@ test "theorems, bit_vector, and evaluation" {
   assert square_below_four(3) == 9
 }
 ```
+
+### Cost bounds
+
+A `cost` clause proves resource bounds from the body and callees' `cost`
+clauses (every function called from a cost-bounded function must also state a
+`cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
+(smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
+`potential(value)`, and `time(callback)`.
+
+A function's `cost` clause reads state as `ensures` does: a `mut` parameter
+names its value at return, and `old(...)` names its value at entry. Without a
+loop `cost` clause, the prover multiplies the loop's iteration bound by a
+single-iteration bound; add a loop `cost` clause (stating cumulative cost so
+far) when that estimate is too loose (such as halving loops) or varies per
+iteration (nested loops over `visited`).
+
+| Clause | Guarantee |
+|---|---|
+| `cost time O(f)` | At most `c * f + d` steps for constants `c`, `d` |
+| `cost allocations == 0` | Zero heap allocations |
+| `cost allocated_bytes <= n` | At most `n` bytes allocated |
+| `cost calls(visit) == items.length()` | Exact callback invocation count |
+| `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
+| `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
+
+```strat
+fn halvings(value: UInt64) -> UInt64
+  cost time O(log(value))
+{
+  var remaining = value
+  var count: UInt64 = 0
+  while remaining > 0
+    invariant count + remaining <= value
+    decreases remaining
+    cost time O(log(value) - log(remaining))
+  {
+    remaining = remaining / 2
+    count += 1
+  }
+  count
+}
+
+type Reader(text: String, position: UInt64)
+  invariant position <= text.length()
+
+fn Reader.skip_digits(mut self)
+  modifies self.position
+  ensures old(self.position) <= self.position
+  cost time O(self.position - old(self.position))
+{
+  while self.position < self.text.length() && self.text.byte(self.position).is_ascii_digit()
+    invariant old(self.position) <= self.position
+    cost time O(self.position - old(self.position))
+  {
+    self.position += 1
+  }
+}
+
+test "cost bounds" {
+  assert halvings(0) == 0 && halvings(12) == 4
+  var reader = Reader(text: "12ab", position: 0)
+  mut reader.skip_digits()
+  assert reader.position == 2
+}
+```
+
+#### Generic, callback, and amortized costs
+
+- **Type-parameter costs:** `Comparable[Element].time` and `Copyable[T].time`
+  (plus `allocations` and `allocated_bytes`) bound per-element operations in
+  generic code (such as `O(items.length() * Comparable[Element].time)`).
+- **Callback costs:** use `time(visit)`, `allocations(visit)`, or
+  `allocated_bytes(visit)` for a uniform bound, `cost time O(1) + total_time(visit)`
+  to separate local from delegated work, or `calls(visit, weight: fn(call) { ... })`
+  (reading `call.entry.<param>`, `call.exit.<param>`, and `call.result`) for
+  weighted call sums. Callback types may also state input-dependent costs such
+  as `(fn(inner: mut Cursor) cost time O(old(inner.remaining) - inner.remaining))`.
+- **Amortized costs:** `cost amortized time O(...)` accounts for potential
+  stored in `mut` and `own` values; callers observe it as an ordinary `O(...)`
+  bound (so calling `List.push` once per item satisfies plain
+  `cost time O(items.length())`). Mutually recursive functions can append a
+  literal phase to `decreases` (such as `decreases remaining, 1`) when handing
+  off between phases.
 
 ## 12. Calling C
 
