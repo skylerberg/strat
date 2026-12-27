@@ -51,13 +51,10 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 ### Setup and commands
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
-and ARM64) and macOS (ARM64). It requires a C compiler for foreign code (`clang`
-or `cc`, override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`)
-on `PATH`. A program for Linux needs glibc 2.34 or later; systems with musl, such
-as Alpine, are not supported.
-The standard library still has C behind printing, files, and tasks, so a program
-that uses them needs a C compiler, and so does `strat test`. A program that only
-computes does not.
+and ARM64) and macOS (ARM64). It requires Z3 5.3.3 (`z3`, override with
+`STRAT_Z3`) on `PATH`, and a C compiler (`clang` or `cc`, override with
+`STRAT_CC`) for `strat test`, foreign code, and programs that use I/O or tasks.
+Linux binaries require glibc 2.34 or later.
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
@@ -121,8 +118,8 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 
 - `let` binds an immutable variable; `var` binds a mutable variable.
 - Values, functions, fields, and modules use lowercase identifiers
-  (`[a-z][a-z0-9_]*`). Use `lower_snake_case` by convention. Consecutive
-  and trailing underscores are valid, as in `user__name` and `match_`.
+  (`[a-z][a-z0-9_]*`), written in `lower_snake_case` by convention. Keywords
+  may also name fields, methods, and packages (such as `item.view`).
 - Types, variants, bounds, and capabilities use `UpperCamelCase`
   (`[A-Z][a-zA-Z0-9]*`).
 - A local binding shadows an earlier binding of the same name until the
@@ -183,10 +180,6 @@ type. An empty collection requires an expected type, as in
 | `Unit` | Single value `Unit`; the return type when `->` is omitted |
 | `Never` | Uninhabited type of diverging expressions (`return`, `break`, `continue`) |
 | `Array[Element, count]` | Fixed-size inline array; literal `[a, b, c]` when an array type is expected |
-
-Radix prefixes and decimal exponent markers accept either case. For example,
-`0XFF`, `0B1010`, `0O755`, and `1E9` have the same values as `0xff`, `0b1010`,
-`0o755`, and `1e9`.
 
 **Integer types never convert implicitly.** Use `standard.numbers.integers`
 for conversions. `from_integer` requires a proof that the value fits or the
@@ -271,20 +264,6 @@ test "overflow handling" {
 - **Arithmetic in contracts is exact** (`Integer`), so `left + right <= UInt8.maximum`
   cannot itself overflow.
 
-### Names
-
-`public` and `use` introduce declarations and imports at the top level.
-Inside a function, both are ordinary names. `concurrent` introduces a block
-or a `for` loop. `forall` and `exists` introduce quantifiers before a binder.
-For example, `exists(item)` calls a function and `exists item in items => item.valid`
-quantifies over a collection.
-
-A lowercase keyword can name a field or method, as in `item.view` and
-`pattern.match(text)`. Use an explicit label in a pattern to bind a field
-to a different name, as in `let (view: contents) = item`. A keyword can also
-name a package, as in `use match` and `match.one()`. Use an import alias when
-the name already denotes a value, as in `use true as flags`.
-
 ### Functions and control flow
 
 - A call supplies every argument in parameter order. Arguments evaluate from
@@ -355,23 +334,14 @@ can require `Plain` or `Copyable` when it needs to copy a value.
   containing them). Write `copy value` to copy one explicitly.
 - **Non-`Copyable`**: unique resources such as open file handles.
 
-The prefix in `copy item.name` copies the field. Use `(copy item).name` to
-copy the record first. A call such as `copy(item)` with no intervening space
-calls a function named `copy`.
-
-Use `==` and `!=` for equality. Import `standard.ordering` and
-`standard.hashing` for the following functions. Use `ordering.compare(a, b)` for three-way
-comparison, `ordering.min(a, b)`, `ordering.max(a, b)`, and
-`ordering.clamp(value, low, high)` for selection, and `hashing.hash(value, state)`
-for hashing. Proofs use `hashing.encoding(value)`. A method declared on
-the carrier can use any of these names without changing these operations.
+The prefix in `copy item.name` copies the field; use `(copy item).name` to
+copy the record first.
 
 Storing a value in a `var`, an `own` parameter, a record field, a collection
 element, or a return value requires ownership. A temporary such as a literal
-or call result already provides an owned value. A field of a fresh owned
-record can transfer its value directly. For a non-`Plain` place (a
-variable, field, or element), write `own` to move the value or `copy` to
-copy it.
+or call result already provides an owned value, and a field of a fresh owned
+record transfers directly. For a non-`Plain` place (a variable, field, or
+element), write `own` to move the value or `copy` to copy it.
 
 ```strat
 fn collect_names(first: own String, second: own String) -> List[String] {
@@ -487,22 +457,19 @@ or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
 - **Using a mutable borrow:** mutate the result directly or bind it with `let`
   (such as `let Some(entry) = mut map.get_mut(key) else { return }`). The
   borrowed owner stays exclusively locked until the borrow's last use.
-- **Sources:** callers must treat every eligible mutable input as a possible
-  source of the result. A `views` clause narrows the sources. A method with
-  `views self` can update a separate counter without keeping the counter
-  borrowed through the result.
 - **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
-  or `mut` parameter, and cannot escape its owner.
-- **Slice length:** a mutable borrow of a slice permits element changes.
-  Reborrowing the slice or binding it in a pattern preserves its length.
-  A function returning `mut List[T]` can return a slice. With an explicit
-  `views self.items` clause, the mutable result must borrow the named
-  field itself on every return. The caller inherits the field's original
-  restrictions. The clause `views in self.items` instead selects borrows
-  carried inside the field. Omit the clause to allow a mutable subrange.
-  A shared result needs only a lifetime bound, so `views self.items`
-  permits shared subranges. The `modifies` clause describes writes.
-  An inner list in a slice of lists can grow.
+  or `mut` parameter, and cannot escape its owner. A mutable borrow of a slice
+  permits element changes without changing its length; an inner list in a slice
+  of lists can still grow.
+- **Narrowing borrow sources with `views`:** by default, a returned view or
+  mutable borrow is treated as borrowing every eligible input parameter. A
+  `views` clause narrows the sources:
+  - `views self` or `views self.items` restricts the result to that parameter
+    or field, leaving other parameters or fields unborrowed across the call.
+    For a mutable result, `views self.items` requires every return to borrow
+    that field directly rather than a subrange.
+  - `views in source` restricts the result to borrows carried inside `source`.
+  - `views nothing` states that the result borrows no parameter or capture.
 - **Postconditions:** in `ensures`, `result` is the initial value of the
   borrowed place, `final(result)` is its value when the borrow ends, and `self`
   is the owner's state after the borrow ends.
@@ -565,28 +532,17 @@ test "moving out of places and scrutinees" {
   `name: name` (`Rectangle(width, height)`), and single-field records
   (newtypes) may omit the label (`UserId(7)`).
 - **Updating and destructuring:** `frame with (width: 60)` produces a copy with
-  updated fields. Each label names a direct field. To replace a nested field,
-  write `mark with (point: mark.point with (x: 4))`. Dotted labels such as
-  `point.x:` are no longer accepted. The base evaluates once before the
-  replacements, which evaluate in source order. When grouping replacements
-  into an inner update, bind effectful expressions in their original order.
-  The pattern `let (width, height) = frame` destructures by field name.
+  updated fields; for a nested record, nest `with`
+  (`mark with (point: mark.point with (x: 4))`). The base evaluates once before
+  the replacement expressions, which evaluate in source order. The pattern
+  `let (width, height) = frame` destructures a record by field name.
 - **Type constants and defaults:** a type can own named constants such as
   `Config.quiet`, or a conventional `default()` constructor (combine with
   `with`, as in `Config.default() with (verbose: true)`).
 - **Tuples** group values by position. A pair such as `(2, true)` has
-  type `(Int64, Bool)`. Tuple patterns require parentheses.
-  `let (number, flag) = pair` binds the components in order. Use `_` to
-  discard a component. A parenthesized pattern on a record selects fields
-  by name.
-
-To migrate a `tuple type` declaration with named fields or an invariant,
-remove `tuple` and label the arguments and patterns. For positional data,
-replace `core.Pair[A, B]`, `core.Indexed[B]` and `map.Entry[A, B]` with
-`(A, B)`, `(UInt64, B)` and `(A, B)` respectively. Check the order of
-same-typed components. A tuple has no field names to check for swaps.
-Reflection sees a tuple as `Tuple`. A tree encoder writes it as a list,
-which can change the format of stored data.
+  type `(Int64, Bool)`. Tuple patterns require parentheses:
+  `let (number, flag) = pair` binds the components in order, and `_` discards a
+  component.
 
 ### Type invariants
 
@@ -726,7 +682,6 @@ test "sum types and Option" {
 | `Some(v)`, `Move(x, y)` | Variant, binding fields by name (`Move(x: col, ..)` renames / skips) |
 | `Move as movement` | The whole `Move` variant, binding `movement` with its variant type |
 | `(x, y)` | Record fields by name or tuple elements by position |
-| `low, high` | Tuple elements by position in a binding or loop |
 | `http.ok`, `Config.quiet` | Constant, qualified by its module or type |
 | `pattern if cond` | Pattern when guard holds |
 
@@ -815,9 +770,8 @@ name, as in `Message.at_origin(movement)`.
   variants of the same sum; a `match` on a union needs to cover only those
   variants.
 - **Binding a variant:** `Move as movement` binds the whole value as
-  `Message.Move`. Only a bare variant name can precede `as`. The pattern can
-  nest inside another pattern, as in `Some(Move as movement)`. A match
-  guard can use the binding, as in `Move as movement if movement.x > 0`.
+  `Message.Move` and may nest inside another pattern or precede a guard
+  (such as `Some(Move as movement)` or `Move as movement if movement.x > 0`).
 
 ```strat
 type Message =
@@ -910,21 +864,13 @@ callers as long as its signature holds.
 - `requires P`: precondition proven at every call site.
 - `ensures Q`: postcondition proven at every return; `result` names the return
   value, and `old(expr)` names an expression's entry value.
-- Parameters can shadow `result` and `final` in a contract. Functions and
-  theorems in the same module can shadow `old` and `identical`. Choose a
-  different name when the contract needs the corresponding operator or value.
-- A function or function type can list the places it may change through
-  `mut` parameters in one or more `modifies` clauses. These places include
-  `mut self` and proof fields. Without a list of modified places, the
-  function may change any part of every `mut` parameter.
-  The clauses `modifies self` and `modifies buffer[..]` mean the same as
-  `modifies self, buffer[..]`. Both forms permit changes to the whole
-  receiver and the elements of `buffer`. The length of `buffer` and every
-  other parameter stay unchanged. A field path such as `self.count` permits
-  changes only to that field and its contents. The function may still read
-  unlisted places. Callers can keep views of those places live across the
-  call and rely on their entry values in proofs. The compiler rejects
-  duplicate or overlapping places even when they appear in separate clauses.
+- `modifies`: lists the places a function may change through `mut` parameters
+  (multiple `modifies` clauses combine). Without `modifies`, a function may
+  change any part of every `mut` parameter. A field path such as `self.count`
+  restricts mutation to that field and its contents, and `buffer[..]` permits
+  changing elements without changing length. Callers can keep views of unlisted
+  places live across the call and rely on their entry values in proofs. Listed
+  places must be disjoint.
 
 State what callers need in `ensures` rather than mirroring the body.
 
@@ -1101,17 +1047,12 @@ checking because `power` could be `0`.
   The report counts the passing tests and details each failing test.
   `--verbose` (`-v`) also lists the passing tests with their times.
   Default per-test time limit is 10 seconds (configurable under `[test]`).
-- **`todo`** stands for an expression whose type the context supplies.
-  A function signature gives `fn read() -> Int64 { todo }` its result type.
-  An annotation makes `let x: Int64 = todo` valid. The compiler rejects
-  `var x = todo` because the initializer must determine the variable's type.
-  Use an empty record such as `type Database()` for a placeholder type.
-  The `hole` lint of `strat-lint` reports the expected type and bindings in
-  scope for a value, or the goal and assumptions for a proof.
-  Tests reaching a `todo` report *incomplete*. A constant
-  whose value reaches a `todo` behaves like a function with one: `strat run`
-  and `strat build --dev` build the program, which stops at the `todo` only
-  when it uses the constant. `strat build` rejects any program whose `main`
+- **`todo`** stands for an unimplemented expression whose type is determined by
+  context (such as a function return type or a `let x: Int64 = todo`
+  annotation). The `hole` lint of `strat-lint` reports the expected type and
+  bindings in scope, or the goal and assumptions in a proof. Tests reaching a
+  `todo` report *incomplete*, `strat run` and `strat build --dev` halt only if
+  execution reaches one, and `strat build` rejects any program whose `main`
   reaches a `todo` (including inside a `proof` or `theorem`).
 - **`debug.echo(text)`** of `standard.debug` prints a text with the source
   location of the call. It is a [sink](#sinks), so any function can call it.
@@ -1208,60 +1149,16 @@ test "panic helpers" can panic {
 
 ### Capabilities and `provide`
 
-A capability names one operation, such as `time.now`, or is a marker without
-an operation, such as `run_forever`. A function declares the capabilities that
-it needs with `can`, and each caller must have them too, up to `main`. A call of
-an operation is an ordinary call: `time.now()`. `main` receives real runtime
-implementations for its declared capabilities.
+A capability names an operation, such as `time.now`, or a marker without an
+operation, such as `run_forever`. A function declares the capabilities it needs
+with one or more `can` clauses (where `unless` applies only to the preceding
+capability), and every caller must supply them up to `main`. Calling a
+capability operation uses ordinary call syntax (`time.now()`). `main` receives
+real runtime implementations for its declared capabilities.
 
-Functions and function types can declare several `can` clauses. Each `unless`
-applies only to the preceding capability. For example, the following clauses
-mean `can random.next, panic unless bound > 0`. The caller always needs
-`random.next` and can omit `panic` when it proves `bound > 0`.
-
-```text
-can random.next
-can panic unless bound > 0
-```
-
-Tests and test groups can also split their capability lists across `can` clauses.
-
-A *capability set* such as `files.Read` abbreviates a list of capabilities. It
-is transparent: `can files.Read` and `can` with every member of the set mean the
-same. Declare a set for brevity, or only the operations that a function
-performs. Only `panic` and `run_forever` are in scope everywhere. Import the
-module of any other capability, as for a function.
-
-Tests supply fakes via `provide time.Clock from clock { body }`. A set or a
-parenthesized list, such as `(files.All, streams.Handles) from mut disk`,
-evaluates the implementation once and borrows it once. Separate the
-implementations with commas. An inner `provide` of one operation leaves the
-others of an outer set in place. Only the selected operations determine the
-required access and the capabilities the enclosing scope must supply through the
-`can` clauses of their methods. Implementing `tasks.Run` on the same type does
-not grant a method access to `tasks.Run`.
-
-An operation can declare `can` as well. The caller of the operation supplies
-that capability. The scope of the `provide` supplies a capability that the
-implementing method declares, also where the operation declares it too. An
-implementation with a `mut self` method cannot provide an operation that uses a
-capability of its caller, because that capability could reach the implementation
-again.
-
-A `provide` block holds each implementation for the entire block. A named
-implementation is borrowed for reading, `mut` borrows it exclusively, and
-`own` transfers the value into the block. A temporary implementation also
-retains every view and mutable borrow it holds. All implementations must be
-safe to use together, even when a nested call uses them implicitly.
-
-A capability method cannot return a view into its implementation or store
-one in a caller's argument. This includes views the implementation holds.
-The method can store an owned copy of an argument in the implementation.
-It cannot retain a dependency on the argument there.
-
-A capability method that omits `modifies` or `views` inherits the clause of the
-operation that it implements. A clause of its own can only narrow the
-operation's clause.
+A *capability set* such as `files.Read` abbreviates a list of capabilities and
+is interchangeable with listing its members. Only `panic` and `run_forever` are
+always in scope; import the module of any other capability as for a function.
 
 | Capability | Purpose | Test fake |
 |---|---|---|
@@ -1278,13 +1175,12 @@ operation's clause.
 | `panic` | Crashing the process | None (uncatchable) |
 | `run_forever` | Unproven termination | None |
 
-The set `time.Clock` joins `time.Read` and `time.sleep`. The sets `console.All`,
-`files.All`, `network.All` and `processes.All` hold every capability
-of their module.
-
+`time.Clock` combines `time.Read` and `time.sleep`; `console.All`, `files.All`,
+`network.All`, and `processes.All` hold every capability of their module.
 `simulation.World` deterministically simulates files, networking, processes,
-and clocks from a seed. Standard input in tests is empty unless a
-`CapturedConsole` supplies input.
+and clocks from a seed.
+
+Tests and callers supply implementations with `provide`:
 
 ```strat
 use standard.console
@@ -1319,6 +1215,22 @@ test "providing fakes" {
   assert (provide time.Clock from clock { stamp("started") }) == "1700000000 started"
 }
 ```
+
+- **Borrowing implementations:** a `provide` block holds each implementation for
+  its entire scope—borrowing a binding for reading, borrowing exclusively with
+  `mut`, or taking ownership with `own`. Provide multiple sets from one value
+  with a parenthesized list such as `(files.All, streams.Handles) from mut disk`,
+  and separate distinct implementations with commas. An inner `provide` of one
+  operation leaves the other operations of an outer set in place.
+- **Nested capabilities:** the enclosing scope of `provide` supplies any
+  capabilities declared by the implementing methods; callers of an operation
+  supply any capabilities declared by the operation itself. An implementation
+  with a `mut self` method cannot provide an operation that takes a capability
+  from its caller, preventing reentrant mutable borrows.
+- **View restrictions:** a capability method cannot return a view into its
+  implementation or store a view from an argument in the implementation. A
+  capability method that omits `modifies` or `views` inherits the operation's
+  clause, and an explicit clause may only narrow it.
 
 ### Handles
 
@@ -1510,14 +1422,10 @@ writes records only if `main` provides the sink:
   implementations in the file that declares the type. Methods on variants
   and refinements belong to the carrier's file. A separate file can declare
   a refinement, but only the carrier's file can add methods.
-- **Imports (`use`)** can appear anywhere at the top level and apply to the
-  entire file. `strat-format` groups imports before the definitions in their
-  original order. `use geometry.measure` introduces
-  `measure` as a module name. `use geometry.measure as distance` introduces
-  `distance` instead. In `distance.manhattan()`, the import takes precedence
-  over a module-level value named `distance`. A bare `distance()` still calls
-  the function. Local variables shadow imports. Two imports in one file
-  cannot introduce the same name. Modules in a package may import cyclically.
+- **Imports (`use`)** apply to the entire file. `use geometry.measure` brings
+  `measure` into scope, and `use geometry.measure as distance` binds it as
+  `distance`. Two imports in one file cannot introduce the same name. Modules
+  in a package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
   `String`, `ExitCode`, core bounds (`Comparable`, `Copyable`, `Plain`), and standard capabilities are always
   in scope and cannot be redefined. Other types and bounds (`core.Range`,
@@ -1597,10 +1505,9 @@ panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 | `for (index, item) in items.enumerate()` | Tuple of index and view |
 | `for item in items.reversed()` | Reverse order |
 
-A temporary list lives until the loop exits. A view into its storage cannot
-escape the loop. To consume the result of a method call, bind it to a local
-and use `for item in own items`, or write `for item in own (source.items())`.
-In `own source.items()`, the `own` applies to the receiver.
+A temporary list lives until the loop exits, and a view into its storage cannot
+escape the loop. Use `for item in own (source.items())` when consuming a method
+result so `own` applies to the result rather than the receiver.
 
 `List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`,
 `any`, and `all`. A callback passed to `map`/`filter` knows only that its
@@ -1712,10 +1619,9 @@ test "tagged templates" {
   requires proof of membership, and `get` returns `Option[view Value]`.
 - **In-place updates:** `get_mut` returns `Option[mut Value]`, `get_or_insert`
   returns `mut Value`, and `update` mutates an entry through a callback.
-- **Iteration** over a `Map` or `SortedMap` yields `(Key, Value)` pairs.
-  `for (key, value) in map` borrows the entries. `for (key, value) in own map`
-  consumes them. The first binding always receives the key, even if
-  named `value`. Use `keys()` or `values()` to iterate one side.
+- **Iteration** over a `Map` or `SortedMap` yields `(Key, Value)` pairs:
+  `for (key, value) in map` borrows entries, `for (key, value) in own map`
+  consumes them, and `keys()` or `values()` iterates one side.
 - **Sets and other collections:** set literals use `[1, 2]` when a `Set` type
   is expected. `Map` and `Set` do not implement `Comparable`;
   compare two `Map`s with `has_equal_entries` and two `Set`s with
@@ -1838,11 +1744,11 @@ numerical order matters. Pass `compare` to `sort_by` instead.
 A `Decimal`, a `Deque`, or a `Heap` is a poor key of a map, because two keys with
 the same value can be unequal.
 
-Method lookup uses the carrier type’s namespace. Bounds constrain type
-arguments and never add methods. For example, import `standard.numbers.signed`
-and call `signed.absolute(x)` for a signed integer. For a floating-point
-value, import `standard.numbers.float_math` and call `float_math.absolute(x)`.
-Defining a method named `equal` leaves the meaning of `==` unchanged.
+Method lookup uses the carrier type's namespace; bounds constrain type
+arguments and never add methods. Use `standard.ordering` for `compare`, `min`,
+`max`, and `clamp`, `standard.hashing` for `hash` (and proof-only `encoding`),
+`standard.numbers.signed` for `signed.absolute`, and
+`standard.numbers.float_math` for `float_math.absolute`.
 
 String interpolation accepts `String` and primitive values. Custom types
 format themselves through ordinary methods.
@@ -1851,33 +1757,37 @@ format themselves through ordinary methods.
 
 | Bound | Operations | How a type satisfies the bound |
 |---|---|---|
-| `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp`, `hash`, proof-only `encoding`, map keys and set elements | Structural equality, ordering, and hashing |
+| `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `ordering.compare`, `min`, `max`, `clamp`, `hashing.hash`, map keys and set elements | Structural equality, ordering, and hashing |
 | `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
-| `Constructible` | Initialize fields, elements or a base with `construct` | Each field, each element, or the base, is constructible and construction can check the invariants |
+| `Constructible` | Initialize fields, elements, or a base with `construct` | Each field, each element, or the base is constructible and construction can check the invariants |
+
+The compiler infers `Copyable`, `Plain`, `Storable`, `Comparable`,
+`Decomposable`, and `Constructible` from a type's runtime fields.
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
 `Float64`, `Integer`, and type parameters bounded by `FixedWidthInteger`,
 `SignedInteger`, `UnsignedInteger`, or `FloatingPoint`).
 
+### SIMD vectors
+
 The bound `simd.Lane` of `standard.simd` holds for the ten fixed-width numeric
-types, `Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, and `Float64`. Each of the
-four numeric bounds implies `simd.Lane`. `sizeof` accepts a type parameter
-with any of the five.
+types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, and `Float64`), and is
+implied by the four numeric bounds. `sizeof` accepts a type parameter with any
+of the five.
 
-`simd.Vector128[Element]` holds 16 bytes of lanes, so it has
-`16 / sizeof(Element)` of them. An operation applies to each lane, and its
-bound says which elements have it: integers wrap, unsigned integers shift, and
-floats add and multiply. A comparison returns a `simd.Mask128[Element]`, which
-holds a `Bool` for each lane. `bits` returns the mask as an integer with the
-first lane in the lowest bit, and `select` takes each lane from one of two
-vectors. `lane(index)` reads one lane of a vector.
+`simd.Vector128[Element]` holds 16 bytes of lanes (`16 / sizeof(Element)`
+lanes). Each operation applies lane-wise according to `Element`: integers wrap,
+unsigned integers shift, and floats add and multiply. Comparisons return a
+`simd.Mask128[Element]` (`Bool` per lane), with `bits` packing the mask into an
+integer (first lane in the lowest bit), `select` choosing per lane from two
+vectors, and `lane(index)` reading one lane.
 
-`compare_ieee_equal` and `compare_ieee_less` compare lanes of floats as IEEE 754
-does, so a NaN is neither equal to a number nor less than one. `minimum` returns
-the lane of `other` where it is less than the lane of `self`, and `maximum`
-returns it where the lane of `self` is less. Each returns the lane of `self`
-otherwise: beside a NaN, and between two zeros.
+`compare_ieee_equal` and `compare_ieee_less` compare float lanes per IEEE 754
+(a NaN is neither equal to nor less than a number). `minimum` and `maximum`
+return the lane of `other` where it is strictly less or greater than `self`,
+and the lane of `self` otherwise (including beside a NaN or between signed
+zeros).
 
 ```strat
 use standard.simd
@@ -1890,19 +1800,17 @@ fn find_tag(tags: List[UInt8], offset: UInt64, tag: UInt8) -> UInt64
 }
 ```
 
-The compiler infers `Copyable`, `Plain`, and `Storable` from runtime fields.
+### Reflection and codecs
 
-Reflection visits the runtime fields of opaque types across package boundaries.
-Opacity does not keep field names or values secret. Reflected construction
-checks the declared runtime invariants in every package.
+`reflect` inspects a type's structure at compile time, and `construct` builds a
+value from its parts while checking declared runtime invariants. Reflection
+visits the runtime fields of opaque types across package boundaries.
 
-A named refinement has an arm of its own, `Refinement(base)`. Neither the arm of
-its base nor the arm of a union selects it. `base.Type` is the type that the
-refinement refines, and `base.get(value)` widens a value to it. `construct`
-initializes the base, checks the runtime invariant, and yields `None` when the
-invariant fails. The base of a refinement of a refinement is the inner
-refinement, so each layer checks its own invariant. A type that only names a
-variant union is a refinement of that union without an invariant.
+A named refinement matches its own arm, `Refinement(base)`, where `base.Type`
+is the refined type and `base.get(value)` widens to it. `construct` initializes
+the base, checks the runtime invariant, and yields `None` when it fails. A
+refinement of a refinement unwraps one layer at a time, and a type that only
+names a variant union is a refinement of that union without an invariant.
 
 ```strat
 type Percent: UInt8
@@ -2037,69 +1945,16 @@ test "cent amounts support addition and structural ordering" {
 
 ### Lambdas and function types
 
-- `fn(x) { expr }` writes a lambda.
-- Parameter types flow outside-in from the call site; standalone lambdas must
-  annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
-  inferred from the body.
-- A repeatable function can satisfy a `fn once` parameter. Invoking a
-  `fn once` value consumes it. The value is neither `Plain` nor
-  `Copyable`. Pass an existing one-shot value with `own` when forwarding
-  it to an owner. A borrowed one-shot function cannot be invoked.
-- Write `fn() own item { own item }` to transfer an item into a closure.
-  Creation acquires the binding like an `own` argument. An owned
-  capture makes the closure one-shot unless a repeatable function type
-  is expected. Discarding a one-shot closure drops its owned captures.
-  Invocation transfers them to the body, which can return an owned value
-  or a view it carries. A view into the capture's own storage cannot escape.
-  List owned bindings before `modifies`.
-- A repeatable function type lets the closure retain its owned fields
-  between calls. For example, `let length: fn() -> UInt64 = fn() own text { text.length() }`
-  keeps the string until the owner drops the closure. An invocation
-  can read those fields and update a captured `var`. The latter requires
-  `modifies captures`. A call cannot move out of a private field or
-  return a view into its storage.
-- Both function types have unique ownership. Neither satisfies `Plain`
-  or `Copyable`. Passing a repeatable function to a read parameter
-  borrows it. Move it with `own` to transfer ownership. Converting a
-  repeatable binding to a one-shot callback borrows the owner through
-  invocation or discard. To transfer ownership instead, use a one-shot
-  lambda with an explicit `own` capture.
-- A closure can outlive the call that created it when it owns
-  every runtime capture. A view carried by an owned capture still
-  borrows its original referent. Returning a capturing closure allocates
-  its environment once. A loop that retains jobs across iterations
-  allocates a distinct environment for each live job. A scoped job
-  whose storage can be reused needs no heap allocation for its environment.
-- Other captures are **read-only** unless the lambda lists them in `modifies`, as in
-  `fn(item) modifies total { total += item }`. A lambda can split its list
-  of modified captures across several `modifies` clauses. The function type
-  records this effect with `modifies captures`. Calling an alias has the same
-  effect. Concurrent calls must have compatible accesses to their captures.
-  Invoking a callback can modify its environment while leaving the callback
-  binding unchanged. A lambda cannot
-  write a place while another capture holds a live view of it, including a
-  view carried by another function. A lambda parameter may be `mut`
-  when the expected function type allows it.
-- A read-only capture borrows only the fields that the lambda's body reads. The
-  other fields of the variable can be moved or mutated while the lambda is in
-  use, as `Readings.trim` does below. Reading an element borrows its whole
-  collection, and matching a value borrows the whole value.
-- A result can borrow the callback's captures. A live view prevents
-  mutation of its source. A live mutable borrow excludes other accesses.
-  Two callback parameters can refer to the same captures. After the last
-  use of a result, the callback can use those resources again.
-  An explicit `views` clause on a function type limits the result to the
-  listed inputs and static storage. Use `views nothing` when results
-  must remain independent of both arguments and captures.
-- Capabilities are inferred from the lambda body. `return` and `?` exit the
-  lambda, not the enclosing function; `break`/`continue` cannot target outer
-  loops.
-- Clauses on function types go inside parentheses; a function type with no
-  `can` accepts only pure terminating functions. Named functions pass as
-  values wherever their signature fits.
-- A function type may name its parameters, as in `fn(index: UInt64) -> Bool`.
-  Its clauses refer to parameters by name, and the names are not part of the
-  type.
+`fn(x) { expr }` writes a lambda. Parameter types flow outside-in from the call
+site, and return types are inferred from the body; standalone lambdas annotate
+their parameters (`let halve = fn(x: Int64) { x / 2 }`). Capabilities are
+inferred from the body. `return` and `?` exit the lambda, not the enclosing
+function, and `break`/`continue` cannot target outer loops.
+
+Named functions pass as values wherever their signature fits. Clauses on a
+function type go inside parentheses, and a function type with no `can` accepts
+only pure, terminating functions. A function type may name its parameters (such
+as `fn(index: UInt64) -> Bool`) so its clauses can refer to them.
 
 | Function type | Accepts |
 |---|---|
@@ -2107,7 +1962,8 @@ test "cent amounts support addition and structural ordering" {
 | `(fn(String) can console.Write)` | Function that can write to the console |
 | `(fn(String) can run_forever)` | Potentially diverging function |
 | `(fn(Item) can Granted)` | Callback with polymorphic capabilities |
-| `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
+| `(fn(Item) modifies captures)` | Callback that may modify captured variables |
+| `fn once() -> String` | One-shot function consumed on invocation |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
 
@@ -2124,6 +1980,39 @@ test "a lambda reads one field while the call mutates another" {
   assert readings.values == [1, 2]
 }
 ```
+
+#### Captures and ownership
+
+Function values have unique ownership (neither `Plain` nor `Copyable`). Passing
+a repeatable function to a read parameter borrows it; move it with `own` to
+transfer ownership.
+
+- **Read-only captures:** captures are read-only by default and borrow only the
+  fields the lambda body reads, leaving sibling fields free to move or mutate
+  (as in `Readings.trim` above). Reading an element borrows the whole
+  collection, and matching borrows the whole value.
+- **Mutable captures (`modifies`):** list modified captures in one or more
+  `modifies` clauses, such as `fn(item) modifies total { total += item }`. The
+  function type records this as `modifies captures`. A lambda cannot write a
+  place while another capture holds a live view of it. A lambda parameter may
+  be `mut` when the expected function type allows it.
+- **Owned captures and `fn once`:** write `fn() own item { own item }` (before
+  any `modifies` clause) to move bindings into a closure. A closure with owned
+  captures is `fn once` by default—invoking it consumes it and transfers the
+  captures to the body, and discarding it drops them. A repeatable function
+  also satisfies a `fn once` parameter (borrowing the repeatable binding until
+  invocation or discard). When a repeatable function type is expected
+  (`let length: fn() -> UInt64 = fn() own text { text.length() }`), the closure
+  retains its owned captures across calls: each call may read them (or mutate a
+  captured `var` with `modifies captures`), but cannot move out of them or
+  return a view into them.
+- **Views and escaping:** a closure carries the borrow dependencies of its
+  captures and can outlive its enclosing call when it owns every runtime
+  capture (a view carried inside an owned capture still borrows its referent).
+  A callback result may borrow the callback's captures until the result's last
+  use; use an explicit `views` clause (such as `views nothing` or
+  `views in callback`) on a function type or return signature to bound those
+  dependencies.
 
 ### Capability parameters and callback contracts
 
@@ -2335,11 +2224,7 @@ test "a window draws each event until it closes" can panic, run_forever {
 
 ### Specifications
 
-Clauses, invariants, and proofs use Strat's specification language.
-In specifications, the built-in functions `log`, `power`, and `potential` take
-precedence over module declarations. Local bindings still take precedence
-over these functions except in the callee position of a cost bound.
-Executable code resolves these names as ordinary values.
+Clauses, invariants, and proofs use Strat's specification language:
 
 | Form | Meaning |
 |---|---|
@@ -2432,27 +2317,17 @@ test "proof functions" {
 ### Cost bounds
 
 A `cost` clause proves resource bounds from the body and callees' `cost`
-clauses (any function called from a cost-bounded function must also state a
+clauses (every function called from a cost-bounded function must also state a
 `cost` clause). Bounds may use parameters, fields, pure methods, `log(n)`
 (smallest integer >= log₂(n + 1), with `log(0) == 0`), `power(base, exp)`,
 `potential(value)`, and `time(callback)`.
 
-An operation on a type parameter can have a variable cost. In a cost bound,
-`Comparable[Element].time` bounds the time for one structural equality,
-ordering, or hash operation. For example, a linear search has time bound
-`O(items.length() * Comparable[Element].time)`. The caller can omit the
-comparison factor when the element type has constant-time comparison.
-
-`Copyable[T].time` bounds the time for one copy. Each bound also supports
-`allocations` and `allocated_bytes` for the corresponding resource. A
-callback parameter uses `time(visit)`, `allocations(visit)`, or
-`allocated_bytes(visit)`.
-
-A function's `cost` clause reads state as its `ensures` clauses do: a `mut`
-parameter names its value at return, and `old(...)` names its value at entry.
-A function that advances a `mut` cursor can bound its cost by how far it
-advanced, as `Reader.skip_digits` does below, and each call is charged with
-its arguments' values after the call.
+A function's `cost` clause reads state as `ensures` does: a `mut` parameter
+names its value at return, and `old(...)` names its value at entry. Without a
+loop `cost` clause, the prover multiplies the loop's iteration bound by a
+single-iteration bound; add a loop `cost` clause (stating cumulative cost so
+far) when that estimate is too loose (such as halving loops) or varies per
+iteration (nested loops over `visited`).
 
 | Clause | Guarantee |
 |---|---|
@@ -2462,74 +2337,6 @@ its arguments' values after the call.
 | `cost calls(visit) == items.length()` | Exact callback invocation count |
 | `cost calls(visit, weight: fn(call) { call.entry.child }) <= size - 1` | Upper bound on the sum of child sizes |
 | `cost amortized time O(1)` | Amortized bound on a type declaring `cost potential` (such as `List.push`), or a function with a `mut`/`own` parameter of such a type |
-
-Allocations are counted in the source, for the values of the program: an owned
-text literal that is not empty is one allocation, and a literal that is only
-read is none. The same holds for the reflected name of a type or a member. The
-records that a scheduler keeps for its tasks are not counted.
-
-A weighted invocation count sums an integer expression over calls to a
-callback. The verifier proves the expression nonnegative at each invocation.
-The parameter names come from the callback type. For a parameter named
-`inner`, use `call.entry.inner` for the input and `call.exit.inner` for
-the value at return. An `own` parameter has only an entry value.
-Use `call.result` for the return value, including an error result.
-The weight can be zero. Every invocation still contributes one to
-`calls(visit)`. The compiler erases the weight and its argument.
-
-A function can separate local time from delegated time. For example,
-`cost time O(1) + total_time(visit)` bounds local work by a constant.
-Each invocation of `visit` contributes its inclusive time once. A second
-`+ total_time(other)` accounts for a second parameter. The same function
-can occupy both positions. A wrapper can forward a parameter and its
-time to another combinator.
-
-For recursive calls, pair the local time bound with an invocation count
-and a weighted count. If the recursive bound is `A * child + B`, two
-calls whose child sizes sum to at most `size - 1` contribute at most
-`A * (size - 1) + 2 * B`. The prover keeps the recursive coefficient
-and charges the additive constant for each call. The
-[recursive traversal](integration-tests/prover/cost/delegated_recursive_siblings.strat)
-uses this rule.
-
-A function type can require several cost bounds. The argument must imply
-each bound on the same resource. For example, `cost allocations == 1`
-implies `cost allocations <= 2`, and either implies `cost allocations O(1)`.
-The argument may guarantee additional bounds.
-
-A callback parameter can state a cost in terms of its own arguments,
-its result, and enclosing parameters. For example,
-`(fn(inner: mut Cursor) cost time O(old(inner.remaining) - inner.remaining))`
-charges each invocation for the input it consumes. The prover checks the
-bound when you supply a named function, a lambda, or another callback.
-Use `time(visit)` when one uniform bound suffices for every call.
-Function types outside a parameter declaration require literal bounds.
-When you use a higher-order function as a value, its type must preserve
-the cost guarantees its callbacks need.
-
-A callback of type `(fn(mut Meter) cost amortized time O(1))` can spend
-potential stored in the meter. A plain time bound satisfies the corresponding
-amortized requirement. An amortized bound alone cannot satisfy a plain
-requirement. Named functions and lambdas use the same accounting. The
-prover adds the potential of mutable and owned inputs to the budget and
-charges the potential of mutable outputs and the returned value at exit.
-
-Mutually recursive functions can use a final integer literal in `decreases`
-to distinguish phases of a traversal. For example, a parser with
-`decreases remaining, 1` can call a parser with `decreases remaining, 0`
-before consuming a token. For amortized time bounds, the prover adds the
-phase to the function's constant budget and charges the callee's phase at
-each recursive call. The call back to phase 1 must pay for the increase,
-for example by consuming a token and spending its potential.
-
-Without a loop `cost` clause, the prover multiplies the loop's iteration bound
-by a single-iteration bound. Add a loop `cost` clause (stating cumulative cost
-so far, verified on entry, per iteration, and on exit) when that estimate is
-too loose (such as halving loops) or varies per iteration (nested loops over
-`visited`). A loop whose iterations spend or deposit potential on values it
-modifies can declare `cost amortized time O(...)`. Callers count an
-amortized bound as an ordinary `O(...)` bound. A function that calls
-`List.push` once per item states plain `cost time O(items.length())`.
 
 ```strat
 fn halvings(value: UInt64) -> UInt64
@@ -2571,6 +2378,40 @@ test "cost bounds" {
   assert reader.position == 2
 }
 ```
+
+#### Generic, callback, and amortized costs
+
+- **Type-parameter costs:** `Comparable[Element].time` bounds one structural
+  equality, ordering, or hash operation (for example,
+  `O(items.length() * Comparable[Element].time)` for linear search), and
+  `Copyable[T].time` bounds one copy. Both also support `allocations` and
+  `allocated_bytes`. Callers may omit the factor when the concrete type has
+  constant-time operations.
+- **Allocation counting:** allocations are counted in source values: a non-empty
+  owned string literal is one allocation, a borrowed literal is none, and task
+  scheduler records are not counted.
+- **Callback and delegated costs:** a function type may require several cost
+  bounds on the same resource (stronger bounds imply weaker ones, such as
+  `allocations == 1` implying `allocations <= 2` and `allocations O(1)`). Use
+  `time(visit)`, `allocations(visit)`, or `allocated_bytes(visit)` for a
+  uniform callback bound, or parameterize a callback's `cost` clause by its own
+  parameters and result (such as
+  `(fn(inner: mut Cursor) cost time O(old(inner.remaining) - inner.remaining))`).
+  Separate local work from delegated work with
+  `cost time O(1) + total_time(visit)`. A weighted call count
+  `calls(visit, weight: fn(call) { ... })` sums a nonnegative expression over
+  invocations using `call.entry.<param>`, `call.exit.<param>`, and
+  `call.result`; pairing a local bound with a call count and weighted count
+  bounds recursive traversals whose child sizes sum to a parent bound.
+- **Amortized costs and phases:** an `amortized time` bound adds the potential
+  of `mut` and `own` inputs to the budget and charges the potential of `mut`
+  outputs and the return value at exit; callers see an amortized bound as an
+  ordinary `O(...)` bound (so calling `List.push` once per item satisfies plain
+  `cost time O(items.length())`). A plain time bound satisfies an amortized
+  callback requirement, but not vice versa. Mutually recursive functions may
+  append a literal phase to `decreases` (such as `decreases remaining, 1`
+  calling `decreases remaining, 0`) to distinguish phases; for amortized
+  bounds, the prover charges phase increases against the budget.
 
 ### Theorems, `proof` blocks, `by bit_vector`, and `by evaluation`
 
@@ -2916,24 +2757,15 @@ directories in `STRAT_CFLAGS`. A directory may hold a shared library or an
 archive of the name, and `strat` prefers the shared one. A program loads a shared
 library, so it holds the path of the directory where `strat` finds it. On macOS the
 library names itself: its install name must be an absolute path or start with
-`@rpath/`, else the program does not start. Foreign code cannot declare a
-thread-local variable.
-
-On macOS each label of inline assembly starts a variable of its own, which the
-linker may place anywhere. A label that marks the end of embedded bytes needs
-the directive `.alt_entry` where the section continues after it. Without the
-directive, a loop to that label does not stop at the end of the bytes, and
-`strat` cannot detect the mistake. The number of the bytes needs no label.
+`@rpath/`, else the program does not start.
 
 ```sh
 export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
 ```
 
-The flags apply to all C that `strat` compiles, so a change of them compiles
-everything again.
-The flags that `strat` requires come after them, so `-std=gnu11` in
-`STRAT_CFLAGS` has no effect, and a macro such as `_GNU_SOURCE` belongs in the C
-file.
+`STRAT_CFLAGS` applies to all C that `strat` compiles, so changing it
+recompiles foreign code. Feature-test macros such as `_GNU_SOURCE` belong in
+the C file.
 
 Every command compiles the foreign code of the packages that it checks. A
 change to a header, a companion, or a file that inline assembly embeds runs the
@@ -2968,7 +2800,9 @@ tests that reach its module again.
   override the C compiler, the flags of foreign code, and the Z3 path. Builds
   keep frame pointers and the names of functions; set the x86-64 CPU level under
   `[build]` ([Chapter 6](#packages-capability-grants-and-projects)).
-- **Inspecting signatures and the standard library:** `strat-show PATH...`
-  prints signatures for any module, type, or definition (for example,
-  `strat-show List`, `strat-show String.split`, `strat-show standard.json`);
-  accepts `--body`, `--json`, and `-C DIRECTORY`.
+- **Companion tools:** `strat-show PATH...` prints signatures for any module,
+  type, or definition (for example, `strat-show List`, `strat-show String.split`,
+  `strat-show standard.json`; accepts `--body`, `--json`, and `-C DIRECTORY`).
+  `strat-format` formats Strat source files, and `strat-lint` reports unused
+  bindings, imports, capabilities, dependencies, unreachable code, and `todo`
+  holes.
