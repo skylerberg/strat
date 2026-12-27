@@ -112,11 +112,16 @@ a proof that assumes the postcondition can depend on the contract of a
 function called by the initializer. Changing that contract invalidates the
 proof while preserving the caller's typed Core and ownership analysis.
 
+A body edit can change a constant's evaluated value even when the callee's
+contract stays the same. Each constant that needs reevaluation therefore
+starts the same proof walk as a changed interface. An evaluated assertion
+inside a function leaves the function's contract unchanged.
+
 | Change | Edges followed from input to user | Results discarded |
 |---|---|---|
 | Interface | `Signature` transitively, then direct `Body` or `ExposedBody` users, then `Evaluation` transitively | Ownership, evaluation and proof |
 | Core | `Evaluation` transitively | Ownership, evaluation and proof |
-| Interface | `Signature` and `ExposedBody` transitively, then direct `ProofContract` users | Proof |
+| Interface or invalidated constant | `Signature` and `ExposedBody` transitively, then direct `ProofContract` users | Proof |
 | Interface | `Reference` transitively, then `ProofCost` | Proof |
 | Core | `ProofBody` | Proof |
 | Core | `Reference` transitively, then `ProofEvaluation` | Proof |
