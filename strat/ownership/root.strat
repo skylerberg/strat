@@ -251,9 +251,13 @@ type Output(destination: Destination, slots: List[SlotTransfer])
 
 type SlotTransfer(path: List[kernel.Part], transfers: List[kernel.Transfer])
 
-fn Output.resolve(self, flow: kernel.Flow) -> kernel.Value {
+fn may_lend_storage(body: mir.Body[mir.Written], place: kernel.Place) -> Bool {
+  !(place.root is Local(index) && body.locals.get(index) is Some((local_type: Primitive(_), ..)))
+}
+
+fn Output.resolve(self, body: mir.Body[mir.Written], flow: kernel.Flow) -> kernel.Value {
   var value = kernel.Value.empty()
-  for slot in self.slots { mut value.embed(slot.path, flow.transfer(slot.transfers)) }
+  for slot in self.slots { mut value.embed(slot.path, flow.transfer(slot.transfers, fn(place) { may_lend_storage(body, place) })) }
   own value
 }
 
@@ -284,12 +288,18 @@ fn Input.contents(self, address: kernel.Address) -> kernel.Transfer {
   } else { kernel.Transfer.Contents(copy address) }
 }
 
+fn may_carry_function(bounds: type_properties.Bounds, carriers: List[types.Carrier]) -> Bool {
+  carriers.any(fn(carrier) {
+    carrier is Function(..) || (carrier is Parameter(parameter) && !bounds.list(parameter).contains(language.Bound.Plain))
+  })
+}
+
 fn transfer_environment(
-  transfers: mut List[kernel.Transfer], operation: kernel.Operation, requested: types.Dependence, extent: kernel.Extent,
+  bounds: type_properties.Bounds, transfers: mut List[kernel.Transfer], operation: kernel.Operation, requested: types.Dependence, extent: kernel.Extent,
   carriers: List[types.Carrier],
 ) {
   if !(requested is Exclusive) {
-    mut transfers.push(if carriers.any(fn(carrier) { carrier is Function(..) | Parameter(_) }) {
+    mut transfers.push(if may_carry_function(bounds, carriers) {
       kernel.Transfer.Contents(copy operation.address)
     } else { kernel.Transfer.CapturedViews(copy operation.address) })
   }
@@ -301,7 +311,7 @@ fn Sources.transfers(self, properties: Properties, destination: List[types.Carri
   let requested = dependencies(destination)
   var transfers: List[kernel.Transfer] = []
   if self.environment is Some(operation) {
-    transfer_environment(mut transfers, operation, requested, kernel.Extent.Whole, destination)
+    transfer_environment(properties.bounds, mut transfers, operation, requested, kernel.Extent.Whole, destination)
   }
   if root is Local(local) && type_properties.may_invoke_mut(destination) { mut transfers.push(kernel.Transfer.Private(local)) }
   let opaque = destination.any(fn(target) { target is Parameter(_) }) && (self.environment is Some(_)
@@ -347,7 +357,7 @@ fn Properties.writes(
 
 fn Properties.result_transfers(
   self, transfers: mut List[kernel.Transfer], input: Input, writes: List[Modification],
-  source: mir.ResultSource, requested: types.Dependence, extent: kernel.Extent,
+  source: mir.ResultSource, requested: types.Dependence, extent: kernel.Extent, carries_function: Bool,
 ) can panic {
   let base = input.access.address
   let projection = if source is Projection(path, ..) { self.project(input.type, path) } else { None }
@@ -358,7 +368,9 @@ fn Properties.result_transfers(
     if storage {
       mut transfers.push(kernel.Transfer.Borrow(address: copy address, relation: kernel.Relation.Shared))
     }
-    if self.carries(input.type) { mut transfers.push(input.contents(address)) }
+    if !carries_function && types.strip_wrappers(input.type) is Function(_) {
+      mut transfers.push(kernel.Transfer.CapturedViews(copy address))
+    } else if self.carries(input.type) { mut transfers.push(input.contents(address)) }
   } else if storage {
     for write in writes {
       let target = if projection is Some(_) { kernel.LoanTarget.Exact(address) }
@@ -531,15 +543,16 @@ fn invocation(
       if slot.component is Contents(carriers) && type_properties.may_invoke_mut(carriers) {
         mut transfers.push(kernel.Transfer.Private(local))
       }
+      let carries_function = slot.component is Contents(carriers) && may_carry_function(properties.bounds, carriers)
       for (input, argument) in inputs.zip(arguments) {
         for source in call.result_sources {
           if source.includes(input.position) {
-            properties.result_transfers(mut transfers, input, argument.writes, source, requested, extent)
+            properties.result_transfers(mut transfers, input, argument.writes, source, requested, extent, carries_function)
           }
         }
       }
       if call.result_sources.contains(mir.ResultSource.Environment) && indirect is Some(operation) {
-        if slot.component is Contents(carriers) { transfer_environment(mut transfers, operation, requested, extent, carriers) }
+        if slot.component is Contents(carriers) { transfer_environment(properties.bounds, mut transfers, operation, requested, extent, carriers) }
         else { captures(mut transfers, operation, requested, extent) }
       }
       mut slots.push(SlotTransfer(path: own slot.path, own transfers))
@@ -556,7 +569,7 @@ fn Invocation.updates(self, body: mir.Body[mir.Written], before: kernel.Flow) ->
     collect_replacements(body, before, destination.access, mut updates)
     for write in destination.writes {
       if write.transfers.is_empty() { continue }
-      let value = before.transfer(write.transfers)
+      let value = before.transfer(write.transfers, fn(place) { may_lend_storage(body, place) })
       if value.count() > 0 { mut updates.push((write.operation.address.destinations(before), own value)) }
     }
   }
@@ -594,7 +607,7 @@ fn apply_invocation[capability Granted](
   observe(Observation.Invoke(before: flow, origin, invocation: effects))
   let updates = effects.updates(body, flow)
   if effects.result is Some(output) {
-    let value = output.resolve(flow)
+    let value = output.resolve(body, flow)
     match output.destination {
       Result(local) => assign(mut flow, [kernel.Place.local(local)], own value, kernel.Update.Replace, observe)
       Scope(loan) => mut flow.bind(kernel.Holder.Scope(loan), own value)
@@ -909,23 +922,31 @@ fn place_parts(path: List[mir.PathPart]) -> List[kernel.Part] {
   })
 }
 
-type ModifiedCapture(function: UInt64, path: List[kernel.Part], modified: kernel.Place)
+type CaptureSource =
+  | Callback(function: UInt64, path: List[kernel.Part], modified: kernel.Place)
+  | Whole(local: UInt64)
 
 fn list_modified_captures(
-  properties: Properties, dependencies: mir.BodyDependencies, captures: List[mir.Capture], lambda: mir.LambdaBody[mir.Written],
-) -> List[ModifiedCapture]
+  properties: Properties, maker: mir.Body[mir.Written], dependencies: mir.BodyDependencies, captures: List[mir.Capture], lambda: mir.LambdaBody[mir.Written],
+) -> List[CaptureSource]
   can panic, run_forever
 {
-  var modified: List[ModifiedCapture] = []
+  var modified: List[CaptureSource] = []
   for (capture, function) in captures.zip(lambda.captures) {
     let Some(holder) = capture.place.whole_local() else { continue }
+    if lambda.body.locals[function].kind is Captured(is_borrowed: true, ..) {
+      let original = maker.delegations().resource(capture.place)
+      if original.whole_local() is Some(owner) && maker.locals[owner].kind is Parameter(Exclusive) | Variable(_)
+        && !(maker.locals[owner].local_type is Mut(_) | View(_))
+      { mut modified.push(CaptureSource.Whole(function)) }
+    }
     if capture.access is Read || !type_properties.may_invoke_mut(properties.carriers(lambda.body.locals[function].local_type)) { continue }
     for dependency in list_modified(dependencies, holder) {
       let Storage(changed) | Incoming(changed) = dependency.source.root else { continue }
       for (other, local) in captures.zip(lambda.captures) {
         if local == function || other.place.whole_local() != Some(changed) { continue }
         let place = kernel.Place(root: kernel.Root.Local(index: local), path: place_parts(dependency.source.path))
-        mut modified.push(ModifiedCapture(function, path: place_parts(dependency.path), modified: own place))
+        mut modified.push(CaptureSource.Callback(function, path: place_parts(dependency.path), modified: own place))
       }
     }
   }
@@ -1256,6 +1277,10 @@ fn OwnershipResult.stored(
         && edge.relation is MutCapture && edge.source.root is Local(source) && placement.siblings.contains(source)
         && !(body.locals[source].local_type is Function(_))
       { continue }
+      if info.kind is Parameter(Exclusive) && edge.source.root is Local(source)
+        && body.locals[source].kind is Captured(access: Shared, form: Address, ..)
+        && edge.relation is Shared
+      { continue }
       if captures.contains(local) && parameter(body, edge.source.root) is Some(_) {
         mut self.escape(body, edge, origin)
       } else if capability && parameter(body, edge.source.root) is Some(position)
@@ -1540,7 +1565,7 @@ fn observe_providers(
 
 fn OwnershipResult.body(
   mut self, placement: mut Placement, properties: Properties, body: mir.Body[mir.Written],
-  captures: List[UInt64], modified_captures: List[ModifiedCapture], contract: Contract,
+  captures: List[UInt64], modified_captures: List[CaptureSource], contract: Contract,
 ) -> mir.BodyOwnership
   requires forall i in 0..captures.length() => captures[i] < body.locals.length()
   can panic, run_forever
@@ -1637,7 +1662,7 @@ fn OwnershipResult.graph(
   var placement = Placement(owned: [:], heap: [:], siblings: [])
   let root = mut self.body(mut placement, properties, graph.root, [], [], contract)
   let count = graph.lambdas.length()
-  var modified_captures: List[List[ModifiedCapture]] = List.filled([], count)
+  var modified_captures: List[List[CaptureSource]] = List.filled([], count)
   properties.enter_lambdas(graph.lambdas, graph.root, root.dependencies, mut modified_captures)
   var siblings: Map[UInt64, Set[UInt64]] = [:]
   for block in graph.root.blocks {
@@ -1670,12 +1695,12 @@ fn OwnershipResult.graph(
 
 fn Properties.enter_lambdas(
   self, lambdas: List[mir.LambdaBody[mir.Written]], maker: mir.Body[mir.Written], dependencies: mir.BodyDependencies,
-  modified_captures: mut List[List[ModifiedCapture]],
+  modified_captures: mut List[List[CaptureSource]],
 ) can panic, run_forever {
   for block in maker.blocks {
     for statement in block.statements {
       let Run(Assign(value: Lambda(body: index, captures), ..)) = statement.kind else { continue }
-      mut modified_captures[index].append(list_modified_captures(self, dependencies, captures, lambdas[index]))
+      mut modified_captures[index].append(list_modified_captures(self, maker, dependencies, captures, lambdas[index]))
     }
   }
 }
@@ -1741,7 +1766,9 @@ fn OwnershipResult.select_diagnostics(mut self) {
   let Some(findings) = mut self.failure else { return }
   var denied: Set[source.NodeId] = []
   var undeclared: Set[source.NodeId] = []
+  var escaping: Set[source.NodeId] = []
   for finding in findings {
+    if finding.code is ViewEscapes { mut escaping.insert(finding.site) }
     if finding.code is UndeclaredView { mut undeclared.insert(finding.site) }
     if finding.witness is None && finding.code is ConflictingLoan | MutatedWhileViewed {
       mut denied.insert(finding.site)
@@ -1751,6 +1778,7 @@ fn OwnershipResult.select_diagnostics(mut self) {
     if finding.code is ConflictingLoan | MutatedWhileViewed && finding.witness is Some(Access(origin)) {
       return !denied.contains(finding.site) && !denied.contains(origin.node())
     }
+    if finding.code is ViewsTemporary { return !escaping.contains(finding.site) }
     if finding.code is ResizedRange { return !undeclared.contains(finding.site) }
     true
   })
@@ -2164,7 +2192,7 @@ fn input_value(properties: Properties, body: mir.Body[mir.Written], local: UInt6
 }
 
 fn incoming(
-  properties: Properties, body: mir.Body[mir.Written], captures: List[UInt64], modified_captures: List[ModifiedCapture],
+  properties: Properties, body: mir.Body[mir.Written], captures: List[UInt64], modified_captures: List[CaptureSource],
 ) -> kernel.Flow
   can panic, run_forever
 {
@@ -2173,9 +2201,14 @@ fn incoming(
     mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local))
   }
   for local in captures {
-    var value = input_value(properties, body, local)
-    for (function, path, modified) in modified_captures {
-      if function == local { mut value.embed(path, kernel.Value.single(copy modified, kernel.Relation.MutCapture)) }
+    var value = if modified_captures.contains(CaptureSource.Whole(local)) {
+      let relation = if body.locals[local].kind is Captured(access: Shared, ..) { kernel.Relation.Shared } else { kernel.Relation.Exclusive }
+      kernel.Value.single(kernel.Place(root: kernel.Root.Carried(index: local), path: []), relation)
+    } else { input_value(properties, body, local) }
+    for source in modified_captures {
+      if source is Callback(function, path, modified) && function == local {
+        mut value.embed(path, kernel.Value.single(copy modified, kernel.Relation.MutCapture))
+      }
     }
     mut flow.bind(kernel.Holder.Binding(local), own value)
   }
