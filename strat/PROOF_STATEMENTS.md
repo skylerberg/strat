@@ -11,7 +11,7 @@ proof var steps: Integer = 0
 proof steps += 1
 ```
 
-A writable proof block admits local mutable bindings. The following variable ends at the closing brace.
+An explicit proof block admits local mutable bindings. At the top level of a `proof fn`, declare a mutable binding with `proof var`. Permission to update proof state alone does not introduce a proof block. The following variable ends at the closing brace.
 
 ```text
 proof {
