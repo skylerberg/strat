@@ -20,6 +20,8 @@ let load_acquire: UInt32 = 0xC8DF_FC00
 let swap_atomically: UInt32 = 0xF8E0_8000
 let add_atomically: UInt32 = 0xF8E0_0000
 let set_atomically: UInt32 = 0xF8E0_3000
+let store_add_atomically: UInt32 = 0xF860_001F
+let store_set_atomically: UInt32 = 0xF860_301F
 let compare_and_swap: UInt32 = 0xC8E0_FC00
 let load_exclusive: UInt32 = 0xC85F_FC00
 let store_exclusive_with_status: UInt32 = 0xC810_FC00
@@ -297,7 +299,7 @@ fn store_zero_pair(base: machine.Base, displacement: Int64) -> machine.Instructi
 {
   let scaled = (displacement / 8).to_unsigned_bits() % 128
   let bits: UInt32 = integers.from_integer(scaled) << 15
-  machine.access(store_zero_pair_bits, machine.Address(base, index: None, bits, frameless_bits: None), base.parts())
+  machine.access(store_zero_pair_bits, machine.Address(base, index: None, bits, frameless_bits: None, reference: None), base.parts())
 }
 
 fn use_copy_place(
@@ -312,7 +314,7 @@ fn use_copy_place(
   let (base, displacement) = address_plans.use_origin(point, mut demand, mut code, place: adjacent_memory.place_of(point, address))
   let greatest: Int64 = 256 - integers.from_integer(bytes)
   if -256 <= displacement && displacement <= greatest && (!paired || displacement % 16 == 0) { return CopyPlace(base, displacement) }
-  let start = operands.add_general(mut demand)
+  let start = mut demand.add_general()
   operands.add_displacement(mut demand, mut code, destination: start, base, displacement)
   CopyPlace(base: machine.Base.Value(start), displacement: 0)
 }
@@ -361,7 +363,7 @@ fn clear_run(point: computations.Point, demand: mut demand.Demand, code: mut Lis
     decreases remaining
   {
     if displacement % 8 != 0 || displacement < -512 || displacement > 504 {
-      let next_base = operands.add_general(mut demand)
+      let next_base = mut demand.add_general()
       operands.add_displacement(mut demand, mut code, destination: next_base, base, displacement)
       base = machine.Base.Value(next_base)
       displacement = 0
@@ -389,7 +391,7 @@ fn find_run(point: computations.Point, store: tables.Id[ssa.Node]) -> Option[adj
   if run.bytes >= fewest_bytes_of_run { Some(own run) } else { None }
 }
 
-type Access(type: scalar.Scalar, place: adjacent_memory.Place)
+type Access(type: scalar.Scalar, place: adjacent_memory.Place, displacement: Int64)
 
 fn describe_access(point: computations.Point, node: tables.Id[ssa.Node]) -> Option[Access]
   can panic
@@ -400,13 +402,28 @@ fn describe_access(point: computations.Point, node: tables.Id[ssa.Node]) -> Opti
     Store(type) => type
     _ => return None
   }
-  Some(Access(type, place: adjacent_memory.place_of(point, accessed[0])))
+  let place = adjacent_memory.place_of(point, accessed[0])
+  let displacement = match point.node(place.base).operator {
+    SlotAddress(slot) => integers.wrapping_add(place.offset, integers.from_integer(point.slot_offset(slot).bytes))
+    _ => place.offset
+  }
+  Some(Access(type, place, displacement))
 }
 
 fn Access.is_beside(self, other: Access) -> Bool {
   let bytes = self.type.bytes()
-  let is_alike = bytes >= 4 && bytes == other.type.bytes() && calls.class_of(self.type) == calls.class_of(other.type)
-  is_alike && (self.place.is_at(other.place, bytes) || other.place.is_at(self.place, bytes))
+  if bytes < 4 || bytes > 16 || bytes != other.type.bytes() || calls.class_of(self.type) != calls.class_of(other.type) {
+    return false
+  }
+  let low_offset = if self.place.is_at(other.place, bytes) {
+    other.displacement
+  } else if other.place.is_at(self.place, bytes) {
+    self.displacement
+  } else {
+    return false
+  }
+  let stride: Int64 = integers.from_integer(bytes)
+  -64 * stride <= low_offset && low_offset <= 63 * stride && low_offset % stride == 0
 }
 
 let most_nodes_between: UInt64 = 32
@@ -437,17 +454,26 @@ fn find_earlier_load(point: computations.Point, load: tables.Id[ssa.Node]) -> Op
 fn list_joined_loads(point: computations.Point, demand: demand.Demand, load: tables.Id[ssa.Node]) -> List[tables.Id[ssa.Node]]
   can panic
 {
+  let Some(earlier) = describe_access(point, load) else { return [] }
   let order = point.computations.schedule().order(point.block)
   var joined: List[tables.Id[ssa.Node]] = []
+  var seen: List[Access] = []
   for distance in 1..=most_nodes_between {
     let position = point.position + distance
-    if position >= order.length() { break }
+    if position >= order.length() || seen.length() == most_loads_between { break }
     let node = order[position]
     if point.computations.is_renamed(node) { continue }
     let operator = point.node(node).operator
-    if operator.has_effect() && !(operator is Load(..)) { break }
-    let is_deferred = operator is Load(..) && demand.is_demanded(point.see(node))
-    if is_deferred && find_earlier_load(point.computations.at(point.block, position), node) == Some(load) { mut joined.push(node) }
+    if operator is Load(..) {
+      if describe_access(point, node) is Some(later) {
+        if demand.is_demanded(point.see(node)) && earlier.is_beside(later) && !seen.any(fn(middle) { middle.is_beside(later) }) {
+          mut joined.push(node)
+        }
+        mut seen.push(later)
+      }
+    } else if operator.has_effect() {
+      break
+    }
   }
   own joined
 }
@@ -548,16 +574,26 @@ internal fn select_atomic(
   can panic
 {
   let read = point.node(atomic).operands
-  let output = match mut demand.define(point.see(atomic)) {
-    Some(register) => register
-    None => operands.add_general(mut demand)
-  }
+  let demanded = mut demand.define(point.see(atomic))
   let address = operands.use_value(point, mut demand, mut code, read[0])
   if operator is Load {
+    let output = match demanded {
+      Some(register) => register
+      None => mut demand.add_general()
+    }
     mut code.push(machine.unary(load_acquire, destination: output, source: address))
     return
   }
   let value = operands.use_value(point, mut demand, mut code, read[1])
+  if demanded is None && features.has_large_system_extensions && operator is Add | Or {
+    let bits = if operator is Add { store_add_atomically } else { store_set_atomically }
+    mut code.push(machine.compare_registers(bits, first: address, second: value))
+    return
+  }
+  let output = match demanded {
+    Some(register) => register
+    None => mut demand.add_general()
+  }
   mut code.push(match operator {
     Load => unreachable
     Exchange | Add | Or => atomic_update(operator, features.has_large_system_extensions, output, address, value)

@@ -1,3 +1,4 @@
+use backend.program_optimization.arguments as argument_facts
 use backend.program_optimization.price
 use backend.program_optimization.repeated_calls
 use backend.program_optimization.components
@@ -31,6 +32,7 @@ use backend.ssa.callees
 use backend.ssa.costs
 use backend.ssa.frame_size
 use backend.ssa.frequencies
+use backend.ssa.known_values
 use backend.ssa.machine_facts
 use backend.ssa.sites
 use backend.symbol
@@ -1317,7 +1319,7 @@ test "a step in a loop has its share of an iteration, whatever runs behind the l
   let share = fn(time: Float64, count_behind: UInt64) { measure_with(call_in_loop_and_behind(helper(1), count_behind), time).share_of_step[1] }
   assert share(500.0, 0) < share(0.0, 0) && share(500.0, 0) > 0.0
   assert share(500.0, 9) == share(500.0, 0)
-  assert share(1.0e308, 0) == 0.0
+  assert share(1.0e308, 0) == share(4096.0, 0) && share(1.0e308, 0) > 0.0
 }
 
 fn bill_member(name: symbol.Symbol, function: own ssa.Function) -> BilledMember
@@ -1553,14 +1555,18 @@ test "an object whose address becomes a number varies" can panic, run_forever {
   ]))
 }
 
-test "an object whose address a call receives varies" can panic, run_forever {
-  let receives = describe([pointer], signature.Outcome.Returns([]))
-  assert !is_zero_beside(use_cell([call(helper(1), own receives, [1])], effects: [4]))
+test "an object whose address a call receives varies only if the callee writes or keeps it" can panic, run_forever {
+  let reads = describe([pointer], signature.Outcome.Returns([]))
+  let writes = declare(copy reads, signature.Access.Write)
+  assert is_zero_beside(use_cell([call(helper(1), own reads, [1])], effects: [4]))
+  assert !is_zero_beside(use_cell([call(helper(1), own writes, [1])], effects: [4]))
 }
 
-test "an object whose address a tail call passes on varies" can panic, run_forever {
-  let receives = describe([pointer], signature.Outcome.Returns([word]))
-  assert !is_zero_beside(define_leaving_to(name(helper(1), own receives), unary(), [argument(0), address(cell)], [leaving([1])]))
+test "an object whose address a tail call passes on varies only if the callee writes or keeps it" can panic, run_forever {
+  let reads = describe([pointer], signature.Outcome.Returns([word]))
+  let writes = declare(copy reads, signature.Access.Write)
+  assert is_zero_beside(define_leaving_to(name(helper(1), own reads), unary(), [argument(0), address(cell)], [leaving([1])]))
+  assert !is_zero_beside(define_leaving_to(name(helper(1), own writes), unary(), [argument(0), address(cell)], [leaving([1])]))
 }
 
 test "an object whose address reaches a parameter of a block varies" can panic, run_forever {
@@ -2083,11 +2089,13 @@ test "an empty drop between two reads preserves the first result" can panic {
 
 test "a tiny copy whose size does not exceed the replaced call adds zero bytes" can panic {
   let described = unary()
-  let call_bytes = facts.prices.cost_of_call(described).bytes
+  let call_bytes = price.call_site_bytes(described, facts.prices)
   let shrinking = price.Copy.in_place_of_call(described, bytes: call_bytes, saved_steps: 1.0, facts.prices)
   if shrinking.added_bytes() != 0.0 { panic("expected zero added bytes, got ${shrinking.added_bytes()}") }
   let growing = price.Copy.in_place_of_call(described, bytes: call_bytes + 12.0, saved_steps: 1.0, facts.prices)
   if growing.added_bytes() != 12.0 { panic("expected 12 added bytes, got ${growing.added_bytes()}") }
+  let with_convention = price.Copy.in_place_of_call(described, bytes: facts.prices.cost_of_call(described).bytes, saved_steps: 1.0, facts.prices)
+  if with_convention.added_bytes() <= 0.0 { panic("expected callee convention bytes not to be subtracted") }
 }
 
 test "interleaved read-only calls reuse the earlier matching call" can panic {
@@ -2158,4 +2166,65 @@ test "a self-recursive function folds away when called with a known base-case co
   if base_calls != 0 { panic("expected known base-case self-recursive call to fold away, got ${base_calls} calls") }
   let unknown_calls = optimize_release(call_each([helper(1)]))
   if unknown_calls != 1 { panic("expected unknown self-recursive call to stay outlined, got ${unknown_calls} calls") }
+}
+
+test "a callee write whose shifted offset overflows leaves the caller parameter wholly written" can panic, run_forever {
+  let caller = change_storage([field(-8), call(helper(1), receive_storage(), [2, 1])], effects: [3])
+  let callee = change_storage([field(8), store(2, 1)], effects: [3])
+  assert list_written([own caller, own callee]) == [None, Some([bytes(8, 8)])]
+}
+
+test "mutually tail-recursive functions preserve tail calls when one keeps its signature" can panic, run_forever, tasks.Run {
+  let optimized = optimize_with([
+    Named(name: entry, function: use_pair(helper(1))),
+    Named(name: helper(1), function: descend(helper(2), passed: 1, ends_in_tail_call: true)),
+    Named(name: helper(2), function: descend(helper(1), passed: 1, ends_in_tail_call: true)),
+  ], addressed: [helper(1)])
+  assert optimized[helper(1)].blocks().entries().any(fn(entered) { entered.exit.kind is TailCall(..) })
+  assert optimized[helper(2)].blocks().entries().any(fn(entered) { entered.exit.kind is TailCall(..) })
+}
+
+test "a non-overlapping store in the same word preserves a packed discriminant constant" can panic {
+  let byte_type = scalar.Scalar.Integer(scalar.Width.Bits8)
+  let half_type = scalar.Scalar.Integer(scalar.Width.Bits32)
+  let caller_function = define(unary(), slots: [8], [
+    argument(0), node(ssa.Operator.Begin(tables.Id(0)), []), node(ssa.Operator.SlotAddress(tables.Id(0)), []),
+    node(ssa.Operator.Constant(type: byte_type, bits: 1), []), node(ssa.Operator.Store(byte_type), [2, 3]),
+    node(ssa.Operator.FieldAddress(4), [2]),
+    node(ssa.Operator.Convert(meaning.Conversion.TruncateInteger(source: scalar.Width.Bits64, target: scalar.Width.Bits32)), [0]),
+    node(ssa.Operator.Store(half_type), [5, 6]),
+  ], [returning([1, 4, 7], [0])])
+  let bill = bills.draw_up(caller_function, frequencies.measure_blocks(caller_function, own_symbol: entry), facts.prices)
+  var records = known_values.Records.empty()
+  let slots = argument_facts.describe_slots(caller_function, bill.evaluated.values, mut records)
+  let described = slots.describe(bill.evaluated.values[2])
+  if !(described is Record(record, offset: 0, ..) && !records.is_empty(record)) {
+    panic("expected packed discriminant constant to be preserved")
+  }
+}
+
+test "a slot read by Copy is not private" can panic {
+  let caller_function = define(unary(), slots: [8, 8], [
+    argument(0), node(ssa.Operator.Begin(tables.Id(0)), []), node(ssa.Operator.SlotAddress(tables.Id(0)), []),
+    node(ssa.Operator.Begin(tables.Id(1)), []), node(ssa.Operator.SlotAddress(tables.Id(1)), []),
+    constant(8), node(ssa.Operator.Copy, [4, 2, 5]),
+    call(helper(1), describe([pointer], signature.Outcome.Returns([])), [2]),
+  ], [returning([1, 3, 6, 7], [0])])
+  let bill = bills.draw_up(caller_function, frequencies.measure_blocks(caller_function, own_symbol: entry), facts.prices)
+  var records = known_values.Records.empty()
+  let slots = argument_facts.describe_slots(caller_function, bill.evaluated.values, mut records)
+  if slots.describe(bill.evaluated.values[2]) is Record(is_private: true, ..) {
+    panic("expected slot read by Copy not to be private")
+  }
+}
+
+test "find_place discounts branch frequency for arms of a branch" can panic {
+  let branched = define(unary(), slots: [], [argument(0), low_byte(0)], [
+    block([], [], ssa.ExitKind.Branch, [1], [Way(target: 1, arguments: []), Way(target: 2, arguments: [])]),
+    returning([], [0]), returning([], [0]),
+  ])
+  let bill = bills.draw_up(branched, frequencies.measure_blocks(branched, own_symbol: entry), facts.prices)
+  let measured = time_measures.measure_times(bill, branched, time_of: fn(_) { 0.0 })
+  let arm = measured.find_place(bill, branched, tables.Id(1)).expect("arm block is warm")
+  if !(arm.rounds_around < 1.0) { panic("expected branch arm frequency below 1.0, got ${arm.rounds_around}") }
 }

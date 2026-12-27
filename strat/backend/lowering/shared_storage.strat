@@ -366,11 +366,14 @@ fn track_locals(
   }
   let holders = list_holders(body, dependencies)
   var read_through: Map[UInt64, List[UInt64]] = [:]
+  var seen_round: List[UInt64] = List.filled(0, count: body.locals.length())
+  var pending: List[UInt64] = []
   for index in 0..locals.length() {
-    var reached: Set[UInt64] = []
-    var pending = [locals[index]]
+    let round = index + 1
+    mut pending.push(locals[index])
     while mut pending.try_pop() is Some(holder) {
-      if !mut reached.insert_new(holder) { continue }
+      if seen_round[holder] == round { continue }
+      seen_round[holder] = round
       mut read_through.get_or_insert(holder, default: []).push(index)
       if holders.get(holder) is Some(beyond) { mut pending.append_items(beyond) }
     }
@@ -378,10 +381,9 @@ fn track_locals(
   Tracked(own locals, own sizes, own read_through)
 }
 
-fn Tracked.place(self, homes: Homes) -> Placement
-  can panic, run_forever
+fn Tracked.place(self, positions: Positions) -> Placement
+  can panic
 {
-  let positions = homes.locate_residents()
   var extents: List[Extent] = List.with_capacity(self.locals.length())
   var occupants: Map[storage_roles.Storage, List[UInt64]] = [:]
   for index in 0..self.locals.length() {
@@ -628,12 +630,13 @@ fn Homes.separate(mut self, tracked: Tracked, placement: Placement, live: collec
 fn find_lives(
   shapes: shapes.Shapes, body: mir.Body[mir.Executable], local_shapes: List[tables.Id[shapes.Shape]], dependencies: mir.BodyDependencies,
   returned: Option[tables.Id[shapes.Shape]], roles: storage_roles.Roles, moves: List[Move], copied: own List[UInt64],
+  successors: mir.BlockSuccessors,
 ) -> Lives
   can panic, run_forever
 {
   let tracked = track_locals(shapes, body, local_shapes, dependencies, roles, moves, own copied)
   let traced = tracked.trace(shapes, body, local_shapes, returned)
-  let exit_flips = tracked.list_exit_flips(traced, body.dataflow_successors())
+  let exit_flips = tracked.list_exit_flips(traced, successors)
   Lives(own tracked, own traced, own exit_flips)
 }
 
@@ -642,11 +645,14 @@ fn Lives.visit_effects[capability Granted](
 )
   can panic, Granted
 {
-  var leaving = collections.BitSet.new(self.tracked.locals.length())
+  let count = self.tracked.locals.length()
+  var leaving = collections.BitSet.new(count)
+  var live = collections.BitSet.new(count)
   for (block, effects) in self.traced.enumerate() {
     for index in self.exit_flips[block] { mut leaving.flip(index) }
     if effects.is_empty() { continue }
-    var live = copy leaving
+    mut live.fill(false)
+    mut live.union_with(leaving)
     for effect in effects.reversed() {
       visit(block, effect, live)
       self.tracked.step_back(mut live, effect)
@@ -657,35 +663,50 @@ fn Lives.visit_effects[capability Granted](
 fn Homes.separate_all(mut self, lives: Lives)
   can panic, run_forever
 {
-  let placement = lives.tracked.place(self)
+  let placement = lives.tracked.place(self.locate_residents())
   lives.visit_effects(fn(_, effect, live) modifies self { mut self.separate(lives.tracked, placement, live, effect) })
 }
 
-fn Homes.expect_separate(self, lives: Lives)
-  can panic, run_forever
+fn Lives.record_dead_arguments(
+  self, block: UInt64, effect: Effect, live: collections.BitSet, dead: mut Map[Step, List[UInt64]],
+)
+  can panic
 {
-  let placement = lives.tracked.place(self)
-  lives.visit_effects(fn(_, effect, live) {
-    lives.tracked.visit_conflicts(placement, live, effect, fn(_, _) {
+  if effect.copied.is_empty() { return }
+  var ended: List[UInt64] = []
+  for index in effect.copied {
+    if !live[index] && effect.reads.count_where(fn(read) { read == index }) == 1 {
+      mut ended.push(self.tracked.locals[index])
+    }
+  }
+  if !ended.is_empty() { mut dead.insert(Step(block, index: effect.step), own ended) }
+}
+
+fn Lives.verify_separate(self, positions: Positions) -> Map[Step, List[UInt64]]
+  can panic
+{
+  let placement = self.tracked.place(positions)
+  var dead: Map[Step, List[UInt64]] = [:]
+  self.visit_effects(fn(block, effect, live) modifies dead {
+    self.tracked.visit_conflicts(placement, live, effect, fn(_, _) {
       panic("a statement writes storage that it reads or that a live local occupies")
     })
+    self.record_dead_arguments(block, effect, live, mut dead)
   })
+  own dead
 }
 
 fn Lives.list_dead_arguments(self) -> Map[Step, List[UInt64]]
   can panic
 {
   var dead: Map[Step, List[UInt64]] = [:]
-  self.visit_effects(fn(block, effect, live) modifies dead {
-    let ended = (copy effect.copied).filter(fn(index) { !live[index] && effect.reads.count_where(fn(read) { read == index }) == 1 })
-    if !ended.is_empty() { mut dead.insert(Step(block, index: effect.step), ended.map(fn(index) { self.tracked.locals[index] })) }
-  })
+  self.visit_effects(fn(block, effect, live) modifies dead { self.record_dead_arguments(block, effect, live, mut dead) })
   own dead
 }
 
 internal fn share_storage(
   shapes: shapes.Shapes, body: mir.Body[mir.Executable], local_shapes: List[tables.Id[shapes.Shape]], dependencies: mir.BodyDependencies,
-  returned: Option[tables.Id[shapes.Shape]], captures: Option[view List[UInt64]],
+  returned: Option[tables.Id[shapes.Shape]], captures: Option[view List[UInt64]], successors: mir.BlockSuccessors,
 ) -> Sharing
   can panic, run_forever
 {
@@ -698,12 +719,14 @@ internal fn share_storage(
   let has_destinations = !homes.residences.is_empty()
   let has_sources = !has_destinations && mut homes.reside_in_sources(shapes, body, local_shapes, roles, moves)
   if !has_destinations && !has_sources && copied.is_empty() { return Sharing(residents: [:], dead_arguments: [:]) }
-  let lives = find_lives(shapes, body, local_shapes, dependencies, returned, roles, moves, own copied)
-  mut homes.separate_all(lives)
-  if has_destinations && mut homes.reside_in_sources(shapes, body, local_shapes, roles, moves) {
+  let lives = find_lives(shapes, body, local_shapes, dependencies, returned, roles, moves, own copied, successors)
+  if !homes.residences.is_empty() {
     mut homes.separate_all(lives)
+    if has_destinations && mut homes.reside_in_sources(shapes, body, local_shapes, roles, moves) {
+      mut homes.separate_all(lives)
+    }
   }
-  homes.expect_separate(lives)
   let positions = homes.locate_residents()
-  Sharing(residents: own positions.residents, dead_arguments: lives.list_dead_arguments())
+  let dead_arguments = lives.verify_separate(positions)
+  Sharing(residents: own positions.residents, own dead_arguments)
 }

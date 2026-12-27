@@ -191,14 +191,21 @@ fn Dying.join(self, other: Dying) -> Dying
 type Lifetimes(last_reads: List[UInt64], dying: List[Dying])
 
 fn find_last_reads(
-  function: ssa.Function, readers: uses.Uses, meeting: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]],
+  function: ssa.Function, readers: uses.Uses, standing: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]],
+  meeting: tables.Table[ssa.Node, Option[tables.Id[ssa.Block]]],
 ) -> List[UInt64] {
   let nodes = function.nodes()
   List.generate(nodes.length(), fn(position) {
     if position >= readers.node_count() { return 0 }
     readers.of_node(tables.Id(position)).fold(0, fn(last, user) {
       let block = match user {
-        Operand(reader) => if meeting.has(reader) && copy meeting.at(reader) is Some(block) { block.index } else { 0 }
+        Operand(reader) => if standing.has(reader) && copy standing.at(reader) is Some(block) {
+          block.index
+        } else if meeting.has(reader) && copy meeting.at(reader) is Some(block) {
+          block.index
+        } else {
+          0
+        }
         Exit(block) | Edge(source: block, ..) => block.index
       }
       ordering.max(last, block)
@@ -234,7 +241,7 @@ fn find_lifetimes(
 {
   let nodes = function.nodes()
   let meeting = meeting_blocks.find_meeting_blocks(function, standing)
-  let last_reads = find_last_reads(function, readers, meeting)
+  let last_reads = find_last_reads(function, readers, standing, meeting)
   var dying: List[Dying] = List.with_capacity(nodes.length())
   for position in 0..nodes.length()
     invariant dying.length() == position && meeting.length() == nodes.length()
@@ -308,23 +315,38 @@ fn Fork.absorbing(own self, function: ssa.Function, known: frequencies.Frequenci
 fn Movable.measure_growth(self, computation_count: UInt64) -> Float64
   cost allocations == 0
 {
-  if computation_count > 1 { self.cost.bytes * integers.to_float64(computation_count - 1) } else { 0.0 }
+  if computation_count > 1 && self.cost.wait_cycles > 0.0 { self.cost.bytes * integers.to_float64(computation_count - 1) } else { 0.0 }
 }
 
 fn Fork.pays_apart(self, movable: Movable, runs_together: Float64, entries: Float64, budget: copy_price.Budget) -> Bool
   cost allocations == 0
 {
   if self.is_read || (self.likely_sides > 1 && !self.has_exclusive_sides && self.runs >= runs_together) || entries == 0.0 { return false }
-  let growth = if movable.cost.wait_cycles == 0.0 { 0.0 } else { movable.measure_growth(self.computation_count) }
+  let growth = movable.measure_growth(self.computation_count)
   if !budget.allows(growth) { return false }
   let moves = if movable.parameter_lives_past is Some(last) && last > self.block.index { self.updating_runs } else { 0.0 }
-  let lengthened = if movable.keeps_operands_alive { runs_together } else { 0.0 }
+  let lengthened = if movable.keeps_operands_alive { self.runs } else { 0.0 }
   let saved_steps = (movable.cost.wait_cycles * (runs_together - self.runs) + moves - lengthened) / entries
   if growth == 0.0 { saved_steps >= 0.0 && self.runs <= runs_together } else { budget.affords(saved_steps, added_bytes: growth) }
 }
 
+type OverlapMarks(chosen: List[UInt64], reached: List[UInt64], round: UInt64)
+  invariant chosen.length() == reached.length()
+
+fn OverlapMarks.next_round(mut self, count: UInt64) -> UInt64
+  ensures self.chosen.length() == count
+{
+  if self.chosen.length() != count || self.round == UInt64.maximum {
+    self = OverlapMarks(chosen: List.filled(0, count), reached: List.filled(0, count), round: 1)
+  } else {
+    self.round += 1
+  }
+  self.round
+}
+
 fn sides_overlap(
   function: ssa.Function, known: frequencies.Frequencies, fork: tables.Id[ssa.Block], chosen: List[tables.Id[ssa.Block]], first_choice: UInt64,
+  marks: mut OverlapMarks,
 ) -> Bool
   requires function.blocks().knows(fork) && known.block_count() == function.blocks().length()
   requires are_known(chosen, count: function.blocks().length())
@@ -332,30 +354,31 @@ fn sides_overlap(
   if first_choice >= chosen.length() { return false }
   let count = function.blocks().length()
   let fork_is_cold = known.is_cold(fork)
-  var is_chosen = List.filled(false, count)
+  let round = mut marks.next_round(count)
   var max_index: UInt64 = 0
   var min_index = count
   for position in first_choice..chosen.length()
-    invariant is_chosen.length() == count && max_index < count
+    invariant marks.chosen.length() == count && max_index < count
   {
     let block = chosen[position]
     if !fork_is_cold && known.is_cold(block) { continue }
-    is_chosen[block.index] = true
+    marks.chosen[block.index] = round
     if block.index < min_index { min_index = block.index }
     if block.index > max_index { max_index = block.index }
   }
   if min_index >= max_index { return false }
   let successors = function.flow().successors()
-  var is_reached = List.filled(false, count)
   for index in min_index..(max_index + 1)
-    invariant is_reached.length() == count
+    invariant marks.chosen.length() == count
   {
-    if is_chosen[index] && is_reached[index] { return true }
-    if !is_chosen[index] && !is_reached[index] { continue }
+    let is_chosen = marks.chosen[index] == round
+    let is_reached = marks.reached[index] == round
+    if is_chosen && is_reached { return true }
+    if !is_chosen && !is_reached { continue }
     for target in successors[tables.Id(index)]
-      invariant is_reached.length() == count
+      invariant marks.chosen.length() == count
     {
-      if target > index && target <= max_index { is_reached[target] = true }
+      if target > index && target <= max_index { marks.reached[target] = round }
     }
   }
   false
@@ -363,17 +386,21 @@ fn sides_overlap(
 
 fn close_fork(
   function: ssa.Function, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], movable: Movable, budget: copy_price.Budget,
-  fork: Fork, chosen: mut List[tables.Id[ssa.Block]],
+  fork: Fork, chosen: mut List[tables.Id[ssa.Block]], marks: mut OverlapMarks,
 ) -> Side
   requires function.nodes().knows(node) && function.blocks().knows(fork.block)
   requires known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length() && are_known(chosen, count: function.blocks().length())
   ensures are_known(chosen, count: function.blocks().length()) && result.block == fork.block
 {
-  let together = leave_loops(function, known, shallower, node, latest: fork.block)
+  let together = if fork.is_read && fork.computation_count == 0 {
+    fork.block
+  } else {
+    leave_loops(function, known, shallower, node, latest: fork.block)
+  }
   let runs_together = known.at(together)
   let entries = known.entries_of_nest(function.flow().loops(), fork.block)
   if fork.pays_apart(movable, runs_together, entries, budget)
-    && !(fork.likely_sides > 1 && !fork.has_exclusive_sides && sides_overlap(function, known, fork.block, chosen, first_choice: fork.first_choice))
+    && !(fork.likely_sides > 1 && !fork.has_exclusive_sides && sides_overlap(function, known, fork.block, chosen, first_choice: fork.first_choice, mut marks))
   {
     return Side(block: fork.block, runs: fork.runs, updating_runs: fork.updating_runs, is_cold: fork.is_cold, computation_count: fork.computation_count)
   }
@@ -402,7 +429,7 @@ fn hand_side_over(
 
 fn leave_forks(
   function: ssa.Function, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], movable: Movable, budget: copy_price.Budget,
-  block: tables.Id[ssa.Block], open: mut List[Fork], chosen: mut List[tables.Id[ssa.Block]],
+  block: tables.Id[ssa.Block], open: mut List[Fork], chosen: mut List[tables.Id[ssa.Block]], marks: mut OverlapMarks,
 )
   requires function.nodes().knows(node) && known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length() && function.blocks().knows(block)
   requires are_known(chosen, count: function.blocks().length()) && are_known_forks(open, count: function.blocks().length())
@@ -418,14 +445,14 @@ fn leave_forks(
       mut open.push(top)
       break
     }
-    let side = close_fork(function, known, shallower, node, movable, budget, fork: top, mut chosen)
+    let side = close_fork(function, known, shallower, node, movable, budget, fork: top, mut chosen, mut marks)
     if !hand_side_over(function, known, side, joined: dominators.join(top.block, block), top.first_choice, mut open) { break }
   }
 }
 
 fn choose_apart_or_together(
   function: ssa.Function, machine: addressing.Addressing, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], movable: Movable,
-  budget: copy_price.Budget, reads: List[Read],
+  budget: copy_price.Budget, reads: List[Read], marks: mut OverlapMarks,
 ) -> List[tables.Id[ssa.Block]]
   requires function.nodes().knows(node) && known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length()
   requires are_read_in(reads, count: function.blocks().length())
@@ -439,7 +466,7 @@ fn choose_apart_or_together(
   {
     let (block, updates_parameter, ..) = reads[position]
     let is_folded = reads[position].folds(machine, function.node(node).operator)
-    leave_forks(function, known, shallower, node, movable, budget, block, mut open, mut chosen)
+    leave_forks(function, known, shallower, node, movable, budget, block, mut open, mut chosen, mut marks)
     let updating_runs = if updates_parameter { known.at(block) } else { 0.0 }
     if open.last() is Some(top) && top.block == block {
       if !updates_parameter { open[open.length() - 1].updating_runs = 0.0 }
@@ -453,7 +480,7 @@ fn choose_apart_or_together(
     invariant are_known_forks(open, count: function.blocks().length())
     decreases open.length()
   {
-    let side = close_fork(function, known, shallower, node, movable, budget, fork: top, mut chosen)
+    let side = close_fork(function, known, shallower, node, movable, budget, fork: top, mut chosen, mut marks)
     if mut open.try_pop() is Some(enclosing) { mut open.push((own enclosing).absorbing(function, known, side)) }
   }
   own chosen
@@ -476,7 +503,7 @@ fn list_reads(function: ssa.Function, ranks: List[UInt64], reads: graph_walks.Li
 
 fn choose_blocks(
   function: ssa.Function, machine: addressing.Addressing, known: frequencies.Frequencies, shallower: shallower_dominators.ShallowerDominators, node: tables.Id[ssa.Node], movable: Movable, budget: copy_price.Budget,
-  is_whole: Bool, reads: List[Read],
+  is_whole: Bool, reads: List[Read], marks: mut OverlapMarks,
 ) -> List[tables.Id[ssa.Block]]
   requires function.nodes().knows(node) && known.block_count() == function.blocks().length() && shallower.block_count() == function.blocks().length()
   requires are_read_in(reads, count: function.blocks().length())
@@ -488,8 +515,21 @@ fn choose_blocks(
       None => []
     }
   } else {
-    choose_apart_or_together(function, machine, known, shallower, node, movable, budget, reads)
+    choose_apart_or_together(function, machine, known, shallower, node, movable, budget, reads, mut marks)
   }
+}
+
+fn count_unfolded(machine: addressing.Addressing, operator: ssa.Operator, reads: List[Read], blocks: List[tables.Id[ssa.Block]]) -> UInt64 {
+  if !(operator is ElementAddress(_) | FieldAddress(_)) { return blocks.length() }
+  blocks.count_where(fn(block) {
+    var has_read = false
+    for read in reads {
+      if read.block != block { continue }
+      if !read.folds(machine, operator) { return true }
+      has_read = true
+    }
+    !has_read
+  })
 }
 
 fn find_folded_accesses(machine: addressing.Addressing, address: ssa.Operator, reads: List[Read]) -> Map[tables.Id[ssa.Block], addressing.Access] {
@@ -540,6 +580,7 @@ internal fn place_nodes(
   let lifetimes = find_lifetimes(function, readers, standing, known, shallower)
   var reads = record_effects(function, prices)
   var remaining = copy budget
+  var marks = OverlapMarks(chosen: [], reached: [], round: 0)
   var computations: List[schedule.Computation] = []
   for distance in 0..nodes.length()
     invariant reads.owner_count() == nodes.length()
@@ -551,13 +592,13 @@ internal fn place_nodes(
     let listed = list_reads(function, ranks, reads, key)
     let movable = describe_movable(function, key, lifetimes, prices)
     let is_whole = node.operands.is_empty() || sharing.is_checked(key)
-    let chosen = choose_blocks(function, machine, known, shallower, node: key, movable, budget: remaining, is_whole, listed)
+    let chosen = choose_blocks(function, machine, known, shallower, node: key, movable, budget: remaining, is_whole, listed, mut marks)
     let folded = find_folded_accesses(machine, node.operator, listed)
     var blocks = order_highest(function, ranks, own chosen)
     if blocks.length() == 1 && sharing.find_branch_above(function, readers, known, arithmetic: key, block: blocks[0]) is Some(branch) {
       blocks[0] = branch
     }
-    mut remaining.spend(movable.measure_growth(computation_count: blocks.length()))
+    mut remaining.spend(movable.measure_growth(computation_count: count_unfolded(machine, node.operator, listed, blocks)))
     for position in 0..blocks.length()
       invariant reads.owner_count() == nodes.length()
       invariant are_computed_in(computations, function.nodes().length(), function.blocks().length())

@@ -14,6 +14,7 @@ use backend.ssa.drafts
 use backend.ssa.frequencies
 use backend.ssa.graph
 use backend.ssa.operators
+use backend.ssa.switches
 use backend.symbol
 use standard.ordering
 use support.tables
@@ -117,7 +118,7 @@ fn enters_from_sibling_loop(function: ssa.Function, loop: loops.Loop, position: 
   })
 }
 
-fn plan_loop(function: ssa.Function, loop: own loops.Loop) -> Option[Plan] {
+fn plan_loop(function: ssa.Function, loop: own loops.Loop, allow_partial: Bool) -> Option[Plan] {
   if !loop.is_innermost() || loop.blocks.length() > greatest_block_count { return None }
   let counted = counted_loops.LoopCounters.of(function, loop).find_counted_test(loop.header)?
   let test = counted.test
@@ -127,10 +128,11 @@ fn plan_loop(function: ssa.Function, loop: own loops.Loop) -> Option[Plan] {
     let round = regions.Region.of_loop(loop, decided: [test.block: test.staying_position()])
     return Some(Plan(own loop, own round, kind: PlanKind.Full(own last_test, test, iterations)))
   }
+  if !allow_partial { return None }
   if loop.back_edges.length() != 1 || loop.blocks.length() > 2 || loop.entries.is_empty() { return None }
   if !function.blocks().has(loop.header) || !function.block(loop.header).effects.is_empty() { return None }
   if !counted.stops_at_limit() || !(counted.counter.stride() is (direction: Up, step: 1)) { return None }
-  if !(counted.bound is Exclusive(Unsigned) | Differs) || counted.compared != counted.counter.parameter { return None }
+  if !(counted.bound is Exclusive(_) | Differs) || counted.compared != counted.counter.parameter { return None }
   if counted.counter.position >= function.block(loop.header).parameters.length() { return None }
   if enters_from_sibling_loop(function, loop, counted.counter.position) { return None }
   let back_edge = loop.back_edges[0]
@@ -151,22 +153,24 @@ fn integer_binary(
   mut draft.compute(ssa.Operator.Binary(meaning.Binary.OnIntegers(operator, width)), [left, right])
 }
 
-fn unsigned_less(
-  draft: mut drafts.Draft, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
+fn compare_less(
+  draft: mut drafts.Draft, signedness: scalar.Signedness, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
 ) -> tables.Id[ssa.Node] {
   mut draft.compute(
-    ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Less(scalar.Signedness.Unsigned), width)),
+    ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Less(signedness), width)),
     [left, right],
   )
 }
 
-fn compute_main_limit(draft: mut drafts.Draft, width: scalar.Width, start: tables.Id[ssa.Node], limit: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+fn compute_main_limit(
+  draft: mut drafts.Draft, signedness: scalar.Signedness, width: scalar.Width, start: tables.Id[ssa.Node], limit: tables.Id[ssa.Node],
+) -> tables.Id[ssa.Node] {
   let integer_type = scalar.Scalar.Integer(width)
   let mask = mut draft.compute(ssa.Operator.Constant(type: integer_type, bits: meaning.maximum_of(width) - 3), [])
-  if operators.constant_of(draft.nodes(), start) == Some(0) {
+  if signedness is Unsigned && operators.constant_of(draft.nodes(), start) == Some(0) {
     return integer_binary(mut draft, meaning.IntegerBinary.And, width, limit, mask)
   }
-  let has_work = unsigned_less(mut draft, width, start, limit)
+  let has_work = compare_less(mut draft, signedness, width, start, limit)
   let remaining = integer_binary(mut draft, meaning.IntegerBinary.Subtract, width, limit, start)
   let rounded = integer_binary(mut draft, meaning.IntegerBinary.And, width, remaining, mask)
   let main_end = integer_binary(mut draft, meaning.IntegerBinary.Add, width, start, rounded)
@@ -201,8 +205,12 @@ fn unroll_partially(
   let main_parameters = copy copies.draft.blocks().at(main_header).parameters
   let Some(main_counter) = copy main_parameters.get(counted.counter.position) else { return }
   let width = counted.counter.width
-  let main_limit = compute_main_limit(mut copies.draft, width, start, counted.limit)
-  let main_continues = unsigned_less(mut copies.draft, width, main_counter, main_limit)
+  let signedness = match counted.bound {
+    Exclusive(signedness) => signedness
+    _ => scalar.Signedness.Unsigned
+  }
+  let main_limit = compute_main_limit(mut copies.draft, signedness, width, start, counted.limit)
+  let main_continues = compare_less(mut copies.draft, signedness, width, main_counter, main_limit)
   let (first_target, first_returning) = if counted.test.body == header {
     (header, graph.IncomingEdge(source: main_header, position: 0))
   } else {
@@ -213,26 +221,28 @@ fn unroll_partially(
   let yes = ssa.Edge(target: first_target, arguments: own staying_edge.arguments)
   let no = ssa.Edge(target: header, arguments: own main_parameters)
   if copies.draft.blocks().has(main_header) {
-    let _ = mut copies.draft.set_exit(main_header, ssa.Exit(kind: ssa.ExitKind.Branch, operands: [main_continues], edges: [own yes, own no]))
+    let _ = mut copies.draft.set_exit(main_header, switches.branch(main_continues, own yes, own no))
   }
   let returning = repeat_rounds(mut copies, loop, round, [first_returning], partial_unroll_factor)
   regions.lead_edges(mut copies.draft, returning, target: main_header)
   if copies.draft.blocks().has(entrance.block) { let _ = mut copies.draft.lead_edge(entrance.block, position: 0, target: main_header) }
 }
 
-public fn unroll_loops(function: own ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices) -> Result[drafts.Edited, checking.Defect]
+public fn unroll_loops(
+  function: own ssa.Function, itself: symbol.Symbol, prices: costs.MachinePrices, allow_partial: Bool, budget: mut Option[copy_price.Budget],
+) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
   let listed = loops.list_loops(function)
   if listed.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
-  var candidates: List[Plan] = listed.filter_map(fn(loop) { plan_loop(function, copy loop) })
+  var candidates: List[Plan] = listed.filter_map(fn(loop) { plan_loop(function, copy loop, allow_partial) })
   if candidates.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   let runs = frequencies.measure_blocks(function, own_symbol: itself)
-  mut candidates.retain(fn(plan) { !repeats_item_call(function, plan.loop, runs) })
+  mut candidates.retain(fn(plan) { plan.kind is Partial(_) || !repeats_item_call(function, plan.loop, runs) })
   if candidates.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   let bill = bills.draw_up(function, own runs, prices)
   var estimation = bill.estimate_parts(function)
-  var budget = copy_price.Budget.of(bill.bytes)
+  var remaining = budget.unwrap_or(copy_price.Budget.of(bill.bytes))
   var planned: List[Plan] = []
   for plan in own candidates {
     let estimate = match plan.kind {
@@ -240,10 +250,11 @@ public fn unroll_loops(function: own ssa.Function, itself: symbol.Symbol, prices
       Partial(counted) => price_partial_unrolling(function, bill, mut estimation, plan.loop, counted)
     }
     let Some((bytes: added_bytes, saved_steps)) = estimate else { continue }
-    if !budget.affords(saved_steps, added_bytes) { continue }
-    mut budget.spend(added_bytes)
+    if !remaining.affords(saved_steps, added_bytes) { continue }
+    mut remaining.spend(added_bytes)
     mut planned.push(own plan)
   }
+  budget = Some(remaining)
   if planned.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var copies = block_copies.BlockCopies.of((own function).edit())
   var full: List[(loops.Loop, regions.Region, regions.Region, UInt64)] = []

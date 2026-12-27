@@ -20,6 +20,34 @@ use backend.wasm.routines as wasm_routines
 use backend.x86_64
 use schedule
 use standard.tasks
+use support.platform
+use support.x86_64_level
+
+let arm64_call_overhead: UInt64 = (1 << 16) | (1 << 17) | (1 << 30)
+
+fn arm64_routine_clobbers(system: platform.Os) -> Map[symbol.Symbol, UInt64] {
+  let crc32c: UInt64 = match system {
+    Linux => (1 << 0) | (1 << 1)
+    Macos => (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)
+  }
+  [
+    symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer): arm64_call_overhead | (1 << 0),
+    symbol.Symbol.Machine(symbol.MachineRoutine.StartStack): arm64_call_overhead | (1 << 0) | (1 << 9),
+    symbol.Symbol.Machine(symbol.MachineRoutine.TryCrc32c): arm64_call_overhead | crc32c,
+  ]
+}
+
+fn x86_64_routine_clobbers(level: x86_64_level.Level) -> Map[symbol.Symbol, UInt64] {
+  let crc32c: UInt64 = match level {
+    V1 => (1 << 0) | (1 << 2)
+    V2 | V3 | V4 => (1 << 0) | (1 << 2) | (1 << 6) | (1 << 7)
+  }
+  [
+    symbol.Symbol.Machine(symbol.MachineRoutine.ReadFramePointer): 1 << 0,
+    symbol.Symbol.Machine(symbol.MachineRoutine.StartStack): (1 << 0) | (1 << 1),
+    symbol.Symbol.Machine(symbol.MachineRoutine.TryCrc32c): crc32c,
+  ]
+}
 
 fn refuse_translation(source: program_optimization.Source, refused: wasm_functions.TooManyBlocks) -> scheduling.Refusal {
   let reason = "it has ${refused.count} blocks, and a function of WebAssembly has at most ${nesting.most_blocks}"
@@ -33,9 +61,9 @@ public fn generate_alone(
 {
   let scheduled = scheduling.schedule_alone(source, own function, target.facts)?
   match target.machine {
-    Arm64(system: posix, features) => arm64.generate(scheduled, source.name, posix.os(), features, callee_clobbers: [:])
+    Arm64(system: posix, features) => arm64.generate(scheduled, source.name, posix.os(), features, callee_clobbers: arm64_routine_clobbers(posix.os()))
       .map(fn(generated) { own generated.fragment }).map_error(fn(refused) { scheduling.refuse_frame(source, refused) })
-    X8664(level) => x86_64.generate(scheduled, source.name, level, callee_clobbers: [:])
+    X8664(level) => x86_64.generate(scheduled, source.name, level, callee_clobbers: x86_64_routine_clobbers(level))
       .map(fn(generated) { own generated.fragment }).map_error(fn(refused) { scheduling.refuse_frame(source, refused) })
     Wasm => wasm_functions.generate(scheduled, source.name)
       .map(fn(generated) { own generated.fragment }).map_error(fn(refused) { refuse_translation(source, refused) })
@@ -63,34 +91,69 @@ public fn render_runtime(target: target.Target) -> List[object.Fragment]
   own fragments
 }
 
-type Learned[Summary](function: symbol.Symbol, summary: Summary)
+type Learned(function: symbol.Symbol, clobbers: UInt64)
+
+type ReadyFunction(source: program_optimization.Source, scheduled: selection.ScheduledFunction)
+
+type ScheduledMember(symbol: symbol.Symbol, ready: ReadyFunction)
 
 type GeneratedComponent(fragments: List[object.Fragment], refused: List[scheduling.Refusal])
 
-fn generate_component[Summary: Storable + Copyable](
-  members: own List[components.Member[program_optimization.Definition]], beneath: List[List[Learned[Summary]]], known: statics.Statics,
-  facts: machine_facts.MachineFacts,
-  generate: (
-    fn(selection.ScheduledFunction, program_optimization.Source, Map[symbol.Symbol, Summary]) -> Result[object.Generated[Summary], scheduling.Refusal] can panic
-  ),
-) -> schedule.Finished[GeneratedComponent, List[Learned[Summary]]]
+fn finishing_for(settled: List[optimization.Pass]) -> optimization.PassList {
+  if settled.is_empty() {
+    copy optimization.release.finishing
+  } else {
+    var begins = copy optimization.release.finishing.begins_settled
+    mut begins.append(copy settled)
+    (copy optimization.release.finishing) with (begins_settled: own begins)
+  }
+}
+
+fn schedule_member(
+  member: own components.Member[program_optimization.Definition], known: statics.Statics, facts: machine_facts.MachineFacts,
+) -> Result[ScheduledMember, scheduling.Refusal]
   can panic
 {
-  var callees: Map[symbol.Symbol, Summary] = [:]
-  for component in beneath { for (function, summary) in component { mut callees.insert(function, copy summary) } }
-  var learned: List[Learned[Summary]] = List.with_capacity(members.length())
+  let (symbol: name, definition) = own member
+  let source = copy definition.source()
+  let finishing = finishing_for(definition.settled())
+  let scheduled = scheduling.schedule_function(name, source, (own definition).into_function(), finishing, known, facts)?
+  Ok(ScheduledMember(symbol: name, ready: ReadyFunction(own source, own scheduled)))
+}
+
+fn weigh_definition(member: components.Member[program_optimization.Definition]) -> UInt64
+  cost allocations == 0
+{
+  member.definition.function().nodes().length()
+}
+
+fn weigh_ready(members: List[components.Member[ReadyFunction]]) -> UInt64
+  can panic
+{
+  var weight: UInt64 = 0
+  for (definition: (scheduled, ..), ..) in members { weight += scheduled.function().nodes().length() }
+  weight
+}
+
+fn generate_component(
+  members: own List[components.Member[ReadyFunction]], beneath: List[List[Learned]],
+  routine_clobbers: Map[symbol.Symbol, UInt64],
+  generate: (
+    fn(selection.ScheduledFunction, program_optimization.Source, Map[symbol.Symbol, UInt64]) -> Result[object.Generated[UInt64], scheduling.Refusal] can panic
+  ),
+) -> schedule.Finished[GeneratedComponent, List[Learned]]
+  can panic
+{
+  var callees = copy routine_clobbers
+  for component in beneath { for (function, clobbers) in component { mut callees.insert(function, clobbers) } }
+  var learned: List[Learned] = List.with_capacity(members.length())
   var fragments: List[object.Fragment] = List.with_capacity(members.length())
   var refused: List[scheduling.Refusal] = []
-  for (symbol: function, definition) in own members {
-    let source = copy definition.source()
-    let scheduled = scheduling.schedule_function(
-      function, source, (own definition).into_function(), optimization.release.finishing, known, facts,
-    )
-    let generated = (own scheduled).and_then(fn(ready) { generate(ready, source, callees) })
-    match own generated {
-      Ok((fragment, summary)) => {
-        mut callees.insert(function, copy summary)
-        mut learned.push(Learned(function, own summary))
+  for (symbol: function, definition: (source, scheduled)) in own members {
+    match own generate(scheduled, source, callees) {
+      Ok((fragment, summary: clobbers)) => {
+        mut callees.insert(function, clobbers)
+        mut learned.push(Learned(function, clobbers))
         mut fragments.push(own fragment)
       }
       Err(refusal) => mut refused.push(own refusal)
@@ -99,38 +162,75 @@ fn generate_component[Summary: Storable + Copyable](
   schedule.Finished(output: GeneratedComponent(own fragments, own refused), passed: own learned)
 }
 
-fn weigh_component(members: List[components.Member[program_optimization.Definition]]) -> UInt64
-  can panic
-{
-  var weight: UInt64 = 0
-  for (definition, ..) in members { weight += definition.function().nodes().length() }
-  weight
-}
-
-fn generate_components[Summary: Storable + Copyable](
+fn generate_components(
   functions: own Map[symbol.Symbol, program_optimization.Definition], known: statics.Statics, facts: machine_facts.MachineFacts,
-  worker_count: UInt64,
+  worker_count: UInt64, routine_clobbers: Map[symbol.Symbol, UInt64],
   generate: (
-    fn(selection.ScheduledFunction, program_optimization.Source, Map[symbol.Symbol, Summary]) -> Result[object.Generated[Summary], scheduling.Refusal] can panic
+    fn(selection.ScheduledFunction, program_optimization.Source, Map[symbol.Symbol, UInt64]) -> Result[object.Generated[UInt64], scheduling.Refusal] can panic
   ),
 ) -> Result[List[object.Fragment], List[scheduling.Refusal]]
   can panic, run_forever, tasks.Run
 {
   var called: Map[symbol.Symbol, List[symbol.Symbol]] = Map.with_capacity(functions.length())
-  for (name, definition) in functions { mut called.insert(name, definition.list_called()) }
+  var unscheduled: List[components.Member[program_optimization.Definition]] = List.with_capacity(functions.length())
+  for (name, definition) in own functions {
+    mut called.insert(name, definition.list_called())
+    mut unscheduled.push(components.Member(symbol: name, own definition))
+  }
+  let scheduled = schedule.run_each(
+    own unscheduled, worker_count, weigh: weigh_definition,
+    work: fn(member) { schedule_member(own member, known, facts) },
+  )
+  var ready: Map[symbol.Symbol, ReadyFunction] = Map.with_capacity(called.length())
+  var refused: List[scheduling.Refusal] = []
+  for outcome in own scheduled {
+    match own outcome {
+      Ok((symbol: name, ready: prepared)) => mut ready.insert(name, own prepared)
+      Err(refusal) => mut refused.push(own refusal)
+    }
+  }
+  if !refused.is_empty() { return Err(own refused) }
   let grouped = components.Components.of(called)
   var outputs: schedule.Outputs[GeneratedComponent] = schedule.Outputs.with_length(grouped.members.length())
   schedule.run_graph(
-    grouped.group(own functions), grouped.dependencies, worker_count, weigh: weigh_component,
-    work: fn(members, beneath: own List[List[Learned[Summary]]]) { generate_component(own members, beneath, known, facts, generate) },
+    grouped.group(own ready), grouped.dependencies, worker_count, weigh: weigh_ready,
+    work: fn(members, beneath: own List[List[Learned]]) { generate_component(own members, beneath, routine_clobbers, generate) },
     absorb: fn(node, generated) modifies outputs { mut outputs.insert(node, own generated) },
   )
   var fragments: List[object.Fragment] = List.with_capacity(called.length())
-  var refused: List[scheduling.Refusal] = []
   let components = own outputs.into_list()
   for (fragments: generated, refused: unfit) in own components {
     mut fragments.append(own generated)
     mut refused.append(own unfit)
+  }
+  if refused.is_empty() { Ok(own fragments) } else { Err(own refused) }
+}
+
+fn generate_wasm(
+  functions: own Map[symbol.Symbol, program_optimization.Definition], known: statics.Statics, facts: machine_facts.MachineFacts,
+  worker_count: UInt64,
+) -> Result[List[object.Fragment], List[scheduling.Refusal]]
+  can panic, run_forever, tasks.Run
+{
+  var members: List[components.Member[program_optimization.Definition]] = List.with_capacity(functions.length())
+  for (name, definition) in own functions { mut members.push(components.Member(symbol: name, own definition)) }
+  let outcomes: List[Result[object.Fragment, scheduling.Refusal]] = schedule.run_each(
+    own members, worker_count, weigh: weigh_definition,
+    work: fn(member) {
+      let prepared = schedule_member(own member, known, facts)?
+      let (source, scheduled) = own prepared.ready
+      wasm_functions.generate(scheduled, source.name)
+        .map(fn(generated) { own generated.fragment })
+        .map_error(fn(refused) { refuse_translation(source, refused) })
+    },
+  )
+  var fragments: List[object.Fragment] = List.with_capacity(outcomes.length())
+  var refused: List[scheduling.Refusal] = []
+  for outcome in own outcomes {
+    match own outcome {
+      Ok(fragment) => mut fragments.push(own fragment)
+      Err(refusal) => mut refused.push(own refusal)
+    }
   }
   if refused.is_empty() { Ok(own fragments) } else { Err(own refused) }
 }
@@ -159,23 +259,18 @@ public fn emit_program(
 {
   match target.machine {
     Arm64(system: posix, features) => generate_components(
-      own functions, known, target.facts, worker_count,
+      own functions, known, target.facts, worker_count, routine_clobbers: arm64_routine_clobbers(posix.os()),
       generate: fn(scheduled, source, callee_clobbers: Map[symbol.Symbol, UInt64]) {
         arm64.generate(scheduled, source.name, posix.os(), features, callee_clobbers).map_error(fn(excess) { scheduling.refuse_frame(source, excess) })
       },
     )
     X8664(level) => generate_components(
-      own functions, known, target.facts, worker_count,
+      own functions, known, target.facts, worker_count, routine_clobbers: x86_64_routine_clobbers(level),
       generate: fn(scheduled, source, callee_clobbers: Map[symbol.Symbol, UInt64]) {
         x86_64.generate(scheduled, source.name, level, callee_clobbers).map_error(fn(excess) { scheduling.refuse_frame(source, excess) })
       },
     )
-    Wasm => generate_components(
-      own functions, known, target.facts, worker_count,
-      generate: fn(scheduled, source, _: Map[symbol.Symbol, Unit]) {
-        wasm_functions.generate(scheduled, source.name).map_error(fn(refused) { refuse_translation(source, refused) })
-      },
-    )
+    Wasm => generate_wasm(own functions, known, target.facts, worker_count)
   }
 }
 

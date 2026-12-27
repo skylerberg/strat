@@ -1,5 +1,6 @@
 use backend.arm64.machine
 use backend.arm64.operands
+use backend.object
 use backend.registers
 use backend.scalar
 use backend.selection.adjacent_memory
@@ -7,6 +8,7 @@ use backend.selection.calls
 use backend.selection.computations
 use backend.selection.demand
 use backend.ssa
+use backend.symbol
 use standard.numbers.integers
 use support.tables
 
@@ -19,7 +21,7 @@ internal fn add_scaled(
 ) {
   let shift = integers.trailing_zeros(stride)
   if shift >= 64 {
-    operands.add_displacement(mut demand, mut code, destination, base: machine.Base.Value(base), displacement: 0)
+    mut code.push(operands.copy_register(destination, base))
     return
   }
   let odd = stride >> shift
@@ -28,7 +30,7 @@ internal fn add_scaled(
   if odd == 1 {
     mut code.push(machine.binary(machine.add_registers | operands.encode_shift(shift), destination, first: base, second: index))
   } else if integers.count_ones(above) == 1 && integers.trailing_zeros(above) < 64 {
-    let multiple = operands.add_general(mut demand)
+    let multiple = mut demand.add_general()
     mut code.push(
       machine.binary(
         machine.add_registers | operands.encode_shift(integers.trailing_zeros(above)),
@@ -39,7 +41,7 @@ internal fn add_scaled(
     )
     mut code.push(machine.binary(machine.add_registers | operands.encode_shift(shift), destination, first: base, second: multiple))
   } else if integers.count_ones(integers.wrapping_add(odd, 1)) == 1 && ones < 64 {
-    let negated = operands.add_general(mut demand)
+    let negated = mut demand.add_general()
     mut code.push(operands.shift_subtract(machine.OperandSize.Word64, destination: negated, source: index, shift: ones))
     mut code.push(machine.binary(machine.subtract_registers | operands.encode_shift(shift), destination, first: base, second: negated))
   } else {
@@ -78,10 +80,10 @@ internal fn displace(
     } else {
       None
     }
-    machine.Address(base, index: None, bits, frameless_bits)
+    machine.Address(base, index: None, bits, frameless_bits, reference: None)
   } else {
     let index = operands.load_integer(mut demand, mut code, displacement.to_unsigned_bits())
-    machine.Address(base, index: Some(index), bits: machine.register_offset, frameless_bits: None)
+    machine.Address(base, index: Some(index), bits: machine.register_offset, frameless_bits: None, reference: None)
   }
 }
 
@@ -131,21 +133,6 @@ internal fn use_origin(
   AddressOrigin(base: machine.Base.Value(operands.use_value(point, mut demand, mut code, place.base)), displacement: place.offset)
 }
 
-type ScaledIndex(node: tables.Id[ssa.Node], stride: UInt64)
-
-fn find_scaled_index(point: computations.Point, index: tables.Id[ssa.Node], stride: UInt64) -> ScaledIndex
-  can panic
-{
-  let unscaled = ScaledIndex(node: index, stride)
-  let Some((operator, width: Bits64, left, right)) = point.integer_operation(index) else { return unscaled }
-  let Some(constant) = point.constant(right) else { return unscaled }
-  match operator {
-    ShiftLeft => ScaledIndex(node: left, stride: integers.wrapping_shift_left(stride, constant % 64))
-    Multiply if point.folds(index) => ScaledIndex(node: left, stride: integers.wrapping_multiply(stride, constant))
-    _ => unscaled
-  }
-}
-
 fn add_element(
   point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], element: tables.Id[ssa.Node], stride: UInt64,
   destination: registers.VirtualRegister,
@@ -154,7 +141,7 @@ fn add_element(
 {
   let parts = point.node(element).operands
   let start = operands.use_value(point, mut demand, mut code, parts[0])
-  let scaled = find_scaled_index(point, index: parts[1], stride)
+  let scaled = adjacent_memory.find_scaled_index(point, index: parts[1], stride)
   let index = operands.use_value(point, mut demand, mut code, scaled.node)
   add_scaled(mut demand, mut code, destination, base: start, index, scaled.stride)
 }
@@ -167,18 +154,29 @@ internal fn select_address(
 {
   let place = adjacent_memory.place_of(point, address)
   let (operator, operands: parts) = point.node(place.base)
+  if operator is SymbolAddress(referent: Defined(defined), offset: start) && bytes == 1 && point.folds(place.base) {
+    let addend = integers.wrapping_add(start, place.offset.to_unsigned_bits()).to_signed_bits()
+    let page = mut demand.add_general()
+    let high = machine.WordReference(field: object.Field.Arm64PageHigh21, target: symbol.Referent.Defined(defined), addend)
+    let low = machine.WordReference(field: object.Field.Arm64PageLow12(scale: 0), target: symbol.Referent.Defined(defined), addend)
+    mut code.push(machine.encode_parts(machine.page_address, [machine.writes(page)], reference: Some(own high)) with (is_rematerializable: true))
+    return machine.Address(
+      base: machine.Base.Value(page), index: None, bits: machine.unsigned_offset, frameless_bits: None, reference: Some(own low),
+    )
+  }
   if operator is ElementAddress(stride) {
     let is_folded = point.folds(place.base)
-    let is_unscaled = find_scaled_index(point, index: parts[1], stride).node == parts[1]
-    if place.offset == 0 && (stride == 1 || stride == bytes) && (is_folded || is_unscaled) {
+    let scaled = adjacent_memory.find_scaled_index(point, index: parts[1], stride)
+    if place.offset == 0 && (scaled.stride == 1 || scaled.stride == bytes) && (is_folded || scaled.node == parts[1]) {
       return machine.Address(
         base: machine.Base.Value(operands.use_value(point, mut demand, mut code, parts[0])),
-        index: Some(operands.use_value(point, mut demand, mut code, parts[1])),
-        bits: machine.register_offset | (if stride == 1 { 0 } else { machine.scaled_index }), frameless_bits: None,
+        index: Some(operands.use_value(point, mut demand, mut code, scaled.node)),
+        bits: machine.register_offset | (if scaled.stride == 1 { 0 } else { machine.scaled_index }), frameless_bits: None,
+        reference: None,
       )
     }
     if is_folded {
-      let element = operands.add_general(mut demand)
+      let element = mut demand.add_general()
       add_element(point, mut demand, mut code, element: place.base, stride, destination: element)
       return displace(mut demand, mut code, base: machine.Base.Value(element), displacement: place.offset, bytes)
     }
@@ -202,7 +200,7 @@ internal fn select_address_of(
     }
     ElementAddress(stride) if is_itself => add_element(point, mut demand, mut code, element: place.base, stride, destination)
     ElementAddress(stride) if point.folds(place.base) => {
-      let element = operands.add_general(mut demand)
+      let element = mut demand.add_general()
       add_element(point, mut demand, mut code, element: place.base, stride, destination: element)
       operands.add_displacement(mut demand, mut code, destination, base: machine.Base.Value(element), displacement: place.offset)
     }
