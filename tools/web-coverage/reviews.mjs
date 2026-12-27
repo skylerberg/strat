@@ -1,0 +1,208 @@
+export const families = {
+  WebGPU: 'GPU GPUAdapter GPUDevice GPUQueue GPUCanvasContext GPUObjectBase',
+  WebGL: 'WebGLRenderingContext WebGLRenderingContextBase WebGLRenderingContextOverloads WebGL2RenderingContext WebGL2RenderingContextBase WebGL2RenderingContextOverloads',
+  WebRTC: 'RTCPeerConnection RTCDataChannel RTCRtpTransceiver',
+  WebCodecs: 'VideoEncoder VideoDecoder AudioEncoder AudioDecoder VideoFrame',
+  'Web Audio': 'AudioContext BaseAudioContext AudioNode AudioParam AudioScheduledSourceNode',
+  WebTransport: 'WebTransport WebTransportBidirectionalStream',
+  WebUSB: 'USB USBDevice',
+}
+
+export const decisions = []
+
+function partial(owner, names, binding, note) {
+  decisions.push({ owner, names, status: 'partial', binding, note })
+}
+
+function bound(owner, names, binding, note) {
+  decisions.push({ owner, names, status: 'bound', binding, note })
+}
+
+function missing(owner, names, note) {
+  decisions.push({ owner, names, status: 'missing', note })
+}
+
+partial('GPU', 'requestAdapter', 'request_gpu', 'Selects the default adapter and returns only the resulting device.')
+partial('GPUAdapter', 'requestDevice', 'request_gpu', 'No device descriptor, feature or limit negotiation.')
+bound('GPUDevice', 'destroy', 'close_gpu', 'Destroys the device and invalidates the handle.')
+partial('GPUDevice', 'createComputePipelineAsync', 'compute_gpu', 'One compute entry point and one read-write storage buffer.')
+partial('GPUDevice', 'createRenderPipelineAsync', 'render_gpu', 'Vertex and fragment stages with a fixed layout.')
+partial('GPUCanvasContext', 'configure', 'render_gpu', 'Uses the preferred format on a mounted canvas.')
+
+const gl = 'WebGLRenderingContextBase'
+partial(gl, 'viewport scissor', 'render_gl', 'Only unsigned coordinates.')
+partial(gl, 'clear clearColor', 'render_gl', 'One command combines color selection and clearing. Color is always cleared.')
+partial(gl, 'enable disable blendFunc', 'render_gl', 'Only the features and blend factors in webgl.Command.')
+partial(gl, 'createProgram linkProgram useProgram deleteProgram compileShader shaderSource', 'render_gl', 'Link compiles both stages from source. No independent shader handles.')
+partial(gl, 'createBuffer bindBuffer deleteBuffer vertexAttribPointer enableVertexAttribArray', 'render_gl', 'Typed vertex and index buffers, named float attributes and automatic enable.')
+partial(gl, 'createTexture deleteTexture activeTexture bindTexture texParameteri', 'render_gl', '2D textures with fixed wrapping and two filter choices.')
+partial(gl, 'createFramebuffer bindFramebuffer framebufferTexture2D deleteFramebuffer', 'render_gl', 'One color texture attachment.')
+partial(gl, 'uniform1f uniform2f uniform3f uniform4f uniform1i', 'render_gl', 'Uniform lookup by name on the current program.')
+partial(gl, 'drawArrays drawElements', 'render_gl', 'Unsigned ranges, with UInt16 indices for indexed drawing.')
+for (const owner of ['WebGLRenderingContextOverloads', 'WebGL2RenderingContextOverloads']) {
+  partial(owner, 'bufferData', 'render_gl', 'Float32 vertices and UInt16 indices only.')
+  partial(owner, 'texImage2D', 'render_gl', 'RGBA byte uploads at level zero.')
+  partial(owner, 'uniformMatrix2fv uniformMatrix3fv uniformMatrix4fv', 'render_gl', 'One square matrix, no transpose.')
+  partial(owner, 'readPixels', 'gl_pixels', 'Bounded RGBA byte readback.')
+}
+partial('WebGL2RenderingContextBase', 'createVertexArray bindVertexArray deleteVertexArray', 'render_gl', 'Binding an unused ID creates the array.')
+bound('WebGL2RenderingContextBase', 'vertexAttribDivisor', 'render_gl', 'Divisor accepts a location and divisor.')
+partial('WebGL2RenderingContextBase', 'drawArraysInstanced', 'render_gl', 'Non-indexed instancing with unsigned ranges.')
+
+const peer = 'RTCPeerConnection'
+partial(peer, 'constructor', 'open_peer', 'ICE server URLs only.')
+partial(peer, 'createOffer createAnswer setLocalDescription localDescription', 'local_description', 'One operation gathers ICE and returns SDP. No separate description or ICE controls.')
+partial(peer, 'setRemoteDescription', 'remote_description', 'Offer or answer SDP only.')
+partial(peer, 'addTrack', 'publish_tracks', 'Publishes all tracks of a managed capture without exposing senders.')
+partial(peer, '@track', 'attach_remote', 'The host aggregates remote tracks into a media element. No event payload.')
+partial(peer, 'createDataChannel', 'data_channel', 'Negotiated ID and label only.')
+bound(peer, 'close', 'close_peer', 'Closes the peer and its associated channels.')
+partial('RTCDataChannel', 'send', 'post', 'Bounded byte messages, no text or Blob overloads.')
+partial('RTCDataChannel', '@message @close @error', 'next_message', 'A byte queue with terminal errors replaces the DOM event objects.')
+bound('RTCDataChannel', 'close', 'close_port', 'Closes the underlying data channel.')
+
+for (const [owner, operation, method] of [
+  ['VideoEncoder', 'encode', 'encode_frame'],
+  ['VideoDecoder', 'decode', 'decode_frame'],
+]) {
+  partial(owner, 'constructor configure ' + operation, method, 'One keyframe and codec string per call. No persistent codec queue.')
+}
+partial('VideoFrame', 'constructor', 'encode_frame', 'Constructs an internal frame from a Bitmap with a fixed timestamp.')
+
+partial('AudioContext', 'constructor', 'open_audio', 'Default context options.')
+bound('AudioContext', 'resume suspend', 'run_audio', 'The running flag chooses the operation and awaits completion.')
+partial('AudioContext', 'close', 'close_audio', 'Initiates close without returning its promise.')
+partial('AudioContext', 'createMediaStreamDestination', 'record_audio', 'The destination feeds a recorder directly.')
+bound('BaseAudioContext', 'currentTime', 'audio_time', 'Returns seconds on the context clock.')
+partial('BaseAudioContext', 'destination', 'audio_command', 'The speakers ID selects the destination. No destination properties.')
+partial('BaseAudioContext', 'audioWorklet', 'load_worklet', 'Host-approved modules only.')
+partial('BaseAudioContext', 'decodeAudioData', 'decode_audio', 'Stores a decoded clip by ID and returns duration.')
+partial('BaseAudioContext', 'createBiquadFilter createBufferSource createGain createOscillator createStereoPanner', 'audio_command', 'A command allocates the node. Controls are a subset of native node properties.')
+partial('AudioNode', 'connect disconnect', 'audio_command', 'Node connections only. Disconnect removes all outgoing connections.')
+partial('AudioParam', 'setValueAtTime linearRampToValueAtTime cancelScheduledValues', 'audio_command', 'Available on the parameters in AudioParameter.')
+bound('AudioScheduledSourceNode', 'start stop', 'audio_command', 'Schedules a supported source at the specified context time.')
+
+partial('WebTransport', 'constructor ready', 'open_transport', 'Opening awaits readiness with default options.')
+partial('WebTransport', 'close', 'close_transport', 'No caller-specified close code or reason.')
+partial('WebTransport', 'createBidirectionalStream', 'transport_stream', 'Outgoing streams with default options.')
+partial('WebTransportBidirectionalStream', 'readable writable', 'transport_stream', 'Adapted to a body and destination with bounded transfers.')
+
+partial('USB', 'requestDevice', 'request_usb', 'A single vendor and product pair.')
+partial('USBDevice', 'open selectConfiguration claimInterface', 'request_usb', 'One combined request, open and claim operation.')
+partial('USBDevice', 'transferIn', 'usb_read', 'Bounded input. Non-success statuses collapse to Unavailable.')
+partial('USBDevice', 'transferOut', 'usb_write', 'Bounded output. Non-success statuses collapse to Unavailable.')
+partial('USBDevice', 'close', 'close_device', 'Initiates close and releases the handle without reporting close errors.')
+
+{
+  const reason = "The GPU helpers own the pipeline and resources. The caller has no independent access to this member."
+  missing('GPU', 'getPreferredCanvasFormat wgslLanguageFeatures', reason)
+  missing('GPUAdapter', 'features limits info', reason)
+  missing('GPUDevice', 'features limits adapterInfo queue createBuffer createTexture createSampler importExternalTexture', reason)
+  missing('GPUDevice', 'createBindGroupLayout createPipelineLayout createBindGroup createShaderModule createComputePipeline', reason)
+  missing('GPUDevice', 'createRenderPipeline createCommandEncoder createRenderBundleEncoder createQuerySet lost', reason)
+  missing('GPUDevice', 'pushErrorScope popErrorScope onuncapturederror @uncapturederror', reason)
+  missing('GPUQueue', 'submit onSubmittedWorkDone writeBuffer writeTexture copyExternalImageToTexture', reason)
+  missing('GPUCanvasContext', 'canvas unconfigure getConfiguration getCurrentTexture', reason)
+  missing('GPUObjectBase', 'label', reason)
+}
+
+{
+  const reason = "No command or query in standard.browser.webgl exposes this operation."
+  missing('WebGLRenderingContextBase', 'canvas drawingBufferWidth drawingBufferHeight drawingBufferFormat drawingBufferColorSpace', reason)
+  missing('WebGLRenderingContextBase', 'unpackColorSpace getContextAttributes isContextLost getSupportedExtensions getExtension', reason)
+  missing('WebGLRenderingContextBase', 'drawingBufferStorage attachShader bindAttribLocation bindRenderbuffer blendColor blendEquation', reason)
+  missing('WebGLRenderingContextBase', 'blendEquationSeparate blendFuncSeparate checkFramebufferStatus clearDepth clearStencil colorMask', reason)
+  missing('WebGLRenderingContextBase', 'copyTexImage2D copyTexSubImage2D createRenderbuffer createShader cullFace deleteRenderbuffer', reason)
+  missing('WebGLRenderingContextBase', 'deleteShader depthFunc depthMask depthRange detachShader disableVertexAttribArray finish flush', reason)
+  missing('WebGLRenderingContextBase', 'framebufferRenderbuffer frontFace generateMipmap getActiveAttrib getActiveUniform getAttachedShaders', reason)
+  missing('WebGLRenderingContextBase', 'getAttribLocation getBufferParameter getParameter getError getFramebufferAttachmentParameter', reason)
+  missing('WebGLRenderingContextBase', 'getProgramParameter getProgramInfoLog getRenderbufferParameter getShaderParameter', reason)
+  missing('WebGLRenderingContextBase', 'getShaderPrecisionFormat getShaderInfoLog getShaderSource getTexParameter getUniform', reason)
+  missing('WebGLRenderingContextBase', 'getUniformLocation getVertexAttrib getVertexAttribOffset hint isBuffer isEnabled isFramebuffer', reason)
+  missing('WebGLRenderingContextBase', 'isProgram isRenderbuffer isShader isTexture lineWidth pixelStorei polygonOffset renderbufferStorage', reason)
+  missing('WebGLRenderingContextBase', 'sampleCoverage stencilFunc stencilFuncSeparate stencilMask stencilMaskSeparate stencilOp', reason)
+  missing('WebGLRenderingContextBase', 'stencilOpSeparate texParameterf uniform2i uniform3i uniform4i validateProgram vertexAttrib1f', reason)
+  missing('WebGLRenderingContextBase', 'vertexAttrib2f vertexAttrib3f vertexAttrib4f vertexAttrib1fv vertexAttrib2fv vertexAttrib3fv', reason)
+  missing('WebGLRenderingContextBase', 'vertexAttrib4fv makeXRCompatible', reason)
+  missing('WebGLRenderingContextOverloads', 'bufferSubData compressedTexImage2D compressedTexSubImage2D texSubImage2D uniform1fv uniform2fv', reason)
+  missing('WebGLRenderingContextOverloads', 'uniform3fv uniform4fv uniform1iv uniform2iv uniform3iv uniform4iv', reason)
+  missing('WebGL2RenderingContextBase', 'copyBufferSubData getBufferSubData blitFramebuffer framebufferTextureLayer invalidateFramebuffer', reason)
+  missing('WebGL2RenderingContextBase', 'invalidateSubFramebuffer readBuffer getInternalformatParameter renderbufferStorageMultisample', reason)
+  missing('WebGL2RenderingContextBase', 'texStorage2D texStorage3D texImage3D texSubImage3D copyTexSubImage3D compressedTexImage3D', reason)
+  missing('WebGL2RenderingContextBase', 'compressedTexSubImage3D getFragDataLocation uniform1ui uniform2ui uniform3ui uniform4ui uniform1uiv', reason)
+  missing('WebGL2RenderingContextBase', 'uniform2uiv uniform3uiv uniform4uiv uniformMatrix3x2fv uniformMatrix4x2fv uniformMatrix2x3fv', reason)
+  missing('WebGL2RenderingContextBase', 'uniformMatrix4x3fv uniformMatrix2x4fv uniformMatrix3x4fv vertexAttribI4i vertexAttribI4iv', reason)
+  missing('WebGL2RenderingContextBase', 'vertexAttribI4ui vertexAttribI4uiv vertexAttribIPointer drawElementsInstanced drawRangeElements', reason)
+  missing('WebGL2RenderingContextBase', 'drawBuffers clearBufferfv clearBufferiv clearBufferuiv clearBufferfi createQuery deleteQuery isQuery', reason)
+  missing('WebGL2RenderingContextBase', 'beginQuery endQuery getQuery getQueryParameter createSampler deleteSampler isSampler bindSampler', reason)
+  missing('WebGL2RenderingContextBase', 'samplerParameteri samplerParameterf getSamplerParameter fenceSync isSync deleteSync clientWaitSync', reason)
+  missing('WebGL2RenderingContextBase', 'waitSync getSyncParameter createTransformFeedback deleteTransformFeedback isTransformFeedback', reason)
+  missing('WebGL2RenderingContextBase', 'bindTransformFeedback beginTransformFeedback endTransformFeedback transformFeedbackVaryings', reason)
+  missing('WebGL2RenderingContextBase', 'getTransformFeedbackVarying pauseTransformFeedback resumeTransformFeedback bindBufferBase', reason)
+  missing('WebGL2RenderingContextBase', 'bindBufferRange getIndexedParameter getUniformIndices getActiveUniforms getUniformBlockIndex', reason)
+  missing('WebGL2RenderingContextBase', 'getActiveUniformBlockParameter getActiveUniformBlockName uniformBlockBinding isVertexArray', reason)
+  missing('WebGL2RenderingContextOverloads', 'bufferSubData texSubImage2D compressedTexImage2D compressedTexSubImage2D uniform1fv uniform2fv', reason)
+  missing('WebGL2RenderingContextOverloads', 'uniform3fv uniform4fv uniform1iv uniform2iv uniform3iv uniform4iv', reason)
+}
+
+{
+  const reason = "The peer and negotiated port bindings expose neither this control nor this notification."
+  missing('RTCPeerConnection', 'startDiagnosticLogging stopDiagnosticLogging cancelDiagnosticLogging setIdentityProvider', reason)
+  missing('RTCPeerConnection', 'getIdentityAssertion peerIdentity idpLoginUrl idpErrorInfo currentLocalDescription', reason)
+  missing('RTCPeerConnection', 'pendingLocalDescription remoteDescription currentRemoteDescription pendingRemoteDescription', reason)
+  missing('RTCPeerConnection', 'addIceCandidate signalingState iceGatheringState iceConnectionState connectionState', reason)
+  missing('RTCPeerConnection', 'canTrickleIceCandidates restartIce getConfiguration setConfiguration onnegotiationneeded', reason)
+  missing('RTCPeerConnection', 'onicecandidate onicecandidateerror onsignalingstatechange oniceconnectionstatechange', reason)
+  missing('RTCPeerConnection', 'onicegatheringstatechange onconnectionstatechange generateCertificate getSenders getReceivers', reason)
+  missing('RTCPeerConnection', 'getTransceivers removeTrack addTransceiver ontrack sctp ondatachannel getStats @connectionstatechange', reason)
+  missing('RTCPeerConnection', '@datachannel @icecandidate @icecandidateerror @iceconnectionstatechange @icegatheringstatechange', reason)
+  missing('RTCPeerConnection', '@negotiationneeded @signalingstatechange', reason)
+  missing('RTCDataChannel', 'priority label ordered maxPacketLifeTime maxRetransmits protocol negotiated id readyState', reason)
+  missing('RTCDataChannel', 'bufferedAmount bufferedAmountLowThreshold onopen onbufferedamountlow onerror onclosing onclose', reason)
+  missing('RTCDataChannel', 'onmessage binaryType @bufferedamountlow @closing @open', reason)
+  missing('RTCRtpTransceiver', 'getHeaderExtensionsToNegotiate setHeaderExtensionsToNegotiate getNegotiatedHeaderExtensions mid', reason)
+  missing('RTCRtpTransceiver', 'sender receiver direction currentDirection stop setCodecPreferences', reason)
+}
+
+{
+  const reason = "No persistent codec or frame handle exposes this member."
+  missing('VideoEncoder', 'state encodeQueueSize ondequeue flush reset close isConfigSupported @dequeue', reason)
+  missing('VideoDecoder', 'state decodeQueueSize ondequeue flush reset close isConfigSupported @dequeue', reason)
+  missing('AudioEncoder', 'constructor state encodeQueueSize ondequeue configure encode flush reset close isConfigSupported', reason)
+  missing('AudioEncoder', '@dequeue', reason)
+  missing('AudioDecoder', 'constructor state decodeQueueSize ondequeue configure decode flush reset close isConfigSupported', reason)
+  missing('AudioDecoder', '@dequeue', reason)
+  missing('VideoFrame', 'format codedWidth codedHeight codedRect visibleRect rotation flip displayWidth displayHeight duration', reason)
+  missing('VideoFrame', 'timestamp colorSpace metadata allocationSize copyTo clone close', reason)
+}
+
+{
+  const reason = "The audio graph command set does not expose this member."
+  missing('AudioContext', 'baseLatency outputLatency sinkId onsinkchange onerror playbackStats getOutputTimestamp setSinkId', reason)
+  missing('AudioContext', 'createMediaElementSource createMediaStreamSource createMediaStreamTrackSource @error @sinkchange', reason)
+  missing('BaseAudioContext', 'sampleRate listener state renderQuantumSize onstatechange createAnalyser createBuffer', reason)
+  missing('BaseAudioContext', 'createChannelMerger createChannelSplitter createConstantSource createConvolver createDelay', reason)
+  missing('BaseAudioContext', 'createDynamicsCompressor createIIRFilter createPanner createPeriodicWave createScriptProcessor', reason)
+  missing('BaseAudioContext', 'createWaveShaper @statechange', reason)
+  missing('AudioNode', 'context numberOfInputs numberOfOutputs channelCount channelCountMode channelInterpretation', reason)
+  missing('AudioParam', 'value automationRate defaultValue minValue maxValue exponentialRampToValueAtTime setTargetAtTime', reason)
+  missing('AudioParam', 'setValueCurveAtTime cancelAndHoldAtTime', reason)
+  missing('AudioScheduledSourceNode', 'onended @ended', reason)
+}
+
+{
+  const reason = "Transport sessions expose outgoing bidirectional streams and explicit close only."
+  missing('WebTransport', 'getStats exportKeyingMaterial reliability congestionControl', reason)
+  missing('WebTransport', 'anticipatedConcurrentIncomingUnidirectionalStreams anticipatedConcurrentIncomingBidirectionalStreams', reason)
+  missing('WebTransport', 'responseHeaders protocol closed draining datagrams incomingBidirectionalStreams', reason)
+  missing('WebTransport', 'createUnidirectionalStream incomingUnidirectionalStreams createSendGroup supportsReliableOnly', reason)
+}
+
+{
+  const reason = "The USB provider selects and claims one interface and transfers bytes through endpoints."
+  missing('USB', 'onconnect ondisconnect getDevices @connect @disconnect', reason)
+  missing('USBDevice', 'usbVersionMajor usbVersionMinor usbVersionSubminor deviceClass deviceSubclass deviceProtocol vendorId', reason)
+  missing('USBDevice', 'productId deviceVersionMajor deviceVersionMinor deviceVersionSubminor manufacturerName productName', reason)
+  missing('USBDevice', 'serialNumber configuration configurations opened forget releaseInterface selectAlternateInterface', reason)
+  missing('USBDevice', 'controlTransferIn controlTransferOut clearHalt isochronousTransferIn isochronousTransferOut reset', reason)
+}
