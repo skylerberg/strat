@@ -333,7 +333,7 @@ Assertion = Compiled(Expression, bitVector: Bool, message: String)
 Iteration =
   | Range(start: Expression, stop: Expression, inclusive: Bool)
   | Elements(collection: Place, mode: Read | Mut, count: Expression,
-             position: Binding, element: Place)
+             position: Binding, enumerated: Bool, element: Place)
   | Cursor(next: Expression)
 LoopClause = Invariant(Expression) | Decreases(Origin, Expression+) | Cost(Cost)
 FieldIteration(variant: MemberId.Variant?, binding: MemberBinding[MemberId.Field],

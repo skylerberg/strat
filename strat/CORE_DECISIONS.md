@@ -191,8 +191,17 @@ the setter. Neither form needs a search for another method.
 For element iteration, bind a nontrivial iterable once in an enclosing
 `let`. The collection, count and element refer to the same stable place.
 The collection identifies the loan owner. It causes no additional
-evaluation. The count is checked before iteration. The position exists
-only while selecting an element. A short-circuit connective checks its
+evaluation. The count is checked before iteration. An enumerated mutable
+loop binds the position as a read-only ordinal in the body and matches the pattern against the slice. Its proof sequence
+pairs each position with its slice even when the ordinal is discarded.
+Otherwise the position exists only while selecting an element.
+
+A mutable element place ending in a range selects a partition. The
+frontend establishes that distinct positions select disjoint ranges of
+the collection and cover it in order. A mutable accessor alone gives no
+such guarantee.
+
+A short-circuit connective checks its
 right operand only on the appropriate edge. Bindings introduced by a
 successful pattern test follow that edge. Preserve the evaluation order
 of scrutinees, guards and arm bodies. A failed guard continues matching.

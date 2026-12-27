@@ -864,7 +864,22 @@ panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 | `for item in make_items()` | Evaluates the call once and reads each element as in `for item in items` |
 | `for item in own make_items()` | Moves elements out of the returned list |
 | `for (index, item) in items.enumerate()` | Tuple of index and view |
+| `for chunk in items.chunks(size)` | Read-only slices of up to `size` elements |
+| `for chunk in mut items.chunks(size)` | Exclusive slices of the same partition |
+| `for (i, chunk) in mut items.chunks(size).enumerate()` | Read-only chunk ordinal and exclusive slice |
 | `for item in items.reversed()` | Reverse order |
+
+`chunks` requires a positive size even for an empty list. The loop
+evaluates the list and the size once. Chunk `i` starts at `i * size`.
+Only the last chunk can be short. The loop visits no chunks for an empty
+list. A mutable chunk permits element updates and retains its length.
+For an array, borrow its slice with `mut array[..].chunks(size)`.
+
+Read-only enumeration accepts a pair binding or a destructuring pattern.
+Mutable enumeration requires destructuring. Use `(_, chunk)` to discard
+the ordinal. Loop clauses refer to `visited`, whose length counts chunks.
+After a short final chunk, the number of elements processed is the list
+length.
 
 A temporary list lives until the loop exits, and a view into its storage cannot
 escape the loop. Use `for item in own (source.items())` when consuming a method
@@ -2149,6 +2164,32 @@ other tasks run.
   with a `mut self` method serializes its calls automatically with a lock (and
   its operations cannot take effectful callbacks). Read-only providers need no
   lock.
+
+A `concurrent for` can lend each task a disjoint mutable chunk. Each task
+can use the ordinal to index a second buffer. The following loop doubles
+four lanes per row. The length precondition rules out a partial vector.
+
+```strat
+use standard.simd
+use standard.tasks
+
+fn double_rows(pixels: mut List[Float32])
+  can tasks.Run
+  modifies pixels[..]
+  requires pixels.length() % 4 == 0
+{
+  concurrent for row in mut pixels.chunks(4) {
+    let lanes = simd.Vector128.load(row, offset: 0)
+    lanes.add(lanes).store(mut row, offset: 0)
+  }
+}
+
+test "a vector store updates each borrowed row" can tasks.Run {
+  var pixels: List[Float32] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+  double_rows(mut pixels)
+  assert pixels == [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
+}
+```
 
 ```strat
 use standard.files
