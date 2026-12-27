@@ -279,6 +279,44 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   overflow the caller can retry later. Instance teardown closes remaining
   connections.
 
+#### Streaming HTTP and server-sent events
+
+Grant `browser.Streaming` for incremental responses. The existing
+`browser.fetch` and `browser.fetch_request` grants still return buffered
+bodies. All three use the same Fetch reader. Requests still take an
+optional byte list as their body.
+
+Use `browser.with_response(request, limits, receive)` for scoped access.
+The callback receives the HTTP status, visible headers, final URL,
+redirect flag and a body as soon as the headers arrive. The helper closes
+the body on both success and error. For a body that must outlive a call,
+use `browser.open_response` and explicitly call `browser.close_body`.
+Copies share one cursor. Close is idempotent and interrupts a pending read.
+
+- `browser.StreamLimits` separates the header deadline, idle read timeout
+  and optional total deadline in milliseconds. Only time spent waiting for
+  a chunk counts toward the idle timeout. The total deadline includes
+  pauses between reads. Set `max_bytes` to a cumulative byte limit or
+  `None` for an open-ended stream.
+- `browser.read_into(body, mut buffer, max_bytes)` appends up to a positive
+  bound and returns the count. Clear the buffer between reads to reuse
+  its capacity. A zero count means EOF and retires the handle. A later
+  read returns `Closed`. A second simultaneous read returns `Busy`.
+  Errors leave the buffer unchanged. Cancelling a pending read aborts the
+  body. Each transfer copies at most 64 KiB into Wasm. An instance admits
+  32 streaming responses and retains at most 16 MiB of unread chunk
+  storage. An excessive suffix or cumulative body returns `TooLarge`.
+- For SSE, check the response status and content type, then create a
+  `browser.EventStream` with the response body, a line limit and a data
+  limit in bytes. Call `mut events.next()` until it returns `Ok(None)`.
+  It shares [the HTTP parser](standard/http.strat) with native clients.
+  The data limit includes the newlines between successive data fields.
+  Reconnection and replay are application decisions.
+
+The [streaming example in the browser checks](tools/wasm-check/streaming.mjs)
+renders the first event of a POST while the server waits for a separate
+acknowledgement.
+
 #### Graphics, media and input
 
 [The browser capabilities](standard/browser.strat) use typed values from

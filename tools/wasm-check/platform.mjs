@@ -1,3 +1,4 @@
+import { streaming, streamServer } from './streaming.mjs'
 import { imports, features, webExports } from './web.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -184,13 +185,13 @@ public fn Connection.close(own self) -> Bool can browser.close, browser.receive 
 export function buildPlatform(compiler, directory) {
   mkdirSync(directory, { recursive: true })
   const board = readFileSync(new URL('../../examples/browser-tasks/root.strat', import.meta.url), 'utf8')
-  writeFileSync(join(directory, 'root.strat'), imports + 'use standard.http\n' + board + sync + asyncSource + features)
+  writeFileSync(join(directory, 'root.strat'), imports + 'use standard.http\n' + board + sync + asyncSource + features + streaming)
   function build(name, exports) {
     writeFileSync(join(directory, 'strat.toml'), `[package]
 name = "platform"
 strat = "0.1"
 [browser]
-types = ${JSON.stringify(exports.includes("connect") ? ["Connection"] : [])}
+types = ${JSON.stringify(exports.includes("connect") ? ["Connection", "Download"] : [])}
 exports = ${JSON.stringify(exports)}
 `)
     execFileSync(compiler, ['build', '--skip-proofs', '--target', 'wasm32-browser', '-C', directory,
@@ -198,21 +199,23 @@ exports = ${JSON.stringify(exports)}
   }
   build('sync', ['paint_pixel', 'render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
   assert.doesNotMatch(readFileSync(join(directory, 'sync.mjs'), 'utf8'), /WebAssembly.Suspending|createScheduler|WebSocket/)
-  build('board', [...webExports, 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
+  build('board', [...webExports, 'events_stream', 'acknowledge', 'cancel_open', 'scoped_error', 'download_stream', 'Download.cancel', 'Download.read', 'Download.close', 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
 }
 
 export function servePlatform(server, directory) {
+  const streams = streamServer()
   const { WebSocketServer } = createRequire(import.meta.url)('ws')
   const sockets = new WebSocketServer({ server, path: '/echo' })
   sockets.on('connection', socket => {
     socket.on('message', (data, binary) => socket.send(data, { binary }))
   })
   return (request, response) => {
+    if (streams(request, response)) return true
     const name = request.url.slice(1)
     if (/^(board|sync)\.(wasm|mjs)$/.test(name)) {
       response.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript')
       response.end(readFileSync(join(directory, name)))
-    } else if (name === 'platform-check.mjs' || name === 'web-check.mjs') {
+    } else if (name === 'platform-check.mjs' || name === 'web-check.mjs' || name === 'stream-check.mjs') {
       response.setHeader('Content-Type', 'text/javascript')
       response.end(readFileSync(new URL(name, import.meta.url)))
     } else if (name === 'stall') {

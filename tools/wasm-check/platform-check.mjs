@@ -1,3 +1,4 @@
+import { checkStreams } from './stream-check.mjs'
 import { checkWeb } from './web-check.mjs'
 import * as sync from './sync.mjs'
 import * as board from './board.mjs'
@@ -69,15 +70,20 @@ export async function checkPlatform() {
     WebAssembly.Instance = Original
   }
   const baseline = raw.strat_live_blocks()
+  await checkStreams(api, check)
+  check(raw.strat_live_blocks() === baseline, 'stream allocations')
   await checkWeb(api, root, check)
   check(raw.strat_live_blocks() === baseline, 'web API allocations')
   const running = api.start()
   const select = selector => root.querySelector(selector)
   await until(() => select('form'), 'mount')
+  const stream = api.events_stream()
+  await until(() => select('output')?.textContent === 'hé', 'first SSE before EOF')
   const draft = select('form input')
   draft.value = 'Read'
   check(!select('form').dispatchEvent(new Event('submit', { cancelable: true })), 'form submit')
   await until(() => select('li'), 'new task')
+  check(await api.acknowledge() && await stream, 'SSE after acknowledgement')
   const editor = select('li input:not([type])')
   editor.focus()
   editor.value = 'Read more'
