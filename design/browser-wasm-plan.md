@@ -455,9 +455,11 @@ marks suspending imports. The linker retains the imports reachable from
 the selected exports.
 
 Each line of [services.txt](../standard/system/browser/services.txt) names
-a JavaScript file followed by the import prefixes that need it, omitting
-the common `web_` prefix. The loader generator includes a matching file
-once in manifest order. The application deploys only its own generated
+a JavaScript file followed by its exact host imports and the files that
+use it. Consumers precede dependencies. The loader marks required files in
+one pass and emits them in reverse order. Regenerate the manifest with
+`node tools/wasm-check/manifest.mjs --write` using the browser runner’s
+TypeScript installation. The application deploys only its own generated
 module and Wasm file. The browser reads no library files at runtime.
 
 ## Reproducing the checks

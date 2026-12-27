@@ -7,11 +7,11 @@
   })
   host.web_async_rtc_start_screen = pending((reader, request) => {
     if (!globalThis.navigator?.mediaDevices?.getDisplayMedia) return unsupported
-    const node = request.element(reader.number()), audio = reader.flag()
+    const node = pendingElement(request, reader.number()), audio = reader.flag()
     return attachCapture(node, request, () => navigator.mediaDevices.getDisplayMedia({ video: true, audio }))
   })
   host.web_async_rtc_constrain_video = pending(async (reader, request) => {
-    const node = request.element(reader.number())
+    const node = pendingElement(request, reader.number())
     if (!captures.has(node) || !node.srcObject) return unavailable
     const track = node.srcObject.getVideoTracks()[0]
     if (!track) return invalid
@@ -19,7 +19,7 @@
     return 0
   })
   host.web_async_rtc_picture_in_picture = pending(async (reader, request) => {
-    const video = request.element(reader.number())
+    const video = pendingElement(request, reader.number())
     if (!document.pictureInPictureEnabled) return unsupported
     if (!(video instanceof HTMLVideoElement)) return invalid
     if (reader.flag()) await video.requestPictureInPicture()

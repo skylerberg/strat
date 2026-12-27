@@ -1,5 +1,5 @@
   host.web_async_dom_read_file = pending(async (reader, request) => {
-    const files = selection(request.element(reader.number()), reader)
+    const files = selection(pendingElement(request, reader.number()), reader)
     const file = files[reader.number()], limit = reader.number()
     if (!file) return invalid
     if (file.size > limit || file.size > 0x7ffffff0) return tooLarge

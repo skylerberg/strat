@@ -4,7 +4,7 @@
       if (!mount || !mount.identities.has(document.fullscreenElement)) return invalid
       await document.exitFullscreen()
     } else {
-      const node = request.element(reader.number())
+      const node = pendingElement(request, reader.number())
       await node.requestFullscreen()
       if (document.fullscreenElement === node) {
         if (request.stopped) await document.exitFullscreen()

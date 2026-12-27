@@ -25,7 +25,6 @@
     const source = reader.flag() ? adapter : device
     return [...gpuStrings(source.features), ...field(gpuProperties(source.limits)), ...field(gpuProperties(adapter.info))]
   })
-  host.web_graphics_gpu_format = () => globalThis.navigator?.gpu ? supply(active, field(navigator.gpu.getPreferredCanvasFormat())) : unsupported
   host.web_graphics_gpu_language_features = () => globalThis.navigator?.gpu?.wgslLanguageFeatures
     ? supply(active, gpuStrings(navigator.gpu.wgslLanguageFeatures)) : unsupported
   host.web_graphics_gpu_label = operation(reader => {

@@ -1,5 +1,5 @@
   host.web_async_dom_encode_canvas = pending(async (reader, request) => {
-    const node = request.element(reader.number())
+    const node = pendingElement(request, reader.number())
     if (!(node instanceof HTMLCanvasElement)) return invalid
     const mime = ['image/png', 'image/jpeg', 'image/webp'][reader.number()]
     const quality = reader.double(), limit = reader.number()

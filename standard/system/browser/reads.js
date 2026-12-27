@@ -7,4 +7,3 @@
     const { x, y, width, height } = node.getBoundingClientRect()
     return [doubles(x, y, width, height)]
   })
-  host.web_dom_viewport = () => globalThis.window ? supply(active, [doubles(innerWidth, innerHeight, scrollX, scrollY)]) : unsupported

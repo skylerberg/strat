@@ -1,3 +1,4 @@
+import './manifest.mjs'
 import { checkServices } from './services.mjs'
 import { buildPlatform, servePlatform } from './platform.mjs'
 import { checkOverlap } from './overlap.mjs'

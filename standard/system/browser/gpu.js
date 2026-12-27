@@ -36,7 +36,7 @@
   host.web_async_gpu_render_gpu = pending(async (reader, request) => {
     const device = devices.get(reader.number())
     if (!device) return closed
-    const node = request.element(reader.number()), code = reader.text(), vertexCount = reader.number()
+    const node = pendingElement(request, reader.number()), code = reader.text(), vertexCount = reader.number()
     if (!(node instanceof HTMLCanvasElement) || !vertexCount) return invalid
     const context = node.getContext('webgpu')
     if (!context) return unsupported

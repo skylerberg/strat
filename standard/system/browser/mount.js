@@ -16,6 +16,11 @@
     if (node.nodeType !== 1) throw invalid
     return node
   }
+  function pendingElement(request, id) {
+    const node = mountedElement(id)
+    request.detachWith(onRemoval(node, request.close))
+    return node
+  }
   function onRemoval(node, release) {
     const { resources } = mount
     if (!resources.has(node)) resources.set(node, new Set())

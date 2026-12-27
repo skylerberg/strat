@@ -22,11 +22,7 @@
         close: () => stop(closed),
         get stopped() { return done },
         cancelWith(action) { cancel = action },
-        element(id) {
-          const node = mountedElement(id)
-          detach = onRemoval(node, () => stop(closed))
-          return node
-        }
+        detachWith(action) { detach = action }
       }
       try {
         Promise.resolve(run(request, ...args)).then(finish, error => finish(webError(error)))
