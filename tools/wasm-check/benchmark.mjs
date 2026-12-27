@@ -1,3 +1,4 @@
+import { buildOverlap, observeMemory } from './overlap.mjs'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -82,6 +83,58 @@ function pagesAfterTransfer(module, length) {
   return raw.memory.buffer.byteLength / 65536
 }
 
+async function overlapping(profile) {
+  const name = 'overlap_' + profile
+  const module = buildOverlap(compiler, directory, name, ['Box.new', 'Box.read', 'Box.update', 'repeat'],
+    ...(profile === 'dev' ? ['--dev'] : []))
+  const { instantiate } = await import(pathToFileURL(file(name + '.mjs')))
+  const measurements = []
+  for (const requested of [1, 10, 100]) {
+    let pending = []
+    const { api, raw } = await observeMemory(instantiate, module, id => new Promise(resolve => pending.push(() => resolve(id))))
+    const startPages = raw.memory.buffer.byteLength / 65536
+    const floor = raw.stack_pointer.value
+    const scratch = () => new Uint8Array(raw.memory.buffer, floor, 65536)
+    scratch().fill(0xa5)
+    const count = raw.strat_live_blocks?.()
+    let admitted, firstPages, startUs
+    for (let burst = 0; burst < 2; burst++) {
+      const calls = []
+      const boxes = Array.from({ length: requested }, () => api.Box.new(0))
+      const start = performance.now()
+      for (const box of boxes) {
+        try { calls.push(box.update(5)) }
+        catch (error) {
+          if (!(error instanceof RangeError)) throw error
+          break
+        }
+      }
+      if (!burst) {
+        admitted = calls.length
+        startUs = Math.round((performance.now() - start) * 1000 / admitted)
+        firstPages = raw.memory.buffer.byteLength / 65536
+      }
+      for (const finish of pending.reverse()) finish()
+      pending = []
+      await Promise.all(calls)
+      for (const box of boxes) box.dispose()
+      if (raw.strat_live_blocks?.() !== count) throw new Error('Live allocation count changed')
+    }
+    const firstWrite = scratch().findIndex(byte => byte !== 0xa5)
+    const read = api.Box.new(2)
+    const start = performance.now()
+    for (let i = 0; i < 100000; i++) read.read()
+    const readNs = Math.round((performance.now() - start) * 10)
+    read.dispose()
+    measurements.push({
+      profile, requested, admitted, startPages, firstPages,
+      secondPages: raw.memory.buffer.byteLength / 65536,
+      scratchWritten: firstWrite < 0 ? 0 : 65536 - firstWrite, startUs, readNs,
+    })
+  }
+  return measurements
+}
+
 try {
   writeFileSync(file('root.strat'), source)
   const metrics = []
@@ -91,6 +144,9 @@ try {
     }
   }
   console.table(metrics)
+  if (WebAssembly.Suspending && WebAssembly.promising) {
+    console.table([...await overlapping('dev'), ...await overlapping('release')])
+  }
 } finally {
   rmSync(directory, { recursive: true, force: true })
 }

@@ -64,7 +64,7 @@ ConstantOutcome = Known(BigInteger) | InvalidCount(CountError) | Unevaluated
 Shape = Record(fields: Field*) | Sum(Variant+)
       | Refinement(base: Type)
 Field(name: String, origin: Origin, type: Type, isProof: Bool)
-Variant(name: String, origin: Origin, fields: Field*?, indirect: Bool)
+Variant(name: String, origin: Origin, fields: Field*, indirect: Bool)
 TypeClauses = Empty | Potential(self: Binding, value: Expression)
             | Checked(self: Binding, invariants: Invariants, potential: Expression?)
 Invariants = Specification(Expression+) | Runtime(Expression+, capabilities: CapabilitySet)

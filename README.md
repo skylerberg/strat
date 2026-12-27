@@ -106,12 +106,21 @@ values. Use `bigint` for 64-bit integers, `number` for narrower integers,
 `boolean` for `Bool`, `string` for `String` and `Uint8Array` for
 `List[UInt8]`. A `Unit` result returns `undefined`.
 
+`Float32` and `Float64` use JavaScript `number`. Both accept signed zero,
+infinities and NaNs. The boundary rounds `Float32` to binary32 with ties
+to even. Overflow can produce infinity and underflow can produce signed
+zero. Use integer bits if the application must preserve a NaN payload.
+
 A call that can suspend returns a Promise. Such modules require WebAssembly
 JavaScript Promise Integration (JSPI). The factory checks for JSPI before
-initialization. A busy instance rejects another call, including one from
-a callback. Await the result before calling that instance again.
-An escaping panic, trap or host exception invalidates the instance.
-Instantiate a fresh copy to recover. A Strat panic includes a backtrace.
+initialization. Once an export parks on a pending operation, another
+export can enter the instance. Calling back into the instance during
+argument validation, a running import or a reserved resumption throws
+`Reentrant Strat call`. Independent calls can finish in any order.
+A synchronous call still returns synchronously. An escaping panic, trap
+or host exception invalidates the instance and rejects all pending calls
+with the same error. Instantiate a fresh copy to recover. A Strat panic
+includes a backtrace.
 
 The host supplies console output, clocks, timers, randomness, platform
 information and the local time zone. The `browser.fetch` capability takes
@@ -128,13 +137,24 @@ active branch has a separate 8 MiB shadow stack. Bound the number of
 simultaneously suspended branches in a large fan-out. Use
 `tasks.suspend()` to give control back to the event loop during long work.
 
-To call JavaScript, declare a nonblocking foreign function from
+To call JavaScript, declare a foreign function from
 `"strat_application"` in a package with a `[foreign]` table. Declare
 `can system.foreign_io` unconditionally. The function can take read-only
-byte lists and 32-bit or 64-bit integers and return one such integer or
-`Unit`. The loader copies list arguments and validates integer results.
-Application imports must complete synchronously and cannot declare
-postconditions. Encapsulate the call in a capability provider to substitute
+byte lists, booleans, integers and floats and return a scalar or
+`Unit`. The loader copies list arguments and validates scalar results.
+Application imports cannot declare postconditions. A `foreign nonblocking`
+function must complete synchronously. A `foreign fn` can suspend and
+receives an extra trailing `AbortSignal`. It can return a value or a
+Promise of that value. Its callers require JSPI even for an immediate
+answer. For `Unit`, return `undefined`.
+
+Check the signal before starting work. On cancellation, stop external
+effects and promptly return a valid result for the declared type. The
+Strat wrapper can use `tasks.is_cancelled()` to interpret that result.
+A callback that ignores cancellation can delay its group. A thrown
+exception, rejection or invalid result invalidates the instance.
+
+Encapsulate the call in a capability provider to substitute
 a fake in tests. For example, a drawing provider can submit one batch of
 commands per call.
 
@@ -226,10 +246,21 @@ same value creates a new handle. The loader checks every argument before
 consuming any handle. A receiver counts as an argument. Repeating a
 handle is valid only when every occurrence borrows it for reading.
 
-Each handle belongs to exactly one instance. Await a suspending method
-before calling another export or disposing a live handle in that instance.
-An escaping panic, trap or host exception invalidates all its handles.
-Disposal after failure is harmless.
+Each handle belongs to exactly one instance. Suspended calls retain their
+borrows. Concurrent readers can share a handle. A mutable borrow excludes
+all other access, and a move or disposal requires an unborrowed handle.
+A conflict throws `Handle is already borrowed` immediately. An `own`
+argument becomes unusable when the call enters Strat. A rejected argument
+check leaves all owners usable. Keep a `using` scope open until the last
+call borrowing its handle settles. Disposal after failure is harmless.
+
+An instance admits up to 16 unfinished public calls. Additional calls
+throw `RangeError` before entering Wasm. Each live call or child task
+requires an 8 MiB stack when running or suspended. Child tasks do not
+consume public admission slots. Limit fan-out to fit the host's memory.
+The scheduler uses a separate 64 KiB allocator stack and yields to the
+browser between batches of 64 ready continuations. Long synchronous
+computations still need explicit yields or a worker.
 
 ## Building the compiler
 

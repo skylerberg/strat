@@ -66,10 +66,14 @@ fn declarations(library: entries.Library, bindings: browser.Bindings) -> String 
   }
   let source = "globalThis.Response | globalThis.ArrayBuffer | globalThis.WebAssembly.Module"
   let application = if bindings.application.is_empty() { "" } else {
-    let imports = bindings.application.map(fn(key) {
-      let parts = key.split(":")
-      let arguments = parts[2..].enumerate().map(fn((index, type)) { "arg${index}: ${typescript(type)}" })
-      "  readonly ${parts[0]}: (${format.join(arguments, separator: ", ")}) => ${typescript(parts[1])}"
+    let imports = bindings.application.map(fn(callback) {
+      var arguments = callback.parameters.enumerate().map(fn((index, type)) { "arg${index}: ${typescript(type)}" })
+      let output = if callback.suspending && callback.result == "Unit" { "undefined" } else { typescript(callback.result) }
+      let result = if callback.suspending {
+        mut arguments.push("signal: globalThis.AbortSignal")
+        "globalThis.Promise<${output}> | ${output}"
+      } else { own output }
+      "  readonly ${callback.name}: (${format.join(arguments, separator: ", ")}) => ${result}"
     })
     ", application: {\n${format.join(imports, separator: "\n")}\n}"
   }
@@ -78,20 +82,21 @@ fn declarations(library: entries.Library, bindings: browser.Bindings) -> String 
 
 let factory: String = """
 export async function instantiate(source, application) {
-  let wasm, result, busy = false, entered = false
+  let wasm, runtime, active = { invocation: {} }
+  const calls = []
   const host = Object.create(null)
   const view = (address, length) => new Uint8Array(wasm.memory.buffer, Number(address) >>> 0, Number(length))
 
 """
 
 let console_host: String = """
-  const pending = new Map()
   function print(stream, line) {
     if (stream === 1) console.log(line)
     else if (stream === 2) console.error(line)
     else throw new RangeError('Unknown console stream')
   }
   host.write = (stream, address, length) => {
+    const pending = active.invocation.output ??= new Map()
     const output = pending.get(stream) ?? { decoder: new TextDecoder('utf-8', { ignoreBOM: true }), line: '' }
     const lines = (output.line + output.decoder.decode(view(address, length), { stream: true })).split('\n')
     output.line = lines.pop()
@@ -99,6 +104,8 @@ let console_host: String = """
     for (const line of lines) print(stream, line)
   }
   function flush() {
+    const pending = active.invocation.output
+    if (!pending) return
     for (const [stream, output] of pending) {
       const line = output.line + output.decoder.decode()
       if (line) print(stream, line)
@@ -121,6 +128,43 @@ let handles: String = """
     if (entry.disposed) throw new Error('Disposed Strat handle')
     return entry
   }
+
+"""
+
+let borrows: String = """
+  function reserve(type, object, mode) {
+    const entry = borrow(type, object)
+    const access = active.invocation.access ??= new Map()
+    const earlier = access.get(entry)
+    if (earlier && (mode !== 'read' || earlier !== 'read')) throw new TypeError('Aliased Strat handle')
+    access.set(entry, mode)
+    return entry
+  }
+  function checkAccess() {
+    for (const [entry, mode] of active.invocation.access) {
+      if (entry.exclusive || (mode !== 'read' && entry.shared)) throw new Error('Handle is already borrowed')
+    }
+  }
+  function commit() {
+    for (const [entry, mode] of active.invocation.access) {
+      if (mode === 'read') entry.shared = (entry.shared ?? 0) + 1
+      else if (mode === 'mut') entry.exclusive = true
+      else entry.disposed = true
+    }
+  }
+  function unlock(invocation) {
+    if (!invocation.access) return
+    for (const [entry, mode] of invocation.access) {
+      if (mode === 'read') entry.shared--
+      else if (mode === 'mut') entry.exclusive = false
+    }
+    invocation.access = undefined
+  }
+
+
+"""
+
+let prototypes: String = """
   function wrap(type, address) {
     const object = Object.freeze(Object.create(prototypes[type]))
     states.set(object, { type, address, disposed: false })
@@ -132,16 +176,12 @@ let handles: String = """
     function dispose() {
       const entry = state(type, this)
       if (entry.disposed || !wasm) return
-      if (busy) throw new Error('Reentrant Strat call')
-      busy = true
-      entered = true
-      entry.disposed = true
-      try {
+      return runtime.run(() => {
+        if (entry.shared || entry.exclusive) throw new Error('Handle is already borrowed')
+        runtime.begin()
+        entry.disposed = true
         wasm[drop](entry.address)
-        busy = false
-      } catch (error) {
-        failed(error)
-      }
+      }, () => {}, false)
     }
     const prototype = prototypes[type] = Object.create(null)
     prototype.dispose = dispose
@@ -166,42 +206,50 @@ let load: String = """
     if (!wasm) wasm = (await WebAssembly.instantiate(source, imports)).instance.exports
   }
   const api = Object.create(null)
-  const calls = []
-  function failed(error) {
-    if (entered) {
-      calls.length = 0
-      wasm = undefined
-    }
-    result = undefined
-    busy = false
-    throw error
-  }
   function bind(key, arity, suspends, invoke, convert, target = api) {
     const name = key.split(':', 1)[0].split('.').pop()
     if (typeof wasm[key] !== 'function') throw new TypeError('Missing export ' + name)
     const index = calls.length
     calls.push(suspends ? WebAssembly.promising(wasm[key]) : wasm[key])
-    function complete(scalar) {
+    function complete(scalar, invocation) {
 
 """
 
 let lifecycle: String = """
-      const value = convert(scalar)
-      result = undefined
-      busy = false
+      const value = convert(scalar, invocation)
+      invocation.result = undefined
       return value
     }
     target[name] = function () {
       if (!wasm) throw new Error('Failed Strat instance')
-      if (busy) throw new Error('Reentrant Strat call')
+      if (active) throw new Error('Reentrant Strat call')
       if (arguments.length !== arity) throw new TypeError('Wrong arity for ' + name)
-      busy = true
-      entered = false
+      return runtime.run(invoke, complete, suspends, calls[index], arguments, this)
+    }
+  }
+
+"""
+
+let direct: String = """
+  const direct = { invocation: {} }
+  runtime = {
+    begin() { direct.invocation.entered = true },
+    allocator(operation, ...args) { return operation(...args) },
+    run(invoke, complete, suspends, call, args, receiver) {
+      if (active) throw new Error('Reentrant Strat call')
+      active = direct
+      direct.invocation.entered = false
       try {
-        const response = invoke(calls[index], arguments, this)
-        return suspends ? response.then(complete).catch(failed) : complete(response)
+        return complete(invoke(call, args, receiver), direct.invocation)
       } catch (error) {
-        return failed(error)
+        if (direct.invocation.entered) {
+          direct.invocation = undefined
+          calls.length = 0
+          wasm = undefined
+        }
+        throw error
+      } finally {
+        active = null
       }
     }
   }
@@ -209,13 +257,13 @@ let lifecycle: String = """
 """
 
 let staging: String = """
-  let allocation, size
   function allocate(length) {
     if (length > 0xffffffff) throw new RangeError('Inputs exceed wasm32 memory')
-    entered = true
-    size = BigInt(length)
-    allocation = length ? wasm.strat_alloc(size) : 0n
-    return Number(allocation)
+    runtime.begin()
+    const invocation = active.invocation
+    invocation.size = BigInt(length)
+    invocation.allocation = length ? runtime.allocator(wasm.strat_alloc, invocation.size) : 0n
+    return Number(invocation.allocation)
   }
 
 """
@@ -262,11 +310,23 @@ let boolean: String = """
 
 """
 
-type Helper = Boolean | Encode | Bytes | Wide | Integer
+let floating: String = """
+  function floating(value, label) {
+    if (typeof value !== 'number') throw new TypeError(label + ' must be a number')
+    return value
+  }
+
+"""
+
+type Helper = Floating | Boolean | Encode | Bytes | Wide | Integer
 
 fn checked(type: String, value: String, label: String, helpers: mut Set[Helper]) -> String can panic {
   let quoted = "'${label}'"
   match type {
+    "Float32" | "Float64" => {
+      mut helpers.insert(Helper.Floating)
+      "floating(${value}, ${quoted})"
+    }
     "Bool" => {
       mut helpers.insert(Helper.Boolean)
       "boolean(${value}, ${quoted})"
@@ -307,12 +367,12 @@ fn converted(type: String, value: String) -> String {
     "UInt32" => "${value} >>> 0"
     "Int16" => "${value} << 16 >> 16"
     "Int8" => "${value} << 24 >> 24"
-    "String" | "Bytes" => "result"
+    "String" | "Bytes" => "invocation.result"
     _ => copy value
   }
 }
 
-fn wrapper(entry: entries.Export, suspends: Bool, helpers: mut Set[Helper]) -> String can panic {
+fn wrapper(entry: entries.Export, suspends: Bool, overlaps: Bool, helpers: mut Set[Helper]) -> String can panic {
   var operands: List[String] = []
   var buffers: List[String] = []
   var checks = ""
@@ -324,6 +384,17 @@ fn wrapper(entry: entries.Export, suspends: Bool, helpers: mut Set[Helper]) -> S
     let source = if receiver { "self" } else { "args[${arity}]" }
     if !receiver { arity += 1 }
     if parameter.value is Handle(type) {
+      let mode = match parameter.mode {
+        Read => "read"
+        Mut => "mut"
+        Own => "own"
+      }
+      if overlaps {
+        mut checks.push("    const ${argument} = reserve('${type.name}', ${source}, '${mode}')\n")
+        moves = "    commit()\n"
+        mut operands.push("${argument}.address")
+        continue
+      }
       mut checks.push("    const ${argument} = borrow('${type.name}', ${source})\n")
       for previous in 0..index {
         let other = entry.parameters[previous]
@@ -344,10 +415,11 @@ fn wrapper(entry: entries.Export, suspends: Bool, helpers: mut Set[Helper]) -> S
       mut operands.push(own argument)
     }
   }
+  if overlaps && !moves.is_empty() { mut checks.push("    checkAccess()\n") }
   let receiver = if entry.method { ", self" } else { "" }
-  var script = "  bind('${entry.link_name()}', ${arity}, ${suspends}, (call, args${receiver}) => {\n${checks}"
+  var script = "  bind('${browser.export_name(entry.link_name(), suspends)}', ${arity}, ${suspends}, (call, args${receiver}) => {\n${checks}"
   if buffers.is_empty() {
-    mut script.push("    entered = true\n")
+    mut script.push("    runtime.begin()\n")
   } else {
     let lengths = buffers.map(fn(buffer) { "${buffer}.length" })
     mut script.push("    const offset0 = allocate(${format.join(lengths, separator: " + ")})\n")
@@ -364,16 +436,27 @@ fn wrapper(entry: entries.Export, suspends: Bool, helpers: mut Set[Helper]) -> S
     Handle(type) => "wrap('${type.name}', value)"
     _ => converted(entry.result.name(), "value")
   }
-  mut script.push("${moves}    return call(${format.join(operands, separator: ", ")})\n  }, value => ${result}${target})\n")
+  mut script.push("${moves}    return call(${format.join(operands, separator: ", ")})\n  }, (value, invocation) => ${result}${target})\n")
   own script
 }
 
-fn callback(key: String, helpers: mut Set[Helper]) -> String can panic {
-  let parts = key.split(":")
-  let name = parts[0]
+let application_call: String = """
+  function applicationCall(operation) {
+    return runtime.suspend((...args) => {
+      const controller = new AbortController()
+      active.cancel = () => controller.abort()
+      if (host.cancelled?.()) controller.abort()
+      return operation(controller.signal, ...args)
+    }, undefined, true)
+  }
+
+"""
+
+fn callback(binding: browser.Callback, helpers: mut Set[Helper]) -> String can panic {
+  let name = binding.name
   var operands: List[String] = []
   var index: UInt64 = 0
-  for type in parts[2..] {
+  for type in binding.parameters {
     if type == "Bytes" {
       mut operands.push("view(args[${index}], args[${index + 1}]).slice()")
       index += 2
@@ -382,19 +465,26 @@ fn callback(key: String, helpers: mut Set[Helper]) -> String can panic {
       index += 1
     }
   }
-  let finish = if parts[1] == "Unit" {
+  let finish = if binding.result == "Unit" {
     "if (returned !== undefined) throw new TypeError('Expected void from ${name}')"
   } else {
-    "return ${checked(parts[1], "returned", "${name} result", mut helpers)}"
+    "return ${checked(binding.result, "returned", "${name} result", mut helpers)}"
+  }
+  let (open, close, wait) = if binding.suspending {
+    mut operands.push("signal")
+    ("applicationCall(async (signal, ...args)", ")", "await ")
+  } else { ("(...args)", "", "") }
+  let checked_result = if binding.suspending { own finish } else {
+    "if (returned instanceof Promise) returned.catch(() => {})\n      ${finish}"
   }
   """
     {
       const callback = application && Object.hasOwn(application, '${name}') ? application['${name}'] : undefined
       if (typeof callback !== 'function') throw new TypeError('Missing application import ${name}')
-      imports.strat_application['${key}'] = (...args) => {
-        const returned = callback(${format.join(operands, separator: ", ")})
-        ${finish}
-      }
+      imports.strat_application['${binding.link_name()}'] = ${open} => {
+        const returned = ${wait}callback(${format.join(operands, separator: ", ")})
+        ${checked_result}
+      }${close}
     }
 
   """
@@ -402,11 +492,12 @@ fn callback(key: String, helpers: mut Set[Helper]) -> String can panic {
 
 fn loader(library: entries.Library, bindings: browser.Bindings) -> String can panic {
   let imports = bindings.host
+  let overlaps = !bindings.suspending.is_empty()
   var script = copy factory
-  if imports.contains("return_bytes") { mut script.push("  host.return_bytes = (address, length) => { result = view(address, length).slice() }\n") }
+  if imports.contains("return_bytes") { mut script.push("  host.return_bytes = (address, length) => { active.invocation.result = view(address, length).slice() }\n") }
   if imports.contains("return_text") {
     mut script.push("  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })\n")
-    mut script.push("  host.return_text = (address, length) => { result = decoder.decode(view(address, length)) }\n")
+    mut script.push("  host.return_text = (address, length) => { active.invocation.result = decoder.decode(view(address, length)) }\n")
   }
   if imports.contains("write") { mut script.push(console_host) }
   if imports.contains("fail") {
@@ -414,19 +505,23 @@ fn loader(library: entries.Library, bindings: browser.Bindings) -> String can pa
     if imports.contains("write") { mut script.push("    try { flush() } catch (cause) { error.cause = cause }\n") }
     mut script.push("    throw error\n  }\n")
   }
-  mut script.push(browser.services(imports))
+  let suspending_callbacks = bindings.application.any(fn(binding) { binding.suspending })
+  mut script.push(browser.services(imports, suspending_callbacks))
+  if !overlaps { mut script.push(direct) }
+  if suspending_callbacks { mut script.push(application_call) }
   mut script.push("  const imports = { strat_browser: host }\n")
   var helpers: Set[Helper] = []
   if !bindings.application.is_empty() {
     mut script.push("  imports.strat_application = Object.create(null)\n")
-    for key in bindings.application { mut script.push(callback(key, mut helpers)) }
+    for binding in bindings.application { mut script.push(callback(binding, mut helpers)) }
   }
   var wrappers = ""
   var namespaces: Set[String] = []
   for entry in library.exports {
     if !entry.method && entry.owner is Some(owner) { mut namespaces.insert(copy owner) }
-    mut wrappers.push(wrapper(entry, bindings.suspending.contains(entry.link_name()), mut helpers))
+    mut wrappers.push(wrapper(entry, bindings.suspending.contains(entry.link_name()), overlaps, mut helpers))
   }
+  if helpers.contains(Helper.Floating) { mut script.push(floating) }
   if helpers.contains(Helper.Boolean) { mut script.push(boolean) }
   if helpers.contains(Helper.Encode) { mut script.push(encode) }
   if helpers.contains(Helper.Bytes) { mut script.push(bytes) }
@@ -435,11 +530,14 @@ fn loader(library: entries.Library, bindings: browser.Bindings) -> String can pa
   let transfers = helpers.contains(Helper.Encode) || helpers.contains(Helper.Bytes)
   if transfers { mut script.push(staging) }
   mut script.push(load)
-  if transfers { mut script.push("      if (size) wasm.strat_free(allocation, size)\n      size = 0n\n") }
+  if transfers { mut script.push("      if (invocation.size) runtime.allocator(wasm.strat_free, invocation.allocation, invocation.size)\n      invocation.size = 0n\n") }
   if imports.contains("write") { mut script.push("      flush()\n") }
+  if overlaps && !library.handles.is_empty() { mut script.push("      unlock(invocation)\n") }
   mut script.push(lifecycle)
   if !library.handles.is_empty() {
     mut script.push(handles)
+    if overlaps { mut script.push(borrows) }
+    mut script.push(prototypes)
     for handle in library.handles {
       mut script.push("  register('${handle.name}')\n")
       if namespaces.contains(handle.name) { mut script.push("  api.${handle.name} = Object.create(null)\n") }
@@ -450,18 +548,13 @@ fn loader(library: entries.Library, bindings: browser.Bindings) -> String can pa
     mut script.push("  Object.freeze(prototypes.${handle.name})\n")
     if namespaces.contains(handle.name) { mut script.push("  Object.freeze(api.${handle.name})\n") }
   }
-  mut script.push("  wasm._initialize()\n  return Object.freeze(api)\n}\n")
+  mut script.push("  wasm._initialize()\n  active = null\n  return Object.freeze(api)\n}\n")
   own script
 }
 
 internal fn write(path: files.Path, library: entries.Library, bindings: browser.Bindings) -> Result[Unit, String]
   can files.Write, streams.Handles, panic, run_forever
 {
-  var names: Set[String] = []
-  for key in bindings.application {
-    let name = key.split(":")[0]
-    if !mut names.insert_new(copy name) { return Err("conflicting signatures for browser import `${name}`") }
-  }
   for (extension, contents) in [("mjs", loader(library, bindings)), ("d.mts", declarations(library, bindings))] {
     let file = path.with_extension(extension)
     files.write_text(file, contents).map_error(fn(error) { "cannot write ${format.path(file)}: ${format.system_error(error)}" })?

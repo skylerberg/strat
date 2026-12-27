@@ -184,7 +184,6 @@ exports = ${JSON.stringify(exports)}
     }
   `)
   const tsc = ['--strict', '--module', 'nodenext', '--target', 'es2022']
-  execFileSync('tsc', [...tsc, '--noEmit', file('handles.d.mts')], { stdio: 'inherit' })
   execFileSync('tsc', [...tsc, '--lib', 'es2022,dom,esnext.disposable', file('consumer.mts')], { stdio: 'inherit' })
   const { run } = await import(pathToFileURL(file('consumer.mjs')))
   assert.equal(run(api), 'using 3')
