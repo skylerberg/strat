@@ -22,12 +22,9 @@ function missing(owner, names, note) {
   decisions.push({ owner, names, status: 'missing', note })
 }
 
-partial('GPU', 'requestAdapter', 'request_gpu', 'Selects the default adapter and returns only the resulting device.')
-partial('GPUAdapter', 'requestDevice', 'request_gpu', 'No device descriptor, feature or limit negotiation.')
 bound('GPUDevice', 'destroy', 'close_gpu', 'Destroys the device and invalidates the handle.')
 partial('GPUDevice', 'createComputePipelineAsync', 'compute_gpu', 'One compute entry point and one read-write storage buffer.')
 partial('GPUDevice', 'createRenderPipelineAsync', 'render_gpu', 'Vertex and fragment stages with a fixed layout.')
-partial('GPUCanvasContext', 'configure', 'render_gpu', 'Uses the preferred format on a mounted canvas.')
 
 partial('WebGLRenderingContextBase', 'createBuffer bindBuffer deleteBuffer vertexAttribPointer enableVertexAttribArray', 'render_gl', 'Typed vertex and index buffers, named float attributes and automatic enable.')
 partial('WebGLRenderingContextBase', 'createTexture deleteTexture activeTexture bindTexture texParameteri', 'render_gl', 'Managed texture IDs and raw texture parameters. Upload accepts RGBA bytes.')
@@ -76,16 +73,11 @@ partial('USBDevice', 'transferOut', 'usb_write', 'Bounded output. Non-success st
 partial('USBDevice', 'close', 'close_device', 'Initiates close and releases the handle without reporting close errors.')
 
 {
-  const reason = "The GPU helpers own the pipeline and resources. The caller has no independent access to this member."
-  missing('GPU', 'getPreferredCanvasFormat wgslLanguageFeatures', reason)
-  missing('GPUAdapter', 'features limits info', reason)
-  missing('GPUDevice', 'features limits adapterInfo queue createBuffer createTexture createSampler importExternalTexture', reason)
-  missing('GPUDevice', 'createBindGroupLayout createPipelineLayout createBindGroup createShaderModule createComputePipeline', reason)
-  missing('GPUDevice', 'createRenderPipeline createCommandEncoder createRenderBundleEncoder createQuerySet lost', reason)
-  missing('GPUDevice', 'pushErrorScope popErrorScope onuncapturederror @uncapturederror', reason)
-  missing('GPUQueue', 'submit onSubmittedWorkDone writeBuffer writeTexture copyExternalImageToTexture', reason)
-  missing('GPUCanvasContext', 'canvas unconfigure getConfiguration getCurrentTexture', reason)
-  missing('GPUObjectBase', 'label', reason)
+  const reason = "The managed pipeline API has no public operation for this member."
+  missing('GPUDevice', 'importExternalTexture', reason)
+  missing('GPUDevice', 'createRenderBundleEncoder createQuerySet', reason)
+  missing('GPUDevice', 'onuncapturederror @uncapturederror', reason)
+  missing('GPUCanvasContext', 'canvas', reason)
 }
 
 {
@@ -260,3 +252,19 @@ partial('WebGLRenderingContextBase', 'compileShader shaderSource linkProgram cre
 bound('WebGLRenderingContextBase', 'clear clearColor enable disable blendFunc viewport scissor', 'render_gl', 'Use the corresponding raw Action for independent state changes and signed coordinates.')
 partial('WebGLRenderingContextBase', 'canvas', 'gl_query', 'Returns the mounted canvas ID.')
 bound('WebGLRenderingContextBase', 'makeXRCompatible', 'make_xr_compatible', 'Waits for compatibility where available.')
+partial('GPU', 'requestAdapter', 'gpu_device', 'Power preference, fallback and device negotiation in one request.')
+bound('GPU', 'getPreferredCanvasFormat', 'gpu_format', 'Returns the browser preferred texture format.')
+partial('GPU', 'wgslLanguageFeatures', 'gpu_language_features', 'Snapshot as a list.')
+partial('GPUAdapter', 'requestDevice', 'gpu_device', 'Feature list and UInt32 limits.')
+partial('GPUAdapter', 'features limits info', 'gpu_info', 'Feature names and JSON snapshots of supported limits and adapter properties.')
+partial('GPUDevice', 'features limits adapterInfo', 'gpu_info', 'A snapshot of device properties.')
+partial('GPUDevice', 'queue createCommandEncoder pushErrorScope popErrorScope', 'gpu_submit', 'Implicit queue and validation scope per submission.')
+partial('GPUDevice', 'createBuffer createTexture createSampler createBindGroupLayout createPipelineLayout createBindGroup createShaderModule createComputePipeline createRenderPipeline', 'gpu_submit', 'Managed IDs with selected typed descriptor fields.')
+bound('GPUDevice', 'lost', 'gpu_lost', 'Await device loss for an active handle.')
+partial('GPUQueue', 'submit writeBuffer writeTexture copyExternalImageToTexture', 'gpu_submit', 'Command batches with byte and bitmap sources.')
+bound('GPUQueue', 'onSubmittedWorkDone', 'gpu_sync', 'Wait for the device queue.')
+partial('GPUCanvasContext', 'configure', 'gpu_canvas', 'Device, format and alpha mode on a mounted canvas.')
+partial('GPUCanvasContext', 'getCurrentTexture', 'gpu_submit', 'Canvas draw target acquires the frame texture for the pass.')
+bound('GPUCanvasContext', 'unconfigure', 'gpu_unconfigure', 'Release a managed surface configuration.')
+partial('GPUCanvasContext', 'getConfiguration', 'gpu_configuration', 'Snapshot of scalar configuration fields.')
+partial('GPUObjectBase', 'label', 'gpu_label', 'Labels on managed resources. Set with the Label command.')
