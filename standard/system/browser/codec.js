@@ -1,7 +1,7 @@
   const invalid = -4, unsupported = -5, unavailable = -6, overflow = -7, closed = -8, busy = -9
   const utf8 = new TextEncoder()
   const decodeText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-  function input(address, length) {
+  function input(address, length, payload, size) {
     const bytes = view(address, length)
     let position = 0
     function number() {
@@ -32,7 +32,7 @@
       if (value > 1) throw new RangeError('Invalid boolean')
       return Boolean(value)
     }
-    return { number, flag, data, take, double: () => floating(8), single: () => floating(4), text: () => decodeText.decode(data()), done: () => position === bytes.length }
+    return { payload: payload === undefined ? undefined : view(payload, size), number, flag, data, take, double: () => floating(8), single: () => floating(4), text: () => decodeText.decode(data()), done: () => position === bytes.length }
   }
   function unsigned(value) {
     const bytes = []

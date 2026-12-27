@@ -1,5 +1,5 @@
   function pending(run) {
-    return suspendOperation((request, address, length) => run(input(address, length), request))
+    return suspendOperation((request, address, length, payload, size) => run(input(address, length, payload, size), request))
   }
   function suspendOperation(run) {
     return runtime.suspend((...args) => new Promise(resolve => {
@@ -22,11 +22,7 @@
         close: () => stop(closed),
         get stopped() { return done },
         cancelWith(action) { cancel = action },
-        element(id) {
-          const node = mountedElement(id)
-          detach = onRemoval(node, () => stop(closed))
-          return node
-        }
+        detachWith(action) { detach = action }
       }
       try {
         Promise.resolve(run(request, ...args)).then(finish, error => finish(webError(error)))

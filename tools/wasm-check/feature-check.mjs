@@ -7,11 +7,11 @@ export async function checkFeatures(check) {
   const badge = document.createElement('template')
   badge.content.append(document.createElement('span'))
   badge.content.firstChild.textContent = 'Badge'
-  const modules = { offline: './offline/app.mjs', compute: './worker-entry.mjs' }
   try {
     const { port1, port2 } = new MessageChannel()
     const api = await instantiate(await fetch('./features.wasm'), {
-      parentPort: port1, root, signal: lifetime.signal, storageNamespace: 'features', modules, templates: { badge },
+      parentPort: port1, root, signal: lifetime.signal, storageNamespace: 'features', templates: { badge },
+      workers: { compute: './worker-entry.mjs' }, serviceWorkers: { offline: './offline/app.mjs' },
     })
     check(await api.listen_parent(), 'register parent port')
     const queued = new Promise(resolve => port1.addEventListener('message', resolve, { once: true }))
@@ -63,6 +63,7 @@ export async function checkFeatures(check) {
     const offline = api.watch()
     dispatchEvent(new Event('offline'))
     check(await offline, 'window subscription')
+    check(await api.denied_service(), 'worker approval cannot register a service worker')
     check(await api.offline_test(), 'registration and cache lifecycle')
     root.append(document.createElement('canvas'))
     check(await api.offscreen_test(), 'offscreen path and bitmap')
