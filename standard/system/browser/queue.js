@@ -35,8 +35,8 @@
     function finish(result) {
       if (terminal) return
       terminal = { result }
-      detach?.()
-      if (!entries.length) wake()
+      try { detach?.() }
+      finally { if (!entries.length) wake() }
     }
     function stop(reason) {
       entries.length = bytes = 0
