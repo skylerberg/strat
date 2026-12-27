@@ -1,11 +1,7 @@
 use compilation.evaluation_pass
 use compilation.exhaustiveness
-use compilation.instantiation_pass
-use compilation.mir_database
-use compilation.ownership_pass
 use compilation.program_roots
 use compilation.proof_database
-use compilation.prover_pass
 use core
 use core.identity
 use core.walk
@@ -17,7 +13,7 @@ use kv
 use mir.builder
 use mir.callee
 use mir.mir
-use operations
+use ownership
 use packages.project_diagnostics
 use prover
 use prover.solver
@@ -25,6 +21,7 @@ use schedule
 use specialization
 use specialization.entries
 use specialization.erasure
+use specialization.instantiation
 use standard.binary
 use standard.graph
 use standard.ordering
@@ -35,6 +32,12 @@ use standard_library.well_known
 use support.diagnostic
 use support.progress
 use workspace
+
+fn list_intrinsic_contracts() -> List[identity.DefinitionId.Function] {
+  intrinsic.operations().filter_map(fn(operation) {
+    identity.find_intrinsic_contract(operation).map(fn(key) { identity.DefinitionId.Function(key) })
+  })
+}
 
 fn list_prover_roots() -> List[identity.DefinitionId] {
   var roots: List[identity.DefinitionId] = [
@@ -57,9 +60,7 @@ fn list_prover_roots() -> List[identity.DefinitionId] {
     identity.DefinitionId.Function(identity.make_well_known_method_key(well_known.Method.FiniteMapSize)),
   ]
   mut roots.append(builder.list_implicit_references())
-  for operation in intrinsic.operations() {
-    if identity.find_intrinsic_contract(operation) is Some(key) { mut roots.push(identity.DefinitionId.Function(key)) }
-  }
+  for id in list_intrinsic_contracts() { mut roots.push(id) }
   own roots
 }
 
@@ -383,6 +384,108 @@ internal type Finding(
   description: diagnostic.Description[front_diagnostics.Node],
 )
 
+fn check_instantiation_cycles(
+  store: mut database.Store,
+  core_definitions: core.Program,
+  sources: mut locations.SourceMap,
+  definition_ids: List[identity.DefinitionId],
+) -> Result[Option[List[workspace.Reported]], kv.Error]
+  can streams.Handles, panic, run_forever
+{
+  progress.report_stage(progress.Stage.CheckCycles)
+  let instantiations = instantiation.collect_edges(core_definitions, definition_ids)
+    .map_error(fn(id) { database.corrupt("Missing instantiation input ${id.stable_key().to_string()}") })?
+  let roots = (copy definition_ids).filter(fn(id) { instantiations.get(id) is Some(edges) && !edges.is_empty() })
+  if roots.is_empty() { return Ok(None) }
+  let total = roots.length()
+  progress.report_step(progress.Stage.CheckCycles, completed: 0, total, stored: None)
+  let growing = instantiation.find_growing_cycles(instantiations, roots)
+  progress.report_step(progress.Stage.CheckCycles, completed: total, total, stored: None)
+  if growing.is_empty() { return Ok(None) }
+  var reported: List[workspace.Reported] = []
+  workspace.load_diagnostic_sources(mut store, mut sources, core_definitions, growing)?
+  for definition_id in growing {
+    mut reported.push(workspace.render_report(sources, definition_id,
+      diagnostic.Description(
+        code: diagnostic.Code.Package(diagnostic.PackageCode.InstantiationCycle),
+        location: front_diagnostics.at_definition_header(),
+        message: [diagnostic.Piece.Text("recursive generic instantiation grows type arguments without bound during monomorphization")],
+        notes: [],
+      ),
+      pass: workspace.Pass.InstantiationCycles,
+    ))
+  }
+  Ok(Some(own reported))
+}
+
+fn check_ownership_bodies(
+  core_definitions: core.Program,
+  definition_ids: List[identity.DefinitionId],
+) -> (Map[identity.DefinitionId, List[UInt8]], Set[identity.DefinitionId], List[Finding])
+  can panic, run_forever
+{
+  let total = definition_ids.length()
+  var ownership_facts: Map[identity.DefinitionId, List[UInt8]] = Map.with_capacity(total)
+  var failed: Set[identity.DefinitionId] = []
+  var reported: List[Finding] = []
+  for (index, definition_id) in definition_ids.enumerate() {
+    progress.report_step(progress.Stage.CheckOwnership, completed: index, total, stored: None)
+    let definition = core_definitions.find(definition_id).expect("missing checked definition")
+    let body = builder.lower_definition(core_definitions, definition)
+    let (failure, facts) = own ownership.check(core_definitions, body, definition_id)
+    match failure {
+      None => mut ownership_facts.insert(definition_id, binary.encode(facts))
+      Some(findings) => {
+        mut failed.insert(definition_id)
+        for finding in findings {
+          mut reported.push(
+            Finding(definition: definition_id, pass: workspace.Pass.Ownership, description: finding.describe()),
+          )
+        }
+      }
+    }
+  }
+  progress.report_step(progress.Stage.CheckOwnership, completed: total, total, stored: None)
+  (own ownership_facts, own failed, own reported)
+}
+
+fn persist_analysis(
+  store: mut database.Store,
+  definition_ids: List[identity.DefinitionId],
+  ownership_facts: own Map[identity.DefinitionId, List[UInt8]],
+  failed: Set[identity.DefinitionId],
+  evaluation_dependencies: Map[identity.DefinitionId, Set[identity.DefinitionId]],
+  evaluations: own Map[identity.DefinitionId, List[UInt8]],
+) -> Result[Unit, kv.Error]
+  can streams.Handles, panic, run_forever
+{
+  progress.report_stage(progress.Stage.StoreAnalysis)
+  var encoded_facts = own ownership_facts
+  var encoded_evaluations = own evaluations
+  var ownership_failures: List[identity.DefinitionId] = []
+  var analysis_writes: List[database.AnalysisWrite] = List.with_capacity(definition_ids.length())
+  for definition_id in definition_ids {
+    if failed.contains(definition_id) {
+      mut ownership_failures.push(definition_id)
+      continue
+    }
+    let evaluated_calls = match evaluation_dependencies.get(definition_id) {
+      Some(targets) => targets.map(fn(target) { target })
+      None => []
+    }
+    mut analysis_writes.push(
+      database.AnalysisWrite(
+        definition_id,
+        ownership_facts: mut encoded_facts.take(definition_id).expect("missing ownership facts of a checked body"),
+        evaluations: mut encoded_evaluations.take(definition_id),
+        own evaluated_calls,
+      ),
+    )
+  }
+  mut store.write_analysis(analysis_writes, ownership_failures)?
+  Ok(Unit)
+}
+
 public fn lower_and_check(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
@@ -410,18 +513,16 @@ public fn lower_and_check(
   var evaluations = Evaluations.empty()
   mut evaluations.load_constants(mut store, core_definitions, Set.from_elements(copy unchecked_ids))?
 
-  if instantiation_pass.check_instantiation_cycles(
-    mut store, core_definitions, mut file_table, unchecked_ids,
-  )? is Some(diagnostics) {
+  if check_instantiation_cycles(mut store, core_definitions, mut file_table, unchecked_ids)? is Some(diagnostics) {
     return Ok(Analyzed(status: Err(own diagnostics), evaluations: Evaluations.empty()))
   }
 
-  var (ownership_facts, failed, reported) = own ownership_pass.check_bodies(core_definitions, unchecked_ids)
+  var (ownership_facts, failed, reported) = own check_ownership_bodies(core_definitions, unchecked_ids)
   let (evaluation_dependencies, evaluation_findings) = evaluation_pass.evaluate_and_check_patterns(
     core_definitions, unchecked_ids, mut evaluations, mut failed,
   )
   mut reported.append(own evaluation_findings)
-  mir_database.persist_analysis(
+  persist_analysis(
     mut store,
     definition_ids: unchecked_ids,
     own ownership_facts,
@@ -490,7 +591,10 @@ internal fn proof_obligations(
 ) -> Result[(prover.Closure, List[prover.Evaluation]), identity.DefinitionId]
   can panic, run_forever
 {
-  let proof_roots = prover_pass.list_proof_roots(core_definitions, root_ids)
+  var proof_roots = copy root_ids
+  for id in list_intrinsic_contracts() {
+    if core_definitions.functions.contains(id) { mut proof_roots.push(id) }
+  }
   let closure = prover.build_closure(core_definitions, proof_roots)?
   let evaluations = closure.nodes().flat_map(fn(definition_id) {
     evaluation_pass.list_owned_evaluations(core_definitions, definition_id)
@@ -561,6 +665,39 @@ fn prepare_proofs(
   ))
 }
 
+fn run_prover_pass(
+  session: own prover.Session,
+  file_table: locations.SourceMap,
+  proof_graph: mut ProofGraph,
+  needs_reliance: Bool,
+) -> Result[(Result[Unit, List[workspace.Reported]], List[database.ProofWrite]), String]
+  can solver.SolveProof, panic, run_forever, tasks.Run
+{
+  let outcomes = own session.prove()?
+  var failure: Option[List[workspace.Reported]] = None
+  var writes: List[database.ProofWrite] = List.with_capacity(outcomes.length())
+  for entry in own outcomes {
+    match own entry.verdict {
+      Ok(dependencies) => mut writes.push(proof_database.proof_write(entry.definition_id, entry.node, own dependencies))
+      Err(diagnostics) => {
+        let reported = mut failure.get_or_insert([])
+        for description in diagnostics {
+          mut reported.push(workspace.render_report(file_table, entry.definition_id, description, pass: workspace.Pass.Proving))
+        }
+      }
+    }
+    if needs_reliance {
+      let node = proof_database.locate_node(file_table, own entry.node).expect("Missing proof location")
+      mut proof_graph.nodes.insert(entry.definition_id, own node)
+    }
+  }
+  let status: Result[Unit, List[workspace.Reported]] = match own failure {
+    None => Ok(Unit)
+    Some(reported) => Err(own reported)
+  }
+  Ok((own status, own writes))
+}
+
 public type ProofFailure =
   | Solver(message: String)
   | Store(error: kv.Error)
@@ -607,12 +744,17 @@ public fn prove(
     Ok(value) => own value
     Err(error) => return Err(ProofFailure.Store(own error))
   }
-  let analysis = prover_pass.prepare_prover(
+  progress.report_stage(progress.Stage.AnalyzeTermination)
+  let analysis = prover.prepare(
     core_definitions,
-    closure: proof_closure,
-    definition_ids: unproved_ids,
+    proof_closure.mir_table,
+    closure: proof_closure.closure,
+    ownership_facts: proof_closure.ownership_facts,
+    evaluations: proof_closure.evaluations,
+    runs: copy proof_closure.runs,
+    unproved_ids,
   )
-  let output = prover_pass.run_prover_pass(
+  let (status, writes) = run_prover_pass(
     own analysis, file_table,
     proof_graph: mut proof_graph,
     needs_reliance: needs_reliance,
@@ -620,11 +762,11 @@ public fn prove(
 
   progress.report_stage(progress.Stage.StoreProofs)
   let calls = proof_closure.closure.call_graph()
-  if mut store.write_proof(output.writes, calls) is Err(error) {
+  if mut store.write_proof(writes, calls) is Err(error) {
     return Err(ProofFailure.Store(own error))
   }
 
-  Ok(Proved(status: own output.status, own proof_graph))
+  Ok(Proved(own status, own proof_graph))
 }
 
 fn decode_facts(row: database.StageBlob) -> Result[(identity.DefinitionId, mir.OwnershipFacts), kv.Error] {
