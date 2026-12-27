@@ -403,6 +403,65 @@ independent capabilities. It validates byte counts, retries partial
 writes and stops if a nonempty write makes no progress. Browser code
 needs no native handle grants.
 
+#### Persistent browser storage
+
+Set a nonempty `storageNamespace` in the factory options for IndexedDB
+and the origin private file system (OPFS). Use the same namespace to
+reopen data across instances. A namespace separates application names
+within an origin. Scripts on that origin still share access to the data.
+These APIs suspend through JSPI.
+
+**IndexedDB.** Use `browser.with_database(name, work)` for scoped access
+or pair `open_database` with `close_database`. Each named database holds
+one store of byte values under string keys. Copies of a handle share one
+connection. Closing it cancels outstanding transactions and invalidates
+all copies. An instance admits 16 open or opening connections.
+
+- `read_records(database, keys, limit)` reads a consistent snapshot in
+  request order. The limit counts the sum of the value lengths. A
+  missing key yields `None` and an empty value yields `Some([])`.
+- `record_keys(database, after, limit)` returns keys in IndexedDB order.
+  Start with `None` and pass the last key of a page to resume after it.
+  A page holds between 1 and 1,024 requested keys.
+- `commit_records(database, edits)` submits one read-write transaction.
+  `Put` replaces or creates a record. `Insert` requires an absent key.
+  `Remove` deletes a key. `Expect` compares the current value with an
+  optional byte list. Use `Expect` followed by `Put` to prevent lost
+  updates. A failed condition or duplicate insert returns `Conflict`
+  and rolls back all edits. Success means the transaction completed.
+
+The scope of `with_database` is a connection. Each read or batch has its
+own transaction. The host executes edits in order without suspending
+back into Strat between requests. Cancellation requests an abort while
+the transaction is active. If commit has already begun, check the stored
+state before retrying. A batch accepts up to 1,024 operations and 16 MiB
+of encoded input. Read results allow up to 16 MiB of value bytes.
+Keys and database names are limited to 1,024 UTF-8 bytes.
+
+**Private files.** Use a single filename within the namespace. Empty
+names, dot segments, separators and NUL are invalid. `private_files`
+returns sorted filenames up to the caller's limit or 1,024 files,
+whichever is smaller. A larger listing returns `TooLarge`.
+
+- `open_private_file(name)` returns a Blob. Use the same streaming reads
+  and explicit cleanup as for a selected file. Missing files return
+  `NotFound`.
+- `begin_private_file(name)` returns a destination. Pass it to `copy_to`
+  or use `write_from` and `finish`. An abort before commit preserves the
+  previous contents. Creating a new file can leave an empty entry after
+  abort. Close readers before replacing a file they still need.
+- `remove_private_file(name)` removes one entry. Grant it separately
+  when a client needs deletion. The `PrivateFiles` group includes it.
+
+**Storage policy.** `storage_estimate()` returns optional usage and quota
+estimates in bytes for the whole origin. `storage_persisted()` reports
+the current retention policy. The separate `request_persistence` grant
+lets an application ask the browser for persistent storage. A declined
+request returns `Ok(false)`. Writes can still fail with `QuotaExceeded`.
+
+The [storage checks](tools/wasm-check/persistence.mjs) demonstrate atomic
+updates, rollback, cancellation and streaming private files.
+
 #### Graphics, media and input
 
 [The browser capabilities](standard/browser.strat) use typed values from

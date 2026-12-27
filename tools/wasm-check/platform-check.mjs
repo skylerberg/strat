@@ -1,3 +1,4 @@
+import { checkPersistence } from './persistence-check.mjs'
 import { checkPolling, checkWaits, checkSocketEnd } from './subscription-check.mjs'
 import { checkBlobUrls, checkDownloads } from './file-check.mjs'
 import { checkStreams } from './stream-check.mjs'
@@ -69,11 +70,13 @@ export async function checkPlatform() {
     get exports() { return raw = super.exports }
   }
   try {
-    api = await board.instantiate(source, { root, signal: controller.signal })
+    api = await board.instantiate(source, { root, storageNamespace: 'records', signal: controller.signal })
   } finally {
     WebAssembly.Instance = Original
   }
   const baseline = raw.strat_live_blocks()
+  await checkPersistence(api, board.instantiate, source, check)
+  check(raw.strat_live_blocks() === baseline, 'persistence allocations')
   await checkWaits(api, root, check)
   await checkSocketEnd(api, check)
   check(raw.strat_live_blocks() === baseline, 'subscription allocations')

@@ -1,5 +1,5 @@
 export async function checkWeb(api, root, check) {
-  check(api.stage(), 'mount web features')
+  check(await api.stage(), 'mount web features')
   const section = root.querySelector('section')
   check(section.role === 'status' && section.ariaLive === 'polite', 'ARIA live role')
   const color = api.triangle()

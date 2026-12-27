@@ -1,3 +1,4 @@
+import { persistence, persistenceExports } from './persistence.mjs'
 import { observers, subscriptions, waits } from './subscriptions.mjs'
 import { files } from './files.mjs'
 import { streaming, streamServer } from './streaming.mjs'
@@ -187,7 +188,7 @@ public fn Connection.close(own self) -> Bool can browser.close, browser.receive 
 export function buildPlatform(compiler, directory) {
   mkdirSync(directory, { recursive: true })
   const board = readFileSync(new URL('../../examples/browser-tasks/root.strat', import.meta.url), 'utf8')
-  writeFileSync(join(directory, 'root.strat'), imports + 'use standard.http\n' + board + sync + asyncSource + features + streaming + files + subscriptions)
+  writeFileSync(join(directory, 'root.strat'), imports + 'use standard.http\n' + board + sync + asyncSource + features + streaming + files + subscriptions + persistence)
   function build(name, exports) {
     writeFileSync(join(directory, 'strat.toml'), `[package]
 name = "platform"
@@ -201,7 +202,7 @@ exports = ${JSON.stringify(exports)}
   }
   build('sync', [...observers, 'blob_lifetime', 'paint_pixel', 'render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
   assert.doesNotMatch(readFileSync(join(directory, 'sync.mjs'), 'utf8'), /WebAssembly.Suspending|createScheduler|WebSocket/)
-  build('board', [...observers, ...waits, ...webExports, 'file_slice', 'preview', 'save', 'cancel_save', 'events_stream', 'acknowledge', 'cancel_open', 'scoped_error', 'download_stream', 'Download.cancel', 'Download.read', 'Download.close', 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
+  build('board', [...persistenceExports, ...observers, ...waits, ...webExports, 'file_slice', 'preview', 'save', 'cancel_save', 'events_stream', 'acknowledge', 'cancel_open', 'scoped_error', 'download_stream', 'Download.cancel', 'Download.read', 'Download.close', 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
 }
 
 export function servePlatform(server, directory) {
@@ -217,7 +218,7 @@ export function servePlatform(server, directory) {
     if (/^(board|sync)\.(wasm|mjs)$/.test(name)) {
       response.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript')
       response.end(readFileSync(join(directory, name)))
-    } else if (name === 'subscription-check.mjs' || name === 'file-check.mjs' || name === 'platform-check.mjs' || name === 'web-check.mjs' || name === 'stream-check.mjs') {
+    } else if (name === 'persistence-check.mjs' || name === 'subscription-check.mjs' || name === 'file-check.mjs' || name === 'platform-check.mjs' || name === 'web-check.mjs' || name === 'stream-check.mjs') {
       response.setHeader('Content-Type', 'text/javascript')
       response.end(readFileSync(new URL(name, import.meta.url)))
     } else if (name === 'stall') {
