@@ -1,11 +1,11 @@
   const graphics = new WeakMap()
-  function graphicsContext(reader) {
+  function graphicsContext(reader, inspect = false) {
     const canvas = surface(reader)
     const version = reader.flag() ? 'webgl2' : 'webgl'
     const cached = graphics.get(canvas)
     if (cached) {
       if (cached.version !== version) throw invalid
-      if (cached.gl.isContextLost()) throw contextLost
+      if (!inspect && cached.gl.isContextLost()) throw contextLost
       return cached
     }
     const gl = canvas.getContext(version)
@@ -13,9 +13,21 @@
     if (gl.isContextLost()) throw contextLost
     const programs = new Map(), buffers = new Map(), textures = new Map()
     const arrays = new Map(), framebuffers = new Map()
-    const state = { arrays, framebuffers, version, gl, programs, buffers, textures, current: null }
+    const shaders = new Map()
+    const renderbuffers = new Map()
+    const queries = new Map()
+    const samplers = new Map()
+    const syncs = new Map()
+    const feedbacks = new Map()
+    const state = { arrays, feedbacks, syncs, samplers, queries, renderbuffers, shaders, framebuffers, version, gl, programs, buffers, textures, current: null }
     graphics.set(canvas, state)
     function clear() {
+      shaders.clear()
+      renderbuffers.clear()
+      queries.clear()
+      samplers.clear()
+      syncs.clear()
+      feedbacks.clear()
       arrays.clear()
       framebuffers.clear()
       programs.clear()
@@ -28,6 +40,12 @@
       canvas.removeEventListener('webglcontextlost', clear)
       graphics.delete(canvas)
       gl.useProgram(null)
+      for (const value of shaders.values()) gl.deleteShader(value)
+      for (const value of renderbuffers.values()) gl.deleteRenderbuffer(value)
+      for (const value of queries.values()) gl.deleteQuery(value)
+      for (const value of samplers.values()) gl.deleteSampler(value)
+      for (const value of syncs.values()) gl.deleteSync(value)
+      for (const value of feedbacks.values()) gl.deleteTransformFeedback(value)
       for (const array of arrays.values()) gl.deleteVertexArray(array)
       for (const target of framebuffers.values()) gl.deleteFramebuffer(target)
       for (const program of programs.values()) gl.deleteProgram(program)
@@ -220,6 +238,7 @@
             state.framebuffers.delete(id)
             break
           }
+          case 25: glOperation(state, reader, false); break
           default: return invalid
         }
         const error = gl.getError()
