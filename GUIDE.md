@@ -794,12 +794,20 @@ The bound applies whether the constructor's expected type is `Reading` or
 `Reading.Percent`. The implication holds for `Missing` because its premise
 is false.
 
-All variants share the sum's method namespace. A method can restrict its
-receiver to a variant (`self: Self.Move`) or a union
-(`self: Self.Move | Self.Stop`). The restriction also works with `mut self`
-and `own self`. The compiler selects the method by name before checking
-the receiver against its parameter type. A qualified call uses the sum's
-name, as in `Message.at_origin(movement)`.
+Inside a type definition or method, `Self` denotes the enclosing type
+with its type arguments. In a method of `Event[T]`, `Self.Start` denotes
+`Event.Start[T]`. A parameter, result or local binding can use this type
+directly or in a type such as `Option[Self.Start]`.
+
+All variants share the sum's method namespace. A receiver annotation can
+name the full owner (`self: Self` or `self: Message`), a variant
+(`self: Self.Move` or `self: Message.Move`), a variant union
+(`self: Self.Move | Message.Stop`) or a named refinement of any of these
+types. The owner's type arguments must match exactly. Write the passing
+mode before `self`, as in `mut self: Self.Move` or `own self: Self.Move`.
+The compiler selects the method by name before checking the receiver
+against its parameter type. A qualified call uses the sum's name, as in
+`Message.at_origin(movement)`.
 
 - **Widening and narrowing:** a variant widens freely to its sum type (except
   for `mut` parameters, which require the exact type). The type checker narrows
