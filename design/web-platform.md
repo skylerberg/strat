@@ -12,6 +12,8 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | Media | Playback, capture, Web Audio, worklets and recording, WebRTC, screen capture and WebCodecs keyframes | Continuous codec pipelines and adaptation |
 | Workers | Dedicated and shared workers, MessageChannel, BroadcastChannel, transferable buffers and Web Locks | Pools and worker deployment policy belong to the application |
 | Identity and devices | Clipboard, fullscreen, media preferences, passkeys, Web Crypto and permissions and device APIs | Device-specific protocols |
+| Internationalization | Formatting, collation, plural categories and segmentation | Locale-specific application policy |
+| Diagnostics | User, resource, navigation and paint timing, performance observations | Browser-specific entry details |
 
 ## Workers and communication
 
@@ -96,3 +98,9 @@ Use a BCP 47 locale tag or an empty string for browser defaults. Format numbers,
 Grant device access separately. Query position or subscribe to location and vector sensor updates. Poll connected gamepads, share a title, text and an optional HTTP(S) URL, observe screen orientation, request an orientation lock or acquire a screen wake lock. Visibility and browser policy can revoke locks.
 
 Bluetooth binds a selected GATT service and characteristic. USB and HID requests require explicit vendor and product IDs. Use bounded endpoint transfers and HID reports. Serial exposes the same body and destination as a transport stream. Close each peripheral explicitly. Browser permission prompts require an appropriate browsing context and user gesture. Device protocols and permission UX remain application responsibilities.
+
+## Diagnostics
+
+Use `mark` and `measure_between` for named intervals. Read timestamps and durations in milliseconds relative to the browser time origin. Clear marks and measures by name after use. These names share a document timeline.
+
+`timing_entries` snapshots marks, measures, resources, navigation or paint entries up to a limit of 1,024. `observe_performance` also handles long tasks, event timing, largest contentful paint and layout shifts when the browser supports them. Set buffered to request retained entries. Poll or await the subscription and unsubscribe on completion. Entry names can contain URLs. Remove sensitive fields before sharing diagnostics.

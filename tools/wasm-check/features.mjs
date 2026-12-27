@@ -226,5 +226,21 @@ public fn device_test() -> Bool can browser.position, browser.gamepads, browser.
   browser.release_wake(lock).is_ok() && place.latitude == 1.5 && place.altitude == None &&
     browser.gamepads() is Ok(_) && browser.share("test", "text", "") is Err(Cancelled)
 }
+
+public fn timing_test() -> Bool can browser.UserTiming, browser.observe_performance, browser.timing_entries,
+  browser.next_observation, browser.unsubscribe, panic {
+  let watch = browser.observe_performance(browser.EntryKind.Measure, false).expect("observe measures")
+  browser.mark("strat-start").expect("start")
+  browser.mark("strat-end").expect("end")
+  let duration = browser.measure_between("strat-span", "strat-start", "strat-end").expect("elapsed")
+  let event = browser.next_observation(watch)
+  browser.unsubscribe(watch).expect("unsubscribe")
+  browser.clear_timing(browser.EntryKind.Mark, "strat-start").expect("clear start")
+  browser.clear_timing(browser.EntryKind.Mark, "strat-end").expect("clear end")
+  browser.clear_timing(browser.EntryKind.Measure, "strat-span").expect("clear measure")
+  browser.performance_now().is_ok() && duration >= 0.0 && event is Ok(Performance(entries)) &&
+    entries.first() is Some(entry) && entry.name == "strat-span" && entry.duration_ms == duration &&
+    browser.timing_entries(browser.EntryKind.Resource, 128) is Ok(resources) && !resources.is_empty()
+}
 `
-export const featureExports = ['device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

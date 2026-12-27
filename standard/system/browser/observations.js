@@ -10,3 +10,19 @@
     const entry = observations.get(id >>> 0)
     return entry ? entry.queue.poll(active) : closed
   }
+  function subscribeTo(start, owners = []) {
+    let detach
+    const queue = inbox(1048576, { notify: platform.onEvents, detach: () => detach?.() })
+    const entry = { queue, removals: [] }
+    const id = observations.add(entry)
+    if (id < 0) return id
+    const close = () => observations.close(id)
+    try {
+      detach = start(queue)
+      for (const node of owners) entry.removals.push(onRemoval(node, close))
+      return [unsigned(id)]
+    } catch (error) {
+      close()
+      throw error
+    }
+  }

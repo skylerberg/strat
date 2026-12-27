@@ -84,6 +84,7 @@ export async function checkFeatures(check) {
     } finally {
       for (const key of Object.keys(replacements)) delete navigator[key]
     }
+    check(await api.timing_test(), 'user measures and resource timing')
   } finally {
     lifetime.abort()
     root.remove()
