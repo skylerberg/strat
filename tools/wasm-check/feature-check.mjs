@@ -64,6 +64,7 @@ export async function checkFeatures(check) {
     if (globalThis.RTCPeerConnection) check(await api.peer_test(), 'peer channel cleanup')
     root.append(document.createElement('div'))
     check(await api.animation_test(), 'animation timing, cleanup and fonts')
+    check(await api.identity_test(), 'nonextractable Web Crypto key round trip and permission query')
   } finally {
     lifetime.abort()
     root.remove()

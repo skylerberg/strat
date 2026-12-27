@@ -181,5 +181,15 @@ public fn animation_test() -> Bool can browser.animate, browser.animation_time, 
     browser.animation_time(animation) is Err(Closed) && browser.fonts_ready().is_ok() &&
     browser.font_available("12px sans-serif", "abc") == Ok(true)
 }
+
+public fn identity_test() -> Bool can browser.permission, browser.generate_key, browser.release_key,
+  browser.seal, browser.unseal, browser.digest, panic {
+  let key = browser.generate_key().expect("generate key")
+  let sealed = browser.seal(key, [1, 2, 3], [4]).expect("seal")
+  let message = browser.unseal(key, sealed, [4])
+  let digest = browser.digest(browser.Digest.Sha256, []).expect("digest")
+  browser.release_key(key).is_ok() && browser.seal(key, [], []) is Err(Closed) &&
+    message == Ok([1, 2, 3]) && digest.length() == 32 && browser.permission(browser.Permission.Geolocation).is_ok()
+}
 `
-export const featureExports = ['animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
