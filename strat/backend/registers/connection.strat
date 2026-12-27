@@ -1,6 +1,7 @@
 use backend.profile
 use backend.registers
 use backend.registers.coalescing
+use backend.registers.flow
 use backend.registers.groups
 use backend.registers.layout
 use backend.registers.liveness
@@ -334,6 +335,8 @@ fn locate_place(
   resident.locate(register, cell: arranged.entries[block] + 2 * step + 1).map(fn(segment) { segment.location })
 }
 
+type HomeFlow(parameter: UInt64, argument: UInt64)
+
 fn place_stores(problem: registers.Problem, arranged: layout.Layout, resident: residence.Residence, changes: Changes) -> List[StorePlacement]
   can panic
 {
@@ -350,16 +353,50 @@ fn place_stores(problem: registers.Problem, arranged: layout.Layout, resident: r
       }
     }
   }
+  var flows: List[HomeFlow] = []
+  for change in changes.items {
+    match change {
+      Move(register, source: InHome, ..) | Pass(argument: (register, location: InHome), parameter: (location: InRegister(_), ..)) =>
+        is_read[register.index] = true
+      Pass(argument, parameter) if parameter.location is InHome
+        && (argument.location is InHome
+          || (argument.location is InRegister(_) && resident.share_home(argument.register, parameter.register))) =>
+        mut flows.push(HomeFlow(parameter: parameter.register.index, argument: argument.register.index))
+      Store(..) | Move(..) | Pass(..) => {}
+    }
+  }
+  if !flows.is_empty() {
+    let dependents = groups.group_values(count, flows, key: fn(edge) { edge.parameter }, value: fn(edge) { edge.argument })
+    var pending: List[UInt64] = []
+    for (index, read) in is_read.enumerate() {
+      if read { mut pending.push(index) }
+    }
+    while mut pending.try_pop() is Some(parameter)
+      decreases flow.count_unset(is_read.model()), pending.length()
+    {
+      proof let unset: Integer = flow.count_unset(is_read.model())
+      proof let remaining: Integer = pending.length()
+      for argument in dependents.at(parameter)
+        invariant flow.count_unset(is_read.model()) < unset
+          || (flow.count_unset(is_read.model()) == unset && pending.length() == remaining)
+      {
+        if !is_read[argument] {
+          is_read[argument] = true
+          mut pending.push(argument)
+        }
+      }
+    }
+  }
   var next: UInt64 = 0
   for (point, end, ..) in changes.stages {
     let price = store_prices[point.block]
     for change in changes.items[next..end] {
       match change {
         Store(register, ..) => at_definition[register.index] += price.expected
-        Move(register, source: InHome, ..) | Pass(argument: (register, location: InHome), ..) =>
-          is_read[register.index] = true
-        Move(register, target: InHome, ..) | Pass(argument: (register, location: InRegister(_)), parameter: (location: InHome, ..)) if
-          !(change is Pass(argument, parameter) && !resident.share_home(argument.register, parameter.register)) =>
+        Move(register, target: InHome, ..) =>
+          at_departures[register.index] += price.of_departure(problem.regions, origin_of(problem, register))
+        Pass(argument: (register, location: InRegister(_)), parameter: (register: target, location: InHome)) if
+          is_read[target.index] && resident.share_home(register, target) =>
           at_departures[register.index] += price.of_departure(problem.regions, origin_of(problem, register))
         Move(..) | Pass(..) => {}
       }
@@ -377,17 +414,35 @@ fn place_stores(problem: registers.Problem, arranged: layout.Layout, resident: r
   })
 }
 
-fn list_partners(resident: residence.Residence, changes: Changes) -> List[slots.Partners]
+fn list_partners(
+  arranged: layout.Layout,
+  resident: residence.Residence,
+  changes: Changes,
+  stores: List[StorePlacement],
+) -> List[slots.Partners]
   can panic
 {
-  changes.items.filter_map(fn(change) {
-    match change {
-      Pass(argument, parameter) if argument.location is InHome && parameter.location is InHome
-        && !resident.share_home(argument.register, parameter.register) =>
-        Some(slots.Partners(first: resident.home_of[argument.register.index], second: resident.home_of[parameter.register.index]))
-      _ => None
+  var partners: List[slots.Partners] = []
+  var next: UInt64 = 0
+  for (point, end, ..) in changes.stages {
+    let weight = arranged.graph.frequencies[point.block]
+    for change in changes.items[next..end] {
+      if change is Pass(argument, parameter) && argument.location is InHome && parameter.location is InHome
+        && !(stores[parameter.register.index] is Never)
+        && !resident.share_home(argument.register, parameter.register)
+      {
+        mut partners.push(
+          slots.Partners(
+            first: resident.home_of[argument.register.index],
+            second: resident.home_of[parameter.register.index],
+            weight,
+          ),
+        )
+      }
     }
-  })
+    next = end
+  }
+  partners
 }
 
 type Colored(slots: slots.Slots, home_of: view List[UInt64])
@@ -446,7 +501,8 @@ fn class_of(problem: registers.Problem, change: Change) -> registers.RegisterCla
 }
 
 fn Changes.sequence(
-  self, problem: registers.Problem, stores: List[StorePlacement], colored: Colored, area: mut sequencing.SpillArea,
+  self, problem: registers.Problem, arranged: layout.Layout, stores: List[StorePlacement], colored: Colored,
+  area: mut sequencing.SpillArea,
 ) -> registers.Insertions
   can panic
 {
@@ -478,10 +534,13 @@ fn Changes.sequence(
       }
     }
     next = end
+    let heat = problem.blocks[point.block].heat
+    let entry_cost = if arranged.is_frameless(arranged.entries[point.block]) { arranged.whole_cost } else { arranged.entry_cost }
+    let allow_unsaved = heat.region != profile.cold && prices.cost_at(heat.frequency) > entry_cost
     var sequenced: List[registers.Transfer] = []
-    mut sequencer.append_moves(mut sequenced, mut area, problem, moves, idle: idle & ~written)
+    mut sequencer.append_moves(mut sequenced, mut area, problem, moves, idle: idle & ~written, allow_unsaved)
     for rematerialization in rematerializations {
-      sequencing.append_rematerialization(mut sequenced, mut area, problem, idle: idle & ~written, rematerialization)
+      sequencing.append_rematerialization(mut sequenced, mut area, problem, idle: idle & ~written, allow_unsaved, rematerialization)
     }
     mut insertions.append(point, own sequenced)
   }
@@ -538,11 +597,11 @@ internal fn connect(
   var is_spilled: List[Bool] = List.filled(false, count: bundles.classes.length())
   for (index, placement) in stores.enumerate() { if !(placement is Never) { is_spilled[resident.home_of[index]] = true } }
   let colored = Colored(
-    slots: slots.color(bundles.spans, bundles.classes, is_spilled, list_partners(resident, changes), arranged.cell_count),
+    slots: slots.color(bundles.spans, bundles.classes, is_spilled, list_partners(arranged, resident, changes, stores), arranged.cell_count),
     home_of: resident.home_of,
   )
   var area = sequencing.SpillArea.new(slots: copy colored.slots.classes, unsaved)
-  let transfers = changes.sequence(problem, stores, colored, mut area)
+  let transfers = changes.sequence(problem, arranged, stores, colored, mut area)
   let operands = locate_places(problem, arranged, resident, colored, own located)
   Connection(
     own operands, own transfers, spill_slots: own area.slots, own occupants,

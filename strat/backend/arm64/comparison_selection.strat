@@ -8,6 +8,7 @@ use backend.selection.computations
 use backend.selection.demand
 use backend.selection.flag_uses
 use backend.selection.sign_tests
+use backend.selection.unary_forms
 use backend.ssa
 use standard.numbers.integers
 use support.tables
@@ -204,24 +205,47 @@ fn select_integer_comparison(
       return if comparison is Equal { differs.inverted() } else { differs }
     }
   }
-  if !arithmetic.is_narrow(width) && sign_tests.find_sign_test(point, comparison, width, left, right) is Some((value, is_negative)) {
+  if sign_tests.find_sign_test(point, comparison, width, left, right) is Some((value, is_negative)) {
     let register = operands.use_value(point, mut demand, mut code, value)
-    compare_with_constant(mut demand, mut code, register, constant: 0, size)
-    return if is_negative { machine.signed_less } else { machine.signed_greater_or_equal }
+    if arithmetic.is_narrow(width) {
+      let sign_bit: UInt64 = 1 << (arithmetic.bit_count(width) - 1)
+      if machine.encode_logical_immediate(sign_bit, size) is Some(immediate) {
+        mut code.push(machine.compare_with_immediate(machine.test_immediate | immediate, register))
+        return if is_negative { machine.not_equal } else { machine.equal }
+      }
+    } else {
+      compare_with_constant(mut demand, mut code, register, constant: 0, size)
+      return if is_negative { machine.signed_less } else { machine.signed_greater_or_equal }
+    }
   }
-  let shifts_left_only = operands.find_shifted_operand(point, width, left) is Some(_) && operands.find_shifted_operand(point, width, right) is None
+  let shifts_left_only = operands.find_shifted_operand(point, width, left, allows_rotation: false) is Some(_)
+    && operands.find_shifted_operand(point, width, right, allows_rotation: false) is None
   let is_reversed = point.constant(right) is None && (point.constant(left) is Some(_) || shifts_left_only)
   let (first, second) = if is_reversed { (right, left) } else { (left, right) }
   let condition = machine.choose_condition(comparison, is_reversed)
   let is_signed = machine.is_signed(comparison)
+  if comparison is Equal | NotEqual && !arithmetic.is_narrow(width) {
+    for (subject, negated_arm) in [(first, second), (second, first)] {
+      if unary_forms.find_negated(point, width, negated_arm) is Some(other) {
+        set_flags_by(point, mut demand, mut code, is_subtraction: false, width, left: subject, right: other, destination: None)
+        return condition
+      }
+    }
+  }
   if point.constant(second) is Some(constant) {
-    if constant == 0 && comparison is Equal | NotEqual && select_mask_test(point, mut demand, mut code, value: first) { return condition }
+    if constant == 0 && comparison is Equal | NotEqual {
+      if select_mask_test(point, mut demand, mut code, value: first) { return condition }
+      if !arithmetic.is_narrow(width) && point.fold_operation(first, width) is Some((operator: Add, left: add_left, right: add_right, ..)) {
+        set_flags_by(point, mut demand, mut code, is_subtraction: false, width, left: add_left, right: add_right, destination: None)
+        return condition
+      }
+    }
     let register = use_comparison_operand(point, mut demand, mut code, width, is_signed, value: first)
     compare_with_constant(mut demand, mut code, register, constant: machine.extend_constant(width, is_signed, constant), size)
     return condition
   }
   let register = use_comparison_operand(point, mut demand, mut code, width, is_signed, value: first)
-  let shifted = operands.find_shifted_operand(point, width, second).unwrap_or(operands.ShiftedOperand(value: second, bits: 0))
+  let shifted = operands.find_shifted_operand(point, width, second, allows_rotation: false).unwrap_or(operands.ShiftedOperand(value: second, bits: 0))
   let other = use_comparison_operand(point, mut demand, mut code, width, is_signed, value: shifted.value)
   mut code.push(machine.compare_registers(size.bits() | machine.compare_integers | shifted.bits, first: register, second: other))
   condition
@@ -496,6 +520,29 @@ internal fn select_truth(
   mut code.push(machine.encode_sequence(destination, [machine.set_condition | (condition.inverted().code << 12)]))
 }
 
+type TestedBit(value: tables.Id[ssa.Node], bit: UInt32)
+  invariant bit < 64
+
+fn find_tested_bit(point: computations.Point, subject: tables.Id[ssa.Node], bit: UInt64) -> TestedBit
+  can panic
+  requires bit < 64
+{
+  if point.folds(subject) && point.integer_operation(subject) is Some((operator, width, left, right)) {
+    if point.constant(right) is Some(constant) {
+      let bit_count = arithmetic.bit_count(width)
+      let shift = constant % bit_count
+      match operator {
+        ShiftRight(_) if bit + shift < bit_count =>
+          return TestedBit(value: left, bit: integers.from_integer(bit + shift))
+        ShiftLeft if bit >= shift && bit < bit_count =>
+          return TestedBit(value: left, bit: integers.from_integer(bit - shift))
+        _ => {}
+      }
+    }
+  }
+  TestedBit(value: subject, bit: integers.from_integer(bit))
+}
+
 fn select_zero_test(
   point: computations.Point, demand: mut demand.Demand, code: mut List[machine.Instruction], tested: ZeroTest,
 ) -> machine.Test[registers.VirtualRegister]
@@ -505,16 +552,32 @@ fn select_zero_test(
   if select_joined_tests(point, mut demand, mut code, node: value) is Some(joined) {
     return machine.Test.OnFlags(if is_zero { joined.inverted() } else { joined })
   }
-  if point.folds(value) && point.integer_operation(value) is Some((operator: And, left, right, ..)) {
-    for (subject, other) in [(left, right), (right, left)] {
-      if point.constant(other) is Some(mask) && integers.count_ones(mask) == 1 {
-        let register = operands.use_value(point, mut demand, mut code, subject)
-        let bit: UInt32 = integers.from_integer(integers.trailing_zeros(mask) % 64)
-        return machine.Test.OnBit(register, bit, is_set: !is_zero)
+  if point.folds(value) && point.integer_operation(value) is Some((operator, width: operation_width, left, right)) {
+    match operator {
+      And => {
+        for (subject, other) in [(left, right), (right, left)] {
+          if point.constant(other) is Some(mask) && integers.count_ones(mask) == 1 {
+            let tested_bit = find_tested_bit(point, subject, bit: integers.trailing_zeros(mask) % 64)
+            let register = operands.use_value(point, mut demand, mut code, tested_bit.value)
+            return machine.Test.OnBit(register, bit: tested_bit.bit, is_set: !is_zero)
+          }
+        }
+        if select_mask_test(point, mut demand, mut code, value) {
+          return machine.Test.OnFlags(if is_zero { machine.equal } else { machine.not_equal })
+        }
       }
-    }
-    if select_mask_test(point, mut demand, mut code, value) {
-      return machine.Test.OnFlags(if is_zero { machine.equal } else { machine.not_equal })
+      ShiftRight(Unsigned) => {
+        let bit_count = arithmetic.bit_count(operation_width)
+        if point.constant(right) is Some(constant) && constant % bit_count == bit_count - 1 {
+          let register = operands.use_value(point, mut demand, mut code, left)
+          return machine.Test.OnBit(register, bit: integers.from_integer(bit_count - 1), is_set: !is_zero)
+        }
+      }
+      Add if !arithmetic.is_narrow(width) && operation_width == width => {
+        set_flags_by(point, mut demand, mut code, is_subtraction: false, width, left, right, destination: None)
+        return machine.Test.OnFlags(if is_zero { machine.equal } else { machine.not_equal })
+      }
+      _ => {}
     }
   }
   machine.Test.OnZero(register: operands.use_value(point, mut demand, mut code, value), size: machine.operand_size(width), is_zero)
@@ -595,14 +658,14 @@ fn set_flags_by(
 {
   let size = machine.operand_size(width)
   let is_swapped = !is_subtraction && point.constant(right) is None
-    && (point.constant(left) is Some(_) || operands.find_shifted_operand(point, width, left) is Some(_))
+    && (point.constant(left) is Some(_) || operands.find_shifted_operand(point, width, left, allows_rotation: false) is Some(_))
   let (first, second) = if is_swapped { (right, left) } else { (left, right) }
   if encode_sum_immediate(point, is_subtraction, width, second) is Some(immediate) {
     let register = operands.use_value(point, mut demand, mut code, first)
     mut code.push(write_or_discard(size.bits() | set_flags | immediate, destination, sources: [machine.reads(register, machine.first_field)]))
     return
   }
-  let shifted = operands.find_shifted_operand(point, width, second).unwrap_or(operands.ShiftedOperand(value: second, bits: 0))
+  let shifted = operands.find_shifted_operand(point, width, second, allows_rotation: false).unwrap_or(operands.ShiftedOperand(value: second, bits: 0))
   let sources = [
     machine.reads(operands.use_value(point, mut demand, mut code, first), machine.first_field),
     machine.reads(operands.use_value(point, mut demand, mut code, shifted.value), machine.second_field),
