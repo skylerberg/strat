@@ -562,11 +562,11 @@ fn invocation(
   Invocation(own arguments, own indirect, own result)
 }
 
-fn Invocation.updates(self, body: mir.Body[mir.Written], before: kernel.Flow) -> List[(List[kernel.Place], kernel.Value)] can panic {
+fn Invocation.updates(self, properties: Properties, body: mir.Body[mir.Written], before: kernel.Flow) -> List[(List[kernel.Place], kernel.Value)] can panic {
   var updates: List[(List[kernel.Place], kernel.Value)] = []
-  if self.indirect is Some(operation) { collect_replacements(body, before, operation, mut updates) }
+  if self.indirect is Some(operation) { collect_replacements(properties, body, before, operation, mut updates) }
   for destination in self.arguments {
-    collect_replacements(body, before, destination.access, mut updates)
+    collect_replacements(properties, body, before, destination.access, mut updates)
     for write in destination.writes {
       if write.transfers.is_empty() { continue }
       let value = before.transfer(write.transfers, fn(place) { may_lend_storage(body, place) })
@@ -600,12 +600,12 @@ fn assign[capability Granted](
 }
 
 fn apply_invocation[capability Granted](
-  body: mir.Body[mir.Written], flow: mut kernel.Flow, prepared: Option[view Invocation], origin: core.Origin,
+  properties: Properties, body: mir.Body[mir.Written], flow: mut kernel.Flow, prepared: Option[view Invocation], origin: core.Origin,
   observe: (fn(Observation) modifies captures can Granted),
 ) can panic, Granted {
   let Some(effects) = prepared else { panic("missing ownership contract for MIR invocation") }
   observe(Observation.Invoke(before: flow, origin, invocation: effects))
-  let updates = effects.updates(body, flow)
+  let updates = effects.updates(properties, body, flow)
   if effects.result is Some(output) {
     let value = output.resolve(body, flow)
     match output.destination {
@@ -651,7 +651,7 @@ fn execute[capability Granted](
     }
     Run(instruction) => match instruction {
       Assert(..) | ProvideEnd | SinkEnd(_) | RunTest(_) => {}
-      ProvideStart(..) | SinkStart(..) => apply_invocation(body, mut flow, prepared, statement.origin, observe)
+      ProvideStart(..) | SinkStart(..) => apply_invocation(properties, body, mut flow, prepared, statement.origin, observe)
       Bind(local, source, mode, ..) => {
         let local_type = body.locals[local].local_type
         let value = if mode is Read && !(local_type is View(_)) {
@@ -671,7 +671,7 @@ fn execute[capability Granted](
         let targets = if is_initialization { [own address.place] } else { address.destinations(flow) }
         assign(mut flow, targets, own contents, kernel.Update.Replace, observe)
       }
-      Call(call, ..) => apply_invocation(body, mut flow, prepared, call.origin, observe)
+      Call(call, ..) => apply_invocation(properties, body, mut flow, prepared, call.origin, observe)
     }
   }
 }
@@ -925,20 +925,27 @@ fn place_parts(path: List[mir.PathPart]) -> List[kernel.Part] {
 type CaptureSource =
   | Callback(function: UInt64, path: List[kernel.Part], modified: kernel.Place)
   | Whole(local: UInt64)
+  | Written(local: UInt64)
 
-fn list_modified_captures(
+fn list_capture_sources(
   properties: Properties, maker: mir.Body[mir.Written], dependencies: mir.BodyDependencies, captures: List[mir.Capture], lambda: mir.LambdaBody[mir.Written],
 ) -> List[CaptureSource]
   can panic, run_forever
 {
-  var modified: List[CaptureSource] = []
+  var sources: List[CaptureSource] = []
+  let writes_callback = captures.any(fn(field) {
+    field.access is Written && field.place.whole_local() is Some(local) && local_callback(maker.locals[local])
+  })
   for (capture, function) in captures.zip(lambda.captures) {
     let Some(holder) = capture.place.whole_local() else { continue }
+    if writes_callback && capture.access is Written && capture.form is Address && maker.locals[holder].kind is Variable(is_assignable: true) {
+      mut sources.push(CaptureSource.Written(function))
+    }
     if lambda.body.locals[function].kind is Captured(is_borrowed: true, ..) {
       let original = maker.delegations().resource(capture.place)
       if original.whole_local() is Some(owner) && maker.locals[owner].kind is Parameter(Exclusive) | Variable(_)
         && !(maker.locals[owner].local_type is Mut(_) | View(_))
-      { mut modified.push(CaptureSource.Whole(function)) }
+      { mut sources.push(CaptureSource.Whole(function)) }
     }
     if capture.access is Read || !type_properties.may_invoke_mut(properties.carriers(lambda.body.locals[function].local_type)) { continue }
     for dependency in list_modified(dependencies, holder) {
@@ -946,11 +953,11 @@ fn list_modified_captures(
       for (other, local) in captures.zip(lambda.captures) {
         if local == function || other.place.whole_local() != Some(changed) { continue }
         let place = kernel.Place(root: kernel.Root.Local(index: local), path: place_parts(dependency.source.path))
-        mut modified.push(CaptureSource.Callback(function, path: place_parts(dependency.path), modified: own place))
+        mut sources.push(CaptureSource.Callback(function, path: place_parts(dependency.path), modified: own place))
       }
     }
   }
-  own modified
+  own sources
 }
 
 fn Properties.typing(self) -> typing_module.Typing
@@ -1167,20 +1174,33 @@ fn local_callback(info: mir.LocalInfo) -> Bool {
 }
 
 fn collect_replacements(
-  body: mir.Body[mir.Written], before: kernel.Flow, operation: kernel.Operation,
+  properties: Properties, body: mir.Body[mir.Written], before: kernel.Flow, operation: kernel.Operation,
   updates: mut List[(List[kernel.Place], kernel.Value)],
 ) can panic {
   if !(operation.action is InvokeMut) { return }
   let effects = operation.effects(before)
   for effect in effects {
-    if !(effect.action is InvokeMut && effect.place.root is Local(slot) && effect.place.path.is_empty()
-      && local_callback(body.locals[slot])) { continue }
+    if !(effect.action is InvokeMut) || !effect.place.path.is_empty() { continue }
+    let Local(slot) = effect.place.root else { continue }
+    let target = body.locals[slot]
+    if !properties.contains_views(target.local_type) { continue }
+    let carries_function = may_carry_function(properties.bounds, properties.carriers(target.local_type))
     var replacement = kernel.Value.empty()
     for source in effects {
-      if source.action is InvokeMut && source.place.root is Local(index) && source.place.path.is_empty()
+      if source.place.root == effect.place.root || source.place == operation.address.place { continue }
+      if local_callback(target) && source.action is InvokeMut && source.place.root is Local(index) && source.place.path.is_empty()
         && body.locals[index].kind is Variable(is_assignable: true) && !(body.locals[index].local_type is Function(_))
       {
         let _ = mut replacement.join(kernel.Value.single(copy source.place, kernel.Relation.MutCapture))
+      }
+      if source.action is Read | InvokeMut && source.place.root is Local(index)
+        && properties.contains_views(body.locals[index].local_type)
+      {
+        let address = kernel.Address(place: copy source.place, through: kernel.Route.Direct)
+        let transfers = if carries_function {
+          [kernel.Transfer.Contents(own address)]
+        } else { [kernel.Transfer.CapturedViews(own address)] }
+        let _ = mut replacement.join(before.transfer(transfers, fn(place) { may_lend_storage(body, place) }))
       }
     }
     if replacement.count() > 0 { mut updates.push(([copy effect.place], own replacement)) }
@@ -1202,10 +1222,10 @@ fn Placement.collect(mut self, body: mir.Body[mir.Written]) -> Set[UInt64]
   for block in body.blocks {
     for statement in block.statements {
       let Run(Assign(target, value: Lambda(body: lambda, captures), is_initialization)) = statement.kind else { continue }
-      if !captures.is_empty() && captures.all(fn(field) {
+      if !self.siblings.is_empty() && !captures.is_empty() && captures.all(fn(field) {
         field.form is Address && field.access is Written && field.place.whole_local() is Some(source)
           && self.siblings.contains(source) && !(body.locals[source].local_type is Function(_))
-      }) && self.siblings.any(fn(slot) { body.locals[slot].local_type is Function((effects: (modifies_captures: true, ..), ..)) }) {
+      }) {
         mut self.owned.insert(lambda, statement.origin)
       } else if !captures.any(fn(field) { field.access is Owned }) {
         if is_initialization && target.whole_local() is Some(local) && body.locals[local].kind is Temporary {
@@ -1565,11 +1585,15 @@ fn observe_providers(
 
 fn OwnershipResult.body(
   mut self, placement: mut Placement, properties: Properties, body: mir.Body[mir.Written],
-  captures: List[UInt64], modified_captures: List[CaptureSource], contract: Contract,
+  captures: List[UInt64], capture_sources: List[CaptureSource], contract: Contract,
 ) -> mir.BodyOwnership
   requires forall i in 0..captures.length() => captures[i] < body.locals.length()
   can panic, run_forever
 {
+  mut placement.siblings.clear()
+  for source in capture_sources {
+    if source is Written(local) { mut placement.siblings.insert(local) }
+  }
   let borrowed_functions = mut placement.collect(body)
   mut self.changes(properties, body, contract)
   mut self.promised_sequences(properties, body, contract)
@@ -1579,7 +1603,7 @@ fn OwnershipResult.body(
   let live = moves.compute_liveness(analysis, body, edges)
   let depth = projection_depth(body)
   let (calls, providers) = invocations(properties, body, analysis, contract.kind)
-  var initial = incoming(properties, body, captures, modified_captures)
+  var initial = incoming(properties, body, captures, capture_sources)
   var holders = Holders.create(body.locals.length())
   for index in 0..body.locals.length() {
     mut holders.collect(initial, kernel.Root.Local(index))
@@ -1662,31 +1686,17 @@ fn OwnershipResult.graph(
   var placement = Placement(owned: [:], heap: [:], siblings: [])
   let root = mut self.body(mut placement, properties, graph.root, [], [], contract)
   let count = graph.lambdas.length()
-  var modified_captures: List[List[CaptureSource]] = List.filled([], count)
-  properties.enter_lambdas(graph.lambdas, graph.root, root.dependencies, mut modified_captures)
-  var siblings: Map[UInt64, Set[UInt64]] = [:]
-  for block in graph.root.blocks {
-    for statement in block.statements {
-      let Run(Assign(value: Lambda(body: index, captures), ..)) = statement.kind else { continue }
-      if !captures.any(fn(field) { field.access is Written && field.place.whole_local() is Some(local)
-        && local_callback(graph.root.locals[local]) }) { continue }
-      for (field, captured) in captures.zip(graph.lambdas[index].captures) {
-        if field.access is Written && field.form is Address && field.place.whole_local() is Some(local)
-          && graph.root.locals[local].kind is Variable(is_assignable: true)
-        { mut siblings.get_or_insert(index, default: []).insert(copy captured) }
-      }
-    }
-  }
+  var capture_sources: List[List[CaptureSource]] = List.filled([], count)
+  properties.enter_lambdas(graph.lambdas, graph.root, root.dependencies, mut capture_sources)
   var lambdas: List[mir.BodyOwnership] = List.with_capacity(count)
   for distance in 0..count {
     let index = count - 1 - distance
     let lambda = graph.lambdas[index]
     let kind = if contract.kind is Initializer { BodyKind.Initializer } else { BodyKind.Runtime }
-    placement.siblings = (mut siblings.take(index)).unwrap_or([])
-    let checked = mut self.body(mut placement, properties, lambda.body, lambda.captures, modified_captures[index],
+    let checked = mut self.body(mut placement, properties, lambda.body, lambda.captures, capture_sources[index],
       Contract(modifies: lambda.function_type.effects.modifies, views: lambda.function_type.effects.views, kind,
         lent: callable.list_sequences_returnable_by_closure(core_definitions, lambda.function_type)))
-    properties.enter_lambdas(graph.lambdas[..index], lambda.body, checked.dependencies, mut modified_captures)
+    properties.enter_lambdas(graph.lambdas[..index], lambda.body, checked.dependencies, mut capture_sources)
     mut lambdas.push(own checked)
   }
   mut lambdas.reverse()
@@ -1695,12 +1705,12 @@ fn OwnershipResult.graph(
 
 fn Properties.enter_lambdas(
   self, lambdas: List[mir.LambdaBody[mir.Written]], maker: mir.Body[mir.Written], dependencies: mir.BodyDependencies,
-  modified_captures: mut List[List[CaptureSource]],
+  capture_sources: mut List[List[CaptureSource]],
 ) can panic, run_forever {
   for block in maker.blocks {
     for statement in block.statements {
       let Run(Assign(value: Lambda(body: index, captures), ..)) = statement.kind else { continue }
-      mut modified_captures[index].append(list_modified_captures(self, maker, dependencies, captures, lambdas[index]))
+      mut capture_sources[index].append(list_capture_sources(self, maker, dependencies, captures, lambdas[index]))
     }
   }
 }
@@ -2192,7 +2202,7 @@ fn input_value(properties: Properties, body: mir.Body[mir.Written], local: UInt6
 }
 
 fn incoming(
-  properties: Properties, body: mir.Body[mir.Written], captures: List[UInt64], modified_captures: List[CaptureSource],
+  properties: Properties, body: mir.Body[mir.Written], captures: List[UInt64], capture_sources: List[CaptureSource],
 ) -> kernel.Flow
   can panic, run_forever
 {
@@ -2201,11 +2211,11 @@ fn incoming(
     mut flow.bind(kernel.Holder.Binding(local), input_value(properties, body, local))
   }
   for local in captures {
-    var value = if modified_captures.contains(CaptureSource.Whole(local)) {
+    var value = if capture_sources.contains(CaptureSource.Whole(local)) {
       let relation = if body.locals[local].kind is Captured(access: Shared, ..) { kernel.Relation.Shared } else { kernel.Relation.Exclusive }
       kernel.Value.single(kernel.Place(root: kernel.Root.Carried(index: local), path: []), relation)
     } else { input_value(properties, body, local) }
-    for source in modified_captures {
+    for source in capture_sources {
       if source is Callback(function, path, modified) && function == local {
         mut value.embed(path, kernel.Value.single(copy modified, kernel.Relation.MutCapture))
       }
