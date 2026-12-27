@@ -31,14 +31,14 @@ They are not a platform-wide conformance score.
 
 | Selected declarations | Bound | Partial | Missing |
 |---|---:|---:|---:|
-| WebGPU | 1 | 5 | 37 |
+| WebGPU | 5 | 32 | 6 |
 | WebGL 1 and 2 | 47 | 203 | 0 |
 | WebRTC | 27 | 36 | 30 |
 | WebCodecs | 31 | 25 | 6 |
 | Web Audio | 10 | 49 | 11 |
 | WebTransport | 3 | 13 | 6 |
 | WebUSB | 0 | 7 | 31 |
-| **Total** | **119** | **338** | **121** |
+| **Total** | **123** | **365** | **90** |
 
 ### Implementation sequence
 
@@ -178,3 +178,9 @@ Use `create_channel` for in-band negotiation. The receiving peer must subscribe 
 Use `webgl.Command.Apply` for lower-level state changes inside an existing command batch. `gl_query` accepts a typed inspection and returns a tagged value. `Constant` resolves a WebGL enum name to its numeric value. Resource IDs live in separate tables per kind and canvas. Explicit creation rejects duplicate IDs. Managed handles support buffers, shaders, programs, textures, framebuffers, renderbuffers, vertex arrays, transform feedback, samplers, queries and fences.
 
 Use independent shader creation and linking for pre-link attribute bindings and transform feedback. The original Link helper still manages its own shaders. Typed byte uploads do not cover all pixel source overloads. Querying an extension enables it and reports availability. Extension-specific methods need their own bindings.
+
+## Managed WebGPU resources
+
+Pass power preference, fallback selection, feature names and required limits to `gpu_device`. `gpu_info` reports adapter or device features and scalar limits. `gpu_submit` creates resources under IDs that are local to the device and resource type. Supply standard GPU usage masks. Resource commands cover buffers, 2D textures, bitmap copies, samplers, shaders, bind groups, automatic or explicit layouts, compute dispatch and vertex draws.
+
+Configure a canvas explicitly before selecting it as a draw target. Batch validation errors return `Failed`. Earlier commands may already have executed. Release affected resources before retrying. `gpu_sync` waits for queued work. Read up to 16 MiB from a COPY_SRC buffer with four-byte alignment. Start `gpu_lost` before a possible loss to obtain its reason. Close the device to release its resources.

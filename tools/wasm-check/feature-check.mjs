@@ -108,6 +108,10 @@ export async function checkFeatures(check) {
     if (globalThis.RTCPeerConnection) check(await api.negotiate(), 'two local peers negotiate and report statistics')
     root.append(document.createElement('canvas'))
     check(await api.buffers_test(), 'WebGL 2 buffer update, readback and resource deletion')
+    if (navigator.gpu && await navigator.gpu.requestAdapter()) {
+      check(await api.gpu_buffers(`@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+        @compute @workgroup_size(1) fn main() { data[0] *= 2u; }`), 'WebGPU managed buffers')
+    }
   } finally {
     lifetime.abort()
     root.remove()

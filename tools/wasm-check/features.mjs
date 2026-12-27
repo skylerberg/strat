@@ -1,4 +1,5 @@
 export const featureSource = `
+use standard.browser.webgpu
 use standard.browser.webgl
 use standard.browser.canvas
 use standard.browser
@@ -360,5 +361,30 @@ public fn buffers_test() -> Bool can browser.hydrate, browser.render_gl, browser
   let exists = browser.gl_query(id, version, webgl.Inspection.IsBuffer(buffer))
   browser.unmount().is_ok() && read == Ok(webgl.Value.Bytes([0, 42, 1, 0])) && exists == Ok(webgl.Value.Boolean(false))
 }
+
+public fn gpu_buffers(code: String) -> Bool can browser.request_gpu, browser.gpu_submit, browser.gpu_label,
+  browser.gpu_read, browser.gpu_sync, browser.close_gpu, panic {
+  let Ok(device) = browser.request_gpu() else { return false }
+  let id = webgpu.Buffer(1)
+  let shader = webgpu.Shader(1)
+  let pipeline = webgpu.Pipeline(1)
+  let group = webgpu.Group(1)
+  let resource = webgpu.Resource.Buffer(id)
+  let commands = [
+    webgpu.Command.Buffer(id, size: 4, usage: 140),
+    webgpu.Command.Label(resource, label: "counter"),
+    webgpu.Command.Write(buffer: id, offset: 0, bytes: [7, 0, 0, 0]),
+    webgpu.Command.Shader(id: shader, code: copy code),
+    webgpu.Command.Compute(id: pipeline, shader, entry: "main", layout: None),
+    webgpu.Command.Bind(id: group, pipeline, index: 0, entries: [webgpu.Binding.Buffer(binding: 0, buffer: id, offset: 0, size: 4)]),
+    webgpu.Command.Dispatch(pipeline, groups: [webgpu.Slot(index: 0, group)], x: 1, y: 1, z: 1),
+  ]
+  if browser.gpu_submit(device, commands) != Ok(webgpu.Status.Complete) { return false }
+  browser.gpu_sync(device).expect("work done")
+  let bytes = browser.gpu_read(device, id, 0, 4)
+  let label = browser.gpu_label(device, resource)
+  let released = browser.gpu_submit(device, [webgpu.Command.Release(resource)])
+  browser.close_gpu(device).is_ok() && bytes == Ok([14, 0, 0, 0]) && label == Ok("counter") && released == Ok(webgpu.Status.Complete)
+}
 `
-export const featureExports = ['buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['gpu_buffers', 'buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

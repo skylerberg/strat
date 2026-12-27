@@ -1,14 +1,4 @@
-  host.web_async_gpu_request_gpu = suspendOperation(async request => {
-    if (!globalThis.navigator?.gpu) return unsupported
-    const adapter = await navigator.gpu.requestAdapter()
-    if (!adapter || request.stopped) return unavailable
-    const device = await adapter.requestDevice()
-    if (request.stopped) { device.destroy(); return closed }
-    const id = devices.add(device)
-    if (id < 0) { device.destroy(); return id }
-    device.lost.then(() => devices.close(id))
-    return [unsigned(id)]
-  })
+  host.web_async_gpu_request_gpu = suspendOperation(request => requestDevice(request))
   host.web_async_gpu_compute_gpu = pending(async (reader, request) => {
     const device = devices.get(reader.number())
     if (!device) return closed
