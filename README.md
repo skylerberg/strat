@@ -480,3 +480,4 @@ blocks. It skips a change that edits only the other files of `site/`.
 | `site/` | The pages of strat-lang.org and the script that builds them |
 | `install.sh` | Installs a release |
 | [GUIDE.md](GUIDE.md) | A guide to writing Strat |
+| [FFI.md](FFI.md) | Calling C from Strat |
