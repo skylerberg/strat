@@ -61,6 +61,7 @@ export async function checkFeatures(check) {
     check(await api.offscreen_test(), 'offscreen path and bitmap')
     check(await api.gpu_test(`@group(0) @binding(0) var<storage, read_write> data: array<u32>;
       @compute @workgroup_size(1) fn main() { data[0] *= 2u; }`), 'WebGPU compute when available')
+    if (globalThis.RTCPeerConnection) check(await api.peer_test(), 'peer channel cleanup')
   } finally {
     lifetime.abort()
     root.remove()

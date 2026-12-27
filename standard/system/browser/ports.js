@@ -54,7 +54,11 @@
     const bytes = reader.data()
     if (bytes.length > messageLimit) return tooLarge
     const message = bytes.slice()
-    if (entry.transferable) entry.port.postMessage(message, [message.buffer])
+    if (typeof entry.port.send === 'function') {
+      if (entry.port.readyState !== 'open') return entry.port.readyState === 'connecting' ? busy : closed
+      if (message.length + entry.port.bufferedAmount > messageLimit) return overflow
+      entry.port.send(message)
+    } else if (entry.transferable) entry.port.postMessage(message, [message.buffer])
     else entry.port.postMessage(message)
     return 0
   })

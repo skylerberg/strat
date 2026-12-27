@@ -9,7 +9,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | HTTP | Buffered and streaming Fetch, incremental SSE, WebSocket messages | Upload streams, reconnect policy, WebTransport |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads and offline caches | Cache policy belongs to the application |
 | Graphics | Canvas 2D, Path2D, OffscreenCanvas, ImageBitmap, WebGL and WebGPU | General GPU pipelines and extension-specific APIs |
-| Media | Playback, capture, Web Audio, worklets and recording | Screen sharing, WebRTC and codecs |
+| Media | Playback, capture, Web Audio, worklets and recording, WebRTC, screen capture and WebCodecs keyframes | Continuous codec pipelines and adaptation |
 | Workers | Dedicated and shared workers, MessageChannel, BroadcastChannel, transferable buffers and Web Locks | Pools and worker deployment policy belong to the application |
 | Identity and devices | Clipboard, fullscreen and media preferences | Passkeys, credentials, device access, permissions, OS integration, internationalization and performance tools |
 
@@ -58,3 +58,11 @@ Request notification permission during a user gesture. Use an active registratio
 Pass the existing canvas commands to `draw_offscreen`. Use SVG path strings to fill, clip, stroke and hit test. `snapshot` transfers the current image to a Bitmap and leaves a fresh canvas backing store. `decode_bitmap` accepts a Blob. Close offscreen and bitmap handles explicitly. Offscreen drawings that reference DOM images need a mounted document.
 
 WebGL supports color texture framebuffers, WebGL 2 vertex arrays and instanced draws. WebGPU uses an explicitly requested device. `compute_gpu` runs a WGSL entry point named main with a single read-write storage buffer at group zero and binding zero. The byte count must be a multiple of four up to 16 MiB. `render_gpu` uses vertex and fragment entry points with no bound resources. Close the device when done. Handle unavailable adapters separately from unsupported browsers.
+
+## Real-time media
+
+Use `media_devices` to enumerate devices. `start_screen` prompts separately for display capture. Stop it with `stop_capture`. Apply video constraints to a captured track or switch an existing video element into picture-in-picture.
+
+Open a peer with ICE server URLs. Publish existing tracks, attach a remote stream to a mounted media element and exchange complete offer and answer SDP through application signaling. Local descriptions wait for ICE gathering. Add a track or a negotiated data channel before creating an offer. Configure the same channel ID at both ends. Use the messaging API and handle `Busy` before the channel opens. Close the peer to release its channels and outputs. Signaling and TURN credentials are application concerns.
+
+`encode_frame` and `decode_frame` exchange individual self-contained video keyframes with Bitmap handles. Select a browser-supported codec with in-band configuration. This interface does not multiplex video or audio into a container.

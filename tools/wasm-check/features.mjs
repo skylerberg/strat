@@ -157,5 +157,11 @@ public fn gpu_test(shader: String) -> Bool can browser.request_gpu, browser.comp
     }
   }
 }
+
+public fn peer_test() -> Bool can browser.open_peer, browser.data_channel, browser.close_peer, browser.close_port, panic {
+  let peer = browser.open_peer([]).expect("peer")
+  let port = browser.data_channel(peer, "binary", 3).expect("data channel")
+  browser.close_peer(peer).is_ok() && browser.data_channel(peer, "closed", 4) is Err(Closed) && browser.close_port(port).is_ok()
+}
 `
-export const featureExports = ['offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
