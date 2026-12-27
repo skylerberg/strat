@@ -111,7 +111,8 @@ Type =
   | Vector(form: Vector128 | Mask128, lane: Type)
   | Tuple(Type*) | View(Type) | Mut(Type) | Function(FunctionType)
 AppliedType(definition: DefinitionId.Type, arguments: Type*)
-FunctionType(multiplicity: Multiplicity, parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
+EnvironmentRequirement = Unrestricted | Storable
+FunctionType(environment: EnvironmentRequirement, multiplicity: Multiplicity, parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
 ParameterType(mode: Mode, type: Type, isProof: Bool)
 Mode = Read | Own | Mut
 Parameter(binding: Binding, type: ParameterType, callback: CallbackContract?)

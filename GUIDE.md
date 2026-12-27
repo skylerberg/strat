@@ -2075,6 +2075,17 @@ test "cent amounts support addition and structural ordering" {
   its environment once. A loop that retains jobs across iterations
   allocates a distinct environment for each live job. A scoped job
   whose storage can be reused needs no heap allocation for its environment.
+- Write `storable fn(...)` or `storable fn once(...)` for a function value
+  that satisfies `Storable`, such as a job sent over a `Channel` or a
+  handler stored in a `Cell` or `Shared`. Every runtime capture must be
+  owned and satisfy `Storable`, and a storable function type cannot declare
+  `modifies captures`. A capturing storable closure allocates its
+  environment once at creation; a named function or captureless lambda
+  allocates nothing. A storable function value satisfies an ordinary
+  function type of the same multiplicity, while generic arguments, `mut`
+  slots, and nested function types remain invariant. Converting a
+  repeatable binding via a borrowed `ToOnce` cannot produce a
+  `storable fn once`; wrap the owner in `fn() own f { f() }` instead.
 - Other captures are **read-only** unless the lambda lists them in `modifies`, as in
   `fn(item) modifies total { total += item }`. A lambda can split its list
   of modified captures across several `modifies` clauses. The function type
@@ -2114,6 +2125,8 @@ test "cent amounts support addition and structural ordering" {
 | Function type | Accepts |
 |---|---|
 | `fn(Int64) -> Int64` | Pure, terminating function |
+| `storable fn(Int64) -> Int64` | Pure, terminating function with a self-contained read-only environment |
+| `storable fn once() -> String` | One-shot job with a self-contained owned environment |
 | `(fn(String) can console.Write)` | Function that can write to the console |
 | `(fn(String) can run_forever)` | Potentially diverging function |
 | `(fn(Item) can Granted)` | Callback with polymorphic capabilities |

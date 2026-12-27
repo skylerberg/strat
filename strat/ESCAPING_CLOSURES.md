@@ -53,9 +53,12 @@ of a nonzero byte cost. A target-specific numeric byte equality needs
 additional layout facts.
 
 A [returned callback can update a cell](../integration-tests/codegen/escaping/returned_update.strat).
-Storing a callback in the cell or sending one as a channel message
-remains unavailable. The [opaque relay](../integration-tests/ownership/once/types.unsatisfied_bound-opaque_job.strat)
-illustrates the outstanding storage obligation.
+Storable closures (`storable fn(...)` and `storable fn once(...)`) satisfy
+`Storable` so jobs and read-only handlers can be stored in `Cell`, `Shared`,
+and `Channel`, as tested in
+[storable_channel_job.strat](../integration-tests/codegen/escaping/storable_channel_job.strat)
+and [storable_shared_router.strat](../integration-tests/codegen/escaping/storable_shared_router.strat).
+Unqualified `fn` and `fn once` remain non-`Storable` ([opaque relay](../integration-tests/ownership/once/types.unsatisfied_bound-opaque_job.strat)).
 
 ## Decisions
 
