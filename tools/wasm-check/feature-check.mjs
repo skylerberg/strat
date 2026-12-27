@@ -71,6 +71,20 @@ export async function checkFeatures(check) {
       globalThis.fetch = async request => new Response(await request.arrayBuffer())
       check(await api.upload_test(), 'streaming request body')
     } finally { globalThis.fetch = nativeFetch }
+    check(await api.intl_test(), 'locale operations and UTF-8 segment boundaries')
+    let released = false
+    const replacements = {
+      geolocation: { getCurrentPosition(resolve) { resolve({ coords: { latitude: 1.5, longitude: 3, accuracy: 1 }, timestamp: 0 }) } },
+      wakeLock: { async request() { return { addEventListener() {}, async release() { released = true } } } },
+      share: async () => { throw new DOMException('cancel', 'AbortError') },
+    }
+    try {
+      for (const [key, value] of Object.entries(replacements)) Object.defineProperty(navigator, key, { configurable: true, value })
+      check(await api.device_test() && released, 'geolocation, sharing and wake lock release')
+    } finally {
+      for (const key of Object.keys(replacements)) delete navigator[key]
+    }
+    check(await api.timing_test(), 'user measures and resource timing')
   } finally {
     lifetime.abort()
     root.remove()

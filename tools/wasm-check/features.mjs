@@ -3,6 +3,10 @@ use standard.browser.canvas
 use standard.browser
 use standard.tasks
 
+public fn unmounted_form() -> Bool can browser.form_data {
+  browser.form_data(browser.root, None) is Err(Closed)
+}
+
 public fn transfer_bytes() -> Bool can browser.channel, browser.Messaging, browser.Transfers, panic {
   let pair = browser.channel().expect("channel")
   let buffer = browser.transfer_buffer([0, 255]).expect("buffer")
@@ -208,5 +212,39 @@ public fn upload_test() -> Bool can browser.Blobs, browser.upload, browser.read_
   let count = browser.read_into(response.body, mut bytes, 3)
   browser.close_body(response.body).is_ok() && browser.close_blob(file).is_ok() && count == Ok(3) && bytes == [1, 2, 3]
 }
+
+public fn intl_test() -> Bool can browser.format_number, browser.collate, browser.plural, browser.segment,
+  browser.format_datetime, browser.format_relative, browser.languages {
+  browser.collate("en", "item2", "item10", browser.Sensitivity.Base, true) == Ok(browser.Comparison.Before) &&
+    browser.plural("en", 1.0, false) == Ok(browser.Plural.One) &&
+    browser.format_number("en-US", 0.5, browser.NumberStyle.Percent) == Ok("50%") &&
+    browser.format_datetime("en-US", 0.0, "UTC", browser.DateStyle.Short, browser.DateStyle.Omit).is_ok() &&
+    browser.format_relative("en", -1.0, browser.TimeUnit.Day).is_ok() && browser.languages().is_ok() &&
+    browser.segment("en", "é🙂", browser.Granularity.Grapheme, 2) ==
+      Ok([browser.Segment(start: 0, end: 2, word: false), browser.Segment(start: 2, end: 6, word: false)])
+}
+
+public fn device_test() -> Bool can browser.position, browser.gamepads, browser.share, browser.keep_awake, browser.release_wake, panic {
+  let place = browser.position(false, 1000).expect("position")
+  let lock = browser.keep_awake().expect("wake lock")
+  browser.release_wake(lock).is_ok() && place.latitude == 1.5 && place.altitude == None &&
+    browser.gamepads() is Ok(_) && browser.share("test", "text", "") is Err(Cancelled)
+}
+
+public fn timing_test() -> Bool can browser.UserTiming, browser.observe_performance, browser.timing_entries,
+  browser.next_observation, browser.unsubscribe, panic {
+  let watch = browser.observe_performance(browser.EntryKind.Measure, false).expect("observe measures")
+  browser.mark("strat-start").expect("start")
+  browser.mark("strat-end").expect("end")
+  let duration = browser.measure_between("strat-span", "strat-start", "strat-end").expect("elapsed")
+  let event = browser.next_observation(watch)
+  browser.unsubscribe(watch).expect("unsubscribe")
+  browser.clear_timing(browser.EntryKind.Mark, "strat-start").expect("clear start")
+  browser.clear_timing(browser.EntryKind.Mark, "strat-end").expect("clear end")
+  browser.clear_timing(browser.EntryKind.Measure, "strat-span").expect("clear measure")
+  browser.performance_now().is_ok() && duration >= 0.0 && event is Ok(Performance(entries)) &&
+    entries.first() is Some(entry) && entry.name == "strat-span" && entry.duration_ms == duration &&
+    browser.timing_entries(browser.EntryKind.Resource, 128) is Ok(resources) && !resources.is_empty()
+}
 `
-export const featureExports = ['source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

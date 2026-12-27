@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const sync = `
 public fn render() -> Bool can browser.Dom {
@@ -186,7 +187,7 @@ public fn Connection.close(own self) -> Bool can browser.close, browser.receive 
 }
 `
 
-export function buildPlatform(compiler, directory) {
+export async function buildPlatform(compiler, directory) {
   mkdirSync(directory, { recursive: true })
   const board = readFileSync(new URL('../../examples/browser-tasks/root.strat', import.meta.url), 'utf8')
   writeFileSync(join(directory, 'root.strat'), imports + 'use standard.http\n' + board + sync + asyncSource + features + streaming + files + subscriptions + persistence)
@@ -205,6 +206,10 @@ exports = ${JSON.stringify(exports)}
   assert.doesNotMatch(readFileSync(join(directory, 'sync.mjs'), 'utf8'), /WebAssembly.Suspending|createScheduler|WebSocket/)
   build('board', [...persistenceExports, ...observers, ...waits, ...webExports, 'file_slice', 'preview', 'save', 'cancel_save', 'events_stream', 'acknowledge', 'cancel_open', 'scoped_error', 'download_stream', 'Download.cancel', 'Download.read', 'Download.close', 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'], ['Connection', 'Download', 'Watch'])
   writeFileSync(join(directory, 'root.strat'), featureSource)
+  build('form', ['unmounted_form'])
+  const form = await import(pathToFileURL(join(directory, 'form.mjs')))
+  const api = await form.instantiate(readFileSync(join(directory, 'form.wasm')))
+  assert.equal(api.unmounted_form(), true)
   build('features', featureExports)
 }
 

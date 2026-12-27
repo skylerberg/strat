@@ -467,7 +467,7 @@ try {
     const answer: Promise<number> = api.query(1)
     const id: number = api.identity(2)
   `)
-  buildPlatform(compiler, file('_build/platform'))
+  await buildPlatform(compiler, file('_build/platform'))
   execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022',
     file('_build/platform/board.d.mts'), file('consumer.mts'), file('application.mts'), file('callback.mts'), join(handles, 'handles.d.mts')], { stdio: 'inherit' })
   const overlapping = file('_build/overlap')
