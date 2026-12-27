@@ -8,7 +8,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | Forms and lifecycle | FormData, validation, native submission, selection, page events and history state | Multipart streaming |
 | HTTP | Buffered and streaming Fetch, incremental SSE, WebSocket messages | Upload streams, reconnect policy, WebTransport |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads and offline caches | Cache policy belongs to the application |
-| Graphics | Canvas 2D, WebGL 1 and 2 drawing commands | OffscreenCanvas, ImageBitmap, WebGPU and more graphics operations |
+| Graphics | Canvas 2D, Path2D, OffscreenCanvas, ImageBitmap, WebGL and WebGPU | General GPU pipelines and extension-specific APIs |
 | Media | Playback, capture, Web Audio, worklets and recording | Screen sharing, WebRTC and codecs |
 | Workers | Dedicated and shared workers, MessageChannel, BroadcastChannel, transferable buffers and Web Locks | Pools and worker deployment policy belong to the application |
 | Identity and devices | Clipboard, fullscreen and media preferences | Passkeys, credentials, device access, permissions, OS integration, internationalization and performance tools |
@@ -52,3 +52,9 @@ Grant `register_service` to register a trusted service worker module from the `m
 Use `CacheStorage` for explicit same-origin GET entries. Cache names use the storage namespace prefix `strat:<length>:<namespace>:`, with length in UTF-16 units. Cache values are limited to 16 MiB. Cache storage does not intercept network requests by itself. A service worker must decide which requests it can safely serve from cache.
 
 Request notification permission during a user gesture. Use an active registration to show notifications, request a user-visible push subscription or register a background sync tag. Pass the public application server key as bytes. Treat the resulting subscription JSON as private. Browser policy can deny any of these operations.
+
+## Graphics
+
+Pass the existing canvas commands to `draw_offscreen`. Use SVG path strings to fill, clip, stroke and hit test. `snapshot` transfers the current image to a Bitmap and leaves a fresh canvas backing store. `decode_bitmap` accepts a Blob. Close offscreen and bitmap handles explicitly. Offscreen drawings that reference DOM images need a mounted document.
+
+WebGL supports color texture framebuffers, WebGL 2 vertex arrays and instanced draws. WebGPU uses an explicitly requested device. `compute_gpu` runs a WGSL entry point named main with a single read-write storage buffer at group zero and binding zero. The byte count must be a multiple of four up to 16 MiB. `render_gpu` uses vertex and fragment entry points with no bound resources. Close the device when done. Handle unavailable adapters separately from unsupported browsers.

@@ -1,4 +1,5 @@
 export const featureSource = `
+use standard.browser.canvas
 use standard.browser
 use standard.tasks
 
@@ -126,5 +127,35 @@ public fn offline_test() -> Bool can browser.CacheStorage, browser.register_serv
     browser.cache_remove("assets", "/offline/doc") == Ok(true) &&
     browser.cache_match("assets", "/offline/doc", 2) == Ok(None) && browser.delete_cache("assets") == Ok(true)
 }
+
+public fn offscreen_test() -> Bool can browser.offscreen, browser.draw_offscreen, browser.snapshot, browser.close_offscreen,
+  browser.close_bitmap, browser.draw, browser.canvas_pixels, browser.path_contains, browser.hydrate, browser.unmount, panic {
+  let id = browser.NodeId(1)
+  browser.hydrate([browser.Binding(id, path: [0], expected: "canvas")]).expect("canvas")
+  let target = browser.offscreen(4, 4).expect("offscreen")
+  let path = "M0 0H4V4H0Z"
+  let commands = [
+    canvas.Command.FillStyle(canvas.Paint.Solid("red")),
+    canvas.Command.FillPath(path: copy path, rule: canvas.FillRule.NonZero),
+  ]
+  browser.draw_offscreen(target, commands).expect("path")
+  let image = browser.snapshot(target).expect("bitmap")
+  browser.draw(id, [canvas.Command.Bitmap(image, destination: browser.Rect(x: 0.0, y: 0.0, width: 4.0, height: 4.0))]).expect("paint")
+  let pixel = browser.canvas_pixels(id, canvas.Region(x: 1, y: 1, width: 1, height: 1))
+  let hit = browser.path_contains(id, path, 1.0, 1.0)
+  browser.close_bitmap(image).is_ok() && browser.close_offscreen(target).is_ok() &&
+    browser.unmount().is_ok() && pixel == Ok([255, 0, 0, 255]) && hit == Ok(true)
+}
+
+public fn gpu_test(shader: String) -> Bool can browser.request_gpu, browser.compute_gpu, browser.close_gpu {
+  match browser.request_gpu() {
+    Err(Unsupported) | Err(Unavailable) => true
+    Err(_) => false
+    Ok(device) => {
+      let bytes = browser.compute_gpu(device, shader, input: [3, 0, 0, 0], groups: 1)
+      browser.close_gpu(device).is_ok() && bytes == Ok([6, 0, 0, 0])
+    }
+  }
+}
 `
-export const featureExports = ['offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

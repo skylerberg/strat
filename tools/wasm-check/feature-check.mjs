@@ -57,6 +57,10 @@ export async function checkFeatures(check) {
     dispatchEvent(new Event('offline'))
     check(await offline, 'window subscription')
     check(await api.offline_test(), 'registration and cache lifecycle')
+    root.append(document.createElement('canvas'))
+    check(await api.offscreen_test(), 'offscreen path and bitmap')
+    check(await api.gpu_test(`@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+      @compute @workgroup_size(1) fn main() { data[0] *= 2u; }`), 'WebGPU compute when available')
   } finally {
     lifetime.abort()
     root.remove()
