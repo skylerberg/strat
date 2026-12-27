@@ -2,8 +2,10 @@ use backend.optimization.bit_parts
 use backend.scalar
 use backend.ssa
 use backend.ssa.checking
+use backend.ssa.definitions
 use backend.ssa.drafts
 use backend.ssa.exposure
+use backend.ssa.graph
 use backend.ssa.latest_changes
 use backend.ssa.memory
 use backend.ssa.operators
@@ -17,6 +19,10 @@ type Source =
   | Value(node: tables.Id[ssa.Node])
   | Extracted(held: bit_parts.Held, distance: UInt64, type: scalar.Scalar)
   | Moved(base: tables.Id[ssa.Node], offset: UInt64)
+  | Preloaded(
+      block: tables.Id[ssa.Block], type: scalar.Scalar, hot_edge: graph.IncomingEdge, hot_value: tables.Id[ssa.Node],
+      cold_edge: graph.IncomingEdge, address: tables.Id[ssa.Node],
+    )
 
 fn find_stored_value(function: ssa.Function, store: tables.Id[ssa.Node], loaded: LoadedArea) -> Option[Source] {
   if !function.nodes().has(store) { return None }
@@ -83,34 +89,111 @@ fn find_dead_stores(function: ssa.Function, exposures: exposure.Exposures) -> Se
   own dead
 }
 
-fn find_forwardings(function: ssa.Function, exposures: own exposure.Exposures) -> List[Forwarding]
+fn find_available_at_end(
+  function: ssa.Function, changes: latest_changes.LatestChanges, exposures: exposure.Exposures, readings: Map[LoadedArea, List[Reading]],
+  block: tables.Id[ssa.Block], loaded: LoadedArea,
+) -> Option[tables.Id[ssa.Node]] {
+  if !function.blocks().has(block) { return None }
+  let nodes = function.nodes()
+  for effect in function.block(block).effects.reversed() {
+    if !nodes.has(effect) { return None }
+    let (operator, operands) = function.node(effect)
+    match operator {
+      Load(other) if other.scalar() == loaded.type => {
+        if memory.list_accesses(function, effect).first() is Some((area, ..)) && area == loaded.area { return Some(effect) }
+      }
+      Store(type) if type == loaded.type && operands.length() >= 2 => {
+        let area = memory.Area.Bytes(address: function.describe_address(operands[0]), count: type.bytes())
+        if area == loaded.area { return Some(operands[1]) }
+      }
+      _ => {}
+    }
+    for (kind, area) in memory.list_accesses(function, effect) {
+      if !(kind is Read) && exposures.may_meet(area, loaded.area) { return None }
+    }
+  }
+  let start = changes.at_start(block, loaded.area)?
+  if start is By(changed) && find_stored_value(function, changed, loaded) is Some(Value(node)) { return Some(node) }
+  let flow = function.flow()
+  let open = readings.get(LoadedArea(area: copy loaded.area, type: loaded.type, change: start))?
+  for reading in open.reversed() {
+    if block.index < flow.block_count() && flow.dominators().dominates(reading.block, block) { return Some(reading.node) }
+  }
+  None
+}
+
+fn can_reload_in(function: ssa.Function, block: tables.Id[ssa.Block], address: tables.Id[ssa.Node]) -> Bool {
+  if !function.blocks().has(block) || !function.nodes().has(address) { return false }
+  let entered = function.block(block)
+  entered.exit.kind is Jump && function.definition(address).reaches(function.flow(), definitions.Point(block: block.index, position: entered.effects.length()))
+}
+
+fn find_preloaded(
+  function: ssa.Function, changes: latest_changes.LatestChanges, exposures: exposure.Exposures, readings: Map[LoadedArea, List[Reading]],
+  block: tables.Id[ssa.Block], load: tables.Id[ssa.Node], loaded: LoadedArea,
+) -> Option[Source] {
+  let flow = function.flow()
+  if block.index >= flow.block_count() || !flow.back_edges(block).is_empty() { return None }
+  let incoming = flow.incoming(block)
+  if incoming.length() != 2 { return None }
+  let first = incoming[0]
+  let second = incoming[1]
+  if first.source == second.source || !function.nodes().has(load) { return None }
+  let address = copy function.node(load).operands.first()?
+  if can_reload_in(function, second.source, address) {
+    if find_available_at_end(function, changes, exposures, readings, first.source, loaded) is Some(hot_value) {
+      return Some(Source.Preloaded(block, type: loaded.type, hot_edge: first, hot_value, cold_edge: second, address))
+    }
+  }
+  if can_reload_in(function, first.source, address) {
+    if find_available_at_end(function, changes, exposures, readings, second.source, loaded) is Some(hot_value) {
+      return Some(Source.Preloaded(block, type: loaded.type, hot_edge: second, hot_value, cold_edge: first, address))
+    }
+  }
+  None
+}
+
+fn find_forwardings(function: ssa.Function, exposures: exposure.Exposures) -> List[Forwarding]
   can panic
 {
-  let changes = latest_changes.find_latest_changes(function, own exposures, counts: fn(kind) { !(kind is Read) })
+  let changes = latest_changes.find_latest_changes(function, copy exposures, counts: fn(kind) { !(kind is Read) })
   let flow = function.flow()
+  let nodes = function.nodes()
   var readings: Map[LoadedArea, List[Reading]] = [:]
   var forwardings: List[Forwarding] = []
   for block in flow.dominators().list_in_preorder() {
     if !function.blocks().has(block) { continue }
+    var has_barrier = false
     for effect in function.block(block).effects {
-      let Some(loaded) = describe_load(function, changes, effect) else { continue }
-      let open = mut readings.get_or_insert(copy loaded, default: [])
-      while open.last() is Some(reading) && !(block.index < flow.block_count() && flow.dominators().dominates(reading.block, block))
-        decreases open.length()
-      {
-        let _ = mut open.pop()
+      let Some(loaded) = describe_load(function, changes, effect) else {
+        if !nodes.has(effect) || operators.may_stop(nodes.at(effect).operator) || operators.may_be_undefined(nodes, nodes.at(effect)) {
+          has_barrier = true
+        }
+        continue
       }
-      let equal = open.last().map(fn(reading) { reading.node })
+      let equal = match mut readings.get_mut(loaded) {
+        Some(open) => {
+          while open.last() is Some(reading) && !(block.index < flow.block_count() && flow.dominators().dominates(reading.block, block))
+            decreases open.length()
+          {
+            let _ = mut open.pop()
+          }
+          open.last().map(fn(reading) { reading.node })
+        }
+        None => None
+      }
       let source = match loaded.change {
         _ if equal is Some(earlier) => Some(Source.Value(earlier))
         By(effect: changed) => match find_stored_value(function, changed, loaded) {
           Some(stored) => Some(stored)
           None => find_copied_source(function, changes, changed, effect, loaded)
         }
+        WherePathsMeet(meeting) if !has_barrier && meeting == block =>
+          find_preloaded(function, changes, exposures, readings, block, effect, loaded)
         AtStart | WherePathsMeet(_) => None
       }
       if source is Some(known) { mut forwardings.push(Forwarding(load: effect, source: known)) }
-      if equal is None { mut open.push(Reading(node: effect, block)) }
+      if equal is None { mut readings.get_or_insert(copy loaded, default: []).push(Reading(node: effect, block)) }
     }
   }
   own forwardings
@@ -124,7 +207,7 @@ public fn forward_loads(function: own ssa.Function) -> Result[drafts.Edited, che
   if !has_loads && !has_stores { return Ok(drafts.Edited.Unchanged(own function)) }
   let exposures = exposure.Exposures.of(function)
   let dead_stores = if has_stores { find_dead_stores(function, exposures) } else { [] }
-  let forwardings = if has_loads { find_forwardings(function, own exposures) } else { [] }
+  let forwardings = if has_loads { find_forwardings(function, exposures) } else { [] }
   if forwardings.is_empty() && dead_stores.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var draft = (own function).edit()
   for (load, source) in forwardings {
@@ -136,6 +219,19 @@ public fn forward_loads(function: own ssa.Function) -> Result[drafts.Edited, che
         if !draft.nodes().has(load) { continue }
         let operator = copy draft.nodes().at(load).operator
         mut draft.restate(load, ssa.Node(own operator, operands: [address]))
+      }
+      Preloaded(block, type, hot_edge, hot_value, cold_edge, address) => {
+        if !draft.nodes().has(load) || !draft.blocks().has(block) || !draft.blocks().has(hot_edge.source) || !draft.blocks().has(cold_edge.source) {
+          continue
+        }
+        let operator = copy draft.nodes().at(load).operator
+        let parameter = mut draft.add_apart(ssa.Node(operator: ssa.Operator.Parameter(type), operands: []))
+        let reloaded = mut draft.add_apart(ssa.Node(own operator, operands: [address]))
+        mut draft.add_parameter(block, parameter)
+        let _ = mut draft.pass_along(hot_edge.source, hot_edge.position, hot_value)
+        mut draft.append_effects(cold_edge.source, [reloaded])
+        let _ = mut draft.pass_along(cold_edge.source, cold_edge.position, reloaded)
+        mut draft.replace(load, parameter)
       }
     }
   }
