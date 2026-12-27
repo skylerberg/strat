@@ -1624,6 +1624,11 @@ In `own source.items()`, the `own` applies to the receiver.
 argument is an element of the collection (unless caller `requires` bounds
 every element).
 
+`filter` consumes the list and retains elements in order. Only the predicate
+can allocate. Use `mut items.retain(predicate)` to update a binding. To keep
+the input and copy only matching elements, use
+`items.filter_map(fn(item) { if predicate(item) { Some(copy item) } else { None } })`.
+
 ```strat
 fn longest(names: own List[String]) -> Option[String] {
   var best: Option[String] = None
