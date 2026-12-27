@@ -111,7 +111,7 @@ Type =
   | Vector(form: Vector128 | Mask128, lane: Type)
   | Tuple(Type*) | View(Type) | Mut(Type) | Function(FunctionType)
 AppliedType(definition: DefinitionId.Type, arguments: Type*)
-FunctionType(multiplicity: Multiplicity, parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
+FunctionType(multiplicity: Multiplicity, isStorable: Bool, parameters: ParameterType*, result: Type, effects: Effects, costs: CostSummary*)
 ParameterType(mode: Mode, type: Type, isProof: Bool)
 Mode = Read | Own | Mut
 Parameter(binding: Binding, type: ParameterType, callback: CallbackContract?)
@@ -138,6 +138,13 @@ MemberId = Field(index: UInt64) | Variant(index: UInt64)
 MemberBinding[K](id: K, origin: Origin)
 Node(index: UInt64)
 ```
+
+A storable function owns every runtime capture. Each captured type
+satisfies `Storable`. The function cannot have `modifiesCaptures`.
+Preserve `isStorable` on each derived `Carrier.Function` so aggregate
+storage and invocation analysis can distinguish loans from calls.
+An ordinary function type makes no storage guarantee. A borrowed
+`ToOnce` conversion cannot supply the guarantee.
 
 Sort variant restrictions by declaration index and remove duplicates.
 An explicit full set remains a restriction. A substitution binds each
