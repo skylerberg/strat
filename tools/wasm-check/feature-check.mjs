@@ -105,6 +105,7 @@ export async function checkFeatures(check) {
     } finally { globalThis.WebTransport = nativeTransport }
     check(await api.offline_samples(), 'offline automation curve samples')
     if (globalThis.VideoEncoder && globalThis.VideoDecoder) check(await api.codec_test(), 'two VP8 frames and reset')
+    if (globalThis.RTCPeerConnection) check(await api.negotiate(), 'two local peers negotiate and report statistics')
   } finally {
     lifetime.abort()
     root.remove()

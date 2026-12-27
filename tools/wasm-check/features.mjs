@@ -317,5 +317,28 @@ public fn codec_test() -> Bool can browser.codec_supported, browser.open_codec, 
   browser.close_codec(encoder).is_ok() && browser.close_codec(decoder).is_ok() &&
     browser.close_bitmap(image).is_ok() && browser.close_offscreen(canvas_id).is_ok() && info.state == "unconfigured"
 }
+
+public fn negotiate() -> Bool can browser.open_peer, browser.close_peer, browser.add_transceiver, browser.transceivers,
+  browser.peer_state, browser.peer_description, browser.begin_description, browser.remote_description,
+  browser.peer_stats, browser.poll_peer, browser.create_channel, browser.channel_info, panic {
+  let left = browser.open_peer([]).expect("left")
+  let right = browser.open_peer([]).expect("right")
+  let _ = browser.poll_peer(left)
+  let index = browser.add_transceiver(left, browser.TrackKind.Audio, browser.TrackDirection.ReceiveOnly).expect("audio")
+  let options = browser.ChannelOptions(protocol: "bytes", ordered: true, max_lifetime: None, max_retransmits: None)
+  let port = browser.create_channel(left, "local", options).expect("local channel")
+  let info = browser.channel_info(port).expect("channel info")
+  let offer = browser.begin_description(left, browser.DescriptionKind.Offer).expect("local offer")
+  browser.remote_description(right, browser.DescriptionKind.Offer, offer).expect("remote offer")
+  let answer = browser.begin_description(right, browser.DescriptionKind.Answer).expect("local answer")
+  browser.remote_description(left, browser.DescriptionKind.Answer, answer).expect("remote answer")
+  let state = browser.peer_state(left).expect("state")
+  let tracks = browser.transceivers(left).expect("transceivers")
+  let stats = browser.peer_stats(left).expect("stats")
+  let description = browser.peer_description(right, browser.DescriptionSlot.CurrentRemote).expect("sdp")
+  browser.close_peer(left).is_ok() && browser.close_peer(right).is_ok() && state.signaling == "stable" &&
+    info.label == "local" && tracks.first() is Some(track) && track.index == index &&
+    !stats.is_empty() && description is Some(value) && value.kind == "offer"
+}
 `
-export const featureExports = ['codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

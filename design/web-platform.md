@@ -33,12 +33,12 @@ They are not a platform-wide conformance score.
 |---|---:|---:|---:|
 | WebGPU | 1 | 5 | 37 |
 | WebGL 1 and 2 | 1 | 50 | 199 |
-| WebRTC | 2 | 13 | 78 |
+| WebRTC | 27 | 36 | 30 |
 | WebCodecs | 31 | 25 | 6 |
 | Web Audio | 10 | 49 | 11 |
 | WebTransport | 3 | 13 | 6 |
 | WebUSB | 0 | 7 | 31 |
-| **Total** | **48** | **162** | **368** |
+| **Total** | **73** | **185** | **320** |
 
 ### Implementation sequence
 
@@ -166,3 +166,9 @@ Create a graph with `offline_audio`. Schedule nodes and parameter curves against
 ## Persistent codecs
 
 Check the configuration before opening a codec. Submit frames or encoded packets, and poll or await outputs. Timestamps use microseconds. A queue with 64 pending inputs returns `Busy`. Drain output during long jobs. Output is bounded by 256 items, 16 MiB of encoded data and the instance limit of 128 frames. Close each received frame independently. Reset discards unclaimed output and requires reconfiguration. Flush completes submitted work without releasing the codec. Packet descriptions can initialize a decoder. Pass the description when configuring it. The decoder does not automatically reconfigure on submission.
+
+## Peer negotiation
+
+Poll a peer once before negotiating to subscribe to events. `begin_description` returns local SDP without waiting for ICE gathering. Exchange candidate snapshots separately with `add_candidate`. An absent candidate signals the end of gathering. Choose `local_description` instead for complete SDP. Inspect the current and pending descriptions, state, transceiver directions and track IDs. Transceiver indexes belong to one peer and survive changes to the ordering of its transceivers.
+
+Use `create_channel` for in-band negotiation. The receiving peer must subscribe before the remote channel arrives. Set the low-water threshold to receive buffer notifications. The event queue is bounded, so close and rebuild a peer after overflow. Statistics expose individual report IDs, timestamps, types and JSON payloads. Treat SDP, candidates and diagnostics as sensitive.
