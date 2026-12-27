@@ -2221,11 +2221,15 @@ test "proof functions" {
 - **`theorem`**: an erased lemma (`requires` assumptions, `ensures`
   conclusions). Recursive theorems with `decreases` prove by induction;
   `assert forall i in ... => { ... }` instantiates a theorem across elements.
-- **`proof { ... }`**: an erased block inside a function for theorem calls,
-  static `assert`s, and updates to `proof` bindings and `proof` fields.
-- **`proof let` / `proof var`**: erased bindings evaluated in specification
-  context (may hold proof-only types such as `Integer` or `Sequence[T]`,
-  unreadable by runtime code).
+- In a function body, **`proof`** erases one statement. Write
+  `proof lemma(x)` for a theorem call, `proof assert x > 0` for a static
+  assertion, or `proof steps += 1` to update a proof variable. The prefix
+  covers the entire statement, including every branch of an `if` or `match`.
+  A proof statement cannot change runtime state or supply the function's result.
+- **`proof let` and `proof var`** bind names in the enclosing scope. Later
+  proofs and specifications can read these bindings. Runtime code cannot.
+  A **`proof { ... }`** block introduces a nested scope. Inside the block,
+  use ordinary `let` and `var` for local proof bindings.
 - **`choose` / `proof choose`**: existential elimination (`choose x: T where P(x)`
   or `choose x in domain where P(x)`) that proves `exists ... => P(x)` and
   introduces an erased witness `x`.
@@ -2257,9 +2261,7 @@ fn advance_tracked(count: mut TrackedCount, limit: UInt64)
     decreases limit - count.value
   {
     count = TrackedCount(value: count.value + 1, steps: count.steps + 1)
-    proof {
-      added += 1
-    }
+    proof added += 1
   }
 }
 
