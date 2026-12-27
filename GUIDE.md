@@ -1650,8 +1650,8 @@ test "lists" {
   mut numbers.push(1)
   mut numbers.insert_at(0, item: 9)
   assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == 1
-  assert numbers.sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
-  assert [1, 2, 3, 4].filter(fn(n) { n % 2 == 0 }) == [2, 4]
+  assert (copy numbers).sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
+  assert (own numbers).filter(fn(n) { n % 2 == 0 }) == [8]
   assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
   let longest_word: UInt64 = ["ab", "cde"].fold(0, combine: fn(acc, w) {
     if w.length() > acc { w.length() } else { acc }
