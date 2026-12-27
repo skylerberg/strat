@@ -1,5 +1,6 @@
 use backend.meaning
 use backend.optimization.counted_loops
+use backend.optimization.loop_work
 use backend.optimization.loops
 use backend.optimization.regions
 use backend.routines
@@ -30,67 +31,52 @@ type PlanKind =
 
 type Plan(loop: loops.Loop, round: regions.Region, kind: PlanKind)
 
-fn decide_test(test: loops.LoopTest, round: UInt64, iterations: UInt64) -> Map[tables.Id[ssa.Block], UInt64] {
-  if round == iterations { return [test.block: test.leaving_position()] }
-  if round > 0 { [test.block: test.staying_position()] } else { [:] }
-}
-
-fn sum_rounds(
-  function: ssa.Function, bill: bills.Bill, estimation: mut bills.Estimation, loop: loops.Loop, test: loops.LoopTest, iterations: UInt64,
-  repeated: bills.Part,
-) -> bills.Estimate
-  can panic
-{
-  let last_test = mut estimation.describe(function, bill, [loop.header])
-  var total = bills.Estimate(bytes: 0.0, saved_steps: 0.0)
-  mut estimation.enter(function, loop.header, loop.entries)
-  for round in 0..iterations + 1 {
-    let part = if round == iterations { last_test } else { repeated }
-    let (bytes, saved_steps) = mut estimation.estimate(function, bill, part, decide_test(test, round, iterations))
-    total = bills.Estimate(bytes: total.bytes + bytes, saved_steps: total.saved_steps + saved_steps)
-    if round == iterations || !loop.back_edges.any(fn(edge) { estimation.evaluation.is_taken(edge) }) { break }
-    mut estimation.enter(function, loop.header, loop.back_edges)
-  }
-  mut estimation.restore(bill, loop.blocks)
-  total
-}
-
 fn price_unrolling(
-  function: ssa.Function, bill: bills.Bill, estimation: mut bills.Estimation, loop: loops.Loop, test: loops.LoopTest, iterations: UInt64,
+  function: ssa.Function, pricing: mut loop_work.LoopPricing, loop: loops.Loop, test: loops.LoopTest, iterations: UInt64,
 ) -> bills.Estimate
   can panic
 {
-  let repeated = mut estimation.describe(function, bill, loop.blocks)
-  let straight = sum_rounds(function, bill, mut estimation, loop, test, iterations, repeated)
-  let header = loop.header
-  bills.Estimate(
-    bytes: ordering.max(straight.bytes - repeated.bytes, 0.0),
-    saved_steps: bill.prices.weigh_by_depth(function, header, straight.saved_steps / bill.prices.runs.rounds_of(header)),
-  )
+  let repeated = mut pricing.estimation.describe(function, pricing.bill, loop.blocks)
+  let last_test = mut pricing.estimation.describe(function, pricing.bill, [loop.header])
+  var total = bills.Estimate(bytes: 0.0, saved_steps: 0.0)
+  mut pricing.estimation.enter(function, loop.header, loop.entries)
+  for round in 0..iterations + 1 {
+    let decided: Map[tables.Id[ssa.Block], UInt64] = if round == iterations {
+      [test.block: test.leaving_position()]
+    } else if round > 0 {
+      [test.block: test.staying_position()]
+    } else {
+      [:]
+    }
+    let part = if round == iterations { last_test } else { repeated }
+    let (bytes, saved_steps) = mut pricing.estimation.estimate(function, pricing.bill, part, decided)
+    total.bytes += bytes
+    total.saved_steps += saved_steps
+    if round == iterations || !loop.back_edges.any(fn(edge) { pricing.estimation.evaluation.is_taken(edge) }) { break }
+    mut pricing.estimation.enter(function, loop.header, loop.back_edges)
+  }
+  mut pricing.estimation.restore(pricing.bill, loop.blocks)
+  bills.Estimate(bytes: ordering.max(total.bytes - repeated.bytes, 0.0), saved_steps: total.saved_steps / pricing.bill.prices.runs.rounds_of(loop.header))
 }
 
 fn repeats_item_call(function: ssa.Function, loop: loops.Loop, runs: frequencies.Frequencies) -> Bool {
   loop.blocks.any(fn(block) {
-    let is_cold = block.index < runs.block_count() && runs.is_cold(block)
-    !is_cold && function.blocks().has(block) && function.list_called(function.block(block)).any(fn(callee) {
-      callee.defined_symbol() is Some(symbol) && !routines.is_buffer_routine(symbol)
-    })
+    !(block.index < runs.block_count() && runs.is_cold(block)) && function.blocks().has(block)
+      && function.list_called(function.block(block)).any(fn(callee) {
+        callee.defined_symbol() is Some(symbol) && !routines.is_buffer_routine(symbol)
+      })
   })
 }
 
 fn price_partial_unrolling(
-  function: ssa.Function, bill: bills.Bill, estimation: mut bills.Estimation, loop: loops.Loop, counted: counted_loops.CountedTest,
+  function: ssa.Function, pricing: mut loop_work.LoopPricing, loop: loops.Loop, counted: counted_loops.CountedTest,
 ) -> Option[bills.Estimate]
   can panic
 {
-  let repeated = mut estimation.describe(function, bill, loop.blocks)
-  let decided = mut estimation.estimate(function, bill, repeated, decided: [counted.test.block: counted.test.staying_position()])
-  mut estimation.restore(bill, loop.blocks)
-  let instruction_bytes = bill.prices.machine.bytes_of_instruction
+  let (repeated, decided) = mut pricing.estimate_loop(function, loop, decided: [counted.test.block: counted.test.staying_position()])
+  let instruction_bytes = pricing.bill.prices.machine.bytes_of_instruction
   if decided.bytes > greatest_partial_instructions * instruction_bytes { return None }
-  let header = loop.header
-  let overhead_steps = 4.0 * bill.prices.entries_of(header)
-  let saved_steps = bill.prices.weigh_by_depth(function, header, ordering.max(0.75 * decided.saved_steps - overhead_steps, 0.0))
+  let saved_steps = ordering.max(0.75 * decided.saved_steps - 4.0 * pricing.bill.prices.entries_of(loop.header), 0.0)
   Some(bills.Estimate(bytes: repeated.bytes + 3.0 * decided.bytes + 4.0 * instruction_bytes, saved_steps))
 }
 
@@ -98,14 +84,10 @@ fn has_disallowed_effect(function: ssa.Function, block: tables.Id[ssa.Block]) ->
   !function.blocks().has(block) || function.block(block).effects.any(fn(effect) {
     if !function.nodes().has(effect) { return true }
     let (operator, operands) = function.node(effect)
-    if operator is Call(..) | Allocate(_) | Free(_) | Copy | Exchange(_) | Atomic(_) { return true }
-    if operator is Load(..) | Store(_) && operands.first() is Some(address) && function.nodes().has(address) {
-      let place = function.describe_address(address)
-      if place.element is Some(indexed) && function.nodes().has(indexed) && function.node(indexed).operator is ElementAddress(stride) && stride > 8 {
-        return true
-      }
-    }
-    false
+    operator is Call(..) | Allocate(_) | Free(_) | Copy | Exchange(_) | Atomic(_)
+      || (operator is Load(..) | Store(_) && operands.first() is Some(address) && function.nodes().has(address)
+        && function.describe_address(address).element is Some(indexed) && function.nodes().has(indexed)
+        && function.node(indexed).operator is ElementAddress(stride) && stride > 8)
   })
 }
 
@@ -128,8 +110,7 @@ fn plan_loop(function: ssa.Function, loop: own loops.Loop, allow_partial: Bool) 
     let round = regions.Region.of_loop(loop, decided: [test.block: test.staying_position()])
     return Some(Plan(own loop, own round, kind: PlanKind.Full(own last_test, test, iterations)))
   }
-  if !allow_partial { return None }
-  if loop.back_edges.length() != 1 || loop.blocks.length() > 2 || loop.entries.is_empty() { return None }
+  if !allow_partial || loop.back_edges.length() != 1 || loop.blocks.length() > 2 || loop.entries.is_empty() { return None }
   if !function.blocks().has(loop.header) || !function.block(loop.header).effects.is_empty() { return None }
   if !counted.stops_at_limit() || !(counted.counter.stride() is (direction: Up, step: 1)) { return None }
   if !(counted.bound is Exclusive(_) | Differs) || counted.compared != counted.counter.parameter { return None }
@@ -138,8 +119,11 @@ fn plan_loop(function: ssa.Function, loop: own loops.Loop, allow_partial: Bool) 
   let back_edge = loop.back_edges[0]
   if loop.blocks.length() == 2 {
     let body = test.body
-    if body == loop.header || !function.blocks().has(body) || !(function.block(body).exit.kind is Jump) { return None }
-    if back_edge.source != body || back_edge.position != 0 || has_disallowed_effect(function, body) { return None }
+    if body == loop.header || !function.blocks().has(body) || !(function.block(body).exit.kind is Jump)
+      || back_edge.source != body || back_edge.position != 0 || has_disallowed_effect(function, body)
+    {
+      return None
+    }
   } else if test.body != loop.header || back_edge.source != loop.header || back_edge.position != test.staying_position() {
     return None
   }
@@ -157,8 +141,7 @@ fn compare_less(
   draft: mut drafts.Draft, signedness: scalar.Signedness, width: scalar.Width, left: tables.Id[ssa.Node], right: tables.Id[ssa.Node],
 ) -> tables.Id[ssa.Node] {
   mut draft.compute(
-    ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Less(signedness), width)),
-    [left, right],
+    ssa.Operator.Compare(meaning.Comparison.OfIntegers(comparison: meaning.IntegerComparison.Less(signedness), width)), [left, right],
   )
 }
 
@@ -188,18 +171,12 @@ fn repeat_rounds(
   own returning
 }
 
-fn unroll(copies: mut block_copies.BlockCopies, loop: loops.Loop, round: regions.Region, last_test: regions.Region, iterations: UInt64) {
-  let returning = repeat_rounds(mut copies, loop, round, copy loop.back_edges, iterations)
-  let _ = regions.repeat(mut copies, last_test, entering: returning)
-}
-
 fn unroll_partially(
   copies: mut block_copies.BlockCopies, loop: loops.Loop, round: regions.Region, counted: counted_loops.CountedTest, entrance: loops.Entrance,
 ) {
   let header = loop.header
-  let staying_position = counted.test.staying_position()
   if !copies.draft.blocks().has(header) || !copies.draft.blocks().has(entrance.block) { return }
-  let Some(staying_edge) = copy copies.draft.blocks().at(header).exit.edges.get(staying_position) else { return }
+  let Some(staying_edge) = copy copies.draft.blocks().at(header).exit.edges.get(counted.test.staying_position()) else { return }
   let Some(start) = copy entrance.arguments.get(counted.counter.position) else { return }
   let main_header = mut copies.copy_block(header, decided_position: None)
   let main_parameters = copy copies.draft.blocks().at(main_header).parameters
@@ -220,9 +197,7 @@ fn unroll_partially(
   }
   let yes = ssa.Edge(target: first_target, arguments: own staying_edge.arguments)
   let no = ssa.Edge(target: header, arguments: own main_parameters)
-  if copies.draft.blocks().has(main_header) {
-    let _ = mut copies.draft.set_exit(main_header, switches.branch(main_continues, own yes, own no))
-  }
+  if copies.draft.blocks().has(main_header) { let _ = mut copies.draft.set_exit(main_header, switches.branch(main_continues, own yes, own no)) }
   let returning = repeat_rounds(mut copies, loop, round, [first_returning], partial_unroll_factor)
   regions.lead_edges(mut copies.draft, returning, target: main_header)
   if copies.draft.blocks().has(entrance.block) { let _ = mut copies.draft.lead_edge(entrance.block, position: 0, target: main_header) }
@@ -233,43 +208,38 @@ public fn unroll_loops(
 ) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
-  let listed = loops.list_loops(function)
-  if listed.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
-  var candidates: List[Plan] = listed.filter_map(fn(loop) { plan_loop(function, copy loop, allow_partial) })
+  var candidates: List[Plan] = loops.list_loops(function).filter_map(fn(loop) { plan_loop(function, copy loop, allow_partial) })
   if candidates.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   let runs = frequencies.measure_blocks(function, own_symbol: itself)
   mut candidates.retain(fn(plan) { plan.kind is Partial(_) || !repeats_item_call(function, plan.loop, runs) })
   if candidates.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
-  let bill = bills.draw_up(function, own runs, prices)
-  var estimation = bill.estimate_parts(function)
-  var remaining = budget.unwrap_or(copy_price.Budget.of(bill.bytes))
+  var pricing = loop_work.LoopPricing.of(function, own runs, prices, budget)
   var planned: List[Plan] = []
   for plan in own candidates {
     let estimate = match plan.kind {
-      Full(test, iterations, ..) => Some(price_unrolling(function, bill, mut estimation, plan.loop, test, iterations))
-      Partial(counted) => price_partial_unrolling(function, bill, mut estimation, plan.loop, counted)
+      Full(test, iterations, ..) => Some(price_unrolling(function, mut pricing, plan.loop, test, iterations))
+      Partial(counted) => price_partial_unrolling(function, mut pricing, plan.loop, counted)
     }
-    let Some((bytes: added_bytes, saved_steps)) = estimate else { continue }
-    if !remaining.affords(saved_steps, added_bytes) { continue }
-    mut remaining.spend(added_bytes)
-    mut planned.push(own plan)
+    if estimate is Some((bytes: added_bytes, saved_steps)) && mut pricing.pay(function, plan.loop.header, saved_steps, added_bytes) {
+      mut planned.push(own plan)
+    }
   }
-  budget = Some(remaining)
+  budget = Some(pricing.remaining)
   if planned.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var copies = block_copies.BlockCopies.of((own function).edit())
-  var full: List[(loops.Loop, regions.Region, regions.Region, UInt64)] = []
-  var partial: List[(loops.Loop, regions.Region, counted_loops.CountedTest, loops.Entrance)] = []
+  var prepared: List[(Plan, Option[loops.Entrance])] = []
   for plan in own planned {
-    let (loop, round, kind) = own plan
-    match own kind {
-      Full(last_test, iterations, ..) => mut full.push((own loop, own round, own last_test, iterations))
-      Partial(counted) => {
-        let entrance = loop.enter_once(mut copies.draft)
-        mut partial.push((own loop, own round, counted, own entrance))
+    let entrance = if plan.kind is Partial(_) { Some(plan.loop.enter_once(mut copies.draft)) } else { None }
+    mut prepared.push((own plan, own entrance))
+  }
+  for (plan, entrance) in own prepared {
+    match own plan.kind {
+      Full(last_test, iterations, ..) => {
+        let returning = repeat_rounds(mut copies, plan.loop, plan.round, copy plan.loop.back_edges, iterations)
+        let _ = regions.repeat(mut copies, last_test, entering: returning)
       }
+      Partial(counted) => if own entrance is Some(entered) { unroll_partially(mut copies, plan.loop, plan.round, counted, entered) }
     }
   }
-  for (loop, round, last_test, iterations) in full { unroll(mut copies, loop, round, last_test, iterations) }
-  for (loop, round, counted, entrance) in partial { unroll_partially(mut copies, loop, round, counted, entrance) }
   (own copies).finish()
 }
