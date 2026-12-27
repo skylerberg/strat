@@ -208,5 +208,16 @@ public fn upload_test() -> Bool can browser.Blobs, browser.upload, browser.read_
   let count = browser.read_into(response.body, mut bytes, 3)
   browser.close_body(response.body).is_ok() && browser.close_blob(file).is_ok() && count == Ok(3) && bytes == [1, 2, 3]
 }
+
+public fn intl_test() -> Bool can browser.format_number, browser.collate, browser.plural, browser.segment,
+  browser.format_datetime, browser.format_relative, browser.languages {
+  browser.collate("en", "item2", "item10", browser.Sensitivity.Base, true) == Ok(browser.Comparison.Before) &&
+    browser.plural("en", 1.0, false) == Ok(browser.Plural.One) &&
+    browser.format_number("en-US", 0.5, browser.NumberStyle.Percent) == Ok("50%") &&
+    browser.format_datetime("en-US", 0.0, "UTC", browser.DateStyle.Short, browser.DateStyle.Omit).is_ok() &&
+    browser.format_relative("en", -1.0, browser.TimeUnit.Day).is_ok() && browser.languages().is_ok() &&
+    browser.segment("en", "é🙂", browser.Granularity.Grapheme, 2) ==
+      Ok([browser.Segment(start: 0, end: 2, word: false), browser.Segment(start: 2, end: 6, word: false)])
+}
 `
-export const featureExports = ['source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

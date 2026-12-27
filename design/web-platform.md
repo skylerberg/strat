@@ -11,7 +11,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | Graphics | Canvas 2D, Path2D, OffscreenCanvas, ImageBitmap, WebGL and WebGPU | General GPU pipelines and extension-specific APIs |
 | Media | Playback, capture, Web Audio, worklets and recording, WebRTC, screen capture and WebCodecs keyframes | Continuous codec pipelines and adaptation |
 | Workers | Dedicated and shared workers, MessageChannel, BroadcastChannel, transferable buffers and Web Locks | Pools and worker deployment policy belong to the application |
-| Identity and devices | Clipboard, fullscreen, media preferences, passkeys, Web Crypto and permissions | Device access, OS integration, internationalization and performance tools |
+| Identity and devices | Clipboard, fullscreen, media preferences, passkeys, Web Crypto and permissions | Device access, OS integration and performance tools |
 
 ## Workers and communication
 
@@ -86,3 +86,7 @@ The Web Crypto bindings provide SHA-2 digests and instance-scoped, nonextractabl
 Use `event_source` for browser-managed GET reconnection, named events and last-event IDs. Use the incremental HTTP parser for POST. Close subscriptions explicitly. `socket_info` reports negotiated protocol, extensions and queued outgoing bytes. `socket_event` consumes the same queue as receive and includes peer closure details.
 
 `open_transport` requests an HTTPS WebTransport session. Each `transport_stream` gives a readable body and a writable destination. Finish or abort writes, close unread bodies and close the transport. The server must support WebTransport.
+
+## Internationalization
+
+Use a BCP 47 locale tag or an empty string for browser defaults. Format numbers, currencies, units, percentages, relative time and Unix milliseconds in a named time zone. Select ordinal or cardinal plural categories and compare strings with locale sensitivity and numeric sorting. Segment boundaries use Strat UTF-8 byte offsets. Each call returns at most 16,384 segments. The browser owns the locale data and the instance caches up to 32 formatters.
