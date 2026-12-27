@@ -79,6 +79,7 @@ fn find_invalid_grants(
   can streams.Handles, panic, run_forever
 {
   var located: List[(view project.Package, view path.Package, view grant.Capability, identity.DefinitionId, identity.DefinitionId)] = []
+  var seen: Set[identity.DefinitionId] = []
   var candidates: List[identity.DefinitionId] = []
   for package in packages {
     if !synced.contains(package.name) { continue }
@@ -95,7 +96,10 @@ fn find_invalid_grants(
           if item is Top(module_path, ..) && !synced.contains(module_path.package) { continue }
           let atom = identity.DefinitionId.Capability(key)
           let set = identity.DefinitionId.CapabilitySet(key)
-          mut candidates.append_items([atom, set])
+          if !seen.contains(atom) {
+            mut seen.insert(atom)
+            mut candidates.append_items([atom, set])
+          }
           mut located.push((package, dependency.package(), capability, atom, set))
         }
       }
@@ -504,6 +508,51 @@ fn diff_packages(
   Ok(DiffResult(unchanged: own unchanged_by_package, removed: own removed_by_package, expected_parsed))
 }
 
+fn register_visible_modules(
+  store: mut database.Store,
+  all_packages: List[project.Package],
+  ordered_packages: List[(UInt64, UInt64)],
+  prebuilt_ids: Set[UInt64],
+  package_graph: visibility.PackageGraph,
+  stale_packages: Set[path.Package],
+  registered: mut Set[path.Package],
+  symbol_table: mut resolve.SymbolTable,
+) -> Result[UInt64, kv.Error]
+  can streams.Handles, panic, run_forever
+{
+  var needed: Set[path.Package] = []
+  for package in stale_packages {
+    for visible in own (visibility.list_visible_packages(package_graph, package)) {
+      if !registered.contains(visible) { mut needed.insert(own visible) }
+    }
+  }
+  if needed.is_empty() { return Ok(0) }
+  var needed_prebuilt_ids: List[UInt64] = []
+  for (index, package_id) in ordered_packages {
+    let package = all_packages[index]
+    if !needed.contains(package.name) { continue }
+    if prebuilt_ids.contains(package_id) { mut needed_prebuilt_ids.push(package_id) }
+  }
+  let prebuilt_modules = if needed_prebuilt_ids.is_empty() {
+    [:]
+  } else {
+    mut store.list_source_modules(needed_prebuilt_ids)?
+  }
+  var prebuilt_files_count: UInt64 = 0
+  for (index, package_id) in ordered_packages {
+    let package = all_packages[index]
+    if !needed.contains(package.name) { continue }
+    mut registered.insert(copy package.name)
+    if prebuilt_modules.get(package_id) is Some(modules) {
+      install_stored_package_modules(package.name, modules, mut symbol_table)?
+      prebuilt_files_count += modules.length()
+    } else {
+      for file in package.files { mut symbol_table.add_module(copy file.file.module_path) }
+    }
+  }
+  Ok(prebuilt_files_count)
+}
+
 fn report_parse(completed: UInt64, total: UInt64, stored: UInt64) {
   progress.report_step(progress.Stage.Parse, completed, total, stored: if stored > 0 { Some(stored) } else { None })
 }
@@ -534,7 +583,7 @@ internal fn prepare_and_sync_frontend(
   var ordered_packages: List[(UInt64, UInt64)] = List.with_capacity(package_indices.length())
   var package_files: Map[UInt64, PackageFiles] = Map.with_capacity(package_indices.length())
   var package_sources: List[database.PackageSource] = List.with_capacity(package_indices.length())
-  var prebuilt_ids: List[UInt64] = []
+  var prebuilt_ids: Set[UInt64] = []
 
   for members in project.dependency_components(all_packages, include_tests: true) {
     for member in members {
@@ -554,7 +603,7 @@ internal fn prepare_and_sync_frontend(
         mut package_grants.insert((copy package.name, copy dependency.package()), own granted)
       }
       if prebuilt_packages.contains(package.name) && !targets.contains(package.name) {
-        mut prebuilt_ids.push(package_id)
+        mut prebuilt_ids.insert(package_id)
         continue
       }
       if checked_packages.contains(package.name) { mut session.checked_package_ids.push(package_id) }
@@ -582,17 +631,18 @@ internal fn prepare_and_sync_frontend(
     if stored_files_count > 0 { report_parse(completed: 0, total: 0, stored: stored_files_count) }
   } else {
     var diff = diff_packages(mut store, package_files, synced_ids, current, invalid).map_error(store_error)?
-    let prebuilt_modules = if prebuilt_ids.is_empty() { [:] } else { mut store.list_source_modules(prebuilt_ids).map_error(store_error)? }
-    var stored_files_count: UInt64 = 0
+    var stale_packages: Set[path.Package] = []
     for (index, package_id) in ordered_packages {
       let package = all_packages[index]
-      if prebuilt_modules.get(package_id) is Some(modules) {
-        install_stored_package_modules(package.name, modules, mut symbol_table).map_error(store_error)?
-        stored_files_count += modules.length()
-      } else {
-        for file in package.files { mut symbol_table.add_module(copy file.file.module_path) }
+      if diff.unchanged.get(package_id) is Some(unchanged) && unchanged.length() < package.files.length() {
+        mut stale_packages.insert(copy package.name)
       }
     }
+    var registered_packages: Set[path.Package] = []
+    var stored_files_count = register_visible_modules(
+      mut store, all_packages, ordered_packages, prebuilt_ids, package_graph,
+      stale_packages, mut registered_packages, mut symbol_table,
+    ).map_error(store_error)?
 
     var parsed_files_count: UInt64 = 0
     var rejection: List[workspace.Reported] = []
@@ -701,6 +751,23 @@ internal fn prepare_and_sync_frontend(
     progress.report_stage(progress.Stage.SyncFiles)
     mut store.sync_package_files(updates).map_error(store_error)?
     let keys = mut store.list_invalid_definitions(synced_ids).map_error(store_error)?
+    var missing_files: Set[identity.FileId] = []
+    for item in keys {
+      if !file_table.sources.files.contains(item.file) { mut missing_files.insert(item.file) }
+    }
+    if !missing_files.is_empty() {
+      var recovered_packages: Set[path.Package] = []
+      for (index, package_id) in ordered_packages {
+        let Some(files) = package_files.get(package_id) else { continue }
+        if files.entries.any(fn(entry) { missing_files.contains(entry.file_id) }) {
+          mut recovered_packages.insert(copy all_packages[index].name)
+        }
+      }
+      let _ = register_visible_modules(
+        mut store, all_packages, ordered_packages, prebuilt_ids, package_graph,
+        recovered_packages, mut registered_packages, mut symbol_table,
+      ).map_error(store_error)?
+    }
     pending = recover_pending_files(
       mut store, keys, all_packages, package_graph, mut symbol_table, mut file_table, mut declaration_table,
     ).map_error(store_error)?
