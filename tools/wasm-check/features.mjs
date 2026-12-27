@@ -163,5 +163,23 @@ public fn peer_test() -> Bool can browser.open_peer, browser.data_channel, brows
   let port = browser.data_channel(peer, "binary", 3).expect("data channel")
   browser.close_peer(peer).is_ok() && browser.data_channel(peer, "closed", 4) is Err(Closed) && browser.close_port(port).is_ok()
 }
+
+public fn animation_test() -> Bool can browser.animate, browser.animation_time, browser.control_animation, browser.animation_finished,
+  browser.release_animation, browser.font_available, browser.fonts_ready, browser.hydrate, browser.unmount, panic {
+  let id = browser.NodeId(8)
+  browser.hydrate([browser.Binding(id, path: [0], expected: "div")]).expect("animation root")
+  let frames = [
+    browser.Keyframe(offset: 0.0, styles: [browser.KeyStyle(property: "opacity", value: "0")], easing: "linear"),
+    browser.Keyframe(offset: 1.0, styles: [browser.KeyStyle(property: "opacity", value: "1")], easing: "linear"),
+  ]
+  let timing = browser.Timing(duration_ms: 500.0, delay_ms: 0.0, iterations: 1.0, fill: browser.FillMode.Both,
+    direction: browser.Direction.Normal, easing: "linear")
+  let animation = browser.animate(id, frames, timing).expect("keyframes")
+  browser.control_animation(animation, browser.PlaybackCommand.Finish).expect("finish")
+  browser.animation_finished(animation).expect("finished")
+  browser.animation_time(animation) == Ok(Some(500.0)) && browser.unmount().is_ok() &&
+    browser.animation_time(animation) is Err(Closed) && browser.fonts_ready().is_ok() &&
+    browser.font_available("12px sans-serif", "abc") == Ok(true)
+}
 `
-export const featureExports = ['peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

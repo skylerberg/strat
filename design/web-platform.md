@@ -4,7 +4,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 
 | Area | Available | Remaining |
 |---|---|---|
-| DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA, observers, editing, hydration, templates and open shadow roots | Animation and fonts |
+| DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA, observers, editing, hydration, templates and open shadow roots | Scroll-driven timelines |
 | Forms and lifecycle | FormData, validation, native submission, selection, page events and history state | Multipart streaming |
 | HTTP | Buffered and streaming Fetch, incremental SSE, WebSocket messages | Upload streams, reconnect policy, WebTransport |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads and offline caches | Cache policy belongs to the application |
@@ -66,3 +66,9 @@ Use `media_devices` to enumerate devices. `start_screen` prompts separately for 
 Open a peer with ICE server URLs. Publish existing tracks, attach a remote stream to a mounted media element and exchange complete offer and answer SDP through application signaling. Local descriptions wait for ICE gathering. Add a track or a negotiated data channel before creating an offer. Configure the same channel ID at both ends. Use the messaging API and handle `Busy` before the channel opens. Close the peer to release its channels and outputs. Signaling and TURN credentials are application concerns.
 
 `encode_frame` and `decode_frame` exchange individual self-contained video keyframes with Bitmap handles. Select a browser-supported codec with in-band configuration. This interface does not multiplex video or audio into a container.
+
+## Animations and fonts
+
+`animate` accepts ordered keyframes, CSS property names and timing on the document timeline. Use two frames for a transition. Values follow ordinary DOM styling restrictions. Control playback, update the rate, seek in milliseconds, wait for completion and optionally commit styles. Releasing the animation or removing its element cancels it. A cancelled wait leaves playback alone.
+
+Load a FontFace from font bytes with a family, weight and style. `font_available` checks whether the requested text can render without waiting for a font load. `fonts_ready` waits for the document font set. Release each font to remove it from the set.
