@@ -45,5 +45,22 @@ public fn locked() -> Bool can browser.acquire_lock, browser.release_lock, panic
   let lock = browser.acquire_lock("edit", browser.LockMode.Exclusive).expect("acquire")
   browser.release_lock(lock).is_ok()
 }
+
+public fn audio_test() -> Bool can browser.Audio, browser.record_audio, browser.stop_recording, browser.read_into, browser.close_body, panic, run_forever {
+  let context = browser.open_audio().expect("context")
+  let source = browser.AudioNode(1)
+  let gain = browser.AudioNode(2)
+  let time = browser.audio_time(context).expect("clock")
+  browser.audio_command(context, browser.AudioCommand.Oscillator(node: source, wave: browser.Wave.Sine)).expect("oscillator")
+  browser.audio_command(context, browser.AudioCommand.Gain(gain)).expect("gain")
+  browser.audio_command(context, browser.AudioCommand.Connect(source, destination: gain)).expect("connect")
+  browser.audio_command(context, browser.AudioCommand.Set(node: gain, parameter: browser.AudioParameter.Gain, value: 0.0, time)).expect("mute")
+  browser.audio_command(context, browser.AudioCommand.Start(node: source, time)).expect("schedule")
+  let recording = browser.record_audio(context, gain, mime: "audio/webm", interval_ms: 100).expect("record")
+  browser.stop_recording(recording.body).expect("stop")
+  var bytes: List[UInt8] = []
+  while browser.read_into(recording.body, mut bytes, max_bytes: 1).expect("audio read") != 0 {}
+  browser.close_audio(context).is_ok() && browser.audio_time(context) is Err(Closed) && bytes == [1, 2, 3]
+}
 `
-export const featureExports = ['transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
