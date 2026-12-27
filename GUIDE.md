@@ -133,12 +133,10 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
   check conditions.
 
 A top-level `let` declares a compile-time constant with an explicit type,
-evaluated into static data from a pure, terminating expression. During constant
-initialization, each use of another constant supplies an independent value.
-A pure call can take that value as `own` and change it without changing the
-original constant. At runtime, constant storage is read-only. Type-level
-counts such as array lengths accept `UInt64` constants built from integer
-literals, integer operators, and other such constants.
+evaluated from a pure, terminating expression into read-only static data.
+Referencing another constant during initialization yields a fresh copy, so
+passing it as `own` does not affect the original. Array lengths accept `UInt64`
+constant expressions.
 
 ```strat
 let seconds_per_hour: UInt64 = 60 * 60
@@ -166,9 +164,9 @@ Strat has no mutable globals: `var` is local to functions.
 ### Primitive types and conversions
 
 Integer literals default to `Int64` unless given an expected type, as in
-`let small: UInt8 = 3`. At an expected float type, as in
-`let half_turn: Float64 = 180`, the literal must have an exact value in that
-type. An empty collection requires an expected type, as in
+`let small: UInt8 = 3`. When an integer literal appears where a float is
+expected (`let half_turn: Float64 = 180`), it must be exactly representable in
+that float type. An empty collection requires an expected type, as in
 `var names: List[String] = []`.
 
 | Type | Notes |
@@ -210,12 +208,11 @@ test "primitives and conversions" {
 
 ### Functions and control flow
 
-- A call supplies every argument in parameter order. Arguments evaluate from
-  left to right. A label on an argument is optional and must name the
-  parameter at its position, as in `resize(image, width: 800, 600)`.
-- An assignment evaluates the indices of its target, then its value, and then
-  selects the element that it writes. `place += value` reads `place` before it
-  evaluates `value`.
+- Arguments are passed in parameter order and evaluated left to right; optional
+  labels must match the parameter at that position (`resize(image, width: 800, 600)`).
+- Assignment evaluates target indices first, then the right-hand side, and
+  writes the target element; compound assignment (`place += value`) reads
+  `place` before evaluating `value`.
 - Clauses (`can`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
 - Definition order in a file does not matter. Functions cannot be overloaded.
@@ -532,8 +529,7 @@ Each variant of a sum also declares its own type (such as `Message.Move` or
 `Option.Some[Int64]`), inheriting the sum's visibility, generic parameters, and
 runtime layout. Each variant inherits the sum's invariants.
 
-To constrain one variant, write an invariant after the variant list. An
-`is` pattern binds the payload for the right side of the implication.
+To constrain a single variant, write an implication invariant on the sum type:
 
 ```strat
 type Reading =
@@ -542,16 +538,12 @@ type Reading =
   invariant self is Percent(value) ==> value <= 100
 ```
 
-The bound applies whether the constructor's expected type is `Reading` or
-`Reading.Percent`. The implication holds for `Missing` because its premise
-is false.
+The invariant applies whether constructing `Reading` or `Reading.Percent`.
 
-All variants share the sum's method namespace. A method can restrict its
-receiver to a variant (`self: Self.Move`) or a union
-(`self: Self.Move | Self.Stop`). The restriction also works with `mut self`
-and `own self`. The compiler selects the method by name before checking
-the receiver against its parameter type. A qualified call uses the sum's
-name, as in `Message.at_origin(movement)`.
+All variants share the sum's method namespace, and methods may restrict `self`
+(including `mut self` and `own self`) to a single variant (`self: Self.Move`)
+or a variant union (`self: Self.Move | Self.Stop`). Qualified calls use the
+sum's name (`Message.at_origin(movement)`).
 
 - **Widening and narrowing:** a variant widens freely to its sum type (except
   for `mut` parameters, which require the exact type). An `is` test, `match`
@@ -605,14 +597,12 @@ freely to `U`. Passing a base value where a refinement is expected requires a
 proof of the refinement's invariants—established by an `if` guard, early return,
 or contract—while `mut` parameters require the exact refined type.
 
-Named refinements share the method namespace of their carrier, the type
-that remains after widening through all refinements and variants. Only the
-carrier's defining module can declare its methods. Other modules can define
-refinements of the carrier. For a refinement `Child` of `Base`, declare
-`fn Base.read(self: Child)` and call it as `value.read()` or
-`Base.read(value)`. A restriction also works with `mut self` and `own self`.
-The compiler selects the method by name before checking the receiver.
-Two refinements of the same carrier cannot overload a method.
+Named refinements share the method namespace of their underlying carrier type
+(the type reached after widening through all refinements and variants). Any
+module may define a refinement, while methods belong to the carrier's module
+and restrict the receiver (`fn Base.read(self: Child)`, callable as
+`value.read()` or `Base.read(value)`). Methods cannot be overloaded across
+refinements of the same carrier.
 
 ```strat
 type Positive: Int64
@@ -731,16 +721,14 @@ test "copy and move" {
 
 ### Views and mutable borrows
 
-A read-only argument or a `let` binding copies a `Plain` value unless its type
-contains an array. For example, reading an integer from a list leaves the list
-free to change. A read of the list itself borrows its storage. Slices are
-*views* of their owner. Write `view T` when returning a view from a function or
-storing one in a record field or `var` (`view List[Int64]`, `view String`).
+Reading a `Plain` value copies it (unless it contains an array), so reading an
+integer out of a list leaves the list free to mutate; reading a heap-owning
+value or a slice borrows its storage as a *view*. Write `view T` when returning
+a view from a function or storing one in a record field or `var`
+(`view List[Int64]`, `view String`).
 
-A record or list can own storage and carry views at the same time. A copy
-owns its own storage and retains the dependencies of each copied view.
-For example, copying a record with a `String` and a `view String` copies
-the owned string and keeps the view tied to its original owner.
+A composite value can hold both owned data and views; copying it clones the
+owned fields while keeping each view bound to its original owner.
 
 Two rules prevent use-after-free and dangling views:
 
@@ -782,7 +770,7 @@ or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
 
 - **Using a mutable borrow:** mutate the result directly or bind it with `let`
   (such as `let Some(entry) = mut map.get_mut(key) else { return }`). The
-  borrowed owner stays exclusively locked until the borrow's last use.
+  borrowed owner cannot be read, mutated, or moved until the borrow's last use.
 - **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
   or `mut` parameter, and cannot escape its owner. A mutable borrow of a slice
   permits element changes without changing its length. Disjoint record fields
@@ -960,10 +948,9 @@ Standard tags include `regex.Regex`, `html.Html` (auto-escaping
 interpolations), `url.Url`, `json.Value`, `files.Glob`, `processes.Command`,
 `http.Route`, `time.Layout`, `Character`, and `UInt8`. Custom tag types define
 `is_valid_template` and `from_template` (whose parameter fixes the
-interpolation type). Each interpolation follows the rules for an element
-of `Template.interpolations`. When the element type is `String`, use
-`${own name}` to move a string from a binding or `${copy name}` to keep it.
-An element of type `view String` borrows the string.
+interpolation type). Interpolated expressions follow normal ownership rules for
+the tag's interpolation type (for example, `${own name}` or `${copy name}` for
+owned `String` values, or `${name}` for `view String`).
 
 ```strat
 use standard.html
@@ -1264,11 +1251,11 @@ and exit with status 101 plus a stack trace.
   shifts, out-of-bounds indexing or slicing, and missing map keys panic at
   runtime instead of requiring a proof. Loop iteration and specification
   expressions remain proven.
-- A function without `can panic` is proved free of these failures, so every
-  build omits its checks. A caller without `panic` that proves the bound of
-  `can panic unless <bound>` runs the callee without its checks as well.
-  `--skip-proofs` assumes that each proof holds: if one does not, the program's
-  behavior is undefined.
+- Functions without `can panic` are proved free of these failures, so the
+  compiler elides their runtime checks (likewise for callers that prove the
+  guard of `can panic unless <bound>`). Passing `--skip-proofs` assumes every
+  proof holds; running unproved code whose assumptions fail has undefined
+  behavior.
 
 ```strat
 fn largest(items: List[Int64]) -> Int64
@@ -1406,11 +1393,11 @@ test "file handle" can panic, run_forever {
 declares a marker capability (like `run_forever`), and
 `capability Name = first, second` groups operations or sets into a set. A type
 implements an operation in its defining module with
-`capability fn Type.method(self) implements operation` (using `self` or
-`mut self`), and provides a set when it implements every operation in it. A
-method that declares the operation it implements delegates to the next outer
-provider (narrowing, like `files.FilesWithin`). Custom capabilities are
-provided in `main` or in tests.
+`capability fn Type.method(self) implements operation` (taking `self` or
+`mut self`), and satisfies a set by implementing every operation in it. An
+implementing method that also lists the same operation in `can` delegates to
+the enclosing provider (used for narrowing, as in `files.FilesWithin`). Custom
+capabilities are provided in `main` or in tests.
 
 ```strat
 capability fn count(item: String) -> UInt64
@@ -1555,11 +1542,11 @@ needs no capability, and emits output only when `main` provides `log.record`
 
 ### Modules, paths, and visibility
 
-- Each production file defines one module. In package `geometry`,
-  `root.strat` defines `geometry`, `measure.strat` defines `geometry.measure`,
-  and `plane/line.strat` defines `geometry.plane.line`. Directories organize
-  paths. A child module can exist without a parent source file. Define
-  `main` in the package root. A standalone file is its own program.
+- Each production file defines one module: in package `geometry`, `root.strat`
+  defines `geometry`, `measure.strat` defines `geometry.measure`, and
+  `plane/line.strat` defines `geometry.plane.line` (a nested directory needs no
+  parent file). Executables define `main` in `root.strat`, and any standalone
+  `.strat` file is its own program.
 - Define a type's methods, associated constants and capability
   implementations in the file that declares the type. Methods on variants
   and refinements belong to the carrier's file. A separate file can declare
@@ -1581,7 +1568,7 @@ needs no capability, and emits output only when `main` provides `log.record`
 | *(none)* | Defining file and its test companion |
 | `internal` | Entire package |
 | `public` | All packages |
-| `public opaque` | All packages can name the type. Only its package can use ordinary field access, constructors and patterns |
+| `public opaque` | All packages can name the type; only its defining package can construct it, access its fields, or destructure it |
 
 Public signatures cannot mention private or internal types.
 
@@ -1776,15 +1763,13 @@ test "a refinement is reflected through its base" {
 }
 ```
 
-A `reflect` over a type parameter that covers every shape without `_` needs the
-`Refinement` arm. A numeric bound such as `SignedInteger` excludes refinements.
-
-A type parameter without a bound can also be a type that `reflect` has no arm
-for, such as a function, so its `reflect` needs `_`.
-`Tuple(elements)` iterates the elements as `Record(fields)` iterates fields.
-In `Array(elements)`, `elements.Type` is the element type,
-`elements.length()` is the length, and `elements.get(value)` views the array as a
-list.
+An exhaustive `reflect` over a `Decomposable` type parameter without `_` must
+include a `Refinement` arm (numeric bounds such as `SignedInteger` exclude
+refinements). An unbounded type parameter may instantiate to a non-decomposable
+type such as a function, so its `reflect` requires a `_` arm.
+`Tuple(elements)` iterates elements just as `Record(fields)` iterates fields;
+in `Array(elements)`, `elements.Type` is the element type, `elements.length()`
+is the length, and `elements.get(value)` views the array as a list.
 
 ```strat
 fn count_numbers[Value](value: Value) -> UInt64
@@ -2013,9 +1998,9 @@ other tasks run.
   (panicking on deadlock and looping without a measure, so tests providing it
   declare `can panic, run_forever`).
 - **`standard.tasks` primitives:** `Channel` (message passing; `send`/`receive`
-  use `run_forever`), `Cell` (synchronized value; terminates), `Shared` (value
-  that every copy views and none changes; copying it takes constant time), `Counter`
-  (atomic-like counter; terminates), `Limiter` (concurrency cap), `Pool`
+  use `run_forever`), `Cell` (synchronized value; terminates), `Shared`
+  (reference-counted immutable value with O(1) cloning), `Counter`
+  (atomic counter; terminates), `Limiter` (concurrency cap), `Pool`
   (resource reuse), and `with_timeout(limit, work)` (cancels work after a
   `Duration`).
 - **Shared mutable capabilities:** when `tasks.Run` is in scope, a provider
@@ -2083,10 +2068,10 @@ test "concurrent reads and channels" can panic, run_forever {
 
 ### The main thread
 
-A task can continue on another thread after each suspension. Some libraries
-require the thread that started `main`: windows and events on macOS, and SDL or
-GLFW, which use them. `main_thread.hold` runs its work on that thread and keeps
-it there, also after the work sleeps, receives, or joins a `concurrent` block:
+Tasks may resume on different OS threads after suspending, whereas UI libraries
+such as AppKit, SDL, and GLFW require calls to stay on the process's main
+thread. `main_thread.hold` pins a callback to the main thread across sleeps,
+channel operations, and nested `concurrent` blocks:
 
 ```strat
 use standard.main_thread
@@ -2410,14 +2395,15 @@ test "cost bounds" {
 
 ## 12. Calling C
 
-A foreign declaration gives a C declaration a Strat signature. Use one for a
-system or a device that Strat code cannot reach. Prefer Strat for everything
-else: nothing proves C, and one wrong pointer can corrupt the whole program.
+Foreign declarations bind C functions, constants, and types to Strat signatures.
+Reserve them for OS APIs and native libraries that Strat cannot reach directly:
+the compiler does not verify C code, and an invalid pointer can corrupt the
+program.
 
 ### Foreign functions and constants
 
-`from` names the header that declares the C function. A quoted name after `=`
-gives the C name when it differs from the Strat name:
+`from` names the header declaring the C symbol, and `= "c_name"` specifies the
+C identifier when it differs from the Strat name:
 
 ```text
 foreign fn cbrt(x: Float64) -> Float64 from "math.h"
@@ -2452,9 +2438,8 @@ uint64_t count_byte(strat_uint8_list bytes, uint8_t byte) {
 }
 ```
 
-Use a companion for macros, structs, variadic functions, declarations that
-only one operating system has, and `errno`, which C must read before it
-returns.
+Use a companion C file for C macros, structs, variadic functions,
+platform-specific declarations, and reading `errno` before returning.
 
 The compiler rejects C constructors/destructors, thread-local variables,
 `common` symbols, Linux `ifunc`s, and executable stacks in foreign code. Declare
@@ -2477,9 +2462,9 @@ returns (except a non-capturing function).
 
 ### Text
 
-A companion receives text as the `List[UInt8]` that `text.bytes()` views,
-without a copy. A C function that reads up to a zero byte receives a
-`CString`, which ends with the only zero byte in it:
+A companion receives text zero-copy via `text.bytes()` (`List[UInt8]`). C
+functions expecting a null-terminated string take `c_string.CString`, which
+guarantees a single trailing NUL byte:
 
 ```text
 use standard.c_string
@@ -2487,16 +2472,15 @@ use standard.c_string
 foreign fn measure(text: c_string.CString) -> UInt64 = "strlen" from "string.h"
 ```
 
-`CString.from_text(text)` copies the text, and is `None` when the text
-contains a zero byte, at which C would cut it short. C returns no text,
-because its encoding and its owner are unknown: let C fill a
-`mut List[UInt8]`, and read that with `String.from_utf8`.
+`CString.from_text(text)` allocates a null-terminated copy, returning `None` if
+`text` contains an interior NUL byte. To return text from C, fill a
+`mut List[UInt8]` buffer and decode it with `String.from_utf8`.
 
 ### Foreign types
 
-A foreign type is a pointer to a quoted C type, or an `Int32` or `Int64` that
-names a resource. `released by` names the C function that receives the value
-when Strat drops it:
+A foreign type is either a pointer to a quoted C type or an `Int32`/`Int64`
+handle, with `released by` naming the C destructor called when Strat drops the
+value:
 
 ```text
 foreign type Statement: "sqlite3_stmt" from "sqlite3.h"
@@ -2508,21 +2492,20 @@ foreign type Descriptor: Int32 from "unistd.h"
 foreign fn sqlite3_step(statement: mut Statement) -> Int32 from "sqlite3.h"
 ```
 
-Only C creates a foreign value, and no code can copy one. Pass it as `mut` to
-a function that may change the state behind it, and as `own` to transfer it to
-C without a release. A function that receives it for reading claims that it
-changes nothing, that several tasks may call it at once, and that its result
-stays the same until a call receives the same value as `mut`. The prover
-relies on that claim. A value does not keep another one alive.
-When C requires one resource to outlive a second, store both in one opaque
-type and declare the dependent field first.
+Foreign values are created only by C and are never `Copyable`. Pass one as
+`mut` when C may mutate the underlying resource, or as `own` to transfer
+ownership to C without running its destructor. A read-only foreign parameter
+asserts that the C function is side-effect-free, thread-safe for concurrent
+readers, and pure until the next `mut` call on that value—a guarantee the
+prover relies on. Because Strat drops record fields in declaration order, wrap
+dependent C resources in a single opaque record with the dependent resource
+declared first.
 
 ### Structs
 
-A C struct has no Strat layout, because its padding and its fields differ
-between systems. Keep the struct in the companion, behind a foreign type
-without `from`, and read its fields through functions. The C compiler then
-takes the layout from the system's header:
+C structs have platform-dependent layouts and are not represented directly in
+Strat. Keep them opaque behind a companion foreign type and expose accessors so
+the C compiler resolves field layout from the system headers:
 
 ```text
 foreign type FileStatus: "struct stat"
@@ -2554,16 +2537,16 @@ int64_t read_size(struct stat *status) { return status->st_size; }
 void free_status(struct stat *status) { free(status); }
 ```
 
-When a caller needs only a few numbers, skip the foreign type: C writes each
-number to a `mut` parameter.
+When returning only a few scalar values, pass `mut` parameters instead of
+allocating an opaque struct.
 
 ### Effects, manifests, and tests
 
-A foreign function that reaches outside its arguments declares
-`can system.foreign_io` (`use standard.system`). Because `system.foreign_io`
-cannot be faked, wrap it in a custom capability that tests can `provide`, and
-implement that capability in `main`. A foreign function may declare only
-`system.foreign_io`, `panic`, and `run_forever`.
+A foreign function with external side effects declares `can system.foreign_io`
+(`use standard.system`). Because `system.foreign_io` cannot be faked, wrap it
+in a custom capability that tests can `provide`, and implement that capability
+in `main`. A foreign function may declare only `system.foreign_io`, `panic`,
+and `run_forever`.
 
 A package with foreign code lists its headers and linked libraries (including
 macOS `.framework` names, which Linux builds skip) under `[foreign]`. Projects
