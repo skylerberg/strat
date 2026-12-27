@@ -111,7 +111,7 @@ exports = ${JSON.stringify(exports)}
   const input = new Uint8Array([42])
   const pending = app.read(input)
   input[0] = 0
-  assert.throws(() => app.identity(3), /Reentrant/)
+  assert.equal(app.identity(3), 3)
   resume()
   assert.equal(await pending, 42)
   assert.equal(app.identity(3), 3)

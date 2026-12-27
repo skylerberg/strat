@@ -220,8 +220,7 @@ try {
   const left = await asyncLibrary.instantiate(source, application)
   const right = await asyncLibrary.instantiate(source, application)
   const timer = left.pause()
-  let blocked = false
-  try { left.identity(0) } catch (error) { blocked = /Reentrant/.test(error.message) }
+  const independent = left.identity(0)
   const other = right.download('/data', 3)
   await timer
   const received = await other
@@ -237,14 +236,14 @@ try {
   const app = counter.App.new(4, 'app')
   const pending = app.delay()
   let refused = false
-  try { app.dispose() } catch (error) { refused = /Reentrant/.test(error.message) }
+  try { app.dispose() } catch (error) { refused = /already borrowed/.test(error.message) }
   await pending
   const moved = await app.move_later()
   let consumed = false
   try { app.render() } catch (error) { consumed = /Disposed/.test(error.message) }
   const rendered = moved.render()
   moved.dispose()
-  const passed = refused && consumed && rendered === 'app 7' && cancelled && parallel && nested && timer instanceof Promise && blocked && left.identity(5) === 5
+  const passed = refused && consumed && rendered === 'app 7' && cancelled && parallel && nested && timer instanceof Promise && independent === 0 && left.identity(5) === 5
     && String(received) === '1,2,3' && limited.length === 0 && left.paint(received) === 1
     && String(first) === '255,127,0' && String(second) === '1'
     && fallback.identity(7) === 7 && image.browser() && typeof image.random_word() === 'bigint'
@@ -427,7 +426,7 @@ try {
     copied[0] = 0
     assert.equal(output[0], 253)
     const pending = drawing.pause()
-    assert.throws(() => drawing.paint(output), /Reentrant/)
+    assert.equal(drawing.paint(output), 2)
     await pending
     assert.equal(drawing.identity(2), 2)
     assert.equal(await drawing.rendezvous(17), 17)

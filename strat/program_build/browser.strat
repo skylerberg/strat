@@ -82,20 +82,21 @@ fn declarations(library: entries.Library, bindings: browser.Bindings) -> String 
 
 let factory: String = """
 export async function instantiate(source, application) {
-  let wasm, result, busy = false, entered = false
+  let wasm, runtime, active = { invocation: {} }
+  const calls = []
   const host = Object.create(null)
   const view = (address, length) => new Uint8Array(wasm.memory.buffer, Number(address) >>> 0, Number(length))
 
 """
 
 let console_host: String = """
-  const pending = new Map()
   function print(stream, line) {
     if (stream === 1) console.log(line)
     else if (stream === 2) console.error(line)
     else throw new RangeError('Unknown console stream')
   }
   host.write = (stream, address, length) => {
+    const pending = active.invocation.output ??= new Map()
     const output = pending.get(stream) ?? { decoder: new TextDecoder('utf-8', { ignoreBOM: true }), line: '' }
     const lines = (output.line + output.decoder.decode(view(address, length), { stream: true })).split('\n')
     output.line = lines.pop()
@@ -103,6 +104,8 @@ let console_host: String = """
     for (const line of lines) print(stream, line)
   }
   function flush() {
+    const pending = active.invocation.output
+    if (!pending) return
     for (const [stream, output] of pending) {
       const line = output.line + output.decoder.decode()
       if (line) print(stream, line)
@@ -120,10 +123,32 @@ let handles: String = """
     if (!entry || entry.type !== type) throw new TypeError('Expected a ' + type + ' handle from this instance')
     return entry
   }
-  function borrow(type, object) {
+  function borrow(type, object, mode) {
     const entry = state(type, object)
     if (entry.disposed) throw new Error('Disposed Strat handle')
+    if (runtime.suspend) {
+      if (entry.exclusive || (mode !== 'read' && entry.shared)) throw new Error('Handle is already borrowed')
+      const access = active.invocation.access ??= new Map()
+      const earlier = access.get(entry)
+      if (earlier && (mode !== 'read' || earlier !== 'read')) throw new TypeError('Aliased Strat handle')
+      access.set(entry, mode)
+    }
     return entry
+  }
+  function commit() {
+    for (const [entry, mode] of active.invocation.access) {
+      if (mode === 'read') entry.shared = (entry.shared ?? 0) + 1
+      else if (mode === 'mut') entry.exclusive = true
+      else entry.disposed = true
+    }
+  }
+  function unlock(invocation) {
+    if (!invocation.access) return
+    for (const [entry, mode] of invocation.access) {
+      if (mode === 'read') entry.shared--
+      else if (mode === 'mut') entry.exclusive = false
+    }
+    invocation.access = undefined
   }
   function wrap(type, address) {
     const object = Object.freeze(Object.create(prototypes[type]))
@@ -136,16 +161,12 @@ let handles: String = """
     function dispose() {
       const entry = state(type, this)
       if (entry.disposed || !wasm) return
-      if (busy) throw new Error('Reentrant Strat call')
-      busy = true
-      entered = true
-      entry.disposed = true
-      try {
+      return runtime.run(() => {
+        if (entry.shared || entry.exclusive) throw new Error('Handle is already borrowed')
+        runtime.begin()
+        entry.disposed = true
         wasm[drop](entry.address)
-        busy = false
-      } catch (error) {
-        failed(error)
-      }
+      }, () => {}, false)
     }
     const prototype = prototypes[type] = Object.create(null)
     prototype.dispose = dispose
@@ -170,42 +191,49 @@ let load: String = """
     if (!wasm) wasm = (await WebAssembly.instantiate(source, imports)).instance.exports
   }
   const api = Object.create(null)
-  const calls = []
-  function failed(error) {
-    if (entered) {
-      calls.length = 0
-      wasm = undefined
-    }
-    result = undefined
-    busy = false
-    throw error
-  }
   function bind(key, arity, suspends, invoke, convert, target = api) {
     const name = key.split(':', 1)[0].split('.').pop()
     if (typeof wasm[key] !== 'function') throw new TypeError('Missing export ' + name)
     const index = calls.length
     calls.push(suspends ? WebAssembly.promising(wasm[key]) : wasm[key])
-    function complete(scalar) {
+    function complete(scalar, invocation) {
 
 """
 
 let lifecycle: String = """
-      const value = convert(scalar)
-      result = undefined
-      busy = false
+      const value = convert(scalar, invocation)
+      invocation.result = undefined
       return value
     }
     target[name] = function () {
       if (!wasm) throw new Error('Failed Strat instance')
-      if (busy) throw new Error('Reentrant Strat call')
+      if (active) throw new Error('Reentrant Strat call')
       if (arguments.length !== arity) throw new TypeError('Wrong arity for ' + name)
-      busy = true
-      entered = false
+      return runtime.run(invoke, complete, suspends, calls[index], arguments, this)
+    }
+  }
+
+"""
+
+let direct: String = """
+  const direct = { invocation: {} }
+  runtime = {
+    begin() { direct.invocation.entered = true },
+    allocator(operation, ...args) { return operation(...args) },
+    run(invoke, complete, suspends, call, args, receiver) {
+      if (active) throw new Error('Reentrant Strat call')
+      active = direct
+      direct.invocation.entered = false
       try {
-        const response = invoke(calls[index], arguments, this)
-        return suspends ? response.then(complete).catch(failed) : complete(response)
+        return complete(invoke(call, args, receiver), direct.invocation)
       } catch (error) {
-        return failed(error)
+        if (direct.invocation.entered) {
+          calls.length = 0
+          wasm = undefined
+        }
+        throw error
+      } finally {
+        active = null
       }
     }
   }
@@ -213,13 +241,13 @@ let lifecycle: String = """
 """
 
 let staging: String = """
-  let allocation, size
   function allocate(length) {
     if (length > 0xffffffff) throw new RangeError('Inputs exceed wasm32 memory')
-    entered = true
-    size = BigInt(length)
-    allocation = length ? wasm.strat_alloc(size) : 0n
-    return Number(allocation)
+    runtime.begin()
+    const invocation = active.invocation
+    invocation.size = BigInt(length)
+    invocation.allocation = length ? runtime.allocator(wasm.strat_alloc, invocation.size) : 0n
+    return Number(invocation.allocation)
   }
 
 """
@@ -323,12 +351,12 @@ fn converted(type: String, value: String) -> String {
     "UInt32" => "${value} >>> 0"
     "Int16" => "${value} << 16 >> 16"
     "Int8" => "${value} << 24 >> 24"
-    "String" | "Bytes" => "result"
+    "String" | "Bytes" => "invocation.result"
     _ => copy value
   }
 }
 
-fn wrapper(entry: entries.Export, suspends: Bool, helpers: mut Set[Helper]) -> String can panic {
+fn wrapper(entry: entries.Export, suspends: Bool, overlaps: Bool, helpers: mut Set[Helper]) -> String can panic {
   var operands: List[String] = []
   var buffers: List[String] = []
   var checks = ""
@@ -340,7 +368,17 @@ fn wrapper(entry: entries.Export, suspends: Bool, helpers: mut Set[Helper]) -> S
     let source = if receiver { "self" } else { "args[${arity}]" }
     if !receiver { arity += 1 }
     if parameter.value is Handle(type) {
-      mut checks.push("    const ${argument} = borrow('${type.name}', ${source})\n")
+      let mode = match parameter.mode {
+        Read => "read"
+        Mut => "mut"
+        Own => "own"
+      }
+      mut checks.push("    const ${argument} = borrow('${type.name}', ${source}, '${mode}')\n")
+      if overlaps {
+        moves = "    commit()\n"
+        mut operands.push("${argument}.address")
+        continue
+      }
       for previous in 0..index {
         let other = entry.parameters[previous]
         if other.value != parameter.value || (parameter.mode is Read && other.mode is Read) { continue }
@@ -363,7 +401,7 @@ fn wrapper(entry: entries.Export, suspends: Bool, helpers: mut Set[Helper]) -> S
   let receiver = if entry.method { ", self" } else { "" }
   var script = "  bind('${browser.export_name(entry.link_name(), suspends)}', ${arity}, ${suspends}, (call, args${receiver}) => {\n${checks}"
   if buffers.is_empty() {
-    mut script.push("    entered = true\n")
+    mut script.push("    runtime.begin()\n")
   } else {
     let lengths = buffers.map(fn(buffer) { "${buffer}.length" })
     mut script.push("    const offset0 = allocate(${format.join(lengths, separator: " + ")})\n")
@@ -380,13 +418,13 @@ fn wrapper(entry: entries.Export, suspends: Bool, helpers: mut Set[Helper]) -> S
     Handle(type) => "wrap('${type.name}', value)"
     _ => converted(entry.result.name(), "value")
   }
-  mut script.push("${moves}    return call(${format.join(operands, separator: ", ")})\n  }, value => ${result}${target})\n")
+  mut script.push("${moves}    return call(${format.join(operands, separator: ", ")})\n  }, (value, invocation) => ${result}${target})\n")
   own script
 }
 
 let application_call: String = """
   function applicationCall(operation) {
-    return suspend((...args) => {
+    return runtime.suspend((...args) => {
       const controller = new AbortController()
       active.cancel = () => controller.abort()
       if (host.cancelled?.()) controller.abort()
@@ -433,11 +471,12 @@ fn callback(binding: browser.Callback, helpers: mut Set[Helper]) -> String can p
 
 fn loader(library: entries.Library, bindings: browser.Bindings) -> String can panic {
   let imports = bindings.host
+  let overlaps = !bindings.suspending.is_empty()
   var script = copy factory
-  if imports.contains("return_bytes") { mut script.push("  host.return_bytes = (address, length) => { result = view(address, length).slice() }\n") }
+  if imports.contains("return_bytes") { mut script.push("  host.return_bytes = (address, length) => { active.invocation.result = view(address, length).slice() }\n") }
   if imports.contains("return_text") {
     mut script.push("  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })\n")
-    mut script.push("  host.return_text = (address, length) => { result = decoder.decode(view(address, length)) }\n")
+    mut script.push("  host.return_text = (address, length) => { active.invocation.result = decoder.decode(view(address, length)) }\n")
   }
   if imports.contains("write") { mut script.push(console_host) }
   if imports.contains("fail") {
@@ -447,6 +486,7 @@ fn loader(library: entries.Library, bindings: browser.Bindings) -> String can pa
   }
   let suspending_callbacks = bindings.application.any(fn(binding) { binding.suspending })
   mut script.push(browser.services(imports, suspending_callbacks))
+  if !overlaps { mut script.push(direct) }
   if suspending_callbacks { mut script.push(application_call) }
   mut script.push("  const imports = { strat_browser: host }\n")
   var helpers: Set[Helper] = []
@@ -458,7 +498,7 @@ fn loader(library: entries.Library, bindings: browser.Bindings) -> String can pa
   var namespaces: Set[String] = []
   for entry in library.exports {
     if !entry.method && entry.owner is Some(owner) { mut namespaces.insert(copy owner) }
-    mut wrappers.push(wrapper(entry, bindings.suspending.contains(entry.link_name()), mut helpers))
+    mut wrappers.push(wrapper(entry, bindings.suspending.contains(entry.link_name()), overlaps, mut helpers))
   }
   if helpers.contains(Helper.Floating) { mut script.push(floating) }
   if helpers.contains(Helper.Boolean) { mut script.push(boolean) }
@@ -469,8 +509,9 @@ fn loader(library: entries.Library, bindings: browser.Bindings) -> String can pa
   let transfers = helpers.contains(Helper.Encode) || helpers.contains(Helper.Bytes)
   if transfers { mut script.push(staging) }
   mut script.push(load)
-  if transfers { mut script.push("      if (size) wasm.strat_free(allocation, size)\n      size = 0n\n") }
+  if transfers { mut script.push("      if (invocation.size) runtime.allocator(wasm.strat_free, invocation.allocation, invocation.size)\n      invocation.size = 0n\n") }
   if imports.contains("write") { mut script.push("      flush()\n") }
+  if overlaps && !library.handles.is_empty() { mut script.push("      unlock(invocation)\n") }
   mut script.push(lifecycle)
   if !library.handles.is_empty() {
     mut script.push(handles)
@@ -484,7 +525,7 @@ fn loader(library: entries.Library, bindings: browser.Bindings) -> String can pa
     mut script.push("  Object.freeze(prototypes.${handle.name})\n")
     if namespaces.contains(handle.name) { mut script.push("  Object.freeze(api.${handle.name})\n") }
   }
-  mut script.push("  wasm._initialize()\n  return Object.freeze(api)\n}\n")
+  mut script.push("  wasm._initialize()\n  active = null\n  return Object.freeze(api)\n}\n")
   own script
 }
 
