@@ -34,7 +34,7 @@ strat = "0.1"
 [browser]
 exports = ${JSON.stringify(exports)}
 `)
-  const flags = profile === 'dev' ? ['--dev'] : []
+  const flags = profile === 'release' ? ['--release'] : []
   execFileSync(compiler, ['build', '--skip-proofs', '-C', directory, '--target', 'wasm32-browser', ...flags])
   const [wasm, wasmGzip] = sizes('sample.wasm')
   const [js, jsGzip] = sizes('sample.mjs')
@@ -86,7 +86,7 @@ function pagesAfterTransfer(module, length) {
 async function overlapping(profile) {
   const name = 'overlap_' + profile
   const module = buildOverlap(compiler, directory, name, ['Box.new', 'Box.read', 'Box.update', 'repeat'],
-    ...(profile === 'dev' ? ['--dev'] : []))
+    ...(profile === 'release' ? ['--release'] : []))
   const { instantiate } = await import(pathToFileURL(file(name + '.mjs')))
   const measurements = []
   for (const requested of [1, 10, 100]) {

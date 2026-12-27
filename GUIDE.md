@@ -101,7 +101,7 @@ fn main(arguments: List[String]) -> ExitCode
   line continues an expression (such as `+`, `&&`, `.`, or `else`).
 
 Run `strat check` to verify, `strat test` to run tests, `strat run` to build
-and run, `strat build` for a release binary, and `strat-show PATH` to inspect
+and run, `strat build` for an executable (add `--release` for an optimized release binary), and `strat-show PATH` to inspect
 signatures. Single-file programs need no manifest: `strat run hello.strat`
 checks, builds, and runs the file directly, and `check`, `build`, `test`, and
 `install` accept a `.strat` file the same way.
@@ -1538,7 +1538,7 @@ needs no capability, and emits output only when `main` provides `log.record`
   `[test]`).
 - **`todo`** stands for an unimplemented expression whose type comes from
   context. Tests reaching `todo` report *incomplete*, `strat run` and
-  `strat build --dev` halt only if execution reaches it, and `strat build`
+  `strat build` halt only if execution reaches it, and `strat build --release`
   rejects any reachable `todo`.
 - **`debug.echo(text)`** (`standard.debug`) prints a message with its source
   location without requiring a capability (use `debug.show(value)` to format
@@ -2586,7 +2586,7 @@ export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
 | `strat check [FILE]` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `strat test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--release`, `--verbose`) |
 | `strat run [--release] [FILE] [ARG...]` | Build and run (use `--` before args starting with `-` or ending in `.strat`) |
-| `strat build [-o PATH] [--dev] [--target TARGET] [FILE]` | Release build; rejects reachable `todo` |
+| `strat build [-o PATH] [--release] [--target TARGET] [FILE]` | Build an executable (`--release` optimizes and rejects reachable `todo`) |
 | `strat install [DIRECTORY \| FILE]` | Release build installed into `~/.strat/bin` (`--root DIRECTORY`, `--name NAME`) |
 
 - **Single-file mode:** passing a `.strat` file runs the command on that file

@@ -19,13 +19,13 @@ function build(name, ...flags) {
   }
 }
 
-const executable = build('arguments')
+const executable = build('arguments', '--release')
 assert.equal(run(executable).length, 0)
 assert.equal(run(executable, { args: ['app', '', 'café'] }).toString(), 'app\n\ncafé\n')
-assert.equal(run(build('write')).toString(), 'hello\n')
-assert.equal(run(build('lines'), { input: 'one\ntwo' }).toString(), 'one\ntwo\n')
-assert.equal(run(build('unsupported', '--dev')).toString(), 'resolve\nsocket\nprocess\n')
-const streams = build('streams', '--dev')
+assert.equal(run(build('write', '--release')).toString(), 'hello\n')
+assert.equal(run(build('lines', '--release'), { input: 'one\ntwo' }).toString(), 'one\ntwo\n')
+assert.equal(run(build('unsupported')).toString(), 'resolve\nsocket\nprocess\n')
+const streams = build('streams')
 assert.equal(run(streams, { input: 'hello' }).toString(), 'hello')
 
 function excessiveCount(memory) {
@@ -38,7 +38,7 @@ function excessiveCount(memory) {
 assert.throws(() => run(streams, { imports: memory => ({ fd_read: excessiveCount(memory) }) }), /exit status 1$/)
 assert.throws(() => run(streams, { input: 'hello', imports: memory => ({ fd_write: excessiveCount(memory) }) }), /exit status 2$/)
 
-const sleep = build('sleep')
+const sleep = build('sleep', '--release')
 const timeouts = []
 let now = 0n
 run(sleep, { imports: memory => ({
@@ -61,7 +61,7 @@ const workDir = mkdtempSync(join(tmpdir(), 'strat-wasi-fs-'))
 try {
   for (let index = 0; index < 20; index++) writeFileSync(join(workDir, 'x'.repeat(200) + index), '')
   let lookups = 0
-  const fsOut = run(build('files'), {
+  const fsOut = run(build('files', '--release'), {
     args: ['files', '/work'], preopens: { '/work': workDir },
     imports: (_, host) => {
       const get = host.fd_prestat_get
@@ -76,7 +76,7 @@ try {
 
 let traceErr
 try {
-  run(build('backtrace', '--dev'), { args: ['backtrace', 'panic'] })
+  run(build('backtrace'), { args: ['backtrace', 'panic'] })
 } catch (error) {
   traceErr = error
 }

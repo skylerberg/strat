@@ -97,12 +97,12 @@ export async function observeMemory(instantiate, module, pause, inspectAllocator
 }
 
 export async function checkOverlap(compiler, directory) {
-  const direct = buildOverlap(compiler, directory, 'direct', ['cancelled'])
+  const direct = buildOverlap(compiler, directory, 'direct', ['cancelled'], '--release')
   const load = async name => import(pathToFileURL(join(directory, name + '.mjs')))
   const sync = await load('direct')
   assert.equal((await sync.instantiate(direct)).cancelled(), false)
   assert(!WebAssembly.Module.exports(direct).some(entry => ['stack_limit', 'strat_alloc'].includes(entry.name)))
-  const module = buildOverlap(compiler, directory, 'overlap', exportsList, '--dev')
+  const module = buildOverlap(compiler, directory, 'overlap', exportsList)
   const { instantiate } = await load('overlap')
   if (!WebAssembly.Suspending || !WebAssembly.promising) return
   await checkInterleaving(instantiate, module)
