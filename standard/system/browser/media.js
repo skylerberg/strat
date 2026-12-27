@@ -24,7 +24,7 @@
     }
     return 0
   })
-  host.web_dom_media_playback = operation(reader => {
+  host.web_dom_playback = operation(reader => {
     const node = mediaElement(reader)
     return [doubles(node.currentTime, node.duration, node.volume, node.playbackRate),
       unsigned(+node.muted), unsigned(+node.paused), unsigned(+node.ended),

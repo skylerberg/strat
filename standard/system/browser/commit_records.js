@@ -1,4 +1,4 @@
-  host.web_async_idb_commit = transaction('readwrite', reader => {
+  host.web_async_idb_commit_records = transaction('readwrite', reader => {
     const edits = batch(reader, input => {
       const kind = input.number(), key = recordKey(input)
       if (kind > 3) throw invalid

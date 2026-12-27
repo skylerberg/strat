@@ -1,7 +1,8 @@
+import { generated, providers } from './bindings.mjs'
 import { createRequire } from 'node:module'
 import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { readdirSync } from 'node:fs'
 
 const ts = createRequire(import.meta.url)('typescript')
 const directory = new URL('../../standard/system/browser/', import.meta.url)
@@ -47,7 +48,5 @@ function emit(file) {
   lines.push([file, ...names].join(' '))
 }
 for (const file of files) emit(file)
-const manifest = new URL('services.txt', directory)
-const contents = lines.join('\n') + '\n'
-if (process.argv.includes('--write')) writeFileSync(manifest, contents)
-else if (readFileSync(manifest, 'utf8') !== contents) throw new Error('Run node tools/wasm-check/manifest.mjs --write')
+providers(imports)
+generated(new URL('services.txt', directory), lines.join('\n') + '\n')

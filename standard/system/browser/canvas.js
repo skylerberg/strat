@@ -97,8 +97,8 @@
     }
     return 0
   }
-  host.web_dom_canvas_draw = operation(reader => drawCommands(drawing(reader), reader))
-  host.web_dom_canvas_measure = operation(reader => {
+  host.web_dom_draw = operation(reader => drawCommands(drawing(reader), reader))
+  host.web_dom_measure_text = operation(reader => {
     const metrics = drawing(reader).measureText(reader.text())
     return [doubles(metrics.width, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxRight,
       metrics.actualBoundingBoxAscent, metrics.actualBoundingBoxDescent)]

@@ -1,4 +1,4 @@
-  host.web_async_idb_open = pending((reader, request) => {
+  host.web_async_idb_open_database = pending((reader, request) => {
     if (!storagePrefix) return unavailable
     if (!globalThis.indexedDB) return unsupported
     const name = reader.text()

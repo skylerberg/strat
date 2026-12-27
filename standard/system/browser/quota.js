@@ -8,7 +8,7 @@
   function estimatedBytes(value) {
     return Number.isSafeInteger(value) && value >= 0 ? [unsigned(1), unsigned(value)] : [unsigned(0)]
   }
-  host.web_async_quota_estimate = storageManager('estimate', estimate =>
+  host.web_async_quota_storage_estimate = storageManager('estimate', estimate =>
     [...estimatedBytes(estimate.usage), ...estimatedBytes(estimate.quota)])
-  host.web_async_quota_persisted = storageManager('persisted', value => [unsigned(+value)])
-  host.web_async_quota_request = storageManager('persist', value => [unsigned(+value)])
+  host.web_async_quota_storage_persisted = storageManager('persisted', value => [unsigned(+value)])
+  host.web_async_quota_request_persistence = storageManager('persist', value => [unsigned(+value)])

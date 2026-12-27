@@ -1,4 +1,4 @@
-  host.web_dom_gl_render = operation(reader => {
+  host.web_dom_render_gl = operation(reader => {
     const state = graphicsContext(reader)
     const { gl, programs, buffers, textures } = state
     const { number, single, flag, text } = reader

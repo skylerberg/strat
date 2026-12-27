@@ -1,4 +1,4 @@
-  host.web_async_clipboard_read = pending(async (reader, request) => {
+  host.web_async_clipboard_read_clipboard = pending(async (reader, request) => {
     const clipboard = globalThis.navigator?.clipboard
     const format = reader.number(), limit = reader.number()
     if (!clipboard) return unsupported
@@ -16,7 +16,7 @@
     if (request.stopped) return closed
     return [unsigned(format), ...await blobBytes(await item.getType(mime), limit)]
   })
-  host.web_async_clipboard_write = pending(async reader => {
+  host.web_async_clipboard_write_clipboard = pending(async reader => {
     const clipboard = globalThis.navigator?.clipboard
     if (!clipboard) return unsupported
     const format = reader.number()

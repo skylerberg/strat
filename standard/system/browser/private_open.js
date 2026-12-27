@@ -1,4 +1,4 @@
-  host.web_async_opfs_open = privateOperation(async (reader, request) => {
+  host.web_async_opfs_open_private_file = privateOperation(async (reader, request) => {
     const name = privateName(reader)
     const directory = await privateDirectory(request, false)
     const handle = await directory.getFileHandle(name)

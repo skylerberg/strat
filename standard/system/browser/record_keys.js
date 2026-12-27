@@ -1,4 +1,4 @@
-  host.web_async_idb_keys = transaction('readonly', reader => {
+  host.web_async_idb_record_keys = transaction('readonly', reader => {
     const range = reader.flag() ? IDBKeyRange.lowerBound(recordKey(reader), true) : null
     const count = reader.number()
     if (!count || count > 1024) throw invalid
