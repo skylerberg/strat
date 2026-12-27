@@ -1,6 +1,8 @@
+use backend.meaning
 use backend.ssa
 use backend.ssa.dominance
 use backend.ssa.loop_nests
+use backend.ssa.operators
 use standard.numbers.integers
 use standard.ordering
 use backend.symbol
@@ -11,6 +13,12 @@ public let iterations_per_entry: UInt64 = 10
 let likely_entries: Float64 = 127.0
 
 let rare_entries: Float64 = 1.0
+
+let pointer_null_probability: Float64 = 0.2
+
+let float_equal_probability: Float64 = 0.1
+
+let early_return_probability: Float64 = 0.25
 
 let greatest_frequency: Float64 = 1.0e64
 
@@ -371,7 +379,7 @@ fn Flow.leave_loop(
 
 fn Flow.leave_block(
   mut self, loops: loop_nests.LoopNest, edges: List[Edge], likelihoods: List[Likelihood], ends: Ends, block: tables.Id[ssa.Block],
-  frequency: Float64, is_cold: Bool, open: mut List[OpenLoop],
+  frequency: Float64, is_cold: Bool, branch_probability: Float64, open: mut List[OpenLoop],
 )
   ensures self.of_edges.length() == old(self.of_edges.length())
 {
@@ -381,15 +389,27 @@ fn Flow.leave_block(
   for (target, ..) in edges {
     if loops.loop_of_edge(block, tables.Id(target)) == innermost { likeliest = ordering.max(likeliest, likelihood_of(target)) }
   }
-  let weigh = fn(edge: Edge) {
+  let apply_bias =
+    branch_probability != 0.5 && edges.length() == 2 && edges[0].target != edges[1].target
+      && likelihood_of(edges[0].target) == likelihood_of(edges[1].target)
+  let bias_of = fn(position: UInt64) {
+    if !apply_bias {
+      1.0
+    } else if position == 0 {
+      2.0 * branch_probability
+    } else {
+      2.0 * (1.0 - branch_probability)
+    }
+  }
+  let weigh = fn(position: UInt64, edge: Edge) {
     let weight = if likeliest is Never { 1.0 } else {
-      likelihood_of(edge.target).weight() * ends.weigh_edge(loops, source: block.index, edge.target)
+      likelihood_of(edge.target).weight() * ends.weigh_edge(loops, source: block.index, edge.target) * bias_of(position)
     }
     weight / integers.to_float64(edge.count_alike)
   }
   var total: Float64 = 0.0
-  for edge in edges {
-    if loops.loop_of_edge(block, tables.Id(edge.target)) == innermost { total += weigh(edge) }
+  for (position, edge) in edges.enumerate() {
+    if loops.loop_of_edge(block, tables.Id(edge.target)) == innermost { total += weigh(position, edge) }
   }
   var division = Division(amount: frequency, weight: total)
   proof let row_count = self.of_edges.length()
@@ -399,11 +419,11 @@ fn Flow.leave_block(
     let target = edge.target
     let likelihood = likelihood_of(target)
     if loops.loop_of_edge(block, tables.Id(target)) == innermost {
-      let share = mut division.take(weigh(edge))
+      let share = mut division.take(weigh(position, edge))
       mut self.pass(block, position, target, share, is_repeated: target <= block.index, is_cold: is_cold || likelihood < likeliest)
     } else {
       let behind = ends.weigh_edge(loops, source: block.index, target)
-      let weight = frequency * likelihood.weight() * behind / integers.to_float64(edge.count_alike)
+      let weight = frequency * likelihood.weight() * behind * bias_of(position) / integers.to_float64(edge.count_alike)
       add_exit(mut open, LoopExit(source: block, position, target, ends: behind, weight, likelihood, is_cold))
     }
   }
@@ -433,7 +453,7 @@ fn list_unused(edges: tables.Rows[ssa.Block, Edge]) -> tables.Rows[ssa.Block, Fl
 
 fn measure_flow(
   edges: tables.Rows[ssa.Block, Edge], loops: loop_nests.LoopNest, order: List[UInt64], likelihoods: List[Likelihood], ends: Ends,
-  repetition: own Repetition,
+  branch_probabilities: List[Float64], repetition: own Repetition,
 ) -> Frequencies
   requires loops.block_count() == edges.length() && forall i in 0..order.length() => order[i] < edges.length()
   ensures result.block_count() == edges.length()
@@ -465,7 +485,8 @@ fn measure_flow(
     }
     of_blocks[index] = frequency
     is_cold[index] = is_unlikely
-    mut flow.leave_block(loops, edges[block], likelihoods, ends, block, frequency, is_cold: is_unlikely, mut open)
+    let branch_probability = branch_probabilities.get(index).unwrap_or(0.5)
+    mut flow.leave_block(loops, edges[block], likelihoods, ends, block, frequency, is_cold: is_unlikely, branch_probability, mut open)
   }
   while mut open.try_pop() is Some(left)
     invariant of_blocks.length() == count && is_cold.length() == count && flow.of_edges.length() == count
@@ -498,7 +519,7 @@ fn Frequencies.total_of(self, self_calls: List[UInt64]) -> Float64
 
 fn measure_recursion(
   successors: tables.Rows[ssa.Block, UInt64], loops: loop_nests.LoopNest, dominators: dominance.Dominators,
-  stated: own List[Likelihood], self_calls: List[UInt64],
+  stated: own List[Likelihood], self_calls: List[UInt64], branch_probabilities: List[Float64],
 ) -> Frequencies
   requires dominators.block_count() == successors.length()
   requires stated.length() == successors.length() && loops.block_count() == successors.length()
@@ -510,11 +531,15 @@ fn measure_recursion(
   let likelihoods = spread_likelihoods(successors, loops, own stated)
   let ends = count_ends(successors, edges, entries, loops, dominators, likelihoods)
   if !loops.has_loops() {
-    return measure_flow(edges, loops, order: [], likelihoods, ends, Repetition(is_recursive: [], iterations: iterations_per_entry))
+    return measure_flow(
+      edges, loops, order: [], likelihoods, ends, branch_probabilities, Repetition(is_recursive: [], iterations: iterations_per_entry),
+    )
   }
   let is_recursive = find_recursive_loops(loops, self_calls)
   let order = loops.list_loops_together()
-  let measure = fn(iterations: UInt64) { measure_flow(edges, loops, order, likelihoods, ends, Repetition(is_recursive: copy is_recursive, iterations)) }
+  let measure = fn(iterations: UInt64) {
+    measure_flow(edges, loops, order, likelihoods, ends, branch_probabilities, Repetition(is_recursive: copy is_recursive, iterations))
+  }
   var known = measure(iterations_per_entry)
   if !is_recursive.contains(true) || known.total_of(self_calls) <= greatest_self_calls_per_invocation { return own known }
   known = measure(1)
@@ -566,10 +591,90 @@ fn list_statements(function: ssa.Function, own_symbol: symbol.Symbol) -> Stateme
   Statements(own likelihoods, own self_calls)
 }
 
+fn combine_probabilities(first: Float64, second: Float64) -> Float64
+  cost time O(1)
+  cost allocations == 0
+{
+  if first == 0.5 { return second }
+  if second == 0.5 { return first }
+  let taken = first * second
+  let untaken = (1.0 - first) * (1.0 - second)
+  let total = taken + untaken
+  if total == 0.0 { 0.5 } else { taken / total }
+}
+
+fn predict_condition(nodes: tables.Table[ssa.Node, ssa.Node], condition: tables.Id[ssa.Node]) -> Float64
+  cost allocations == 0
+{
+  if !nodes.has(condition) { return 0.5 }
+  let node = nodes.at(condition)
+  match node.operator {
+    Compare(comparison: OfPointers(is_equal)) => {
+      let compares_null =
+        operators.constant_operand(nodes, node.operands, position: 0) == Some(0)
+          || operators.constant_operand(nodes, node.operands, position: 1) == Some(0)
+      if !compares_null { 0.5 } else if is_equal { pointer_null_probability } else { 1.0 - pointer_null_probability }
+    }
+    Compare(comparison: OfFloats(comparison: Equal, ..)) => float_equal_probability
+    Compare(comparison: OfFloats(comparison: NotEqual, ..)) => 1.0 - float_equal_probability
+    _ => 0.5
+  }
+}
+
+fn count_predecessors(successors: tables.Rows[ssa.Block, UInt64]) -> List[UInt64]
+  ensures result.length() == successors.length()
+{
+  var predecessors: List[UInt64] = List.filled(0, successors.length())
+  for index in 0..successors.length()
+    invariant predecessors.length() == successors.length()
+  {
+    for target in successors[tables.Id(index)]
+      invariant predecessors.length() == successors.length()
+    {
+      if target < predecessors.length() { predecessors[target] = integers.wrapping_add(predecessors[target], 1) }
+    }
+  }
+  own predecessors
+}
+
+fn is_immediate_return(blocks: tables.Table[ssa.Block, ssa.Block], predecessors: List[UInt64], target: tables.Id[ssa.Block]) -> Bool
+  cost allocations == 0
+{
+  if !blocks.has(target) { return false }
+  let block = blocks.at(target)
+  block.effects.is_empty() && block.exit.kind is Return && predecessors.get(target.index) == Some(1)
+}
+
+fn list_branch_probabilities(function: ssa.Function, successors: tables.Rows[ssa.Block, UInt64]) -> List[Float64]
+  requires successors.length() == function.blocks().length()
+  ensures result.length() == function.blocks().length()
+{
+  let blocks = function.blocks()
+  let nodes = function.nodes()
+  let predecessors = count_predecessors(successors)
+  var probabilities: List[Float64] = List.with_capacity(blocks.length())
+  for block in blocks.entries()
+    invariant probabilities.length() == visited.length()
+  {
+    let probability = if block.exit.kind is Branch && block.exit.operands.length() == 1 && block.exit.edges.length() == 2 {
+      let condition = predict_condition(nodes, block.exit.operands[0])
+      let first_returns = is_immediate_return(blocks, predecessors, block.exit.edges[0].target)
+      let second_returns = is_immediate_return(blocks, predecessors, block.exit.edges[1].target)
+      let guard = if first_returns == second_returns { 0.5 } else if first_returns { early_return_probability } else { 1.0 - early_return_probability }
+      combine_probabilities(condition, guard)
+    } else {
+      0.5
+    }
+    mut probabilities.push(probability)
+  }
+  own probabilities
+}
+
 public fn measure_blocks(function: ssa.Function, own_symbol: symbol.Symbol) -> Frequencies
   ensures result.block_count() == function.blocks().length()
 {
   let flow = function.flow()
   let (likelihoods, self_calls) = own list_statements(function, own_symbol)
-  measure_recursion(flow.successors(), flow.loops(), flow.dominators(), stated: own likelihoods, self_calls)
+  let branch_probabilities = list_branch_probabilities(function, flow.successors())
+  measure_recursion(flow.successors(), flow.loops(), flow.dominators(), stated: own likelihoods, self_calls, branch_probabilities)
 }
