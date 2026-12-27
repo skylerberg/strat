@@ -254,7 +254,7 @@ copies and exclusive borrows distinct.
 The [shared classifier](type_properties/root.strat) already implements
 `read_effect`. Reading a mutable borrow reborrows it. Reading a view
 copies the view and preserves its dependencies. Reading a plain value
-without an array copies it. Other reads borrow storage. Applying the
+copies it. Other reads borrow storage. Applying the
 rule to a result type can give the wrong answer. Reading a list can
 produce a view, but reading that view copies the view.
 
