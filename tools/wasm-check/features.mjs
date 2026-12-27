@@ -1,4 +1,5 @@
 export const featureSource = `
+use standard.browser.usb
 use standard.browser.webgpu
 use standard.browser.webgl
 use standard.browser.canvas
@@ -386,5 +387,32 @@ public fn gpu_buffers(code: String) -> Bool can browser.request_gpu, browser.gpu
   let released = browser.gpu_submit(device, [webgpu.Command.Release(resource)])
   browser.close_gpu(device).is_ok() && bytes == Ok([14, 0, 0, 0]) && label == Ok("counter") && released == Ok(webgpu.Status.Complete)
 }
+
+public fn usb_test() -> Bool can browser.usb_devices, browser.usb_descriptor, browser.open_usb, browser.configure_usb,
+  browser.claim_usb, browser.alternate_usb, browser.control_in, browser.control_out, browser.transfer_in,
+  browser.transfer_out, browser.isochronous_in, browser.isochronous_out, browser.clear_usb_halt,
+  browser.release_usb, browser.close_usb, browser.close_device, panic {
+  let devices = browser.usb_devices().expect("devices")
+  let Some(device) = devices.first() else { return false }
+  browser.open_usb(device).expect("open")
+  browser.configure_usb(device, 1).expect("configure")
+  browser.claim_usb(device, 2).expect("claim")
+  browser.alternate_usb(device, 2, 3).expect("alternate")
+  let info = browser.usb_descriptor(device).expect("descriptor")
+  if info.vendor != 4660 || info.configuration != Some(1) || info.serial != None { return false }
+  let setup = usb.Setup(request_type: usb.RequestType.Vendor, recipient: usb.Recipient.Interface, request: 7, value: 1, index: 2)
+  let incoming = browser.control_in(device, setup, 2).expect("control input")
+  if incoming.data != Some([4, 5]) || incoming.status != usb.Status.Ok { return false }
+  if !(browser.control_out(device, setup, [42]) is Ok(sent) && sent.written == 1) { return false }
+  if !(browser.transfer_in(device, 3, 8) is Ok(stalled) && stalled.status == usb.Status.Stall && stalled.data == None) { return false }
+  browser.clear_usb_halt(device, usb.Direction.In, 3).expect("halt")
+  if !(browser.transfer_out(device, 3, [7]) is Ok(sent) && sent.written == 1) { return false }
+  let input = browser.isochronous_in(device, 1, [2, 1]).expect("packets")
+  let output = browser.isochronous_out(device, 1, [1, 2, 3], [2, 1]).expect("output")
+  if input.data != Some([4, 5]) || input.packets.length() != 2 || input.packets[1].status != usb.Status.Babble { return false }
+  if output.length() != 2 || output[0].written != 2 || output[1].status != usb.Status.Stall { return false }
+  if !(browser.isochronous_out(device, 1, [1], [2]) is Err(Invalid)) { return false }
+  browser.release_usb(device, 2).is_ok() && browser.close_usb(device).is_ok() && browser.close_device(device).is_ok()
+}
 `
-export const featureExports = ['gpu_buffers', 'buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['usb_test', 'gpu_buffers', 'buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

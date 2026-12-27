@@ -58,6 +58,7 @@ fn describe(change: browser.Observation) -> String {
     Page(event) => copy event.name
     Position(_) | Sensor(_) => "sensor"
     Performance(_) => "timing"
+    Usb(connected: _, descriptor: _) => "usb"
     Mutations(records) => {
       var names = ""
       for record in records {

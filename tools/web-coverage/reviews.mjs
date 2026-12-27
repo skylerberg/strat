@@ -66,11 +66,6 @@ partial('WebTransport', 'constructor ready', 'open_transport', 'Opening awaits r
 partial('WebTransport', 'createBidirectionalStream', 'transport_stream', 'Outgoing streams with default options.')
 partial('WebTransportBidirectionalStream', 'readable writable', 'transport_stream', 'Adapted to a body and destination with bounded transfers.')
 
-partial('USB', 'requestDevice', 'request_usb', 'A single vendor and product pair.')
-partial('USBDevice', 'open selectConfiguration claimInterface', 'request_usb', 'One combined request, open and claim operation.')
-partial('USBDevice', 'transferIn', 'usb_read', 'Bounded input. Non-success statuses collapse to Unavailable.')
-partial('USBDevice', 'transferOut', 'usb_write', 'Bounded output. Non-success statuses collapse to Unavailable.')
-partial('USBDevice', 'close', 'close_device', 'Initiates close and releases the handle without reporting close errors.')
 
 {
   const reason = "The managed pipeline API has no public operation for this member."
@@ -122,12 +117,8 @@ partial('USBDevice', 'close', 'close_device', 'Initiates close and releases the 
 }
 
 {
-  const reason = "The USB provider selects and claims one interface and transfers bytes through endpoints."
-  missing('USB', 'onconnect ondisconnect getDevices @connect @disconnect', reason)
-  missing('USBDevice', 'usbVersionMajor usbVersionMinor usbVersionSubminor deviceClass deviceSubclass deviceProtocol vendorId', reason)
-  missing('USBDevice', 'productId deviceVersionMajor deviceVersionMinor deviceVersionSubminor manufacturerName productName', reason)
-  missing('USBDevice', 'serialNumber configuration configurations opened forget releaseInterface selectAlternateInterface', reason)
-  missing('USBDevice', 'controlTransferIn controlTransferOut clearHalt isochronousTransferIn isochronousTransferOut reset', reason)
+  const reason = "Connection events use subscriptions. Handler attributes are not writable."
+  missing('USB', 'onconnect ondisconnect', reason)
 }
 partial('WebTransport', 'incomingBidirectionalStreams', 'accept_stream', 'Pull one incoming stream at a time through managed reader and destination handles.')
 partial('WebTransport', 'createUnidirectionalStream', 'create_sender', 'Creates a writable stream with default send options.')
@@ -268,3 +259,24 @@ partial('GPUCanvasContext', 'getCurrentTexture', 'gpu_submit', 'Canvas draw targ
 bound('GPUCanvasContext', 'unconfigure', 'gpu_unconfigure', 'Release a managed surface configuration.')
 partial('GPUCanvasContext', 'getConfiguration', 'gpu_configuration', 'Snapshot of scalar configuration fields.')
 partial('GPUObjectBase', 'label', 'gpu_label', 'Labels on managed resources. Set with the Label command.')
+partial('USB', 'getDevices', 'usb_devices', 'Returns bounded instance handles for already authorized devices.')
+partial('USB', 'requestDevice', 'choose_usb', 'Includes and excludes by typed filters. Up to 64 filters per list.')
+partial('USB', '@connect @disconnect', 'watch_usb', 'Connection and disconnection notifications carry descriptor snapshots.')
+bound('USBDevice', 'usbVersionMajor usbVersionMinor usbVersionSubminor deviceClass deviceSubclass deviceProtocol', 'usb_descriptor', 'Descriptor fields preserve the browser values.')
+bound('USBDevice', 'vendorId productId deviceVersionMajor deviceVersionMinor deviceVersionSubminor manufacturerName productName serialNumber opened', 'usb_descriptor', 'IDs, versions, optional strings and open state.')
+partial('USBDevice', 'configuration configurations', 'usb_descriptor', 'Active configuration value and a snapshot of interfaces, alternates and endpoints.')
+bound('USBDevice', 'open', 'open_usb', 'Open the underlying device.')
+bound('USBDevice', 'close', 'close_usb', 'Wait for device close. The separate instance handle can be released afterwards.')
+bound('USBDevice', 'forget', 'forget_usb', 'Ask the browser to revoke the grant.')
+bound('USBDevice', 'selectConfiguration', 'configure_usb', 'Select configuration by value.')
+bound('USBDevice', 'claimInterface', 'claim_usb', 'Claim an interface by number.')
+bound('USBDevice', 'releaseInterface', 'release_usb', 'Release an interface by number.')
+bound('USBDevice', 'selectAlternateInterface', 'alternate_usb', 'Select alternate setting.')
+bound('USBDevice', 'controlTransferIn', 'control_in', 'Return status and optional response bytes.')
+bound('USBDevice', 'controlTransferOut', 'control_out', 'Typed setup packet and byte list, including empty transfers.')
+bound('USBDevice', 'clearHalt', 'clear_usb_halt', 'Clear the requested endpoint direction.')
+partial('USBDevice', 'transferIn', 'transfer_in', 'Return transfer status and optional bytes up to 1 MiB.')
+partial('USBDevice', 'transferOut', 'transfer_out', 'Return transfer status and count up to 1 MiB.')
+partial('USBDevice', 'isochronousTransferIn', 'isochronous_in', 'Up to 1024 packets and 1 MiB per batch. Preserves individual status.')
+partial('USBDevice', 'isochronousTransferOut', 'isochronous_out', 'Up to 1024 packets and 1 MiB per batch. Preserves written counts.')
+bound('USBDevice', 'reset', 'reset_usb', 'Reset the opened device.')
