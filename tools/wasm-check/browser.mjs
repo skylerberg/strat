@@ -31,6 +31,23 @@ public fn before_panic() can console.print, panic {
 }
 public fn mutable(value: mut UInt32) { value = 1 }
 public fn generic[T](value: T) {}
+public fn single(x: Float32) -> Float32 { x }
+public fn double(x: Float64) -> Float64 { x }
+
+foreign nonblocking fn sample_float(x: Float32) -> Float32 from "strat_application"
+  can system.foreign_io
+foreign nonblocking fn sample_double(x: Float64) -> Float64 from "strat_application"
+  can system.foreign_io
+foreign nonblocking fn sample_flag(x: Bool) -> Bool from "strat_application"
+  can system.foreign_io
+foreign nonblocking fn small(x: Int8, y: UInt8, z: Int16, w: UInt16) -> Int8 from "strat_application"
+  can system.foreign_io
+
+public fn round_single(x: Float32) -> Float32 can system.foreign_io { sample_float(x) }
+public fn round_double(x: Float64) -> Float64 can system.foreign_io { sample_double(x) }
+public fn flag(x: Bool) -> Bool can system.foreign_io { sample_flag(x) }
+public fn narrow() -> Bool can system.foreign_io { small(-128, 255, -32768, 65535) == -1 }
+
 public fn identity(x: UInt32) -> UInt32 { x }
 public fn negative(x: Int8) -> Bool { x == -1 }
 public fn wide(x: UInt64) -> UInt64 { x }
@@ -192,6 +209,7 @@ const page = `<script type="module">
 try {
   const { instantiate } = await import('./app.mjs')
   const image = await instantiate(await fetch('./app.wasm'))
+  if (!Object.is(image.single(-0), -0) || !Number.isNaN(image.double(NaN))) throw new Error('Float conversion')
   const first = image.invert(new Uint8Array([0, 128, 255]))
   const second = image.invert(new Uint8Array([254]))
   const fallback = await instantiate(await fetch('./fallback.wasm'))
@@ -283,7 +301,35 @@ try {
   assert.deepEqual(Object.keys(api), ['identity'])
   assert.equal(api.identity(1), 1)
   assert.equal(api.identity(2), 2)
-  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'choose', 'before_panic'])
+  select(['single', 'double', 'round_single', 'round_double', 'flag', 'narrow'])
+  const scalars = compile()
+  const scalarLoader = await import(loader + '?scalars')
+  const callbacks = {
+    sample_float: value => value,
+    sample_double: value => value,
+    sample_flag: value => !value,
+    small(...args) {
+      assert.deepEqual(args, [-128, 255, -32768, 65535])
+      return -1
+    },
+  }
+  const numbers = await scalarLoader.instantiate(scalars, callbacks)
+  for (const value of [-0, Infinity, -Infinity, NaN, 2 ** -149, -(2 ** -150), 3.4028234663852886e38,
+    1 + 2 ** -24, 1 + 3 * 2 ** -24, Number.MAX_VALUE]) {
+    assert.equal(numbers.single(value), Math.fround(value))
+    assert.equal(numbers.round_single(value), Math.fround(value))
+    assert.equal(numbers.double(value), value)
+    assert.equal(numbers.round_double(value), value)
+  }
+  assert.throws(() => numbers.single('1'), TypeError)
+  assert.throws(() => numbers.double(1n), TypeError)
+  assert.throws(() => numbers.flag(1), TypeError)
+  assert.equal(numbers.flag(false), true)
+  assert.equal(numbers.narrow(), true)
+  const invalidFloat = await scalarLoader.instantiate(scalars, { ...callbacks, sample_float: () => null })
+  assert.throws(() => invalidFloat.round_single(1), TypeError)
+  assert.throws(() => invalidFloat.double(1), /Failed Strat instance/)
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic'])
   const module = compile()
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
@@ -351,6 +397,7 @@ try {
   writeFileSync(file('consumer.mts'), `
     import { instantiate } from './app.mjs'
     const api = await instantiate(new ArrayBuffer(0))
+    const real: number = api.single(api.double(1.25))
     const bytes: Uint8Array = api.invert(new Uint8Array())
     const word: bigint = api.wide(3n)
   `)

@@ -106,6 +106,11 @@ values. Use `bigint` for 64-bit integers, `number` for narrower integers,
 `boolean` for `Bool`, `string` for `String` and `Uint8Array` for
 `List[UInt8]`. A `Unit` result returns `undefined`.
 
+`Float32` and `Float64` use JavaScript `number`. Both accept signed zero,
+infinities and NaNs. The boundary rounds `Float32` to binary32 with ties
+to even. Overflow can produce infinity and underflow can produce signed
+zero. Use integer bits if the application must preserve a NaN payload.
+
 A call that can suspend returns a Promise. Such modules require WebAssembly
 JavaScript Promise Integration (JSPI). The factory checks for JSPI before
 initialization. A busy instance rejects another call, including one from
@@ -131,7 +136,7 @@ simultaneously suspended branches in a large fan-out. Use
 To call JavaScript, declare a nonblocking foreign function from
 `"strat_application"` in a package with a `[foreign]` table. Declare
 `can system.foreign_io` unconditionally. The function can take read-only
-byte lists and 32-bit or 64-bit integers and return one such integer or
+byte lists, booleans, integers and floats and return a scalar or
 `Unit`. The loader copies list arguments and validates integer results.
 Application imports must complete synchronously and cannot declare
 postconditions. Encapsulate the call in a capability provider to substitute
