@@ -56,6 +56,7 @@ fn describe(change: browser.Observation) -> String {
       if node == observed && intersecting && ratio > 0.0 && bounds.height == 32.0 && root_bounds is Some(_) { "visible" } else { "hidden" }
     }
     Page(event) => copy event.name
+    Position(_) | Sensor(_) => "sensor"
     Mutations(records) => {
       var names = ""
       for record in records {
