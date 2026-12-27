@@ -2,11 +2,13 @@ use standard.collections
 use standard.intrinsic
 use standard.numbers.integers
 use standard.system
+use standard.system.calls
 use standard.system.clock
 use standard.system.environment
 use standard.system.errors
 use standard.system.events
 use standard.system.memory
+use standard.system.processes
 use standard.system.threads
 use standard.tasks
 
@@ -82,14 +84,6 @@ fn Mutex.position(self) -> UInt64
   ensures result < mutex_count
 {
   intrinsic.discriminant(self)
-}
-
-type ThreadRole = Worker | Monitor | Poller
-
-fn ThreadRole.start(self) -> Bool
-  can system.foreign_io
-{
-  start_thread(intrinsic.discriminant(self))
 }
 
 type WaitSlotWord =
@@ -289,28 +283,10 @@ foreign nonblocking fn install_hooks(
 )
   can system.foreign_io
 
-foreign nonblocking fn install_waiter(
-  waiter: (fn(Int32, UInt64, Bool, UInt64, Bool, UInt64) -> Int32 can system.foreign_io),
-)
+foreign nonblocking fn start_thread(body: (fn() can system.foreign_io, run_forever)) -> Bool
   can system.foreign_io
 
-foreign nonblocking fn call_descriptor_waiter(
-  descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, has_limit: Bool, limit: UInt64,
-) -> Int32
-  can system.foreign_io
-
-foreign nonblocking fn install_threads(
-  worker: (fn() can system.foreign_io, run_forever),
-  monitor: (fn() can system.foreign_io, run_forever),
-  poller: (fn() can system.foreign_io, run_forever),
-)
-  can system.foreign_io
-
-foreign nonblocking fn start_thread(role: UInt64) -> Bool
-  requires role < 3
-  can system.foreign_io
-
-foreign nonblocking fn enter_thread()
+foreign nonblocking fn enter_thread() = "strat_runtime_enter_thread"
   can system.foreign_io
 
 foreign nonblocking fn is_testing() -> Bool = "strat_runtime_is_testing"
@@ -319,7 +295,7 @@ foreign nonblocking fn is_testing() -> Bool = "strat_runtime_is_testing"
 foreign nonblocking fn handle_interrupts() -> Bool
   can system.foreign_io
 
-foreign nonblocking fn open_signal_pipe() -> Int32
+foreign nonblocking fn install_signal_pipe(reader: Int32, writer: Int32)
   can system.foreign_io
 
 foreign nonblocking fn handle_signals(wanted: UInt64, pending: UInt64) -> UInt64
@@ -457,7 +433,7 @@ fn ensure_monitor()
   can system.foreign_io
 {
   start_once(scheduler_word(SchedulerWord.MonitorStarted), fn() {
-    if !handle_interrupts() || !ThreadRole.Monitor.start() {
+    if !handle_interrupts() || !start_thread(monitor) {
       intrinsic.out_of_memory("cannot start the scheduler monitor")
     }
   })
@@ -664,7 +640,7 @@ fn supply_worker()
   if intrinsic.atomic_load(scheduler_word(SchedulerWord.WaitingThreads)) != 0 {
     threads.signal(Mutex.Pool.condition())
   } else if thread_count < count_workers() + maximum_spare_threads {
-    if ThreadRole.Worker.start() {
+    if start_thread(worker) {
       increment(scheduler_word(SchedulerWord.StartedThreads))
     } else if thread_count == 1 {
       intrinsic.out_of_memory("cannot start a spare worker")
@@ -820,8 +796,6 @@ fn install()
     threads.prepare_condition(locate_condition(position))
   }
   store(scheduler_word(SchedulerWord.CallerKey), threads.create_key())
-  install_waiter(wait_in_task_for_descriptor)
-  install_threads(worker, monitor, poller)
   install_hooks(finish: finish_task, begin: blocking_begin, end: blocking_end, finish_root: finish_root)
 }
 
@@ -878,7 +852,7 @@ fn ensure_pool()
     let requested = worker_limit()
     Mutex.Pool.acquire()
     for index: UInt64 in 1..maximum_workers {
-      if index >= requested || !ThreadRole.Worker.start() {
+      if index >= requested || !start_thread(worker) {
         break
       }
       increment(scheduler_word(SchedulerWord.StartedWorkers))
@@ -1446,23 +1420,10 @@ fn ensure_poller()
       intrinsic.out_of_memory("cannot open the event poller")
     }
     store(scheduler_word(SchedulerWord.PollerDescriptors), opened.pack())
-    if !ThreadRole.Poller.start() {
+    if !start_thread(poller) {
       intrinsic.out_of_memory("cannot start the event poller")
     }
   })
-}
-
-fn wait_in_task_for_descriptor(
-  descriptor: Int32, key: UInt64, writing: Bool, ticket: UInt64, has_limit: Bool, limit: UInt64,
-) -> Int32
-  can system.foreign_io
-{
-  if !register_descriptor(descriptor, key, writing) {
-    return unregistered
-  }
-  let awaited = if writing { key | 1 } else { key }
-  let timeout = if has_limit { Some(limit) } else { None }
-  wait_as(current_task(), awaited, ticket, cancellable: true, timeout: timeout)
 }
 
 internal fn await_descriptor(
@@ -1470,13 +1431,10 @@ internal fn await_descriptor(
 ) -> Option[Bool]
   can system.foreign_io
 {
-  if current_task().is_absent() {
-    return None
-  }
-  let outcome = call_descriptor_waiter(
-    descriptor, key, writing, ticket, has_limit: limit is Some(_), limit: limit.unwrap_or(0),
-  )
-  if outcome == unregistered { None } else { Some(outcome == timed_out) }
+  let task = current_task()
+  if task.is_absent() || !register_descriptor(descriptor, key, writing) { return None }
+  let awaited = if writing { key | 1 } else { key }
+  Some(wait_as(task, awaited, ticket, cancellable: true, timeout: limit) == timed_out)
 }
 
 internal fn register_descriptor(descriptor: Int32, key: UInt64, writing: Bool) -> Bool
@@ -1489,16 +1447,21 @@ internal fn register_descriptor(descriptor: Int32, key: UInt64, writing: Bool) -
   shared_poller().watch(descriptor, key, is_shared: is_shared_key(key), is_writing: writing)
 }
 
-let unregistered: Int32 = 2
-
 internal fn install_signals(wanted: UInt64) -> UInt64
   can system.foreign_io
 {
   let _ = enter_scheduler()
   ensure_poller()
   start_once(scheduler_word(SchedulerWord.SignalsStarted), fn() {
-    let reader = open_signal_pipe()
-    if reader < 0 || !shared_poller().watch(reader, key: signal_key, is_shared: false, is_writing: false) {
+    let Ok((reading, writing)) = own processes.open_pipe() else {
+      intrinsic.out_of_memory("cannot open the signal pipe")
+    }
+    let reader = calls.number_of(reading)
+    if calls.without_blocking(reader) is Err(_) || calls.without_blocking(calls.number_of(writing)) is Err(_) {
+      intrinsic.out_of_memory("cannot make the signal pipe nonblocking")
+    }
+    install_signal_pipe(intrinsic.descriptor_into_number(own reading), intrinsic.descriptor_into_number(own writing))
+    if !shared_poller().watch(reader, key: signal_key, is_shared: false, is_writing: false) {
       intrinsic.out_of_memory("cannot receive signals")
     }
   })

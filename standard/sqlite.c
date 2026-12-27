@@ -201,29 +201,22 @@ static int authorize(void *is_memory, int action, const char *first, const char 
   return SQLITE_OK;
 }
 
-static sqlite3 *configure(sqlite3 *connection, int *code, bool is_memory, bool is_restricted) {
-  if (*code == SQLITE_OK && is_memory) {
-    *code = sqlite3_exec(connection, "PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;", NULL, NULL, NULL);
-  }
-  if (*code == SQLITE_OK && is_restricted) *code = sqlite3_set_authorizer(connection, authorize, is_memory ? connection : NULL);
-  if (*code == SQLITE_OK) *code = sqlite3_create_module(connection, "strat_rows", &rows_module, NULL);
-  if (*code == SQLITE_OK) return connection;
-  sqlite3_close_v2(connection);
-  return NULL;
+sqlite3 *open_connection(const char *path, int32_t flags, int32_t *code) {
+  sqlite3 *connection = NULL;
+  *code = sqlite3_open_v2(path, &connection, flags, NULL);
+  return connection;
 }
 
-sqlite3 *open_file(const char *path, bool is_read_only, int32_t *code) {
-  sqlite3 *connection = NULL;
-  int flags = is_read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-  *code = sqlite3_open_v2(path, &connection, flags | SQLITE_OPEN_FULLMUTEX, NULL);
-  return configure(connection, code, false, is_read_only);
+int32_t execute_settings(sqlite3 *connection, const char *sql) {
+  return sqlite3_exec(connection, sql, NULL, NULL, NULL);
 }
 
-sqlite3 *open_memory(int32_t *code) {
-  sqlite3 *connection = NULL;
-  int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_FULLMUTEX;
-  *code = sqlite3_open_v2(":memory:", &connection, flags, NULL);
-  return configure(connection, code, true, true);
+int32_t restrict_connection(sqlite3 *connection, bool is_memory) {
+  return sqlite3_set_authorizer(connection, authorize, is_memory ? connection : NULL);
+}
+
+int32_t register_rows(sqlite3 *connection) {
+  return sqlite3_create_module(connection, "strat_rows", &rows_module, NULL);
 }
 
 sqlite3_stmt *prepare(sqlite3 *connection, strat_uint8_list sql, uint64_t *consumed, int32_t *code) {

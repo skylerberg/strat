@@ -51,13 +51,16 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 ### Setup and commands
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
-and ARM64) and macOS (ARM64). It requires a C compiler for foreign code (`clang`
-or `cc`, override with `STRAT_CC`) and Z3 5.3.3 (`z3`, override with `STRAT_Z3`)
-on `PATH`. A program for Linux needs glibc 2.34 or later; systems with musl, such
-as Alpine, are not supported.
-The standard library still has C behind printing, files, and tasks, so a program
-that uses them needs a C compiler, and so does `strat test`. A program that only
-computes does not.
+and ARM64) and macOS (ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
+override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
+Systems with musl, such as Alpine, are unsupported.
+
+A release includes the native code of the standard library and test runner.
+Programs using these on the release target need no C compiler.
+`standard.sqlite` uses the system SQLite shared library. Packages that supply
+C code or bind C headers require `clang` or `cc` on `PATH` (override with
+`STRAT_CC`).
+
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
@@ -2982,8 +2985,9 @@ tests that reach its module again.
   lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
   (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
-  `linux-arm64`, or `macos-arm64`. For foreign code, which the standard
-  library has too, the C compiler must be `clang`, and `STRAT_CFLAGS` must
+  `linux-arm64`, or `macos-arm64`. When the target lacks a native archive,
+  building the C bindings of the standard library requires `clang`. Set
+  `STRAT_CFLAGS` to
   name the target's headers and libraries, with `-isysroot` for macOS or
   `--sysroot` for Linux.
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, and `STRAT_Z3`
