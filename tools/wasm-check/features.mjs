@@ -1,4 +1,5 @@
 export const featureSource = `
+use standard.browser.webgl
 use standard.browser.canvas
 use standard.browser
 use standard.tasks
@@ -340,5 +341,24 @@ public fn negotiate() -> Bool can browser.open_peer, browser.close_peer, browser
     info.label == "local" && tracks.first() is Some(track) && track.index == index &&
     !stats.is_empty() && description is Some(value) && value.kind == "offer"
 }
+
+public fn buffers_test() -> Bool can browser.hydrate, browser.render_gl, browser.gl_query, browser.unmount, panic {
+  let id = browser.NodeId(1)
+  let version = webgl.Version.WebGL2
+  browser.hydrate([browser.Binding(id, path: [0], expected: "canvas")]).expect("canvas")
+  let buffer = webgl.Buffer(8)
+  let target: UInt32 = 34962
+  let batch = [
+    webgl.Command.Apply(webgl.Action.CreateBuffer(id: buffer)),
+    webgl.Command.Apply(webgl.Action.BindBuffer(target, value: Some(buffer))),
+    webgl.Command.Apply(webgl.Action.Allocate(target, size: 4, usage: 35044)),
+    webgl.Command.Apply(webgl.Action.BufferSubData(target, offset: 1, data: [42, 1])),
+  ]
+  if browser.render_gl(id, version, batch) != Ok(webgl.Status.Complete) { return false }
+  let read = browser.gl_query(id, version, webgl.Inspection.GetBufferSubData(target, offset: 0, size: 4))
+  if browser.render_gl(id, version, [webgl.Command.DeleteBuffer(buffer)]) != Ok(webgl.Status.Complete) { return false }
+  let exists = browser.gl_query(id, version, webgl.Inspection.IsBuffer(buffer))
+  browser.unmount().is_ok() && read == Ok(webgl.Value.Bytes([0, 42, 1, 0])) && exists == Ok(webgl.Value.Boolean(false))
+}
 `
-export const featureExports = ['negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

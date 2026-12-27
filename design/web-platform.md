@@ -32,13 +32,13 @@ They are not a platform-wide conformance score.
 | Selected declarations | Bound | Partial | Missing |
 |---|---:|---:|---:|
 | WebGPU | 1 | 5 | 37 |
-| WebGL 1 and 2 | 1 | 50 | 199 |
+| WebGL 1 and 2 | 47 | 203 | 0 |
 | WebRTC | 27 | 36 | 30 |
 | WebCodecs | 31 | 25 | 6 |
 | Web Audio | 10 | 49 | 11 |
 | WebTransport | 3 | 13 | 6 |
 | WebUSB | 0 | 7 | 31 |
-| **Total** | **73** | **185** | **320** |
+| **Total** | **119** | **338** | **121** |
 
 ### Implementation sequence
 
@@ -172,3 +172,9 @@ Check the configuration before opening a codec. Submit frames or encoded packets
 Poll a peer once before negotiating to subscribe to events. `begin_description` returns local SDP without waiting for ICE gathering. Exchange candidate snapshots separately with `add_candidate`. An absent candidate signals the end of gathering. Choose `local_description` instead for complete SDP. Inspect the current and pending descriptions, state, transceiver directions and track IDs. Transceiver indexes belong to one peer and survive changes to the ordering of its transceivers.
 
 Use `create_channel` for in-band negotiation. The receiving peer must subscribe before the remote channel arrives. Set the low-water threshold to receive buffer notifications. The event queue is bounded, so close and rebuild a peer after overflow. Statistics expose individual report IDs, timestamps, types and JSON payloads. Treat SDP, candidates and diagnostics as sensitive.
+
+## WebGL inspection and state
+
+Use `webgl.Command.Apply` for lower-level state changes inside an existing command batch. `gl_query` accepts a typed inspection and returns a tagged value. `Constant` resolves a WebGL enum name to its numeric value. Resource IDs live in separate tables per kind and canvas. Explicit creation rejects duplicate IDs. Managed handles support buffers, shaders, programs, textures, framebuffers, renderbuffers, vertex arrays, transform feedback, samplers, queries and fences.
+
+Use independent shader creation and linking for pre-link attribute bindings and transform feedback. The original Link helper still manages its own shaders. Typed byte uploads do not cover all pixel source overloads. Querying an extension enables it and reports availability. Extension-specific methods need their own bindings.
