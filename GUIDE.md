@@ -52,10 +52,16 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 ### Setup and commands
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
-and ARM64) and macOS (ARM64). It requires Z3 5.3.3 (`z3`, override with
-`STRAT_Z3`) on `PATH`, and a C compiler (`clang` or `cc`, override with
-`STRAT_CC`) for `strat test`, foreign code, and programs that use I/O or tasks.
-Linux binaries require glibc 2.34 or later.
+and ARM64) and macOS (ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
+override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
+Systems with musl, such as Alpine, are unsupported.
+
+A release includes the native code of the standard library and test runner.
+Programs using these on the release target need no C compiler.
+`standard.sqlite` uses the system SQLite shared library. Packages that supply
+C code or bind C headers require `clang` or `cc` on `PATH` (override with
+`STRAT_CC`).
+
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
@@ -864,10 +870,22 @@ A temporary list lives until the loop exits, and a view into its storage cannot
 escape the loop. Use `for item in own (source.items())` when consuming a method
 result so `own` applies to the result rather than the receiver.
 
+A transformation that can reuse its input storage should take `own self`.
+For example, `sorted` and `sorted_unique` consume the list and allocate
+nothing. Chain them directly on a temporary, as in
+`names.map(fn(name) { name.length() }).sorted()`. Use `own numbers.sorted()`
+to consume a named list, `(copy numbers).sorted()` to preserve the original,
+or `mut numbers.sort()` to sort in place.
+
 `List` provides `map`, `filter`, `filter_map`, `flat_map`, `fold`, `find`,
 `any`, and `all`. A callback passed to `map`/`filter` knows only that its
 argument is an element of the collection (unless caller `requires` bounds
 every element).
+
+`filter` consumes the list and retains elements in order. Only the predicate
+can allocate. Use `mut items.retain(predicate)` to update a binding. To keep
+the input and copy only matching elements, use
+`items.filter_map(fn(item) { if predicate(item) { Some(copy item) } else { None } })`.
 
 ```strat
 fn longest(names: own List[String]) -> Option[String] {
@@ -890,8 +908,8 @@ test "lists" {
   mut numbers.push(1)
   mut numbers.insert_at(0, item: 9)
   assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == 1
-  assert numbers.sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
-  assert [1, 2, 3, 4].filter(fn(n) { n % 2 == 0 }) == [2, 4]
+  assert (copy numbers).sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
+  assert (own numbers).filter(fn(n) { n % 2 == 0 }) == [8]
   assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
   let longest_word: UInt64 = ["ab", "cde"].fold(0, combine: fn(acc, w) {
     if w.length() > acc { w.length() } else { acc }
@@ -2549,9 +2567,10 @@ export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
 - **Building for another system:** `--target` names `linux-x86_64`,
   `linux-arm64`, `macos-arm64`, `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
   or `wasm32-browser` (using `[browser]` `types`/`exports` in `strat.toml` and
-  `standard.browser.fetch`). For native foreign code, the C compiler must be
-  `clang`, and `STRAT_CFLAGS` must name the target's headers and libraries,
-  with `-isysroot` for macOS or `--sysroot` for Linux.
+  `standard.browser.fetch`). Cross-compiling C bindings requires `clang`,
+  including for the standard library when the target lacks a native archive.
+  Set `STRAT_CFLAGS` to name the target's headers and libraries with
+  `-isysroot` for macOS or `--sysroot` for Linux.
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, `STRAT_Z3`, and
   `STRAT_WASM_RUNNER` override the C compiler, foreign C flags, Z3 path, and
   WASI runner. Builds keep frame pointers and the names of functions; set the

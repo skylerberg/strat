@@ -1,7 +1,5 @@
 #include "test_runner.strat.h"
 
-#include "descriptors.h"
-
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -13,18 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-uint32_t strat_runtime_test_count(void);
-uint32_t strat_runtime_test_time_limit(void);
-uint32_t strat_runtime_test_group(uint32_t index);
 const char *strat_runtime_test_name(uint32_t index);
-uint64_t strat_runtime_live_blocks(void);
-void strat_runtime_report_tests_to(int32_t descriptor);
-
-uint32_t count_tests(void) { return strat_runtime_test_count(); }
-
-uint32_t read_time_limit(void) { return strat_runtime_test_time_limit(); }
-
-uint32_t find_test_group(uint32_t index) { return strat_runtime_test_group(index); }
 
 uint64_t measure_test_name(uint32_t index) { return strlen(strat_runtime_test_name(index)); }
 
@@ -36,29 +23,10 @@ void read_test_name(uint32_t index, strat_uint8_buffer *name) {
   name->length = length;
 }
 
-uint64_t count_live_blocks(void) { return strat_runtime_live_blocks(); }
-
-void report_tests_to(int32_t descriptor) { strat_runtime_report_tests_to(descriptor); }
-
-bool open_pipe(int32_t *reader, int32_t *writer) {
-  int ends[2];
-  if (open_private_pipe(ends) != 0) return false;
-  *reader = ends[0];
-  *writer = ends[1];
-  return true;
-}
-
 bool fill_standard_descriptors(void) {
   int descriptor;
   do descriptor = open("/dev/null", O_RDWR); while (descriptor >= 0 && descriptor <= STDERR_FILENO);
   return descriptor >= 0 && close(descriptor) == 0;
-}
-
-static int coordinator_life[2] = { -1, -1 };
-
-static bool open_coordinator_life(void) {
-  if (coordinator_life[1] >= 0) return true;
-  return open_private_pipe(coordinator_life) == 0;
 }
 
 static void *follow_coordinator(void *descriptor) {
@@ -82,10 +50,9 @@ static bool enter_own_group(void) {
   return true;
 }
 
-static bool lead_group(void) {
-  void *followed = (void *)(intptr_t)coordinator_life[0];
-  close(coordinator_life[1]);
-  coordinator_life[0] = coordinator_life[1] = -1;
+static bool lead_group(int reader, int writer) {
+  void *followed = (void *)(intptr_t)reader;
+  close(writer);
   if (!enter_own_group() || !discard_input()) return false;
   sigset_t every_signal, previous;
   sigfillset(&every_signal);
@@ -96,23 +63,12 @@ static bool lead_group(void) {
   return is_watched;
 }
 
-int32_t fork_worker(void) {
-  if (!open_coordinator_life()) return -1;
+int32_t fork_worker(int32_t reader, int32_t writer) {
   pid_t process = fork();
   if (process > 0) setpgid(process, process);
-  if (process == 0 && !lead_group()) _exit(1);
+  if (process == 0 && !lead_group(reader, writer)) _exit(1);
   return process;
 }
-
-bool redirect_output(int32_t descriptor) {
-  return dup2(descriptor, STDOUT_FILENO) >= 0 && dup2(descriptor, STDERR_FILENO) >= 0;
-}
-
-void end_process(int32_t code) { _exit(code); }
-
-void close_end(int32_t descriptor) { close(descriptor); }
-
-void kill_worker(int32_t process) { kill(-process, SIGKILL); }
 
 void end_group(int32_t process) {
   siginfo_t ended;

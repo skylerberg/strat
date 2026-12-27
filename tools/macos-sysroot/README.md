@@ -23,5 +23,7 @@ Most of the headers are under the Apple Public Source License 2.0, which
 C and the C compiler's output refer to. A build that needs another one reports
 that no library defines it: add its name to the list.
 
-The sysroot has no `sqlite3.h`, so it cannot build a program that reaches
-`standard.sqlite`.
+`usr/lib/libsqlite3.tbd` lists the SQLite symbols that `standard.sqlite`
+imports. To build these bindings, copy the portable `sqlite3.h` into a
+directory of its own and add the directory to `STRAT_CFLAGS` with `-I`.
+The release script uses the header from the Linux build host.
