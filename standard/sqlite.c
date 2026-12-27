@@ -2,7 +2,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,15 +12,19 @@
 #define INPUT_TYPE "strat_query_input"
 
 struct query_input {
-  uint8_t *bytes;
-  uint64_t length;
-  bool is_pending;
+  const strat_uint8_list *pending;
+};
+
+typedef strat_callback_uint64_uint64_uint64_int32_int32 row_decoder;
+
+struct rows_table {
+  sqlite3_vtab base;
+  row_decoder decode;
 };
 
 struct field {
-  enum { NULL_FIELD, INTEGER_FIELD, BLOB_FIELD } kind;
-  sqlite3_int64 integer;
-  uint64_t start, length;
+  int kind;
+  uint64_t value, start;
 };
 
 struct rows_cursor {
@@ -37,13 +40,16 @@ struct rows_cursor {
 
 static int rows_connect(sqlite3 *connection, void *context, int count, const char *const *arguments,
                         sqlite3_vtab **table, char **error) {
-  (void)context, (void)count, (void)arguments, (void)error;
+  (void)count, (void)arguments, (void)error;
   int code = sqlite3_declare_vtab(connection,
       "CREATE TABLE x(c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20,"
       "c21,c22,c23,c24,c25,c26,c27,c28,c29,c30,c31,input HIDDEN)");
   if (code != SQLITE_OK) return code;
-  *table = calloc(1, sizeof **table);
-  return *table == NULL ? SQLITE_NOMEM : SQLITE_OK;
+  struct rows_table *rows = calloc(1, sizeof *rows);
+  if (rows == NULL) return SQLITE_NOMEM;
+  rows->decode = *(row_decoder *)context;
+  *table = &rows->base;
+  return SQLITE_OK;
 }
 
 static int rows_disconnect(sqlite3_vtab *table) {
@@ -80,75 +86,59 @@ static int rows_close(sqlite3_vtab_cursor *base) {
   return SQLITE_OK;
 }
 
-static bool read_uint64(struct rows_cursor *cursor, uint64_t *value) {
-  if (cursor->length - cursor->offset < 8) return false;
-  *value = 0;
-  for (int index = 0; index < 8; index++) *value = *value << 8 | cursor->bytes[cursor->offset++];
-  return true;
+void store_field(uint64_t cursor, int32_t column, int32_t kind, uint64_t value, uint64_t start) {
+  struct rows_cursor *rows = (struct rows_cursor *)(uintptr_t)cursor;
+  rows->fields[column] = (struct field){ kind, value, rows->offset + start };
 }
 
-static int decode_row(struct rows_cursor *cursor) {
-  int previous_width = cursor->width;
-  cursor->width = 0;
-  for (int column = 0; cursor->offset < cursor->length; column++) {
-    uint8_t tag = cursor->bytes[cursor->offset++];
-    if (tag == 0) {
-      if (column == 0 || (previous_width != 0 && previous_width != column)) return SQLITE_MISMATCH;
-      cursor->width = column;
-      return SQLITE_OK;
-    }
-    if (column == COLUMNS) return SQLITE_MISMATCH;
-    struct field *field = &cursor->fields[column];
-    uint64_t number;
-    if (tag == 1) {
-      field->kind = NULL_FIELD;
-    } else if (tag == 2) {
-      if (!read_uint64(cursor, &number)) return SQLITE_MISMATCH;
-      field->kind = INTEGER_FIELD;
-      field->integer = (sqlite3_int64)number;
-    } else if (tag == 3) {
-      if (!read_uint64(cursor, &number) || number > cursor->length - cursor->offset) return SQLITE_MISMATCH;
-      field->kind = BLOB_FIELD;
-      field->start = cursor->offset;
-      field->length = number;
-      cursor->offset += number;
-    } else {
-      return SQLITE_MISMATCH;
-    }
+void finish_row(uint64_t cursor, int32_t width, uint64_t consumed) {
+  struct rows_cursor *rows = (struct rows_cursor *)(uintptr_t)cursor;
+  rows->width = width;
+  rows->offset += consumed;
+}
+
+static int load_batch(struct rows_cursor *cursor, const void *bytes, uint64_t length) {
+  if (length > cursor->length) {
+    uint8_t *storage = realloc(cursor->bytes, length);
+    if (storage == NULL) return SQLITE_NOMEM;
+    cursor->bytes = storage;
   }
-  return SQLITE_MISMATCH;
+  if (length > 0) memcpy(cursor->bytes, bytes, length);
+  cursor->length = length;
+  cursor->offset = 0;
+  return SQLITE_OK;
 }
 
 static int advance(struct rows_cursor *cursor) {
   if (cursor->input != NULL) {
-    if (!cursor->input->is_pending) return SQLITE_MISMATCH;
-    free(cursor->bytes);
-    cursor->bytes = cursor->input->bytes;
-    cursor->length = cursor->input->length;
-    cursor->offset = 0;
-    *cursor->input = (struct query_input){ 0 };
-  } else if (cursor->offset == cursor->length) {
+    const strat_uint8_list *pending = cursor->input->pending;
+    if (pending == NULL) return SQLITE_MISMATCH;
+    cursor->input->pending = NULL;
+    int code = load_batch(cursor, pending->data, pending->length);
+    if (code != SQLITE_OK) return code;
+  }
+  if (cursor->offset == cursor->length) {
     cursor->is_done = true;
     return SQLITE_OK;
   }
-  return decode_row(cursor);
+  row_decoder decode = ((struct rows_table *)cursor->base.pVtab)->decode;
+  return decode.call(decode.context, (uintptr_t)cursor, (uintptr_t)(cursor->bytes + cursor->offset),
+                     cursor->length - cursor->offset, cursor->width);
 }
 
 static int rows_filter(sqlite3_vtab_cursor *base, int plan, const char *plan_text, int count, sqlite3_value **values) {
   (void)plan, (void)plan_text;
   struct rows_cursor *cursor = (struct rows_cursor *)base;
   if (count != 1) return SQLITE_MISMATCH;
-  free(cursor->bytes);
-  *cursor = (struct rows_cursor){ .base = cursor->base, .input = sqlite3_value_pointer(values[0], INPUT_TYPE) };
+  cursor->ordinal = 0;
+  cursor->width = 0;
+  cursor->is_done = false;
+  cursor->input = sqlite3_value_pointer(values[0], INPUT_TYPE);
   if (cursor->input == NULL) {
     if (sqlite3_value_type(values[0]) != SQLITE_BLOB) return SQLITE_MISMATCH;
     const void *bytes = sqlite3_value_blob(values[0]);
-    cursor->length = (uint64_t)sqlite3_value_bytes(values[0]);
-    if (cursor->length > 0) {
-      cursor->bytes = malloc(cursor->length);
-      if (cursor->bytes == NULL) return SQLITE_NOMEM;
-      memcpy(cursor->bytes, bytes, cursor->length);
-    }
+    int code = load_batch(cursor, bytes, (uint64_t)sqlite3_value_bytes(values[0]));
+    if (code != SQLITE_OK) return code;
   }
   return advance(cursor);
 }
@@ -169,9 +159,9 @@ static int rows_column(sqlite3_vtab_cursor *base, sqlite3_context *context, int 
   }
   if (column < 0 || column >= cursor->width) return SQLITE_MISMATCH;
   struct field *field = &cursor->fields[column];
-  if (field->kind == NULL_FIELD) sqlite3_result_null(context);
-  else if (field->kind == INTEGER_FIELD) sqlite3_result_int64(context, field->integer);
-  else sqlite3_result_blob64(context, cursor->bytes + field->start, field->length, SQLITE_TRANSIENT);
+  if (field->kind == SQLITE_NULL) sqlite3_result_null(context);
+  else if (field->kind == SQLITE_INTEGER) sqlite3_result_int64(context, (sqlite3_int64)field->value);
+  else sqlite3_result_blob64(context, cursor->bytes + field->start, field->value, SQLITE_TRANSIENT);
   return SQLITE_OK;
 }
 
@@ -215,8 +205,11 @@ int32_t restrict_connection(sqlite3 *connection, bool is_memory) {
   return sqlite3_set_authorizer(connection, authorize, is_memory ? connection : NULL);
 }
 
-int32_t register_rows(sqlite3 *connection) {
-  return sqlite3_create_module(connection, "strat_rows", &rows_module, NULL);
+int32_t register_rows(sqlite3 *connection, row_decoder decode) {
+  row_decoder *callback = malloc(sizeof *callback);
+  if (callback == NULL) return SQLITE_NOMEM;
+  *callback = decode;
+  return sqlite3_create_module_v2(connection, "strat_rows", &rows_module, callback, free);
 }
 
 sqlite3_stmt *prepare(sqlite3 *connection, strat_uint8_list sql, uint64_t *consumed, int32_t *code) {
@@ -235,32 +228,9 @@ int32_t bind_blob(sqlite3_stmt *statement, int32_t index, strat_uint8_list value
   return sqlite3_bind_blob64(statement, index, value.data, value.length, SQLITE_TRANSIENT);
 }
 
-static uint64_t copy_bytes(strat_uint8_buffer *output, const void *bytes, uint64_t length) {
-  if (length > 0 && length <= output->capacity) {
-    memcpy(output->data, bytes, length);
-    output->length = length;
-  } else {
-    output->length = 0;
-  }
-  return length;
-}
-
-static uint64_t read_column_bytes(sqlite3_stmt *statement, int32_t column, bool is_text, strat_uint8_buffer *output) {
+void read_column(sqlite3_stmt *statement, int32_t column, bool is_text, strat_callback_uint64_uint64_nothing receive) {
   const void *bytes = is_text ? (const void *)sqlite3_column_text(statement, column) : sqlite3_column_blob(statement, column);
-  if (bytes == NULL) {
-    output->length = 0;
-    return 0;
-  }
-  uint64_t length = (uint64_t)sqlite3_column_bytes(statement, column);
-  return copy_bytes(output, bytes, length);
-}
-
-uint64_t read_text(sqlite3_stmt *statement, int32_t column, strat_uint8_buffer *output) {
-  return read_column_bytes(statement, column, true, output);
-}
-
-uint64_t read_blob(sqlite3_stmt *statement, int32_t column, strat_uint8_buffer *output) {
-  return read_column_bytes(statement, column, false, output);
+  if (bytes != NULL) receive.call(receive.context, (uintptr_t)bytes, (uint64_t)sqlite3_column_bytes(statement, column));
 }
 
 int64_t count_changes(sqlite3 *connection) {
@@ -271,36 +241,30 @@ int64_t count_changes(sqlite3 *connection) {
 #endif
 }
 
-uint64_t read_message(sqlite3 *connection, strat_uint8_buffer *output) {
+void read_message(sqlite3 *connection, strat_callback_uint64_uint64_nothing receive) {
   const char *message = sqlite3_errmsg(connection);
-  return copy_bytes(output, message, strlen(message));
+  receive.call(receive.context, (uintptr_t)message, strlen(message));
 }
 
-uint64_t read_description(int32_t code, strat_uint8_buffer *output) {
+void read_description(int32_t code, strat_callback_uint64_uint64_nothing receive) {
   const char *description = sqlite3_errstr(code);
-  return copy_bytes(output, description, strlen(description));
+  receive.call(receive.context, (uintptr_t)description, strlen(description));
 }
 
 query_input *new_input(void) { return calloc(1, sizeof(query_input)); }
 
-void free_input(query_input *input) {
-  free(input->bytes);
-  free(input);
-}
-
-bool supply_input(query_input *input, strat_uint8_list bytes) {
-  uint8_t *copied = malloc(bytes.length > 0 ? bytes.length : 1);
-  if (copied == NULL) return false;
-  if (bytes.length > 0) memcpy(copied, bytes.data, bytes.length);
-  free(input->bytes);
-  *input = (query_input){ .bytes = copied, .length = bytes.length, .is_pending = true };
-  return true;
-}
-
-bool has_pending_input(query_input *input) { return input->is_pending; }
+void free_input(query_input *input) { free(input); }
 
 int32_t bind_input(sqlite3_stmt *statement, int32_t index, query_input *input) {
   return sqlite3_bind_pointer(statement, index, input, INPUT_TYPE, NULL);
+}
+
+int32_t step_input(sqlite3_stmt *statement, query_input *input, strat_uint8_list bytes, int32_t *consumed) {
+  input->pending = &bytes;
+  int code = sqlite3_step(statement);
+  *consumed = input->pending == NULL;
+  input->pending = NULL;
+  return code;
 }
 
 int32_t open_log(const char *path) {
@@ -310,18 +274,16 @@ int32_t open_log(const char *path) {
   return descriptor;
 }
 
-void write_log(int32_t log, strat_uint8_list line) {
-  uint64_t written = 0;
-  while (written < line.length) {
-    ssize_t count = write(log, line.data + written, line.length - written);
-    if (count > 0) written += (uint64_t)count;
-    else if (count == 0 || errno != EINTR) return;
-  }
+int64_t write_log_chunk(int32_t log, strat_uint8_list bytes) {
+  ssize_t count;
+  do count = write(log, bytes.data, bytes.length); while (count < 0 && errno == EINTR);
+  return count;
 }
 
-int64_t read_log_time(void) {
+bool read_log_clock(int64_t *seconds, int64_t *nanoseconds) {
   struct timespec now;
-  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0) return -1;
-  if (now.tv_sec > INT64_MAX / INT64_C(1000000000) - 1) return -1;
-  return now.tv_sec * INT64_C(1000000000) + now.tv_nsec;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+  *seconds = now.tv_sec;
+  *nanoseconds = now.tv_nsec;
+  return true;
 }

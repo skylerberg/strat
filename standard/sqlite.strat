@@ -2,6 +2,9 @@ use standard.binary
 use standard.c_string
 use standard.files
 use standard.intrinsic
+use standard.system
+use standard.system.clock
+use standard.system.memory as system_memory
 use standard.time
 
 let sqlite_ok: Int32 = 0
@@ -23,6 +26,8 @@ let sqlite_type_integer: Int32 = 1
 let sqlite_type_float: Int32 = 2
 let sqlite_type_text: Int32 = 3
 let sqlite_type_blob: Int32 = 4
+let sqlite_type_null: Int32 = 5
+let column_limit: Int32 = 32
 
 public type ErrorKind =
   | Busy
@@ -80,7 +85,22 @@ foreign fn execute_settings(connection: mut Connection, sql: c_string.CString) -
 
 foreign nonblocking fn restrict_connection(connection: mut Connection, is_memory: Bool) -> Int32
 
-foreign nonblocking fn register_rows(connection: mut Connection) -> Int32
+foreign nonblocking fn register_rows(
+  connection: mut Connection,
+  decode: (fn(UInt64, UInt64, UInt64, Int32) -> Int32 can system.foreign_io),
+) -> Int32
+
+foreign nonblocking fn copy_header(target: mut Array[UInt8, 8], source: system.Address, length: UInt64) -> system.Address
+  = "memcpy" from "libc@2.14"
+  requires length <= 8
+  can system.foreign_io
+
+foreign nonblocking fn store_field(cursor: UInt64, column: Int32, kind: Int32, value: UInt64, start: UInt64)
+  requires column >= 0 && column < column_limit
+  can system.foreign_io
+
+foreign nonblocking fn finish_row(cursor: UInt64, width: Int32, consumed: UInt64)
+  can system.foreign_io
 
 foreign fn close_connection(connection: own Connection) -> Int32 = "sqlite3_close_v2" from "sqlite3.h"
 
@@ -88,9 +108,9 @@ foreign fn set_busy_timeout(connection: mut Connection, milliseconds: Int32) -> 
 
 foreign nonblocking fn read_error_code(connection: Connection) -> Int32 = "sqlite3_errcode" from "sqlite3.h"
 
-foreign nonblocking fn read_message(connection: Connection, output: mut intrinsic.Storage[UInt8]) -> UInt64
+foreign nonblocking fn read_message(connection: Connection, receive: (fn(UInt64, UInt64) modifies captures can system.foreign_io))
 
-foreign nonblocking fn read_description(code: Int32, output: mut intrinsic.Storage[UInt8]) -> UInt64
+foreign nonblocking fn read_description(code: Int32, receive: (fn(UInt64, UInt64) modifies captures can system.foreign_io))
 
 foreign nonblocking fn count_changes(connection: Connection) -> Int64
 
@@ -123,7 +143,12 @@ foreign nonblocking fn bind_text(statement: mut Statement, index: Int32, value: 
 
 foreign nonblocking fn bind_blob(statement: mut Statement, index: Int32, value: intrinsic.Storage[UInt8]) -> Int32
 
+foreign nonblocking fn new_input() -> Option[Input]
+
 foreign nonblocking fn bind_input(statement: mut Statement, index: Int32, input: mut Input) -> Int32
+
+foreign fn step_input(statement: mut Statement, input: mut Input, bytes: List[UInt8], consumed: mut Int32) -> Int32
+  can run_forever
 
 foreign nonblocking fn count_columns(statement: Statement) -> Int32 = "sqlite3_column_count" from "sqlite3.h"
 
@@ -134,21 +159,16 @@ foreign nonblocking fn read_int64(statement: Statement, column: Int32) -> Int64 
 
 foreign nonblocking fn read_float64(statement: Statement, column: Int32) -> Float64 = "sqlite3_column_double" from "sqlite3.h"
 
-foreign nonblocking fn read_text(statement: Statement, column: Int32, output: mut intrinsic.Storage[UInt8]) -> UInt64
-
-foreign nonblocking fn read_blob(statement: Statement, column: Int32, output: mut intrinsic.Storage[UInt8]) -> UInt64
-
-foreign nonblocking fn new_input() -> Option[Input]
-
-foreign nonblocking fn supply_input(input: mut Input, bytes: intrinsic.Storage[UInt8]) -> Bool
-
-foreign nonblocking fn has_pending_input(input: Input) -> Bool
+foreign nonblocking fn read_column(
+  statement: Statement, column: Int32, is_text: Bool, receive: (fn(UInt64, UInt64) modifies captures can system.foreign_io),
+)
 
 foreign fn open_log(path: c_string.CString) -> Option[QueryLog]
 
-foreign fn write_log(log: QueryLog, line: intrinsic.Storage[UInt8])
+foreign fn write_log_chunk(log: QueryLog, bytes: List[UInt8]) -> Int64
+  ensures result <= 0 || result.to_unsigned_bits() <= bytes.length()
 
-foreign nonblocking fn read_log_time() -> Int64
+foreign nonblocking fn read_log_clock(seconds: mut Int64, nanoseconds: mut Int64) -> Bool
 
 public opaque type Row(statement: view Statement, column_count: UInt64)
   invariant column_count <= 2147483647
@@ -185,29 +205,24 @@ fn classify_error_code(code: Int32) -> ErrorKind {
   }
 }
 
-fn read_sized[capability Read](
-  read: (fn(mut intrinsic.Storage[UInt8]) -> UInt64 can Read),
-) -> intrinsic.Storage[UInt8]
-  can Read
-{
-  var bytes: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(64)
-  let needed = read(mut bytes)
-  if needed <= intrinsic.storage_capacity(bytes) {
-    return own bytes
-  }
-  bytes = intrinsic.storage_with_capacity(needed)
-  let _ = read(mut bytes)
+fn copy_result(
+  read: fn((fn(UInt64, UInt64) modifies captures can system.foreign_io)),
+) -> intrinsic.Storage[UInt8] {
+  var bytes: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
+  read(fn(address, length) modifies bytes {
+    bytes = system_memory.copy_bytes(system.Address(address), length)
+  })
   own bytes
 }
 
 fn describe_error(code: Int32) -> Error {
-  let message = read_sized(fn(output) { read_description(code, mut output) })
+  let message = copy_result(fn(receive) { read_description(code, receive) })
   Error(kind: classify_error_code(code), code, message: String.from_bytes(own message))
 }
 
 fn make_error(connection: Connection, code: Int32) -> Error {
   if read_error_code(connection) == sqlite_ok { return describe_error(code) }
-  let message = read_sized(fn(output) { read_message(connection, mut output) })
+  let message = copy_result(fn(receive) { read_message(connection, receive) })
   Error(kind: classify_error_code(code), code, message: String.from_bytes(own message))
 }
 
@@ -341,7 +356,7 @@ public fn Row.text(self, column: UInt64) -> String
     panic("the column is NULL")
   }
   let index: Int32 = intrinsic.convert(column)
-  let bytes = read_sized(fn(output) { read_text(self.statement, index, mut output) })
+  let bytes = copy_result(fn(receive) { read_column(self.statement, index, is_text: true, receive) })
   String.from_bytes(own bytes)
 }
 
@@ -352,7 +367,7 @@ public fn Row.blob(self, column: UInt64) -> List[UInt8]
     panic("the column is NULL")
   }
   let index: Int32 = intrinsic.convert(column)
-  let bytes = read_sized(fn(output) { read_blob(self.statement, index, mut output) })
+  let bytes = copy_result(fn(receive) { read_column(self.statement, index, is_text: false, receive) })
   List.from_storage(own bytes)
 }
 
@@ -427,7 +442,7 @@ fn make_database(path: String, mode: Mode) -> Result[Database, Error] {
     code = restrict_connection(mut connection, is_memory: mode is Memory)
     if code != sqlite_ok { return Err(describe_error(code)) }
   }
-  code = register_rows(mut connection)
+  code = register_rows(mut connection, decode_row)
   if code != sqlite_ok { return Err(describe_error(code)) }
   Ok(Database(statements: Map.with_capacity(16), own connection, query_log: None, in_transaction: false))
 }
@@ -540,8 +555,10 @@ fn Database.prepare_cached(mut self, sql: String) -> Result[mut Statement, Error
 
 fn Database.log_time(self) -> Option[Int64] {
   if self.query_log is None { return None }
-  let now = read_log_time()
-  if now < 0 { None } else { Some(now) }
+  var seconds: Int64 = 0
+  var nanoseconds: Int64 = 0
+  if !read_log_clock(mut seconds, mut nanoseconds) || seconds < 0 || seconds > 9223372035 { return None }
+  Some(clock.nanoseconds_from(seconds, nanoseconds))
 }
 
 fn Database.log_run(self, started: Option[Int64], rows: UInt64, sql: String)
@@ -572,8 +589,15 @@ fn Database.log_run(self, started: Option[Int64], rows: UInt64, sql: String)
     }
   }
   mut line.push("\"\n")
-  if self.query_log is Some(log) {
-    write_log(log, line: line.storage)
+  let Some(log) = self.query_log else { return }
+  let bytes = line.bytes()
+  var written: UInt64 = 0
+  while written < bytes.length()
+    invariant written <= bytes.length()
+  {
+    let count = write_log_chunk(log, bytes[written..])
+    if count <= 0 { return }
+    written += count.to_unsigned_bits()
   }
 }
 
@@ -737,10 +761,10 @@ public fn Query.read[Item: Storable, capability Granted](
   mut batch.end_row()
   let bytes = own batch.data.finish()
   if bytes.length() > 2147483647 { return Err(describe_error(sqlite_too_big)) }
-  if !supply_input(mut self.input, bytes: bytes.storage) { return Err(describe_error(sqlite_nomem)) }
-  let code = step(mut self.statement)
+  var consumed: Int32 = 0
+  let code = step_input(mut self.statement, mut self.input, bytes, mut consumed)
   if code != sqlite_row && code != sqlite_done { return Err(make_error(self.connection, code: code)) }
-  if code == sqlite_done || has_pending_input(self.input) {
+  if code == sqlite_done || consumed == 0 {
     return Err(Error(kind: ErrorKind.Misuse, code: sqlite_misuse, message: "query must consume one input per result row"))
   }
   self.rows += 1
@@ -842,6 +866,45 @@ let end_row_tag: UInt8 = 0
 let null_tag: UInt8 = 1
 let integer_tag: UInt8 = 2
 let blob_tag: UInt8 = 3
+
+fn decode_row(cursor: UInt64, address: UInt64, length: UInt64, previous_width: Int32) -> Int32
+  can system.foreign_io
+{
+  let bytes = system.Address(address)
+  var offset: UInt64 = 0
+  var header: Array[UInt8, 8] = intrinsic.array_filled(0)
+  for column: Int32 in 0..(column_limit + 1)
+    invariant offset <= length
+  {
+    if offset == length { return sqlite_mismatch }
+    let _ = copy_header(mut header, bytes.advance(by: offset), length: 1)
+    let tag = header[0]
+    offset += 1
+    if tag == end_row_tag {
+      if column == 0 || (previous_width != 0 && previous_width != column) { return sqlite_mismatch }
+      finish_row(cursor, width: column, consumed: offset)
+      return sqlite_ok
+    }
+    if column == column_limit { return sqlite_mismatch }
+    if tag == null_tag {
+      store_field(cursor, column, kind: sqlite_type_null, value: 0, start: 0)
+      continue
+    }
+    if tag != integer_tag && tag != blob_tag { return sqlite_mismatch }
+    if length - offset < 8 { return sqlite_mismatch }
+    let _ = copy_header(mut header, bytes.advance(by: offset), length: 8)
+    let value = UInt64.from_big_endian_bytes(header)
+    offset += 8
+    if tag == integer_tag {
+      store_field(cursor, column, kind: sqlite_type_integer, value, start: 0)
+    } else {
+      if value > length - offset { return sqlite_mismatch }
+      store_field(cursor, column, kind: sqlite_type_blob, value, start: offset)
+      offset += value
+    }
+  }
+  sqlite_mismatch
+}
 
 public opaque type Rows(data: binary.Encoder)
 
