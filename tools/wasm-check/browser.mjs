@@ -1,3 +1,4 @@
+import { checkServices } from './services.mjs'
 import { buildPlatform, servePlatform } from './platform.mjs'
 import { checkOverlap } from './overlap.mjs'
 import { checkCallbacks } from './callbacks.mjs'
@@ -11,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+checkServices()
 const compiler = resolve(process.argv[2])
 const directory = mkdtempSync(join(tmpdir(), 'strat-browser-'))
 const file = name => join(directory, name)

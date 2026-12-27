@@ -22,6 +22,7 @@
         entry.tail = tail.buffer.byteLength > Math.min(available, 2 * tail.length) ? tail.slice() : tail
         retainedBytes += entry.tail.buffer.byteLength
       }
+      task.cancel = undefined
       return supply(task, [chunk.subarray(0, count)])
     } catch (error) {
       const code = entry.body.failure ?? (typeof error === 'number' ? error : entry.ioError)
