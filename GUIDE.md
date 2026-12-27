@@ -551,7 +551,12 @@ test "moving out of places and scrutinees" {
   `name: name` (`Rectangle(width, height)`), and single-field records
   (newtypes) may omit the label (`UserId(7)`).
 - **Updating and destructuring:** `frame with (width: 60)` produces a copy with
-  updated fields, and `let (width, height) = frame` destructures by field name.
+  updated fields. Each label names a direct field. To replace a nested field,
+  write `mark with (point: mark.point with (x: 4))`. Dotted labels such as
+  `point.x:` are no longer accepted. The base evaluates once before the
+  replacements, which evaluate in source order. When grouping replacements
+  into an inner update, bind effectful expressions in their original order.
+  The pattern `let (width, height) = frame` destructures by field name.
 - **Type constants and defaults:** a type can own named constants such as
   `Config.quiet`, or a conventional `default()` constructor (combine with
   `with`, as in `Config.default() with (verbose: true)`).
