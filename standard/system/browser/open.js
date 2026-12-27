@@ -14,6 +14,8 @@
     task.cancel = () => bodies.close(id, -3)
     try {
       const response = await body.open(request, headers)
+      if (body.failure !== undefined) throw body.failure
+      task.cancel = undefined
       return supply(task, responseFields(response, id))
     } catch (error) {
       const code = fetchFailure(body, error)

@@ -54,6 +54,7 @@
           if (bytes.length > limit) queue.stop(-2)
           else queue.push([unsigned(1), unsigned(text ? 0 : 1), ...field(bytes)])
         }
+        task.cancel = undefined
         resolve(supply(task, [unsigned(id)]))
       }
     })
