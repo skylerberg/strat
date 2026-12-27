@@ -690,11 +690,12 @@ test "parameter modes" {
 The compiler infers copying from a type's runtime fields. A generic function
 can require `Plain` or `Copyable` when it needs to copy a value.
 
-- **`Plain`**: fixed-size stack data with no heap allocations (numbers, `Bool`,
-  `Character`, and records/sum types/arrays built solely from `Plain` types).
-  `Plain` values copy implicitly.
-- **`Copyable`**: heap-owning types (`String`, `List`, `Map`, `Set`, and types
-  containing them). Write `copy value` to copy one explicitly.
+- **`Plain`**: fixed-size stack data with no heap allocations or arrays
+  (numbers, `Bool`, `Character`, and records/sum types/tuples built solely from
+  `Plain` types). `Plain` values copy implicitly.
+- **`Copyable`**: `Array` (of `Copyable` elements), heap-owning types (`String`,
+  `List`, `Map`, `Set`), and types containing them. Write `copy value` to copy
+  one explicitly.
 - **Non-`Copyable`**: unique resources such as open file handles.
 
 The prefix in `copy item.name` copies the field; use `(copy item).name` to
@@ -725,11 +726,10 @@ test "copy and move" {
 
 ### Views and mutable borrows
 
-Reading a `Plain` value copies it (unless it contains an array), so reading an
-integer out of a list leaves the list free to mutate; reading a heap-owning
-value or a slice borrows its storage as a *view*. Write `view T` when returning
-a view from a function or storing one in a record field or `var`
-(`view List[Int64]`, `view String`).
+Reading a `Plain` value copies it, so reading an integer out of a list leaves
+the list free to mutate; reading a non-`Plain` value or a slice borrows its
+storage as a *view*. Write `view T` when returning a view from a function or
+storing one in a record field or `var` (`view List[Int64]`, `view String`).
 
 A composite value can hold both owned data and views; copying it clones the
 owned fields while keeping each view bound to its original owner.
