@@ -9,7 +9,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | HTTP | Buffered and streaming Fetch, incremental SSE, WebSocket messages | Upload streams, reconnect policy, WebTransport |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads | Offline caches and service workers |
 | Graphics | Canvas 2D, WebGL 1 and 2 drawing commands | OffscreenCanvas, ImageBitmap, WebGPU and more graphics operations |
-| Media | Playback, camera and microphone capture | Web Audio, recording, screen sharing, WebRTC and codecs |
+| Media | Playback, capture, Web Audio, worklets and recording | Screen sharing, WebRTC and codecs |
 | Workers | Dedicated and shared workers, MessageChannel, BroadcastChannel, transferable buffers and Web Locks | Pools and worker deployment policy belong to the application |
 | Identity and devices | Clipboard, fullscreen and media preferences | Passkeys, credentials, device access, permissions, OS integration, internationalization and performance tools |
 
@@ -22,3 +22,11 @@ Use `start_worker` with a registered module name, kind and worker name. On the w
 `channel` returns two connected ports. `broadcast` and `acquire_lock` require a nonempty `storageNamespace`. Release locks explicitly. Cancellation stops a pending lock request. Teardown releases outstanding locks and ports.
 
 `post` copies the supplied bytes out of Wasm memory. `transfer_buffer` creates an independent, transferable ArrayBuffer. Successful `transfer` invalidates every copy of the sender handle. A failed transfer leaves the buffer available for retry or `release_buffer`. Broadcast ports only copy. Each instance admits 128 ports and 64 pending transfer buffers. Messages have a 1 MiB limit. Poll with `poll_message` or suspend with `next_message`. The inbox bounds queued messages by count and bytes. Use `close_port` after an overflow.
+
+## Audio and recording
+
+Open an audio context on a user gesture. Use `run_audio` to resume or suspend it. Assign node IDs per context, reserving zero for `speakers`. `audio_command` builds oscillators, gain and filter nodes, stereo panners, samples and worklet nodes. Schedule starts, stops and parameter automation in seconds against `audio_time`. Release unused nodes and decoded clips. Each context supports up to 1,024 nodes and 128 clips. Close it with `close_audio`.
+
+`load_worklet` loads a host-approved processor module by name. Run deadline-sensitive processing inside the processor. The application controls its graph from Strat. No Strat invocation runs on the audio render thread.
+
+`record_audio` records a graph node. `record_capture` records an existing capture with a separate grant. Neither starts the microphone. Choose a MIME type and a positive chunk interval in milliseconds. Read the returned body concurrently with capture, or pass it to `copy_to`. Call `stop_recording` and drain to EOF to keep the final chunks. Closing the body abandons them. A slow consumer can receive `Overflow` after 4 MiB of queued data or 64 pending conversions.
