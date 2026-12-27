@@ -13,25 +13,32 @@
       }
       throw new RangeError('Invalid unsigned integer')
     }
-    function data() {
-      const size = number()
+    function take(size) {
       const start = position
       position += size
       if (position > bytes.length) throw new RangeError('Truncated bytes')
       return bytes.subarray(start, position)
+    }
+    function data() { return take(number()) }
+    function floating(size) {
+      const part = take(size)
+      const value = new DataView(part.buffer, part.byteOffset, size)
+      const result = size === 4 ? value.getFloat32(0, true) : value.getFloat64(0, true)
+      if (!Number.isFinite(result)) throw invalid
+      return result
     }
     function flag() {
       const value = number()
       if (value > 1) throw new RangeError('Invalid boolean')
       return Boolean(value)
     }
-    return { number, flag, data, text: () => decodeText.decode(data()), done: () => position === bytes.length }
+    return { number, flag, data, take, double: () => floating(8), single: () => floating(4), text: () => decodeText.decode(data()), done: () => position === bytes.length }
   }
   function unsigned(value) {
     const bytes = []
     while (value >= 128) {
       bytes.push(value % 128 + 128)
-      value >>>= 7
+      value = Math.floor(value / 128)
     }
     bytes.push(value)
     return Uint8Array.from(bytes)
@@ -49,6 +56,7 @@
     if (typeof parts === 'number') return parts
     const size = parts.reduce((total, bytes) => total + bytes.length, 0)
     if (size > 0x7fffffff) return -2
+    task.headers = undefined
     task.chunks = parts
     task.received = size
     return size

@@ -1,3 +1,4 @@
+import { imports, features, webExports } from './web.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -183,7 +184,7 @@ public fn Connection.close(own self) -> Bool can browser.close, browser.receive 
 export function buildPlatform(compiler, directory) {
   mkdirSync(directory, { recursive: true })
   const board = readFileSync(new URL('../../examples/browser-tasks/root.strat', import.meta.url), 'utf8')
-  writeFileSync(join(directory, 'root.strat'), 'use standard.http\n' + board + sync + asyncSource)
+  writeFileSync(join(directory, 'root.strat'), imports + 'use standard.http\n' + board + sync + asyncSource + features)
   function build(name, exports) {
     writeFileSync(join(directory, 'strat.toml'), `[package]
 name = "platform"
@@ -195,9 +196,9 @@ exports = ${JSON.stringify(exports)}
     execFileSync(compiler, ['build', '--skip-proofs', '--dev', '--target', 'wasm32-browser', '-C', directory,
       '-o', join(directory, name + '.wasm')], { stdio: ['ignore', 'pipe', 'inherit'] })
   }
-  build('sync', ['render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
+  build('sync', ['paint_pixel', 'render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
   assert.doesNotMatch(readFileSync(join(directory, 'sync.mjs'), 'utf8'), /WebAssembly.Suspending|createScheduler|WebSocket/)
-  build('board', ['start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
+  build('board', [...webExports, 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
 }
 
 export function servePlatform(server, directory) {
@@ -211,7 +212,7 @@ export function servePlatform(server, directory) {
     if (/^(board|sync)\.(wasm|mjs)$/.test(name)) {
       response.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript')
       response.end(readFileSync(join(directory, name)))
-    } else if (name === 'platform-check.mjs') {
+    } else if (name === 'platform-check.mjs' || name === 'web-check.mjs') {
       response.setHeader('Content-Type', 'text/javascript')
       response.end(readFileSync(new URL(name, import.meta.url)))
     } else if (name === 'stall') {

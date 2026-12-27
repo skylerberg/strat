@@ -1,3 +1,4 @@
+import { checkWeb } from './web-check.mjs'
 import * as sync from './sync.mjs'
 import * as board from './board.mjs'
 
@@ -43,6 +44,7 @@ export async function checkPlatform() {
   check(app.controls() && root.querySelector('dialog').open, 'dialog')
   const canvas = root.querySelector('canvas')
   check(canvas.width === 128, 'canvas width')
+  check(app.paint_pixel(), 'Canvas 2D drawing and pixel transfer')
   canvas.dispatchEvent(new Event('paint'))
   canvas.dispatchEvent(new Event('paint'))
   check(app.painted(), 'capturing named listener fires once')
@@ -67,6 +69,8 @@ export async function checkPlatform() {
     WebAssembly.Instance = Original
   }
   const baseline = raw.strat_live_blocks()
+  await checkWeb(api, root, check)
+  check(raw.strat_live_blocks() === baseline, 'web API allocations')
   const running = api.start()
   const select = selector => root.querySelector(selector)
   await until(() => select('form'), 'mount')

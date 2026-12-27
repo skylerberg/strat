@@ -1,9 +1,5 @@
   function inspectNode(read) {
-    return (address, length) => {
-      if (!mount) return closed
-      const node = mount.nodes.get(input(address, length).number())
-      return node?.nodeType === 1 && mount.root.contains(node) ? supply(active, read(node)) : invalid
-    }
+    return operation(reader => read(mountedElement(reader.number())))
   }
   host.web_dom_read_value = inspectNode(node => typeof node.value === 'string' ? field(node.value) : invalid)
   host.web_dom_read_checked = inspectNode(node => typeof node.checked === 'boolean' ? [unsigned(+node.checked)] : invalid)

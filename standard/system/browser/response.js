@@ -12,3 +12,6 @@
     if (active.headers) active.headers = undefined
     else active.chunks = undefined
   }
+  host.web_http_headers = () => {
+    return active.headers.reduce((size, bytes) => size + bytes.length, 0)
+  }
