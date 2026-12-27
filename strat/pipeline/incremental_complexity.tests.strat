@@ -1,0 +1,453 @@
+use backend.generation
+use backend.object
+use backend.program_optimization
+use backend.symbol
+use compilation
+use compilation.foreign_pass
+use compilation.sink_pass
+use core.identity
+use database
+use foreign.units
+use mir.signature as callable
+use packages.project
+use pipeline
+use pipeline.codegen_database
+use pipeline.frontend
+use pipeline.frontend_database
+use pipeline.mir_proof_database
+use pipeline.native_programs
+use pipeline.stub_library
+use program_build
+use program_build.tests as test_program
+use program_closure
+use program_closure.compiled_unit
+use specialization.entries
+use standard.binary
+use standard.environment
+use standard.files
+use standard.processes
+use standard.streams
+use standard.tasks
+use support.path
+use support.profile
+use workspace
+
+let fanout: UInt64 = 16
+
+type CycleCounts(
+  checked: UInt64,
+  analyzed: UInt64,
+  proved: UInt64,
+)
+
+fn measure_check_and_prove(
+  store: mut database.Store,
+  packages: List[project.Package],
+) -> CycleCounts
+  can environment.Read, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  let frontend_result = match frontend.analyze(
+    packages,
+    [path.Package(parts: ["app"])],
+    mut store,
+    frontend_database.list_prebuilt_packages(packages),
+  ) {
+    Ok(output) => own output
+    Err(_) => panic("expected frontend analysis to succeed")
+  }
+  let frontend_stats = frontend_database.frontend_stats_for_test(mut store, frontend_result)
+  let session = copy frontend_result.session
+  let unanalyzed = mut store.list_unanalyzed(session.checked_package_ids, library_packages: [], roots: [], proves: true)
+    .expect("list unanalyzed")
+  var definitions = own frontend_result.definitions
+  var sources = own frontend_result.file_table.sources
+  let analyzed = compilation.lower_and_check(
+    mut definitions, mut sources, proves: true, run: None, sink_roots: [], mut store, session,
+  ).expect("lower and check")
+  frontend.expect_accepted(analyzed.status)
+  let full = mir_proof_database.run_full_database_check(mut store, packages, target: "app")
+  if !full.reported.is_empty() { panic("expected zero proof diagnostics, got ${full.reported.length()}") }
+  CycleCounts(
+    checked: frontend_stats.computed,
+    analyzed: unanalyzed.length(),
+    proved: full.proof_stats.computed,
+  )
+}
+
+fn count_recompiled_units(
+  store: mut database.Store,
+  packages: List[project.Package],
+  root_name: String,
+) -> UInt64
+  can environment.Read, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
+  let root = identity.DefinitionId.Function(identity.make_definition_key(path.ItemPath.Top(module_path: own module, name: copy root_name)))
+  let inputs = codegen_database.load_run_inputs(mut store, mut checked.sources, entries.Entries.Program(root))
+  let target = native_programs.find_test_target()
+  var owners: List[identity.StableKey] = []
+  for id in inputs.reached {
+    match id {
+      Type(_) | Function(_) | Test(_) | TestGroup(_) | Capability(_) => mut owners.push(id.stable_key())
+      _ => {}
+    }
+  }
+  let rows = mut store.list_machine_code(owners, target.system).expect("list stored machine code")
+  var stored: Map[compiled_unit.StoredKey, compiled_unit.StoredUnit] = Map.with_capacity(rows.length())
+  for row in own rows {
+    let decoded: Result[symbol.Symbol, binary.DecodeError] = binary.decode(row.symbol)
+    let sym = own decoded.expect("decode symbol")
+    mut stored.insert(
+      compiled_unit.StoredKey(owner: row.owner, function: sym),
+      compiled_unit.StoredUnit(digest: own row.input_digest, unit: own row.fragment),
+    )
+  }
+  let unit_cache = compiled_unit.UnitCache[Option[List[UInt8]]](
+    own stored,
+    target_digest: generation.target_digest(target),
+    from_fragment: fn(_) { None },
+    to_fragment: fn(code) { copy code },
+  )
+  let lowered = provide tasks.Run from tasks.SeededTasks.new(1) {
+    program_closure.lower_cached(
+      inputs,
+      start: None,
+      target.system,
+      callable.Dispatch.empty(),
+      collect_facts: false,
+      verify_declared: false,
+      worker_count: 1,
+      unit_cache,
+      generate: fn(function) {
+        let source = program_optimization.Source(symbol: function.symbol, name: copy function.origin.name)
+        match generation.generate_alone(target, source, own function.function) {
+          Ok(fragment) => Some(fragment.encode())
+          Err(_) => panic("failed to generate fragment")
+        }
+      },
+    )
+  }
+  let written_count = lowered.unit_writes.length()
+  if !lowered.unit_writes.is_empty() {
+    var writes: List[database.MachineCode] = List.with_capacity(lowered.unit_writes.length())
+    for (owner, symbol, digest, unit) in own lowered.unit_writes {
+      mut writes.push(database.MachineCode(
+        owner, symbol: binary.encode(symbol), input_digest: own digest, fragment: own unit,
+      ))
+    }
+    mut store.write_machine_code(target.system, writes).expect("write machine code")
+  }
+  written_count
+}
+
+fn count_rerun_tests(
+  store: mut database.Store,
+  workspace: files.Path,
+  packages: List[project.Package],
+) -> UInt64
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  var checked = codegen_database.check_and_lower_for_codegen(mut store, packages)
+  let tests = native_programs.find_app_tests(checked)
+  let c_compiler = native_programs.find_test_compiler(workspace)
+  let foreign_units = native_programs.compile_foreign_units(
+    mut store, mut checked, native_programs.project_root, packages, c_compiler,
+  )
+  let request = test_program.Request(
+    own tests, time_limit: 10000, hash_seed: "1,2,3",
+    build_profile: profile.Profile.Development, program_path: workspace.join("tests"),
+  )
+  let records = match test_program.run(
+    mut store, paths: own checked.sources.paths, proof_graph: compilation.ProofGraph.default(),
+    Some(c_compiler), native_programs.find_test_target(), foreign_units,
+    remaining_foreign: foreign_pass.Declarations.empty(), request,
+  ) {
+    Ok(ended) => own ended
+    Err(failure) => panic(native_programs.describe_failure(failure))
+  }
+  records.count_where(fn(record) { !record.cached })
+}
+
+fn build_independent_leaves(edited_index: UInt64, edited_value: UInt64, extra_space: String) -> String {
+  var source = ""
+  for index in 0..fanout {
+    let value = if index == edited_index { edited_value } else { index + 1 }
+    let space = if index == edited_index { copy extra_space } else { "" }
+    source = "${source}fn leaf_${index}() -> UInt64 { ${space}${value} }\n"
+    source = "${source}test \"leaf_${index}\" { assert leaf_${index}() > 0 }\n"
+  }
+  var sum_expr = "0"
+  for index in 0..fanout {
+    sum_expr = "${sum_expr} + leaf_${index}()"
+  }
+  "${source}fn total() -> UInt64\n  can panic\n{ ${sum_expr} }\n"
+}
+
+fn build_caller_callee_pairs(edited_index: UInt64, edited_body: String) -> String {
+  var source = ""
+  for index in 0..fanout {
+    let body = if index == edited_index { copy edited_body } else { "${index + 1}" }
+    source = "${source}fn callee_${index}() -> UInt64\n  ensures result < 100\n{ ${body} }\n"
+    source = "${source}fn caller_${index}() -> UInt64\n  ensures result < 100\n{ callee_${index}() }\n"
+  }
+  var sum_expr = "0"
+  for index in 0..fanout {
+    sum_expr = "${sum_expr} + caller_${index}()"
+  }
+  "${source}fn total() -> UInt64\n  can panic\n{ ${sum_expr} }\n"
+}
+
+fn build_constant_users(constant_value: UInt64) -> String {
+  var source = "let shared: UInt64 = ${constant_value}\n"
+  source = "${source}fn user_0() -> UInt64\n  ensures result < 100\n{ shared }\n"
+  source = "${source}test \"user_0\" { assert user_0() < 100 }\n"
+  for index in 1..fanout {
+    source = "${source}fn user_${index}() -> UInt64\n  ensures result < 100\n{ ${index} }\n"
+    source = "${source}test \"user_${index}\" { assert user_${index}() < 100 }\n"
+  }
+  var sum_expr = "0"
+  for index in 0..fanout {
+    sum_expr = "${sum_expr} + user_${index}()"
+  }
+  "${source}fn total() -> UInt64\n  can panic\n{ ${sum_expr} }\n"
+}
+
+fn build_sink_fanout(leaf_0_body: String) -> String {
+  var source = """
+    sink capability fn first()
+    sink capability fn second()
+    type First()
+    type Second()
+    capability fn Second.second(self) implements second { first() }
+    """
+  source = "${source}\nfn leaf_0() { ${leaf_0_body} }\n"
+  for index in 1..fanout {
+    source = "${source}fn leaf_${index}() { let _ = ${index} }\n"
+  }
+  var calls = ""
+  for index in 0..fanout {
+    calls = "${calls}  leaf_${index}()\n"
+  }
+  "${source}capability fn First.first(self) implements first {\n${calls}}\nfn main() { provide first from First(), second from Second() { first() } }\n"
+}
+
+test "a 1-line body edit to 1 of N leaf functions does O(1) work across all stages"
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  let workspace = native_programs.create_test_workspace(tag: "complexity-leaf")
+  var store = frontend_database.open_memory_store()
+  let standard = stub_library.make_minimal_runnable_standard_package()
+  let before = [copy standard, frontend.make_source_package("app", text: build_independent_leaves(0, 1, ""))]
+  let _ = measure_check_and_prove(mut store, before)
+  let _ = count_recompiled_units(mut store, before, root_name: "total")
+  let _ = count_rerun_tests(mut store, workspace, before)
+
+  let after = [own standard, frontend.make_source_package("app", text: build_independent_leaves(0, 2, ""))]
+  let counts = measure_check_and_prove(mut store, after)
+  assert counts.checked == 1
+  assert counts.analyzed == 1
+  assert counts.proved == 1
+  let recompiled = count_recompiled_units(mut store, after, root_name: "total")
+  assert recompiled == 1
+  let rerun = count_rerun_tests(mut store, workspace, after)
+  assert rerun == 1
+  let _ = files.remove_all(workspace)
+}
+
+test "a 1-line body edit to 1 of N non-recursive callees does not recheck, reprove, or recompile its caller"
+  can environment.Read, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  var store = frontend_database.open_memory_store()
+  let standard = stub_library.make_minimal_runnable_standard_package()
+  let before = [copy standard, frontend.make_source_package("app", text: build_caller_callee_pairs(0, "1"))]
+  let _ = measure_check_and_prove(mut store, before)
+  let _ = count_recompiled_units(mut store, before, root_name: "total")
+
+  let after = [own standard, frontend.make_source_package("app", text: build_caller_callee_pairs(0, "2"))]
+  let counts = measure_check_and_prove(mut store, after)
+  assert counts.checked == 1
+  assert counts.analyzed == 1
+  assert counts.proved == 1
+  let recompiled = count_recompiled_units(mut store, after, root_name: "total")
+  assert recompiled == 1
+}
+
+test "a 1-line formatting edit does zero recomputation across all stages"
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  let workspace = native_programs.create_test_workspace(tag: "complexity-format")
+  var store = frontend_database.open_memory_store()
+  let standard = stub_library.make_minimal_runnable_standard_package()
+  let before = [copy standard, frontend.make_source_package("app", text: build_independent_leaves(0, 1, ""))]
+  let _ = measure_check_and_prove(mut store, before)
+  let _ = count_recompiled_units(mut store, before, root_name: "total")
+  let _ = count_rerun_tests(mut store, workspace, before)
+
+  let after = [own standard, frontend.make_source_package("app", text: build_independent_leaves(0, 1, "   \n  "))]
+  let counts = measure_check_and_prove(mut store, after)
+  assert counts.checked == 0
+  assert counts.analyzed == 0
+  assert counts.proved == 0
+  let recompiled = count_recompiled_units(mut store, after, root_name: "total")
+  assert recompiled == 0
+  let rerun = count_rerun_tests(mut store, workspace, after)
+  assert rerun == 0
+  let _ = files.remove_all(workspace)
+}
+
+test "a 1-line proof block edit reruns zero tests and recompiles zero callers"
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  let workspace = native_programs.create_test_workspace(tag: "complexity-proof")
+  var store = frontend_database.open_memory_store()
+  let standard = stub_library.make_minimal_runnable_standard_package()
+  let make_source = fn(proof_text: String) {
+    var source = "fn leaf_0() -> UInt64\n  ensures result == 1\n{\n  ${proof_text}\n  1\n}\n"
+    source = "${source}fn caller_0() -> UInt64 { leaf_0() }\n"
+    source = "${source}test \"leaf_0\" { assert caller_0() == 1 }\n"
+    for index in 1..fanout {
+      source = "${source}fn leaf_${index}() -> UInt64 { ${index} }\n"
+      source = "${source}test \"leaf_${index}\" { assert leaf_${index}() == ${index} }\n"
+    }
+    var sum_expr = "caller_0()"
+    for index in 1..fanout { sum_expr = "${sum_expr} + leaf_${index}()" }
+    "${source}fn total() -> UInt64\n  can panic\n{ ${sum_expr} }\n"
+  }
+  let before = [copy standard, frontend.make_source_package("app", text: make_source("proof { assert 1 == 1 }"))]
+  let _ = measure_check_and_prove(mut store, before)
+  let _ = count_recompiled_units(mut store, before, root_name: "total")
+  let _ = count_rerun_tests(mut store, workspace, before)
+
+  let after = [own standard, frontend.make_source_package("app", text: make_source("proof { let witness = 1\n assert witness == 1 }"))]
+  let counts = measure_check_and_prove(mut store, after)
+  assert counts.checked == 1
+  assert counts.analyzed == 1
+  assert counts.proved == 1
+  let rerun = count_rerun_tests(mut store, workspace, after)
+  assert rerun == 0
+  let recompiled = count_recompiled_units(mut store, after, root_name: "total")
+  assert recompiled <= 1
+  let _ = files.remove_all(workspace)
+}
+
+test "a 1-line edit to 1 of N tests touches only that test"
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  let workspace = native_programs.create_test_workspace(tag: "complexity-test-edit")
+  var store = frontend_database.open_memory_store()
+  let standard = stub_library.make_minimal_runnable_standard_package()
+  let make_source = fn(expected_0: UInt64) {
+    var source = ""
+    for index in 0..fanout {
+      source = "${source}fn leaf_${index}() -> UInt64 { ${index + 1} }\n"
+      let bound = if index == 0 { expected_0 } else { 0 }
+      source = "${source}test \"leaf_${index}\" { assert leaf_${index}() > ${bound} }\n"
+    }
+    source
+  }
+  let before = [copy standard, frontend.make_source_package("app", text: make_source(0))]
+  let _ = measure_check_and_prove(mut store, before)
+  let _ = count_rerun_tests(mut store, workspace, before)
+
+  let edited = [own standard, frontend.make_source_package("app", text: make_source(0).replace("assert leaf_0() > 0", replacement: "assert leaf_0() == 1"))]
+  let counts = measure_check_and_prove(mut store, edited)
+  assert counts.checked == 1
+  assert counts.analyzed == 1
+  assert counts.proved == 1
+  let rerun = count_rerun_tests(mut store, workspace, edited)
+  assert rerun == 1
+  let _ = files.remove_all(workspace)
+}
+
+test "a 1-line edit to a constant used by 1 of N functions does O(1) work"
+  can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  let workspace = native_programs.create_test_workspace(tag: "complexity-const")
+  var store = frontend_database.open_memory_store()
+  let standard = stub_library.make_minimal_runnable_standard_package()
+  let before = [copy standard, frontend.make_source_package("app", text: build_constant_users(10))]
+  let _ = measure_check_and_prove(mut store, before)
+  let _ = count_recompiled_units(mut store, before, root_name: "total")
+  let _ = count_rerun_tests(mut store, workspace, before)
+
+  let after = [own standard, frontend.make_source_package("app", text: build_constant_users(20))]
+  let counts = measure_check_and_prove(mut store, after)
+  assert counts.checked == 2
+  assert counts.analyzed == 2
+  assert counts.proved == 2
+  let recompiled = count_recompiled_units(mut store, after, root_name: "total")
+  assert recompiled == 1
+  let rerun = count_rerun_tests(mut store, workspace, after)
+  assert rerun == 1
+  let _ = files.remove_all(workspace)
+}
+
+test "a 1-line edit in 1 of N modules parses, checks, analyzes, and proves only that module"
+  can environment.Read, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  var store = frontend_database.open_memory_store()
+  let standard = stub_library.make_minimal_runnable_standard_package()
+  let make_package = fn(edited_value: UInt64) {
+    var files: List[frontend.ModuleFileSource] = []
+    for index in 0..fanout {
+      let value = if index == 0 { edited_value } else { index + 1 }
+      mut files.push(frontend.mod_file("mod_${index}", "public fn value() -> UInt64 { ${value} }\n"))
+    }
+    frontend.make_multi_file_package("app", files)
+  }
+  let before = [copy standard, make_package(1)]
+  let _ = measure_check_and_prove(mut store, before)
+
+  let after = [own standard, make_package(2)]
+  let frontend_result = match frontend.analyze(
+    after,
+    [path.Package(parts: ["app"])],
+    mut store,
+    frontend_database.list_prebuilt_packages(after),
+  ) {
+    Ok(output) => own output
+    Err(_) => panic("expected frontend analysis to succeed")
+  }
+  assert frontend_result.file_table.sources.files.length() == 1
+  let frontend_stats = frontend_database.frontend_stats_for_test(mut store, frontend_result)
+  assert frontend_stats.computed == 1
+  let unanalyzed = mut store.list_unanalyzed(frontend_result.session.checked_package_ids, library_packages: [], roots: [], proves: true)
+    .expect("list unanalyzed")
+  assert unanalyzed.length() == 1
+  let full = mir_proof_database.run_full_database_check(mut store, after, target: "app")
+  assert full.reported.is_empty()
+  assert full.proof_stats.computed == 1
+}
+
+test "a 1-line leaf edit only invalidates sink checking when its sink summary changes"
+  can streams.Handles, panic, run_forever
+{
+  var store = frontend_database.open_memory_store()
+  let standard = frontend.make_clean_standard_package()
+  let module = path.ModulePath(package: path.Package(parts: ["app"]), modules: [])
+  let main_id = identity.DefinitionId.Function(identity.make_definition_key(path.ItemPath.Top(module_path: own module, name: "main")))
+  let check_step = fn(store: mut database.Store, body: String) {
+    let packages = [copy standard, frontend.make_source_package("app", text: build_sink_fanout(body))]
+    var checked = mir_proof_database.run_mir_database_check(mut store, packages, target: "app")
+    workspace.load_required(mut store, mut checked.frontend.definitions, [main_id.stable_key()]).expect("load main")
+    let unchecked_before = mut store.list_unchecked_sinks([main_id]).expect("list unchecked sinks")
+    let reported = sink_pass.check_sinks(
+      mut store, mut checked.frontend.definitions, mut checked.frontend.file_table.sources,
+      [main_id], checked.session.active_package_ids,
+    ).expect("check sinks")
+    (checked.frontend_stats.computed, unchecked_before.length(), reported.length())
+  }
+  let (_, initial_unchecked, initial_errors) = check_step(mut store, "let _ = 1")
+  assert initial_unchecked == 1 && initial_errors == 0
+
+  let (same_summary_checked, same_summary_unchecked, same_summary_errors) = check_step(mut store, "let _ = 2")
+  assert same_summary_checked == 1
+  assert same_summary_unchecked == 0
+  assert same_summary_errors == 0
+
+  let (changed_summary_checked, changed_summary_unchecked, changed_summary_errors) = check_step(mut store, "second()")
+  assert changed_summary_checked == 1
+  assert changed_summary_unchecked == 1
+  assert changed_summary_errors == 1
+}
