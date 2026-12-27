@@ -191,5 +191,22 @@ public fn identity_test() -> Bool can browser.permission, browser.generate_key, 
   browser.release_key(key).is_ok() && browser.seal(key, [], []) is Err(Closed) &&
     message == Ok([1, 2, 3]) && digest.length() == 32 && browser.permission(browser.Permission.Geolocation).is_ok()
 }
+
+public fn source_test() -> Bool can browser.event_source, browser.next_source, browser.close_source, panic {
+  let source = browser.event_source("/source", ["status"], false).expect("subscribe")
+  let connected = browser.next_source(source)
+  let message = browser.next_source(source)
+  browser.close_source(source).is_ok() && connected == Ok(browser.SourceEvent.Connected) &&
+    message == Ok(browser.SourceEvent.Data(name: "status", data: "ready", last_id: "3"))
+}
+
+public fn upload_test() -> Bool can browser.Blobs, browser.upload, browser.read_into, browser.close_body, panic {
+  let file = browser.blob_from_bytes([1, 2, 3], "application/octet-stream").expect("payload")
+  let body = browser.open_blob(file).expect("open")
+  let response = browser.upload(body, browser.UploadMethod.Post, "/upload", "application/octet-stream", 5000).expect("upload")
+  var bytes: List[UInt8] = []
+  let count = browser.read_into(response.body, mut bytes, 3)
+  browser.close_body(response.body).is_ok() && browser.close_blob(file).is_ok() && count == Ok(3) && bytes == [1, 2, 3]
+}
 `
-export const featureExports = ['identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

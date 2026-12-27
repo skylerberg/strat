@@ -6,7 +6,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 |---|---|---|
 | DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA, observers, editing, hydration, templates and open shadow roots | Scroll-driven timelines |
 | Forms and lifecycle | FormData, validation, native submission, selection, page events and history state | Multipart streaming |
-| HTTP | Buffered and streaming Fetch, incremental SSE, WebSocket messages | Upload streams, reconnect policy, WebTransport |
+| HTTP | Buffered and streaming Fetch, incremental SSE, streaming uploads, EventSource, WebSocket details and WebTransport streams | Transport datagrams |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads and offline caches | Cache policy belongs to the application |
 | Graphics | Canvas 2D, Path2D, OffscreenCanvas, ImageBitmap, WebGL and WebGPU | General GPU pipelines and extension-specific APIs |
 | Media | Playback, capture, Web Audio, worklets and recording, WebRTC, screen capture and WebCodecs keyframes | Continuous codec pipelines and adaptation |
@@ -78,3 +78,11 @@ Load a FontFace from font bytes with a family, weight and style. `font_available
 Query a `Permission` before prompting where a browser supports the descriptor. WebAuthn creation and assertion calls use Credential Management with the standard WebAuthn JSON format. Obtain fresh options from the relying party and return the resulting credential JSON to that server for verification. `prevent_silent_access` resets silent mediation. Browser support for conditional mediation and the JSON conversion methods varies.
 
 The Web Crypto bindings provide SHA-2 digests and instance-scoped, nonextractable AES-GCM keys. `seal` chooses a fresh random 96-bit IV and returns it alongside the ciphertext and authentication tag. Pass the same associated bytes to `unseal`. Release keys explicitly. Keys cannot be recovered after release or instance shutdown.
+
+## Advanced networking
+
+`upload` sends a body cursor using half-duplex Fetch, omitting credentials and rejecting redirects. Close the source on setup failure. Once transmission begins the request owns it. Read the response with the ordinary body API. Browser and server protocol support are required.
+
+Use `event_source` for browser-managed GET reconnection, named events and last-event IDs. Use the incremental HTTP parser for POST. Close subscriptions explicitly. `socket_info` reports negotiated protocol, extensions and queued outgoing bytes. `socket_event` consumes the same queue as receive and includes peer closure details.
+
+`open_transport` requests an HTTPS WebTransport session. Each `transport_stream` gives a readable body and a writable destination. Finish or abort writes, close unread bodies and close the transport. The server must support WebTransport.

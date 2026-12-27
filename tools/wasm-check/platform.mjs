@@ -217,6 +217,10 @@ export function servePlatform(server, directory) {
   })
   return (request, response) => {
     if (streams(request, response)) return true
+    if (request.url === '/source') {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('id: 3\nevent: status\ndata: ready\n\n')
+      return true
+    }
     if (request.url === '/offline/app.mjs') {
       response.writeHead(200, { 'Content-Type': 'text/javascript' }).end("self.addEventListener('install', () => self.skipWaiting())")
       return true

@@ -14,9 +14,7 @@
     task.cancel = () => bodies.close(id, -3)
     try {
       const response = await body.open(request, headers)
-      if (response.url.length > 65536) throw -2
-      return supply(task, [unsigned(response.status), ...responseHeaders(response),
-        ...field(response.url), unsigned(+response.redirected), unsigned(id)])
+      return supply(task, responseFields(response, id))
     } catch (error) {
       const code = fetchFailure(body, error)
       bodies.close(id, code)
