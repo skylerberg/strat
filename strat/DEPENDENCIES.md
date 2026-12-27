@@ -38,7 +38,7 @@ The last column is the kind of the stored edge, if the database stores one.
 | Evaluation | Evaluated calls and pattern constants | Evaluation or exhaustiveness checking used these definitions. | `Evaluation` |
 | Proof analysis | References | These direct graph edges support recursion, evaluation and cost analysis. | `Reference` |
 | Proof | Contracts | The proof relies on these specifications. | `ProofContract` |
-| Proof | Bodies | The proof needs bodies such as constants, recursive peers and method bodies. | `ProofBody` |
+| Proof | Bodies | The proof needs bodies of recursive peers or method implementations, or the locations of holes. | `ProofBody` |
 | Proof | Evaluation roots | A change to a reachable executable body can change an evaluated result. | `ProofEvaluation` |
 | Proof | Cost roots | A change to a reachable cost input can change the bound. | `ProofCost` |
 
@@ -117,11 +117,15 @@ stores the new Core:
 | Core | `Reference` transitively, then `ProofEvaluation` |
 | Core | `Signature`, `Body` and `Evaluation` transitively, for the results of tests |
 
-The interface of a function includes its contract. The interface of every other
-definition is its whole Core, so the interface of a transparent proof function
-includes its body. The cost of a call depends on the callee's contract, so a
-changed body keeps the cost proofs of its callers. The deletion of a definition
-starts the same walk before its edges are deleted.
+The interface of an ordinary function includes its contract and excludes its
+body. For every other definition the whole Core is the interface. A constant
+exposes its initializer and a transparent proof function exposes its body.
+The frontend records their dependencies as `Signature` edges. A change to a
+contract they use then reaches proofs that rely on their values.
+
+The cost of a call depends on the callee's contract, so a changed body keeps
+the cost proofs of its callers. The deletion of a definition starts the same
+walk before its edges are deleted.
 
 A result that exists is current, unless its definition waits for a new Core.
 Later passes compute the results that are missing and invalidate nothing. The
