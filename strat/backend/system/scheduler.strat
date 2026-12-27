@@ -1,15 +1,17 @@
 internal let source: String = """
-  function scheduleTasks() {
-    const root = active
-    let next = 1n
-    let stopped = false
-    let prepared
-    let version = 0n
+  function createScheduler() {
+    const roots = new Set()
     const events = new Set()
-    const groups = new Map()
-    const waiting = new Map()
-    const locks = new Map()
     const ready = []
+    let head = 0
+    let scheduled = false
+    let batch = 0
+    let channel
+    let stopped = false
+    let failure
+    let initialOwner
+    let clearTasks
+    let cancelled = () => false
 
     function save(task) {
       task.sp = wasm.stack_pointer.value
@@ -21,101 +23,260 @@ internal let source: String = """
       wasm.frame_pointer.value = task.fp
       wasm.stack_limit.value = task.floor
     }
+    function allocator(operation, ...args) {
+      save(active)
+      wasm.stack_pointer.value = allocatorEnd
+      wasm.frame_pointer.value = 0
+      wasm.stack_limit.value = stackEnd
+      const value = operation(...args)
+      restore(active)
+      return value
+    }
+    function acquire(task) {
+      if (!initialOwner) {
+        initialOwner = task
+        task.sp = stackEnd
+        task.floor = stackEnd - Number(stackBytes)
+      } else {
+        task.stack = allocator(wasm.strat_alloc, stackBytes)
+        if (task.stack < BigInt(allocatorEnd) || task.stack % 16n !== 0n) throw new RangeError('Invalid task stack base')
+        const top = task.stack + stackBytes
+        if (top > 0xffffffffn) throw new RangeError('Task stack exceeds wasm32')
+        task.sp = Number(top)
+        task.floor = Number(task.stack)
+      }
+      task.fp = 0
+      restore(task)
+    }
+    function release(task) {
+      if (initialOwner === task) initialOwner = undefined
+      else allocator(wasm.strat_free, task.stack, stackBytes)
+      wasm.stack_pointer.value = allocatorEnd
+      wasm.stack_limit.value = stackEnd
+      wasm.frame_pointer.value = 0
+    }
+    function closeChannel() {
+      if (channel) {
+        channel.port1.close()
+        channel.port2.close()
+        channel = undefined
+      }
+    }
     function fail(error) {
       if (stopped) return
       stopped = true
+      if (failure) error = failure.error
+      wasm = undefined
+      calls.length = 0
+      active = null
+      initialOwner = undefined
       ready.length = 0
-      for (const task of events) task.cancel?.()
+      closeChannel()
+      clearTasks?.()
+      for (const event of events) {
+        const task = event.task
+        event.task = event.resume = undefined
+        try { task.cancel?.() } catch {}
+        task.cancel = task.group = task.chunks = undefined
+      }
       events.clear()
-      waiting.clear()
-      locks.clear()
-      groups.clear()
-      prepared = undefined
-      root.reject(error)
-      root.reject = undefined
+      for (const root of roots) {
+        root.invocation.reject?.(error)
+        root.invocation = undefined
+      }
+      roots.clear()
+    }
+    function requestDispatch() {
+      if (stopped || active || scheduled || !roots.size) return
+      if (head === ready.length && events.size) return
+      scheduled = true
+      if (batch < 64) {
+        queueMicrotask(dispatch)
+        return
+      }
+      batch = 0
+      if (typeof MessageChannel !== 'function') {
+        setTimeout(dispatch, 0)
+        return
+      }
+      if (!channel) {
+        channel = new MessageChannel()
+        channel.port1.onmessage = dispatch
+      }
+      channel.port2.postMessage(null)
     }
     function dispatch() {
-      if (active || stopped) return
-      if (!ready.length) {
+      scheduled = false
+      if (active || stopped || !roots.size) return
+      if (head === ready.length) {
+        batch = 0
         if (!events.size) fail(new Error('Strat task deadlock'))
         return
       }
-      const task = active = ready.shift()
+      const task = active = ready[head]
+      ready[head++] = undefined
+      batch++
+      if (head === ready.length) {
+        ready.length = head = 0
+      } else if (head >= 64 && head * 2 >= ready.length) {
+        ready.splice(0, head)
+        head = 0
+      }
       try {
         if (task.resume) {
           restore(task)
           const resume = task.resume
           task.resume = undefined
-          task.reject = undefined
           resume()
-          return
+        } else {
+          task.start(task)
         }
-        restore(root)
-        const stack = wasm.strat_alloc(stackBytes)
-        if (stack + stackBytes > 0xffffffffn) throw new RangeError('Task stack exceeds wasm32')
-        wasm.stack_pointer.value = Number(stack + stackBytes)
-        wasm.stack_limit.value = Number(stack)
-        wasm.frame_pointer.value = 0
-        const work = WebAssembly.promising(wasm.task_table.get(Number(task.code)))
-        work(BigInt(task.environment >>> 0), task.item, 0n).then(() => {
-          if (stopped) return
-          restore(root)
-          wasm.strat_free(stack, stackBytes)
-          const group = task.group
-          if (--group.count === 0 && group.join) group.join()
-          active = null
-          dispatch()
-        }).catch(fail)
       } catch (error) {
         fail(error)
       }
     }
+    function checkFailure() {
+      if (failure) throw failure.error
+    }
     function park(register) {
+      checkFailure()
       const task = active
       save(task)
-      active = null
-      const pending = new Promise((resolve, reject) => {
-        task.reject = reject
+      const pending = new Promise(resolve => {
+        let live = true
         register(value => {
-          if (stopped) return
+          if (!live || stopped) return
+          live = false
           task.resume = () => resolve(value)
           ready.push(task)
-          queueMicrotask(dispatch)
+          requestDispatch()
         })
       })
-      queueMicrotask(dispatch)
+      active = null
+      requestDispatch()
       return pending
     }
-    function cancelled(group) {
+    function observe(event, pending) {
+      pending.then(value => {
+        if (!events.delete(event)) return
+        const { task, resume, application, cancelledResult } = event
+        task.cancel = undefined
+        resume(!application && cancelled(task.group) ? cancelledResult : value)
+      }, error => {
+        if (stopped || failure) return
+        failure = { error }
+        if (!active) fail(error)
+      })
+    }
+    function suspend(operation, cancelledResult, application = false) {
+      return new WebAssembly.Suspending((...args) => {
+        checkFailure()
+        const task = active
+        if (!application && cancelled(task.group)) return cancelledResult
+        const pending = operation(...args)
+        return park(resume => {
+          const event = { task, resume, cancelledResult, application }
+          events.add(event)
+          observe(event, pending)
+        })
+      })
+    }
+    function begin() {
+      active.invocation.entered = true
+      acquire(active)
+    }
+    function run(invoke, complete, suspends, call, args, receiver) {
+      if (stopped) throw new Error('Failed Strat instance')
+      if (active) throw new Error('Reentrant Strat call')
+      if (roots.size >= maxRoots) throw new RangeError('Too many pending Strat calls')
+      const invocation = {}
+      const root = active = { group: null, invocation }
+      roots.add(root)
+      function finish(scalar) {
+        checkFailure()
+        const value = complete(scalar, invocation)
+        release(root)
+        roots.delete(root)
+        active = null
+        if (!roots.size) {
+          batch = 0
+          closeChannel()
+        }
+        return value
+      }
+      try {
+        const pending = invoke(call, args, receiver)
+        if (!suspends) return finish(pending)
+        return new Promise((resolve, reject) => {
+          invocation.reject = reject
+          pending.then(scalar => {
+            if (stopped) return
+            try {
+              resolve(finish(scalar))
+              requestDispatch()
+            } catch (error) {
+              fail(error)
+            }
+          }, fail)
+        })
+      } catch (error) {
+        if (invocation.entered) fail(error)
+        else {
+          roots.delete(root)
+          active = null
+          requestDispatch()
+        }
+        throw error
+      }
+    }
+
+"""
+
+internal let tasks: String = """
+    let next = 1n
+    let version = 0n
+    const groups = new Map()
+    const waiting = new Map()
+    const locks = new Map()
+    clearTasks = () => {
+      waiting.clear()
+      locks.clear()
+      groups.clear()
+    }
+    cancelled = group => {
       for (; group; group = group.parent) if (group.cancelled) return true
       return false
     }
-    suspend = (operation, cancelledResult) => new WebAssembly.Suspending((...args) => {
-      const task = active
-      if (cancelled(task.group)) return cancelledResult
-      const pending = operation(...args)
-      events.add(task)
-      return park(resume => pending.then(value => {
-        events.delete(task)
-        task.cancel = undefined
-        resume(cancelled(task.group) ? cancelledResult : value)
-      }, fail))
-    })
+    function startChild(task) {
+      acquire(task)
+      const work = WebAssembly.promising(wasm.task_table.get(Number(task.code)))
+      work(BigInt(task.environment >>> 0), task.item, 0n).then(() => {
+        if (stopped) return
+        checkFailure()
+        release(task)
+        const group = task.group
+        if (--group.count === 0 && group.join) group.join()
+        active = null
+        requestDispatch()
+      }).catch(fail)
+    }
+    host.cancelled = () => cancelled(active.group)
     host.task_open = () => {
       const id = next++
       groups.set(id, { parent: active.group, count: 0, cancelled: false })
       return id
     }
     host.prepare_task = (code, environment, item) => {
-      prepared = { code, environment, item, id: next++ }
-      return prepared.id
+      active.prepared = { code, environment, item, id: next++ }
+      return active.prepared.id
     }
     host.task_spawn = (id, handle) => {
+      const prepared = active.prepared
       if (handle !== prepared.id) throw new Error('Invalid task handle')
       const group = groups.get(id)
       group.count++
-      ready.push({ ...prepared, group })
-      prepared = undefined
+      ready.push({ ...prepared, group, invocation: active.invocation, start: startChild })
+      active.prepared = undefined
     }
     host.task_join = new WebAssembly.Suspending(id => {
       const group = groups.get(id)
@@ -140,7 +301,7 @@ internal let source: String = """
       const group = groups.get(id)
       if (group.cancelled) return 0
       group.cancelled = true
-      for (const task of events) if (cancelled(task.group)) cancel(task)
+      for (const { task } of events) if (cancelled(task.group)) cancel(task)
       for (const [key, queue] of waiting) {
         for (const waiter of queue) {
           if (cancelled(waiter.group)) {
@@ -186,7 +347,20 @@ internal let source: String = """
       else locks.delete(key)
     }
     host.task_yield_now = suspend(() => new Promise(resolve => setTimeout(resolve, 0)))
+
+"""
+
+internal let install: String = """
+    return { run, begin, allocator, suspend }
   }
-  scheduleTasks()
+  runtime = createScheduler()
+
+"""
+
+internal let standalone: String = """
+  let ticket = 0n
+  host.task_cancelled = () => Number(active.group?.cancelled ?? false)
+  host.task_watch = () => ticket
+  host.task_wake = host.task_wake_one = () => { ticket = BigInt.asUintN(64, ticket + 1n) }
 
 """

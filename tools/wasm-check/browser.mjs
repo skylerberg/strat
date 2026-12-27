@@ -1,3 +1,5 @@
+import { checkOverlap } from './overlap.mjs'
+import { checkCallbacks } from './callbacks.mjs'
 import { checkHandles } from './handles.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
@@ -31,6 +33,23 @@ public fn before_panic() can console.print, panic {
 }
 public fn mutable(value: mut UInt32) { value = 1 }
 public fn generic[T](value: T) {}
+public fn single(x: Float32) -> Float32 { x }
+public fn double(x: Float64) -> Float64 { x }
+
+foreign nonblocking fn sample_float(x: Float32) -> Float32 from "strat_application"
+  can system.foreign_io
+foreign nonblocking fn sample_double(x: Float64) -> Float64 from "strat_application"
+  can system.foreign_io
+foreign nonblocking fn sample_flag(x: Bool) -> Bool from "strat_application"
+  can system.foreign_io
+foreign nonblocking fn small(x: Int8, y: UInt8, z: Int16, w: UInt16) -> Int8 from "strat_application"
+  can system.foreign_io
+
+public fn round_single(x: Float32) -> Float32 can system.foreign_io { sample_float(x) }
+public fn round_double(x: Float64) -> Float64 can system.foreign_io { sample_double(x) }
+public fn flag(x: Bool) -> Bool can system.foreign_io { sample_flag(x) }
+public fn narrow() -> Bool can system.foreign_io { small(-128, 255, -32768, 65535) == -1 }
+
 public fn identity(x: UInt32) -> UInt32 { x }
 public fn negative(x: Int8) -> Bool { x == -1 }
 public fn wide(x: UInt64) -> UInt64 { x }
@@ -192,6 +211,7 @@ const page = `<script type="module">
 try {
   const { instantiate } = await import('./app.mjs')
   const image = await instantiate(await fetch('./app.wasm'))
+  if (!Object.is(image.single(-0), -0) || !Number.isNaN(image.double(NaN))) throw new Error('Float conversion')
   const first = image.invert(new Uint8Array([0, 128, 255]))
   const second = image.invert(new Uint8Array([254]))
   const fallback = await instantiate(await fetch('./fallback.wasm'))
@@ -201,8 +221,7 @@ try {
   const left = await asyncLibrary.instantiate(source, application)
   const right = await asyncLibrary.instantiate(source, application)
   const timer = left.pause()
-  let blocked = false
-  try { left.identity(0) } catch (error) { blocked = /Reentrant/.test(error.message) }
+  const independent = left.identity(0)
   const other = right.download('/data', 3)
   await timer
   const received = await other
@@ -210,19 +229,26 @@ try {
   const parallel = await left.parallel()
   const nested = await right.nested()
   const cancelled = await right.cancel_first()
+  const lookup = await import('./callback.mjs')
+  const queries = await lookup.instantiate(await fetch('./callback.wasm'), { lookup: async (x, signal) => signal.aborted ? 0 : x })
+  if (await queries.query(3.25) !== 3.25) throw new Error('Async application import')
+  const { checkInterleaving } = await import('./interleaving.mjs')
+  const overlapping = await import('./overlap.mjs')
+  const module = await WebAssembly.compileStreaming(fetch('./overlap.wasm'))
+  await checkInterleaving(overlapping.instantiate, module)
   const handles = await import('./delayed.mjs')
   const counter = await handles.instantiate(await fetch('./delayed.wasm'))
   const app = counter.App.new(4, 'app')
   const pending = app.delay()
   let refused = false
-  try { app.dispose() } catch (error) { refused = /Reentrant/.test(error.message) }
+  try { app.dispose() } catch (error) { refused = /already borrowed/.test(error.message) }
   await pending
   const moved = await app.move_later()
   let consumed = false
   try { app.render() } catch (error) { consumed = /Disposed/.test(error.message) }
   const rendered = moved.render()
   moved.dispose()
-  const passed = refused && consumed && rendered === 'app 7' && cancelled && parallel && nested && timer instanceof Promise && blocked && left.identity(5) === 5
+  const passed = refused && consumed && rendered === 'app 7' && cancelled && parallel && nested && timer instanceof Promise && independent === 0 && left.identity(5) === 5
     && String(received) === '1,2,3' && limited.length === 0 && left.paint(received) === 1
     && String(first) === '255,127,0' && String(second) === '1'
     && fallback.identity(7) === 7 && image.browser() && typeof image.random_word() === 'bigint'
@@ -241,6 +267,11 @@ async function chromium() {
       case '/': return send('text/html', page)
       case '/other': return send('application/octet-stream', Buffer.from([4, 5]))
       case '/data': return send('application/octet-stream', Buffer.from([1, 2, 3]))
+      case '/interleaving.mjs': return send('text/javascript', readFileSync(new URL('interleaving.mjs', import.meta.url)))
+      case '/overlap.mjs': return send('text/javascript', readFileSync(file('_build/overlap/overlap.mjs')))
+      case '/overlap.wasm': return send('application/wasm', readFileSync(file('_build/overlap/overlap.wasm')))
+      case '/callback.mjs': return send('text/javascript', readFileSync(file('_build/callbacks/callback.mjs')))
+      case '/callback.wasm': return send('application/wasm', readFileSync(file('_build/callbacks/callback.wasm')))
       case '/delayed.mjs': return send('text/javascript', readFileSync(file('_build/handles/delayed.mjs')))
       case '/delayed.wasm': return send('application/wasm', readFileSync(file('_build/handles/delayed.wasm')))
       case '/async.mjs': return send('text/javascript', readFileSync(file('async.mjs')))
@@ -283,7 +314,35 @@ try {
   assert.deepEqual(Object.keys(api), ['identity'])
   assert.equal(api.identity(1), 1)
   assert.equal(api.identity(2), 2)
-  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'choose', 'before_panic'])
+  select(['single', 'double', 'round_single', 'round_double', 'flag', 'narrow'])
+  const scalars = compile()
+  const scalarLoader = await import(loader + '?scalars')
+  const callbacks = {
+    sample_float: value => value,
+    sample_double: value => value,
+    sample_flag: value => !value,
+    small(...args) {
+      assert.deepEqual(args, [-128, 255, -32768, 65535])
+      return -1
+    },
+  }
+  const numbers = await scalarLoader.instantiate(scalars, callbacks)
+  for (const value of [-0, Infinity, -Infinity, NaN, 2 ** -149, -(2 ** -150), 3.4028234663852886e38,
+    1 + 2 ** -24, 1 + 3 * 2 ** -24, Number.MAX_VALUE]) {
+    assert.equal(numbers.single(value), Math.fround(value))
+    assert.equal(numbers.round_single(value), Math.fround(value))
+    assert.equal(numbers.double(value), value)
+    assert.equal(numbers.round_double(value), value)
+  }
+  assert.throws(() => numbers.single('1'), TypeError)
+  assert.throws(() => numbers.double(1n), TypeError)
+  assert.throws(() => numbers.flag(1), TypeError)
+  assert.equal(numbers.flag(false), true)
+  assert.equal(numbers.narrow(), true)
+  const invalidFloat = await scalarLoader.instantiate(scalars, { ...callbacks, sample_float: () => null })
+  assert.throws(() => invalidFloat.round_single(1), TypeError)
+  assert.throws(() => invalidFloat.double(1), /Failed Strat instance/)
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic'])
   const module = compile()
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
@@ -351,6 +410,7 @@ try {
   writeFileSync(file('consumer.mts'), `
     import { instantiate } from './app.mjs'
     const api = await instantiate(new ArrayBuffer(0))
+    const real: number = api.single(api.double(1.25))
     const bytes: Uint8Array = api.invert(new Uint8Array())
     const word: bigint = api.wide(3n)
   `)
@@ -362,8 +422,6 @@ try {
     const pending: Promise<Uint8Array> = api.download('/data', 1000)
     const pixel: number = api.paint(new Uint8Array())
   `)
-  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022',
-    file('consumer.mts'), file('application.mts')], { stdio: 'inherit' })
   const asyncModule = new WebAssembly.Module(readFileSync(file('async.wasm')))
   const asyncLibrary = await import(pathToFileURL(file('async.mjs')))
   if (WebAssembly.Suspending && WebAssembly.promising) {
@@ -374,7 +432,7 @@ try {
     copied[0] = 0
     assert.equal(output[0], 253)
     const pending = drawing.pause()
-    assert.throws(() => drawing.paint(output), /Reentrant/)
+    assert.equal(drawing.paint(output), 2)
     await pending
     assert.equal(drawing.identity(2), 2)
     assert.equal(await drawing.rendezvous(17), 17)
@@ -394,6 +452,20 @@ try {
   const handles = file('_build/handles')
   mkdirSync(handles, { recursive: true })
   await checkHandles(compiler, handles)
+  const callbacksDirectory = file('_build/callbacks')
+  mkdirSync(callbacksDirectory, { recursive: true })
+  await checkCallbacks(compiler, callbacksDirectory)
+  writeFileSync(file('callback.mts'), `
+    import { instantiate } from './_build/callbacks/callback.mjs'
+    const api = await instantiate(new ArrayBuffer(0), { lookup: async (x, signal) => signal.aborted ? 0 : x })
+    const answer: Promise<number> = api.query(1)
+    const id: number = api.identity(2)
+  `)
+  execFileSync('tsc', ['--strict', '--noEmit', '--module', 'nodenext', '--target', 'es2022',
+    file('consumer.mts'), file('application.mts'), file('callback.mts'), join(handles, 'handles.d.mts')], { stdio: 'inherit' })
+  const overlapping = file('_build/overlap')
+  mkdirSync(overlapping, { recursive: true })
+  await checkOverlap(compiler, overlapping)
   await chromium()
   checkStack()
   writeFileSync(file('root.tests.strat'), `
