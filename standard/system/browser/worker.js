@@ -21,7 +21,7 @@
     const port = platform.parentPort ?? (globalThis.DedicatedWorkerGlobalScope && self instanceof DedicatedWorkerGlobalScope ? self : null)
     if (!port) return unsupported
     try {
-      parentId = registerPort(port, () => { if (port !== self) port.close() })
+      parentId = registerPort(port, () => { if (port !== globalThis) port.close() })
       return supply(active, [unsigned(parentId)])
     } catch (error) { return webError(error) }
   }
