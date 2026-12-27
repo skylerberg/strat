@@ -44,7 +44,10 @@
     root.replaceChildren()
     return 0
   }
-  function preventSubmission(event) { event.preventDefault() }
+  let submitting
+  function preventSubmission(event) {
+    if (submitting !== event.target) event.preventDefault()
+  }
   lifetime.signal.addEventListener('abort', unmount)
   host.web_dom_unmount = unmount
   function mountRoot(bind) {

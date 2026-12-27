@@ -3,13 +3,16 @@
     return [origin, pathname, search, hash].flatMap(field)
   }
   host.web_navigation_current = () => globalThis.location ? supply(active, locationFields()) : unsupported
-  function navigate(operation) {
+  function navigate(operation, withState = false) {
     return (address, length) => {
       if (!globalThis.history) return unsupported
       try {
-        const url = new URL(input(address, length).text(), location.href)
+        const reader = input(address, length)
+        const url = new URL(reader.text(), location.href)
+        const state = withState ? reader.data() : null
+        if (state && state.length > 1048576) return -2
         if (url.origin !== location.origin || !['http:', 'https:'].includes(url.protocol)) return invalid
-        history[operation](null, '', url)
+        history[operation](state?.slice() ?? null, '', url)
         return 0
       } catch { return invalid }
     }
@@ -22,3 +25,5 @@
   }
   host.web_navigation_back = () => traverse(-1)
   host.web_navigation_forward = () => traverse(1)
+  host.web_forms_push_state = navigate('pushState', true)
+  host.web_forms_replace_state = navigate('replaceState', true)

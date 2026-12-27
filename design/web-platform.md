@@ -5,7 +5,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | Area | Available | Remaining |
 |---|---|---|
 | DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA, observers, editing, hydration, templates and open shadow roots | Animation and fonts |
-| Forms and lifecycle | Values, control properties, selection, keyboard and composition events | Validation, form data and page lifecycle |
+| Forms and lifecycle | FormData, validation, native submission, selection, page events and history state | Multipart streaming |
 | HTTP | Buffered and streaming Fetch, incremental SSE, WebSocket messages | Upload streams, reconnect policy, WebTransport |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads | Offline caches and service workers |
 | Graphics | Canvas 2D, WebGL 1 and 2 drawing commands | OffscreenCanvas, ImageBitmap, WebGPU and more graphics operations |
@@ -38,3 +38,9 @@ Give `hydrate` a list of bindings for existing markup. Each path is a nonempty l
 Use `attach_shadow` on a managed child to assign a node ID to an open shadow root. Append children there or clone a host-supplied trusted template from the `templates` option. Template paths are relative to its fragment. For custom elements, register the definition in the host and supply its name in the `elements` option. Only enable elements whose constructors and callbacks the host trusts.
 
 `Editing` covers contenteditable modes, selection endpoints, range text and rectangles, and text replacement within a single text node. Use UTF-16 offsets for text and child indexes for elements. Read selections only when both endpoints have managed IDs. Browser edits can create new nodes without IDs. Use `text_content` to resynchronize. Listen to `beforeinput` with a named listener for typed edit data. Group computed-style and scroll reads before mutations to avoid repeated layout.
+
+## Forms and page lifecycle
+
+Grant `Forms` for validation, reset and ordered form data. Bind the form and its associated controls. Repeated field names remain separate. File entries carry Blob handles that the application should close. The host bounds a snapshot to 1,024 entries and 1 MiB of text and metadata. Grant `request_submit` separately for explicit same-origin native submission. Validation and submit listeners can still veto it.
+
+`watch_page` registers a passive window or document listener. Use `next_observation` or `try_next_observation` to receive a `Page` snapshot with visibility, connectivity, focus, pixel ratio and the persisted flag. Unsubscribe explicitly. These subscriptions survive unmount. `push_state` and `replace_state` accept at most 1 MiB of bytes. `history_state` returns `Invalid` for another application's incompatible state.

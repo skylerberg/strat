@@ -90,5 +90,31 @@ public fn edit_test() -> Bool can browser.hydrate, browser.Editing, browser.Layo
 }
 
 public fn detach() -> Bool can browser.unmount { browser.unmount().is_ok() }
+
+public fn form_test() -> Bool can browser.hydrate, browser.Forms, browser.request_submit, panic {
+  let form = browser.NodeId(1)
+  let field = browser.NodeId(2)
+  browser.hydrate([
+    browser.Binding(id: form, path: [0], expected: "form"),
+    browser.Binding(id: field, path: [0, 0], expected: "input"),
+  ]).expect("bind form")
+  browser.set_validity(field, "invalid").expect("custom validity")
+  if browser.validate(form, false) != Ok(false) || !(browser.validity(field) is Ok(state) && state.custom_error) { return false }
+  browser.set_validity(field, "").expect("clear validity")
+  if browser.form_data(form, None) != Ok([browser.FormEntry.Text(name: "query", value: "edited")]) { return false }
+  browser.request_submit(form, None).expect("request submission")
+  browser.reset_form(form).is_ok()
+}
+
+public fn watch() -> Bool can browser.watch_page, browser.next_observation, browser.unsubscribe, panic {
+  let subscription = browser.watch_page(browser.EventTarget.Window, "offline").expect("watch page")
+  let change = browser.next_observation(subscription)
+  browser.unsubscribe(subscription).is_ok() && change is Ok(Page(event)) && event.name == "offline"
+}
+
+public fn history_test() -> Bool can browser.replace_state, browser.history_state, browser.page_state {
+  browser.replace_state("/", [0, 255]).is_ok() && browser.history_state() == Ok(Some([0, 255])) &&
+    browser.page_state() is Ok(state) && state.pixel_ratio > 0.0
+}
 `
-export const featureExports = ['edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
