@@ -7,6 +7,7 @@ use standard.streams
 public opaque type FilePages(
   path: files.Path,
   file: files.File,
+  writer: Option[files.File],
   durability: durability.Durability,
   timeout: Duration,
 )
@@ -24,7 +25,16 @@ public fn FilePages.open(
     ReadWrite => files.open_write(path, mode: files.WriteMode.Update)
   }
   let file = own opened.map_error(fn(error) { kv.Error.from_system(error, path) })?
-  Ok(FilePages(path: copy path, own file, durability, timeout))
+  let writer = if access is ReadWrite {
+    let Some(name) = path.file_name() else {
+      return Err(kv.Error(kind: kv.ErrorKind.InvalidArgument, message: "missing database file name"))
+    }
+    let gate = path.with_file_name("${name}-lock")
+    Some(files.open_write(gate, mode: files.WriteMode.Update).map_error(fn(error) { kv.Error.from_system(error, path: gate) })?)
+  } else {
+    None
+  }
+  Ok(FilePages(path: copy path, own file, writer: own writer, durability, timeout))
 }
 
 fn locate_page(page: UInt64) -> Result[UInt64, kv.Error]
@@ -36,20 +46,24 @@ fn locate_page(page: UInt64) -> Result[UInt64, kv.Error]
   Ok(page * page_store.page_size)
 }
 
-capability fn FilePages.read_page(mut self, page: UInt64) -> Result[List[UInt8], kv.Error]
-  implements page_store.read_page
+capability fn FilePages.read_pages(mut self, page: UInt64, count: UInt64) -> Result[List[UInt8], kv.Error]
+  implements page_store.read_pages
   can streams.Handles
 {
   let offset = locate_page(page)?
-  var block: List[UInt8] = List.with_capacity(page_store.page_size)
-  while block.length() < page_store.page_size
-    decreases page_store.page_size - block.length()
+  let length = count * page_store.page_size
+  if length > UInt64.maximum - offset {
+    return Err(kv.Error(kind: kv.ErrorKind.Corrupt, message: "invalid page range"))
+  }
+  var block: List[UInt8] = List.with_capacity(length)
+  while block.length() < length
+    decreases length - block.length()
   {
     let start = block.length()
-    let count = mut self.file.read_at(offset + start, mut block, limit: page_store.page_size - start)
+    let added = mut self.file.read_at(offset + start, mut block, limit: length - start)
       .map_error(fn(error) { kv.Error.from_system(error, path: self.path) })?
-    if count == 0 { break }
-    if block.length() <= start || block.length() > page_store.page_size {
+    if added == 0 { break }
+    if block.length() <= start || block.length() > length {
       return Err(kv.Error(kind: kv.ErrorKind.Io, message: "invalid read length for page ${page}"))
     }
   }
@@ -87,16 +101,37 @@ capability fn FilePages.synchronize(mut self) -> Result[Unit, kv.Error]
   mut self.file.synchronize().map_error(fn(error) { kv.Error.from_system(error, path: self.path) })
 }
 
+fn lock_file(file: mut files.File, mode: files.LockMode, timeout: Duration, path: files.Path) -> Result[Unit, kv.Error]
+  can streams.Handles
+{
+  match mut file.lock(mode, timeout) {
+    Ok(_) => Ok(Unit)
+    Err(TimedOut) => Err(kv.Error(kind: kv.ErrorKind.Busy, message: "the store is locked"))
+    Err(error) => Err(kv.Error.from_system(error, path))
+  }
+}
+
+internal fn FilePages.lock_writer(mut self) -> Result[Unit, kv.Error]
+  can streams.Handles
+{
+  match mut self.writer {
+    Some(file) => lock_file(mut file, mode: files.LockMode.Exclusive, timeout: self.timeout, path: self.path)
+    None => Err(kv.Error(kind: kv.ErrorKind.Misuse, message: "the database is open for reading only"))
+  }
+}
+
+internal fn FilePages.unlock_writer(mut self)
+  can streams.Handles
+{
+  if mut self.writer is Some(file) { mut file.unlock() }
+}
+
 capability fn FilePages.lock(mut self, mode: page_store.LockMode) -> Result[Unit, kv.Error]
   implements page_store.lock
   can streams.Handles
 {
   let lock = if mode is Exclusive { files.LockMode.Exclusive } else { files.LockMode.Shared }
-  match mut self.file.lock(lock, timeout: self.timeout) {
-    Ok(_) => Ok(Unit)
-    Err(TimedOut) => Err(kv.Error(kind: kv.ErrorKind.Busy, message: "the store is locked"))
-    Err(error) => Err(kv.Error.from_system(error, path: self.path))
-  }
+  lock_file(mut self.file, mode: lock, timeout: self.timeout, path: self.path)
 }
 
 capability fn FilePages.unlock(mut self)

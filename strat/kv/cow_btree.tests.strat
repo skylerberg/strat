@@ -3,6 +3,7 @@ use kv.cow_btree
 use kv.memory_pages
 use kv.node
 use kv.page_store
+use kv.superblock
 use kv_conformance as conformance
 use standard.binary
 use standard.files
@@ -489,7 +490,7 @@ test "the first value above the inline limit uses an overflow page" can panic, r
   if count != 4 { panic("expected two superblocks, one leaf and one overflow page, got ${count} pages") }
 }
 
-test "a checksummed overflow chain must end at the value length" can panic, run_forever {
+test "a checksummed overflow extent must match the value length" can panic, run_forever {
   var pages = new_pages()
   with_database(mut pages, body: fn() {
     put_numbers([1], value: List.filled(3, count: node.maximum_inline_length + 1))
@@ -497,10 +498,10 @@ test "a checksummed overflow chain must end at the value length" can panic, run_
   var payload = page_store.page_encoder()
   mut payload.uint64(2, order: binary.ByteOrder.LittleEndian)
   mut payload.bytes(List.filled(3, count: node.maximum_inline_length + 1))
-  let cycle = page_store.seal(own payload).expect("the chunk fits")
+  let wrong_length = page_store.seal(own payload).expect("the chunk fits")
   provide page_store.PageStore from mut pages {
-    page_store.write_page(2, bytes: cycle).expect("the overflow page is replaced")
-    page_store.synchronize().expect("the cycle is persisted")
+    page_store.write_page(2, bytes: wrong_length).expect("the overflow page is replaced")
+    page_store.synchronize().expect("the invalid length is persisted")
   }
   with_database(mut pages, body: fn() { conformance.expect_failure(kv.ErrorKind.Corrupt, outcome: list_keys()) })
 }
@@ -580,14 +581,14 @@ test "a read joins full overflow pages and the final partial page in order" can 
 test "an overflow page in a database larger than the cache enters on reuse" can panic {
   var pages = new_pages()
   var chunks = Chunks(pages: [:], seen: [])
-  let chunk = Chunk(next: 0, bytes: [7])
+  let chunk = Chunk(remaining: 1, bytes: [7])
   let bytes = page_store.seal(chunk.encode()).expect("the overflow page fits")
   provide page_store.PageStore from mut pages {
     page_store.write_page(2, bytes).expect("the overflow page is written")
     let visit = fn(page: UInt64, value: List[UInt8]) {}
-    visit_chunks(mut chunks, page_count: maximum_cached_pages + 1, first: 2, length: 1, visit).expect("the page is read")
+    visit_chunks(mut chunks, admission: Admission.Evict, page_count: maximum_cached_pages + 1, first: 2, length: 1, visit).expect("the page is read")
     if chunks.pages.contains(2) { panic("expected the first read to borrow the payload, got a cached page") }
-    visit_chunks(mut chunks, page_count: maximum_cached_pages + 1, first: 2, length: 1, visit).expect("the page is read again")
+    visit_chunks(mut chunks, admission: Admission.Evict, page_count: maximum_cached_pages + 1, first: 2, length: 1, visit).expect("the page is read again")
     let Some(cached) = chunks.pages.get(2) else { panic("expected a cached page after the second read") }
     if cached.bytes != [7] { panic("expected the cached byte 7, got a different payload") }
   }
@@ -596,4 +597,46 @@ test "an overflow page in a database larger than the cache enters on reuse" can 
 test "a database that fits in the cache admits overflow pages immediately" {
   var history: List[UInt8] = []
   assert admit_chunk(mut history, page: 2, page_count: maximum_cached_pages)
+}
+
+test "the cache evicts one entry when a new page needs room" can panic {
+  var cached: Map[UInt64, UInt64] = [1: 11, 2: 22, 3: 33]
+  make_room(mut cached, incoming: 7, limit: 3)
+  if cached.length() != 2 { panic("expected two retained pages, got ${cached.length()}") }
+}
+
+test "an extent comes from adjacent free pages even when released out of order" can panic {
+  var pages: List[UInt64] = [8, 3, 5, 4, 7]
+  let first = take_extent(mut pages, count: 3).expect("the extent exists")
+  if first != 3 { panic("expected the extent at 3, got ${first}") }
+  if pages != [7, 8] { panic("expected only pages 7 and 8 to remain free") }
+}
+
+test "allocation verification rejects a live root in the free list" can panic, run_forever {
+  var pages = make_two_commits()
+  provide page_store.PageStore from mut pages {
+    let latest = superblock.read_latest().expect("the latest superblock opens")
+    let root = latest.roots[0].page
+    let free = FreeList(next: 0, pages: [root])
+    page_store.write_page(latest.free_list, bytes: page_store.seal(free.encode()).expect("the free list fits")).expect("the free list is replaced")
+    page_store.synchronize().expect("the new free list is persisted")
+    conformance.expect_failure(kv.ErrorKind.Corrupt, outcome: verify(conformance.make_schema(1)))
+  }
+}
+
+test "a staged transaction cannot overwrite an intervening commit" can panic, run_forever {
+  var pages = new_pages()
+  provide page_store.PageStore from mut pages {
+    var first = CowBTreeKv.open(conformance.make_schema(1), access: kv.Access.ReadWrite).expect("the first handle opens")
+    var second = CowBTreeKv.open(conformance.make_schema(1), access: kv.Access.ReadWrite).expect("the second handle opens")
+    mut first.storage.begin().expect("the first transaction starts")
+    provide kv.Write from mut first.storage {
+      kv.put(table, key: [1], value: [1]).expect("the first write is staged")
+    }
+    mut second.write_transaction(fn() { kv.put(table, key: [2], value: [2]) }).expect("the second writer commits")
+    conformance.expect_failure(kv.ErrorKind.Busy, outcome: mut first.storage.commit())
+    mut first.storage.finish()
+    let value = mut second.read_snapshot(fn() { kv.get(table, key: [2]) }).expect("the newer snapshot opens")
+    if value != Some([2]) { panic("expected the second writer's value") }
+  }
 }
