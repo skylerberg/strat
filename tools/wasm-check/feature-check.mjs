@@ -65,6 +65,12 @@ export async function checkFeatures(check) {
     root.append(document.createElement('div'))
     check(await api.animation_test(), 'animation timing, cleanup and fonts')
     check(await api.identity_test(), 'nonextractable Web Crypto key round trip and permission query')
+    check(await api.source_test(), 'EventSource named message and ID')
+    const nativeFetch = globalThis.fetch
+    try {
+      globalThis.fetch = async request => new Response(await request.arrayBuffer())
+      check(await api.upload_test(), 'streaming request body')
+    } finally { globalThis.fetch = nativeFetch }
   } finally {
     lifetime.abort()
     root.remove()

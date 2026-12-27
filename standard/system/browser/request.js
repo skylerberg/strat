@@ -23,3 +23,8 @@
     }
     return parts
   }
+  function responseFields(response, id) {
+    if (response.url.length > 65536) throw -2
+    return [unsigned(response.status), ...responseHeaders(response), ...field(response.url),
+      unsigned(+response.redirected), unsigned(id)]
+  }
