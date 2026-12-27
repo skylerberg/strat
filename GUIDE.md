@@ -777,7 +777,21 @@ test "patterns, is, and let else" {
 
 Each variant of a sum also declares its own type (such as `Message.Move` or
 `Option.Some[Int64]`), inheriting the sum's visibility, generic parameters, and
-runtime layout. A variant can declare field invariants.
+runtime layout. Each variant inherits the sum's invariants.
+
+To constrain one variant, write an invariant after the variant list. An
+`is` pattern binds the payload for the right side of the implication.
+
+```strat
+type Reading =
+  | Percent(value: UInt8)
+  | Missing
+  invariant self is Percent(value) ==> value <= 100
+```
+
+The bound applies whether the constructor's expected type is `Reading` or
+`Reading.Percent`. The implication holds for `Missing` because its premise
+is false.
 
 All variants share the sum's method namespace. A method can restrict its
 receiver to a variant (`self: Self.Move`) or a union
