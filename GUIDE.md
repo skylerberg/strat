@@ -1936,6 +1936,40 @@ repeatable function by read-only borrow, or move it with `own`.
   `views in callback`) on a function type or return signature when bounding
   borrow dependencies.
 
+#### Lending closures
+
+Use `(fn() -> view String views self)` for a repeatable function that
+can return a view of a string it owns. The clause permits the result to
+borrow the callable's storage and the loans in its environment. A method's
+own `views self` still refers to its receiver.
+
+For example, `let read: (fn() -> view String views self) = fn() own text { text }`
+moves an owned string into a reader. The caller can invoke `read()`
+again while an earlier view remains live. The owner must stay in place
+through the last use of each view. This move happens too early.
+
+```text
+let seen = read()
+let moved = own read
+seen.length()
+```
+
+A helper taking `source: (fn() -> view String views self)` can return
+`source()` under `views source`. If the helper takes an explicit view
+of the function, `views in source` suffices. Taking ownership and then
+dropping the reader would invalidate the result.
+
+List all permitted sources. A callback of type
+`(fn(input: String) -> view String views self, input)` can return
+either string. Omitting the clause keeps the ordinary rules for inputs
+and borrowed captures. It excludes a view of private storage.
+`views nothing` excludes both the environment and the arguments.
+
+A lender can satisfy `Storable` while its returned view borrows the
+owner. Lending requires a read-only environment and a result free of
+exclusive borrows for every instantiation. A lender cannot convert
+to a one-shot callback. Use `view T` for a generic shared result.
+
 #### Storable closures
 
 Use `fn once storable() -> String` for a job that a channel can retain.
