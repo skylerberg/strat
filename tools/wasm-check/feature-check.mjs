@@ -9,9 +9,16 @@ export async function checkFeatures(check) {
   badge.content.firstChild.textContent = 'Badge'
   const modules = { offline: './offline/app.mjs', compute: './worker-entry.mjs' }
   try {
+    const { port1, port2 } = new MessageChannel()
     const api = await instantiate(await fetch('./features.wasm'), {
-      root, signal: lifetime.signal, storageNamespace: 'features', modules, templates: { badge },
+      parentPort: port1, root, signal: lifetime.signal, storageNamespace: 'features', modules, templates: { badge },
     })
+    check(await api.listen_parent(), 'register parent port')
+    const queued = new Promise(resolve => port1.addEventListener('message', resolve, { once: true }))
+    port2.postMessage(Uint8Array.of(42))
+    await queued
+    check(await api.receive_ready(), 'a committed receive survives sibling cancellation')
+    port2.close()
     const Recorder = globalThis.MediaRecorder
     try {
       globalThis.MediaRecorder = class {

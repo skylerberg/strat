@@ -6,6 +6,17 @@ use standard.browser.canvas
 use standard.browser
 use standard.tasks
 
+public fn listen_parent() -> Bool can browser.parent_port { browser.parent_port().is_ok() }
+
+public fn receive_ready() -> Bool can browser.parent_port, browser.next_message, tasks.Run, panic {
+  let port = browser.parent_port().expect("parent")
+  concurrent {
+    { if browser.next_message(port) != Ok([42]) { panic("lost queued message") } }
+    return true
+  }
+  false
+}
+
 public fn unmounted_form() -> Bool can browser.form_data {
   browser.form_data(browser.root, None) is Err(Closed)
 }
@@ -415,4 +426,4 @@ public fn usb_test() -> Bool can browser.usb_devices, browser.usb_descriptor, br
   browser.release_usb(device, 2).is_ok() && browser.close_usb(device).is_ok() && browser.close_device(device).is_ok()
 }
 `
-export const featureExports = ['usb_test', 'gpu_buffers', 'buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['listen_parent', 'receive_ready', 'usb_test', 'gpu_buffers', 'buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
