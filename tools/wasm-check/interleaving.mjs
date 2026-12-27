@@ -28,7 +28,7 @@ function gates() {
 
 async function borrowChecks(instantiate, module) {
   const { pause, take } = gates()
-  const api = await instantiate(module, { pause })
+  const api = await instantiate(module, { application: { pause } })
   const a = api.Box.new(1)
   const b = api.Box.new(2)
   const c = api.Box.new(3)
@@ -69,7 +69,7 @@ async function borrowChecks(instantiate, module) {
 
 async function transfers(instantiate, module) {
   const { pause, take } = gates()
-  const app = await instantiate(module, { pause })
+  const app = await instantiate(module, { application: { pause } })
   const lines = []
   const log = console.log
   try {
@@ -94,7 +94,7 @@ async function transfers(instantiate, module) {
 
 async function failures(instantiate, module) {
   const { pause, take } = gates()
-  const app = await instantiate(module, { pause })
+  const app = await instantiate(module, { application: { pause } })
   const first = app.bytes(new Uint8Array([7]), 1)
   const second = app.bytes(new Uint8Array([8]), 2)
   const one = take(1)
@@ -110,7 +110,7 @@ async function failures(instantiate, module) {
   await Promise.resolve()
   refuses(() => app.Box.new(0), /Failed Strat instance/)
 
-  const another = await instantiate(module, { pause })
+  const another = await instantiate(module, { application: { pause } })
   const pending = another.bytes(new Uint8Array(), 3)
   const rejected = another.bytes(new Uint8Array(), 4)
   const error = new Error('failed callback')

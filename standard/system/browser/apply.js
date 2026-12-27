@@ -1,81 +1,16 @@
-internal let mount: String = """
-  let mount
-  function unmount() {
-    if (!mount) return 0
-    const { root, listeners, queue } = mount
-    mount = undefined
-    for (const detach of listeners.values()) detach()
-    queue.stop(closed)
-    root.removeEventListener('submit', preventSubmission, true)
-    root.replaceChildren()
-    return 0
-  }
-  function preventSubmission(event) { event.preventDefault() }
-  lifetime.signal.addEventListener('abort', unmount)
-  host.dom_unmount = unmount
-  host.dom_mount = () => {
-    const root = platform.root
-    if (!root || !['DIV', 'MAIN', 'SECTION'].includes(root.tagName)) return unavailable
-    if (mount) return busy
-    if (root.closest('form') || root.childNodes.length) return invalid
-    const queue = inbox(1048576, () => {
-      if (mount?.queue !== queue || !platform.onEvents) return
-      if (active) setTimeout(() => { if (mount?.queue === queue) platform.onEvents() }, 0)
-      else platform.onEvents()
-    })
-    root.addEventListener('submit', preventSubmission, true)
-    mount = { root, queue, identities: new WeakMap(), nodes: new Map([[0, root]]), listeners: new Map(), subscriptions: new Map() }
-    return 0
-  }
-
-"""
-
-internal let apply: String = """
-  const tags = new Set(('div span main section article aside header footer nav h1 h2 h3 h4 h5 h6 p pre code ' +
-    'strong em small b i br hr ul ol li a form label button input textarea select option fieldset legend ' +
-    'table thead tbody tr th td progress output details summary').split(' '))
-  const svg = 'http://www.w3.org/2000/svg'
-  const math = 'http://www.w3.org/1998/Math/MathML'
-  const shapes = new Set('svg g path rect circle ellipse line polyline polygon text tspan title desc'.split(' '))
-  const symbols = new Set('math mrow mi mn mo ms mtext mfrac msqrt mroot msub msup msubsup mtable mtr mtd'.split(' '))
-  const styles = ['color', 'background-color', 'display', 'width', 'height', 'opacity', 'transform']
   const eventKinds = ['click', 'dblclick', 'input', 'change', 'submit', 'keydown', 'keyup',
     'focus', 'blur', 'pointerdown', 'pointerup', 'pointermove', 'resize', 'scroll']
-  function requireDom(condition) {
-    if (!condition) throw new RangeError('Invalid DOM command')
-  }
-  function attribute(node, name, value) {
-    if (node.namespaceURI === svg) {
-      if (['x', 'y', 'width', 'height', 'cx', 'cy', 'r', 'rx', 'ry', 'x1', 'x2', 'y1', 'y2', 'stroke-width',
-        'd', 'points', 'viewBox', 'transform'].includes(name)) return value
-      if (name === 'fill' || name === 'stroke') {
-        requireDom(value === undefined || /^(#[a-fA-F0-9]{3,8}|[a-zA-Z]+)$/.test(value))
-        return value
-      }
-    }
-    if (name === 'href' && node.tagName === 'A') {
-      if (value === undefined) return
-      const url = new URL(value, location.href)
-      requireDom(url.origin === location.origin && ['https:', 'http:'].includes(url.protocol))
-      return url.href
-    }
-    if (name === 'type' && ['INPUT', 'BUTTON'].includes(node.tagName)) {
-      const types = node.tagName === 'INPUT' ? ['text', 'checkbox', 'radio', 'search', 'number', 'email'] : ['button', 'submit', 'reset']
-      requireDom(value === undefined || types.includes(value))
-    } else {
-      requireDom(['class', 'title', 'role', 'placeholder', 'tabindex', 'lang', 'dir', 'value'].includes(name)
-        || /^(aria|data)-[a-z0-9-]+$/.test(name))
-    }
-    return value
-  }
-  function subscribe(state, node, id, index, prevent, stop, passive) {
-    const kind = eventKinds[index]
+  function subscribe(state, node, id, index, kind, prevent, stop, passive, capturing, once) {
     const target = kind === 'resize' ? window : node
     function capture(event) {
       if (prevent) event.preventDefault()
       if (stop) event.stopPropagation()
       const modifiers = +event.shiftKey | event.ctrlKey << 1 | event.altKey << 2 | event.metaKey << 3
       const parts = [unsigned(id), unsigned(index)]
+      if (index === eventKinds.length) parts.push(...field(kind))
+      const targetId = state.identities.get(event.target)
+      if (targetId === undefined) parts.push(unsigned(0))
+      else parts.push(unsigned(1), unsigned(targetId))
       if (kind === 'input' || kind === 'change') {
         const value = state.root.contains(event.target) ? event.target.value ?? '' : ''
         if (value.length > 1048576) return state.queue.stop(overflow)
@@ -84,22 +19,27 @@ internal let apply: String = """
         parts.push(unsigned(2), ...field(event.key ?? ''), unsigned(modifiers), unsigned(+!!event.repeat), unsigned(+!!event.isComposing))
       } else if (kind === 'click' || kind === 'dblclick' || kind.startsWith('pointer')) {
         parts.push(unsigned(3), doubles(event.clientX ?? 0, event.clientY ?? 0), unsigned(modifiers), unsigned(event.buttons ?? 0))
+      } else if (kind === 'wheel') {
+        parts.push(unsigned(4), doubles(event.deltaX, event.deltaY, event.deltaZ), unsigned(event.deltaMode), unsigned(modifiers))
+      } else if (kind.startsWith('composition')) {
+        parts.push(unsigned(5), ...field(event.data ?? ''))
       } else parts.push(unsigned(0))
       state.queue.push(parts, capture, ['pointermove', 'resize', 'scroll'].includes(kind))
     }
-    target.addEventListener(kind, capture, { passive })
+    target.addEventListener(kind, capture, { passive, capture: capturing, once })
     if (!state.subscriptions.has(node)) state.subscriptions.set(node, new Set())
     state.subscriptions.get(node).add(id)
-    state.listeners.set(id, () => {
-      target.removeEventListener(kind, capture)
+    function detach() {
+      target.removeEventListener(kind, capture, capturing)
       state.queue.remove(capture)
       state.listeners.delete(id)
       const ids = state.subscriptions.get(node)
       ids.delete(id)
       if (!ids.size) state.subscriptions.delete(node)
-    })
+    }
+    state.listeners.set(id, detach)
   }
-  function prepare(state, reader) {
+  function prepare(state, reader, resources, unsafe) {
     const { nodes, listeners, subscriptions, root } = state
     const created = new Map()
     const parents = new Map()
@@ -118,13 +58,14 @@ internal let apply: String = """
     function lookup(id) {
       const node = created.get(id) ?? nodes.get(id)
       requireDom(node)
-      const ancestor = ancestors(node, current => requireDom(!removed.has(current)))
+      const ancestor = ancestors(node, current => requireDom(!removed.has(current) && (unsafe || !state.trusted.has(current))))
       requireDom(ancestor === root || created.has(id))
       return node
     }
     function create(id, node) {
       requireDom(!nodes.has(id) && !created.has(id))
       created.set(id, node)
+      if (unsafe) state.trusted.add(node)
       operations.push(() => nodes.set(id, node))
     }
     while (!reader.done()) {
@@ -133,14 +74,15 @@ internal let apply: String = """
       const id = reader.number()
       if (command === 0) {
         const tag = reader.text()
-        requireDom(tags.has(tag))
+        checkElement(tag, null, resources, unsafe)
         create(id, document.createElement(tag))
         continue
       }
       if (command === 16) {
         const isMath = reader.flag(), tag = reader.text()
-        requireDom((isMath ? symbols : shapes).has(tag))
-        create(id, document.createElementNS(isMath ? math : svg, tag))
+        const namespace = isMath ? math : svg
+        checkElement(tag, namespace, resources, unsafe)
+        create(id, document.createElementNS(namespace, tag))
         continue
       }
       if (command === 1) {
@@ -187,25 +129,37 @@ internal let apply: String = """
         continue
       }
       if (command === 14) {
-        const listener = reader.number(), kind = reader.number()
+        const listener = reader.number(), index = reader.number()
+        const kind = index === eventKinds.length ? reader.text() : eventKinds[index]
         const prevent = reader.flag(), stop = reader.flag(), passive = reader.flag()
+        const capturing = reader.flag(), once = reader.flag()
         requireDom(!(registrations.get(listener) ?? listeners.has(listener)))
-        requireDom(kind < eventKinds.length && (kind !== 12 || node === root) && !(prevent && passive))
+        requireDom(kind && (kind !== 'resize' || node === root) && !(prevent && passive))
         registrations.set(listener, true)
-        operations.push(() => subscribe(state, node, listener, kind, prevent, stop, passive))
+        operations.push(() => subscribe(state, node, listener, index, kind, prevent, stop, passive, capturing, once))
         continue
       }
-      requireDom(node !== root)
+      requireDom(node !== root || command === 21 && unsafe)
       switch (command) {
-        case 6: {
-          const name = reader.text(), value = attribute(node, name, reader.text())
-          operations.push(() => node.setAttribute(name, value))
-          break
-        }
-        case 7: {
+        case 6:
+        case 7:
+        case 19:
+        case 20: {
+          const namespaced = command >= 19
+          const namespace = namespaced ? reader.text() : null
           const name = reader.text()
-          attribute(node, name)
-          operations.push(() => node.removeAttribute(name))
+          const remove = command === 7 || command === 20
+          if (namespaced) document.createAttributeNS(namespace, name)
+          else document.createAttribute(name)
+          const value = attribute(node, name, remove ? undefined : reader.text(), resources, unsafe)
+          operations.push(() => {
+            if (namespaced) {
+              if (remove) node.removeAttributeNS(namespace, name.split(':').pop())
+              else node.setAttributeNS(namespace, name, value)
+            } else if (remove) node.removeAttribute(name)
+            else node.setAttribute(name, value)
+            if (!unsafe) protectLink(node)
+          })
           break
         }
         case 8: {
@@ -232,14 +186,32 @@ internal let apply: String = """
         case 13: operations.push(() => node.scrollIntoView()); break
         case 17:
         case 18: {
-          const property = styles[reader.number()]
+          const property = reader.text()
           requireDom(property && node.style)
           if (command === 18) operations.push(() => node.style.removeProperty(property))
           else {
-            const value = reader.text()
-            requireDom(CSS.supports(property, value))
-            operations.push(() => node.style.setProperty(property, value))
+            const value = reader.text(), important = reader.flag()
+            requireDom(CSS.supports(property, value) && (resources || localStyle(value)))
+            operations.push(() => node.style.setProperty(property, value, important ? 'important' : ''))
           }
+          break
+        }
+        case 21: {
+          requireDom(unsafe)
+          const markup = reader.text()
+          operations.push(() => node.insertAdjacentHTML('beforeend', markup))
+          break
+        }
+        case 22: {
+          requireDom(node instanceof HTMLDialogElement)
+          const modal = reader.flag()
+          operations.push(() => modal ? node.showModal() : node.show())
+          break
+        }
+        case 23: {
+          requireDom(node instanceof HTMLDialogElement)
+          const value = reader.text()
+          operations.push(() => node.close(value))
           break
         }
         default: requireDom(false)
@@ -251,11 +223,11 @@ internal let apply: String = """
     }
     return operations
   }
-  host.dom_apply = (address, length) => {
+  function applyBatch(address, length, resources, unsafe) {
     if (!mount) return closed
     if (Number(length) > 8388608) return -2
     let operations
-    try { operations = prepare(mount, input(address, length)) } catch { return invalid }
+    try { operations = prepare(mount, input(address, length), resources, unsafe) } catch { return invalid }
     try {
       for (const operation of operations) operation()
       return 0
@@ -264,38 +236,6 @@ internal let apply: String = """
       return unavailable
     }
   }
-
-"""
-
-internal let reads: String = """
-  function inspectNode(read) {
-    return (address, length) => {
-      if (!mount) return closed
-      const node = mount.nodes.get(input(address, length).number())
-      return node?.nodeType === 1 && mount.root.contains(node) ? supply(active, read(node)) : invalid
-    }
-  }
-  host.dom_read_value = inspectNode(node => typeof node.value === 'string' ? field(node.value) : invalid)
-  host.dom_read_checked = inspectNode(node => typeof node.checked === 'boolean' ? [unsigned(+node.checked)] : invalid)
-  host.dom_measure = inspectNode(node => {
-    const { x, y, width, height } = node.getBoundingClientRect()
-    return [doubles(x, y, width, height)]
-  })
-  host.dom_viewport = () => globalThis.window ? supply(active, [doubles(innerWidth, innerHeight, scrollX, scrollY)]) : unsupported
-
-"""
-
-internal let poll: String = """
-  host.dom_try_next_event = () => {
-    if (!mount) return closed
-    const parts = mount.queue.take()
-    if (typeof parts === 'number') return parts
-    return supply(active, parts ? [unsigned(1), ...parts] : [unsigned(0)])
-  }
-
-"""
-
-internal let wait: String = """
-  host.dom_next_event = runtime.suspend(async () => mount ? mount.queue.wait(active) : closed, -3)
-
-"""
+  host.web_dom_apply = (address, length) => applyBatch(address, length, false, false)
+  host.web_dom_apply_resources = (address, length) => applyBatch(address, length, true, false)
+  host.web_dom_apply_unsafe = (address, length) => applyBatch(address, length, true, true)

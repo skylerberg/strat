@@ -59,32 +59,32 @@ exports = ${JSON.stringify(exports)}
   const sync = build('sync', source.replace('foreign fn lookup', 'foreign nonblocking fn lookup'), ['query', 'identity'], '--dev')
   const synchronous = await import(pathToFileURL(file('sync.mjs')))
   const callbacks = { lookup: value => value }
-  assert.equal((await synchronous.instantiate(sync, callbacks)).query(42), 42)
-  const wrong = await synchronous.instantiate(sync, { lookup: () => Promise.reject(new Error('unexpected promise')) })
+  assert.equal((await synchronous.instantiate(sync, { application: callbacks })).query(42), 42)
+  const wrong = await synchronous.instantiate(sync, { application: { lookup: () => Promise.reject(new Error('unexpected promise')) } })
   assert.throws(() => wrong.query(1), TypeError)
   assert.throws(() => wrong.identity(2), /Failed Strat instance/)
-  await assert.rejects(synchronous.instantiate(scalar, callbacks))
+  await assert.rejects(synchronous.instantiate(scalar, { application: callbacks }))
   if (!WebAssembly.Suspending || !WebAssembly.promising) {
-    await assert.rejects(instantiate(scalar, callbacks), /JSPI/)
+    await assert.rejects(instantiate(scalar, { application: callbacks }), /JSPI/)
     return
   }
-  await assert.rejects(instantiate(sync, callbacks))
-  const immediate = await instantiate(scalar, callbacks)
+  await assert.rejects(instantiate(sync, { application: callbacks }))
+  const immediate = await instantiate(scalar, { application: callbacks })
   assert.equal(immediate.identity(4), 4)
   const result = immediate.query(-0)
   assert(result instanceof Promise)
   assert.equal(await result, -0)
-  const rejected = await instantiate(scalar, { lookup: async () => { throw new Error('callback failure') } })
+  const rejected = await instantiate(scalar, { application: { lookup: async () => { throw new Error('callback failure') } } })
   await assert.rejects(rejected.query(2), /callback failure/)
   assert.throws(() => rejected.identity(1), /Failed Strat instance/)
-  const invalid = await instantiate(scalar, { lookup: async () => 'invalid' })
+  const invalid = await instantiate(scalar, { application: { lookup: async () => 'invalid' } })
   await assert.rejects(invalid.query(2), TypeError)
   assert.throws(() => invalid.identity(1), /Failed Strat instance/)
 
   const concurrent = build('race', source, ['race', 'cancelled'])
   const scheduled = await import(pathToFileURL(file('race.mjs')))
   const cancellations = []
-  const group = await scheduled.instantiate(concurrent, {
+  const group = await scheduled.instantiate(concurrent, { application: {
     lookup(value, signal) {
       if (signal.aborted) {
         cancellations.push('before')
@@ -95,7 +95,7 @@ exports = ${JSON.stringify(exports)}
         resolve(2)
       }, { once: true }))
     },
-  })
+  } })
   assert.equal(await group.race(), 3)
   assert.equal(await group.cancelled(), 3)
   assert.deepEqual(cancellations, ['during', 'before'])
@@ -103,14 +103,14 @@ exports = ${JSON.stringify(exports)}
   const bytes = build('copied', source, ['read', 'identity'])
   const copied = await import(pathToFileURL(file('copied.mjs')))
   let resume
-  const app = await copied.instantiate(bytes, {
+  const app = await copied.instantiate(bytes, { application: {
     async inspect(value, signal) {
       assert(signal instanceof AbortSignal)
       assert.throws(() => app.identity(3), /Reentrant/)
       await new Promise(resolve => { resume = resolve })
       return value[0]
     },
-  })
+  } })
   const input = new Uint8Array([42])
   const pending = app.read(input)
   input[0] = 0

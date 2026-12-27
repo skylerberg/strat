@@ -219,8 +219,8 @@ try {
   const asyncLibrary = await import('./async.mjs')
   const source = await WebAssembly.compileStreaming(fetch('./async.wasm'))
   const application = { draw: bytes => bytes[0] }
-  const left = await asyncLibrary.instantiate(source, application)
-  const right = await asyncLibrary.instantiate(source, application)
+  const left = await asyncLibrary.instantiate(source, { application })
+  const right = await asyncLibrary.instantiate(source, { application })
   const timer = left.pause()
   const independent = left.identity(0)
   const other = right.download('/data', 3)
@@ -231,7 +231,7 @@ try {
   const nested = await right.nested()
   const cancelled = await right.cancel_first()
   const lookup = await import('./callback.mjs')
-  const queries = await lookup.instantiate(await fetch('./callback.wasm'), { lookup: async (x, signal) => signal.aborted ? 0 : x })
+  const queries = await lookup.instantiate(await fetch('./callback.wasm'), { application: { lookup: async (x, signal) => signal.aborted ? 0 : x } })
   if (await queries.query(3.25) !== 3.25) throw new Error('Async application import')
   const { checkInterleaving } = await import('./interleaving.mjs')
   const overlapping = await import('./overlap.mjs')
@@ -332,7 +332,7 @@ try {
       return -1
     },
   }
-  const numbers = await scalarLoader.instantiate(scalars, callbacks)
+  const numbers = await scalarLoader.instantiate(scalars, { application: callbacks })
   for (const value of [-0, Infinity, -Infinity, NaN, 2 ** -149, -(2 ** -150), 3.4028234663852886e38,
     1 + 2 ** -24, 1 + 3 * 2 ** -24, Number.MAX_VALUE]) {
     assert.equal(numbers.single(value), Math.fround(value))
@@ -345,7 +345,7 @@ try {
   assert.throws(() => numbers.flag(1), TypeError)
   assert.equal(numbers.flag(false), true)
   assert.equal(numbers.narrow(), true)
-  const invalidFloat = await scalarLoader.instantiate(scalars, { ...callbacks, sample_float: () => null })
+  const invalidFloat = await scalarLoader.instantiate(scalars, { application: { ...callbacks, sample_float: () => null } })
   assert.throws(() => invalidFloat.round_single(1), TypeError)
   assert.throws(() => invalidFloat.double(1), /Failed Strat instance/)
   select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic'])
@@ -424,7 +424,7 @@ try {
   execFileSync(compiler, [...build, '-o', file('async.wasm')])
   writeFileSync(file('application.mts'), `
     import { instantiate } from './async.mjs'
-    const api = await instantiate(new ArrayBuffer(0), { draw(bytes) { return bytes.length } })
+    const api = await instantiate(new ArrayBuffer(0), { application: { draw(bytes) { return bytes.length } } })
     const pending: Promise<Uint8Array> = api.download('/data', 1000)
     const pixel: number = api.paint(new Uint8Array())
   `)
@@ -433,7 +433,7 @@ try {
   if (WebAssembly.Suspending && WebAssembly.promising) {
     await assert.rejects(asyncLibrary.instantiate(asyncModule), /Missing application import/)
     let copied
-    const drawing = await asyncLibrary.instantiate(asyncModule, { draw(bytes) { copied = bytes; return bytes.length } })
+    const drawing = await asyncLibrary.instantiate(asyncModule, { application: { draw(bytes) { copied = bytes; return bytes.length } } })
     assert.equal(drawing.paint(output), 2)
     copied[0] = 0
     assert.equal(output[0], 253)
@@ -446,10 +446,10 @@ try {
     assert.equal(await drawing.cancel_first(), true)
     await assert.rejects(drawing.blocked(), /deadlock/)
     assert.throws(() => drawing.identity(1), /Failed Strat instance/)
-    const crashing = await asyncLibrary.instantiate(asyncModule, { draw() { return 0 } })
+    const crashing = await asyncLibrary.instantiate(asyncModule, { application: { draw() { return 0 } } })
     await assert.rejects(crashing.crash(), /browser failure/)
     assert.throws(() => crashing.identity(1), /Failed Strat instance/)
-    const invalid = await asyncLibrary.instantiate(asyncModule, { draw() { return -1 } })
+    const invalid = await asyncLibrary.instantiate(asyncModule, { application: { draw() { return -1 } } })
     assert.throws(() => invalid.paint(output), RangeError)
     assert.throws(() => invalid.identity(1), /Failed Strat instance/)
   } else {
@@ -463,7 +463,7 @@ try {
   await checkCallbacks(compiler, callbacksDirectory)
   writeFileSync(file('callback.mts'), `
     import { instantiate } from './_build/callbacks/callback.mjs'
-    const api = await instantiate(new ArrayBuffer(0), { lookup: async (x, signal) => signal.aborted ? 0 : x })
+    const api = await instantiate(new ArrayBuffer(0), { application: { lookup: async (x, signal) => signal.aborted ? 0 : x } })
     const answer: Promise<number> = api.query(1)
     const id: number = api.identity(2)
   `)

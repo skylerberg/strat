@@ -165,9 +165,11 @@ foreign nonblocking fn draw(commands: List[UInt8]) -> UInt32 from "strat_applica
 
 ```js
 const canvas = await instantiate(await fetch('./canvas.wasm'), {
-  draw(commands) {
-    render(commands)
-    return commands.length
+  application: {
+    draw(commands) {
+      render(commands)
+      return commands.length
+    }
   }
 })
 ```
@@ -184,21 +186,21 @@ the ABI and the local browser checks.
 a list in Strat while a second task fetches the heading. Build it with
 `strat build --target wasm32-browser -C examples/browser-tasks` and serve
 that directory over HTTP. The application uses JSPI. A page supplies an
-empty `main`, `section` or `div` outside a form and gives the instance
+empty container outside a form and gives the instance
 exclusive use of its contents.
 
 ```js
 import { instantiate } from './board.mjs'
 
 const lifetime = new AbortController()
-const board = await instantiate(await fetch('./board.wasm'), undefined, {
+const board = await instantiate(await fetch('./board.wasm'), {
   root: document.querySelector('main'),
   signal: lifetime.signal
 })
 const completion = board.start()
 ```
 
-The second argument holds application callbacks. The third argument
+The options object includes application callbacks under `application` and
 configures retained Web APIs. The example mounts before its first
 suspension. Its Promise settles when the loop exits. Call `board.stop()`
 and await `completion` before starting again. Aborting the signal instead
@@ -216,12 +218,30 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   Removing a subtree releases its IDs, listeners and queued events.
   `SetText` updates text nodes. `Value` preserves the caret when the
   value is unchanged. Group layout reads before writes when possible.
-- The [DOM host](strat/backend/system/dom.strat) accepts a limited set of
-  HTML, SVG and MathML elements, attributes and style properties. Links
-  stay on the same origin. The host prevents native form submission.
-  A rejected batch leaves the DOM unchanged. An exception during mutation
-  unmounts the root. Rebuild the view after mounting again.
-- Listener flags take effect during dispatch. Passive listeners cannot
+- The [DOM host](standard/system/browser/apply.js) uses browser element,
+  namespace, attribute and CSS APIs. Use `Element` for HTML and `ElementNs`
+  for SVG or MathML. `SetStyle` takes a CSS property name, including custom
+  properties, a value and an `important` flag. Use `ShowDialog` and
+  `CloseDialog` to control a dialog. Links accept relative URLs, HTTP,
+  HTTPS, mailto and tel. The host adds `noopener noreferrer` and prevents
+  native form submission. Rejected commands leave the DOM unchanged.
+  A browser exception during mutation unmounts the root.
+- `browser.Resources` grants `apply_resources` for batches with resource
+  attributes such as `src`, `srcset` and `poster`, stylesheets and CSS
+  values that may load resources. Use a Content Security Policy to
+  restrict network origins. A mount shares the host document's CSS and
+  origin. Treat application code and the hosting page as trusted.
+- `browser.UnsafeDom` grants `apply_unsafe` for trusted markup, scripts,
+  custom elements, embedded documents and handler attributes. Never pass
+  untrusted commands or markup to this provider. `AppendHtml` inserts
+  markup at the end of an element. The inserted descendants have no
+  Strat IDs. Use the same capability for subsequent changes to nodes
+  created by an unsafe batch.
+- `EventKind.Named` subscribes to any DOM event name. The event includes
+  the listener ID and the target node ID when available. Input, keyboard,
+  pointer, wheel and composition events have typed payloads. Other events
+  report `Simple`. Capture and once follow DOM listener semantics.
+  Listener flags take effect during dispatch. Passive listeners cannot
   prevent the default action. `browser.next_event` suspends with JSPI.
   A synchronous host can supply `onEvents` and call an export that drains
   `browser.try_next_event` until it returns `Ok(None)`. Choose one consumer.
@@ -245,8 +265,9 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   options. Keys and clear operations apply only to this namespace in the
   selected local or session area. The prefix separates applications that
   share an origin. Scripts on the same origin can access both areas.
-- `browser.WebSocket` connects to same-origin endpoints. Socket IDs belong
-  to the instance. Copies share one connection. Send or close while a
+- `browser.WebSocket` connects to same-origin endpoints. Grant
+  `browser.connect_external` for additional secure WebSocket endpoints.
+  Socket IDs belong to the instance. Copies share one connection. Send or close while a
   receive waits. Explicitly close each connection when finished. Closing
   invalidates every copy. A clean peer close yields `Ok(None)` after
   queued messages. A connection permits messages up to the caller's

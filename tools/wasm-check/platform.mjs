@@ -13,7 +13,7 @@ public fn render() -> Bool can browser.Dom {
   mut batch.push(browser.Command.Attribute(id, name: "type", value: "checkbox"))
   mut batch.push(browser.Command.Toggle(id, property: browser.Property.Checked, enabled: true))
   mut batch.push(browser.Command.AddListener(node: id, listener: browser.ListenerId(900), kind: browser.EventKind.KeyDown,
-    flags: browser.Flags(prevent_default: true, stop_propagation: false, passive: false)))
+    flags: browser.Flags(prevent_default: true, stop_propagation: false, passive: false, capture: false, once: false)))
   mut batch.push(browser.Command.Append(parent: browser.root, child: id))
   browser.apply(batch).is_ok() && browser.read_checked(id) == Ok(true) &&
     browser.measure(id) is Ok(rect) && rect.width > 0.0 && browser.viewport() is Ok(size) && size.width > 0.0
@@ -24,9 +24,61 @@ public fn graphics() -> Bool can browser.apply {
   let id = browser.NodeId(301)
   mut batch.push(browser.Command.ElementNs(id, namespace: browser.Namespace.Svg, tag: "svg"))
   mut batch.push(browser.Command.Attribute(id, name: "viewBox", value: "0 0 10 10"))
-  mut batch.push(browser.Command.SetStyle(id, property: browser.Style.Width, value: "10px"))
+  mut batch.push(browser.Command.SetStyle(id, property: "width", value: "10px", important: false))
   mut batch.push(browser.Command.Append(parent: browser.root, child: id))
   browser.apply(batch).is_ok()
+}
+
+public fn link(url: String) -> Bool can browser.apply {
+  var batch = browser.Batch.new()
+  let id = browser.NodeId(302)
+  mut batch.push(browser.Command.Element(id, tag: "a"))
+  mut batch.push(browser.Command.Attribute(id, name: "href", value: copy url))
+  mut batch.push(browser.Command.Attribute(id, name: "rel", value: "opener author"))
+  mut batch.push(browser.Command.Attribute(id, name: "target", value: "_blank"))
+  mut batch.push(browser.Command.SetStyle(id, property: "--gap", value: "4px", important: false))
+  mut batch.push(browser.Command.SetStyle(id, property: "margin-inline", value: "var(--gap)", important: true))
+  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  browser.apply(batch).is_ok()
+}
+
+public fn controls() -> Bool can browser.apply {
+  var batch = browser.Batch.new()
+  let id = browser.NodeId(303)
+  let child = browser.NodeId(304)
+  mut batch.push(browser.Command.Element(id, tag: "dialog"))
+  mut batch.push(browser.Command.Element(id: child, tag: "canvas"))
+  mut batch.push(browser.Command.Attribute(id: child, name: "width", value: "128"))
+  mut batch.push(browser.Command.Append(parent: id, child))
+  mut batch.push(browser.Command.AddListener(node: id, listener: browser.ListenerId(901), kind: browser.EventKind.Named("paint"),
+    flags: browser.Flags(prevent_default: false, stop_propagation: false, passive: true, capture: true, once: true)))
+  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  mut batch.push(browser.Command.ShowDialog(id, modal: false))
+  browser.apply(batch).is_ok()
+}
+
+public fn painted() -> Bool can browser.try_next_event {
+  browser.try_next_event() is Ok(Some(event)) && event.kind == browser.EventKind.Named("paint") &&
+    event.target == Some(browser.NodeId(304)) && browser.try_next_event() == Ok(None)
+}
+
+public fn picture() -> Bool can browser.apply, browser.Resources {
+  var batch = browser.Batch.new()
+  let id = browser.NodeId(305)
+  mut batch.push(browser.Command.Element(id, tag: "img"))
+  mut batch.push(browser.Command.Attribute(id, name: "alt", value: "Preview"))
+  mut batch.push(browser.Command.Attribute(id, name: "srcset", value: "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs= 1x"))
+  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  browser.apply(batch) is Err(Invalid) && browser.apply_resources(batch).is_ok()
+}
+
+public fn markup() -> Bool can browser.apply, browser.Resources, browser.UnsafeDom {
+  var batch = browser.Batch.new()
+  let id = browser.NodeId(306)
+  mut batch.push(browser.Command.Element(id, tag: "article"))
+  mut batch.push(browser.Command.AppendHtml(parent: id, markup: "<b>Trusted</b>"))
+  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  browser.apply(batch) is Err(Invalid) && browser.apply_resources(batch) is Err(Invalid) && browser.apply_unsafe(batch).is_ok()
 }
 
 public fn discard() -> Bool can browser.apply, browser.try_next_event {
@@ -94,6 +146,14 @@ public fn navigate() -> Bool can browser.Navigation {
   browser.next_change() is Ok(previous) && previous.pathname == "/"
 }
 
+public fn external() -> Bool can browser.connect, browser.connect_external, browser.close {
+  let url = "wss://example.org/echo"
+  if !(browser.connect(url, protocols: [], max_message_bytes: 4, timeout_ms: 5000) is Err(Invalid)) { return false }
+  if !(browser.connect_external("ws://example.org/", protocols: [], max_message_bytes: 4, timeout_ms: 5000) is Err(Invalid)) { return false }
+  let Ok(socket) = browser.connect_external(url, protocols: [], max_message_bytes: 4, timeout_ms: 5000) else { return false }
+  browser.close(socket, code: 1000, reason: "").is_ok()
+}
+
 public opaque type Connection(socket: browser.Socket)
 
 public fn connect() -> Connection can browser.connect, panic {
@@ -135,9 +195,9 @@ exports = ${JSON.stringify(exports)}
     execFileSync(compiler, ['build', '--skip-proofs', '--dev', '--target', 'wasm32-browser', '-C', directory,
       '-o', join(directory, name + '.wasm')], { stdio: ['ignore', 'pipe', 'inherit'] })
   }
-  build('sync', ['render', 'graphics', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
+  build('sync', ['render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
   assert.doesNotMatch(readFileSync(join(directory, 'sync.mjs'), 'utf8'), /WebAssembly.Suspending|createScheduler|WebSocket/)
-  build('board', ['start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
+  build('board', ['start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
 }
 
 export function servePlatform(server, directory) {

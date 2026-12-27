@@ -88,7 +88,7 @@ mkdir -p "${stage_dir}/bin" "${stage_dir}/share/strat"
 cp "$host_compiler" "${stage_dir}/bin/strat"
 chmod +x "${stage_dir}/bin/strat"
 
-find standard -type f \( -name '*.strat' -o -name '*.c' -o -name '*.h' -o -name strat.toml \) ! -name '*.tests.strat' ! -path '*/.*' ! -path '*/_build/*' | LC_ALL=C sort | while IFS= read -r file; do
+find standard -type f \( -name '*.strat' -o -name '*.c' -o -name '*.h' -o -path 'standard/system/browser/*.js' -o -path 'standard/system/browser/*.ts' -o -path 'standard/system/browser/services.txt' -o -name strat.toml \) ! -name '*.tests.strat' ! -path '*/.*' ! -path '*/_build/*' | LC_ALL=C sort | while IFS= read -r file; do
   destination="${stage_dir}/share/strat/${file}"
   mkdir -p "$(dirname "$destination")"
   cp "$file" "$destination"

@@ -17,14 +17,14 @@ export async function checkPlatform() {
   const root = document.createElement('main')
   document.body.append(root)
   let key
-  const app = await sync.instantiate(await fetch('./sync.wasm'), undefined, {
+  const app = await sync.instantiate(await fetch('./sync.wasm'), {
     root, storageNamespace: 'tests', onEvents() { key = app.poll() }
   })
   localStorage.setItem('unrelated', 'keep')
   check(app.storage() && localStorage.getItem('unrelated') === 'keep', 'storage namespace')
   check(app.render(), 'synchronous render')
   for (const args of [['script', 'title', ''], ['iframe', 'srcdoc', ''], ['div', 'onclick', ''],
-    ['a', 'href', 'java\nscript:alert(1)'], ['div', 'style', '']]) {
+    ['a', 'href', 'java\nscript:alert(1)'], ['div', 'style', ''], ['div', 'oNcLiCk', ''], ['x-component', 'id', 'test'], ['img', 'src', '/x']]) {
     check(app.rejected(...args) && root.childNodes.length === 1, 'unsafe mutation ' + args[0])
   }
   const input = root.firstChild
@@ -33,6 +33,20 @@ export async function checkPlatform() {
   await Promise.resolve()
   check(key === 'Enter', 'deferred notification')
   check(app.graphics() && root.lastChild instanceof SVGSVGElement && root.lastChild.style.width === '10px', 'SVG style')
+  const external = 'https://example.org/docs'
+  check(app.link(external), 'external link')
+  const link = root.querySelector('a')
+  check(link.href === external && link.relList.contains('noopener') && link.relList.contains('noreferrer') &&
+    !link.relList.contains('opener') && link.relList.contains('author'), 'link relation')
+  check(link.style.getPropertyValue('--gap') === '4px' && link.style.getPropertyPriority('margin-inline') === 'important', 'CSS declaration')
+  check(app.picture() && root.querySelector('img').srcset.endsWith(' 1x'), 'responsive image')
+  check(app.controls() && root.querySelector('dialog').open, 'dialog')
+  const canvas = root.querySelector('canvas')
+  check(canvas.width === 128, 'canvas width')
+  canvas.dispatchEvent(new Event('paint'))
+  canvas.dispatchEvent(new Event('paint'))
+  check(app.painted(), 'capturing named listener fires once')
+  check(app.markup() && root.querySelector('article b').textContent === 'Trusted', 'explicit trusted HTML')
   check(!press() && app.discard() && press(), 'remove queued listener')
   app.stop()
   check(press() && !root.childNodes.length, 'detached listener')
@@ -48,7 +62,7 @@ export async function checkPlatform() {
     get exports() { return raw = super.exports }
   }
   try {
-    api = await board.instantiate(source, undefined, { root, signal: controller.signal })
+    api = await board.instantiate(source, { root, signal: controller.signal })
   } finally {
     WebAssembly.Instance = Original
   }
@@ -84,6 +98,20 @@ export async function checkPlatform() {
   check(await api.post(2) && await api.post(1), 'bounded POST')
   check(await api.timed_out(), 'request timeout')
   check(await api.navigate(), 'navigation')
+  const NativeSocket = globalThis.WebSocket
+  const attempts = []
+  try {
+    globalThis.WebSocket = class {
+      constructor(url) {
+        attempts.push(url.href)
+        queueMicrotask(() => this.onopen())
+      }
+      close() {}
+    }
+    check(await api.external() && String(attempts) === 'wss://example.org/echo', 'external socket grant')
+  } finally {
+    globalThis.WebSocket = NativeSocket
+  }
   const socket = await api.connect()
   const read = socket.read()
   check(socket.send() && await read === 'hé', 'duplex socket')
