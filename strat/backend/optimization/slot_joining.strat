@@ -76,37 +76,15 @@ type SlotClass(members: List[tables.Id[ssa.Slot]], writes: List[Write], lifetime
 
 let most_events_of_class: UInt64 = 256
 
-fn SlotClass.count_events(self) -> UInt64
-  can panic
-  cost allocations == 0
-{
-  self.members.length() + self.writes.length() + self.lifetime.segments.length()
-}
-
 fn SlotClass.disturbs(self, other: SlotClass) -> Bool {
   self.writes.any(fn((time, copied_from)) {
-    !(copied_from is Some(source) && (self.members.contains(source) || other.members.contains(source))) && other.lifetime.contains(time)
+    other.lifetime.contains(time) && !(copied_from is Some(source) && (self.members.contains(source) || other.members.contains(source)))
   })
 }
 
 type SlotClasses(
   leaders: tables.Table[ssa.Slot, Target], classes: tables.Table[ssa.Slot, SlotClass], result_class: Option[SlotClass],
 )
-
-fn SlotClasses.record_write(mut self, target: Option[tables.Id[ssa.Slot]], write: Write) -> Bool {
-  match target {
-    Some(slot) if self.classes.has(slot) => {
-      let written = mut self.classes.at_mut(slot)
-      mut written.writes.push(write)
-      true
-    }
-    None if mut self.result_class is Some(written) => {
-      mut written.writes.push(write)
-      true
-    }
-    _ => false
-  }
-}
 
 fn classify_alone(
   function: ssa.Function, points: timeline.Timeline, by_slot: List[timeline.Lifetime], indirect_bytes: Option[UInt64],
@@ -116,8 +94,8 @@ fn classify_alone(
 {
   var slot_classes = SlotClasses(
     leaders: tables.Table.from(List.generate(by_slot.length(), fn(index) { Target.Slot(tables.Id(index)) })),
-    classes: tables.Table.from(by_slot.enumerate().map(fn((index, lifetime)) {
-      SlotClass(members: [tables.Id(index)], writes: [], lifetime: copy lifetime)
+    classes: tables.Table.from(List.generate(by_slot.length(), fn(index) {
+      SlotClass(members: [tables.Id(index)], writes: [], lifetime: copy by_slot[index])
     })),
     result_class: if own result_lifetime is Some(lifetime) { Some(SlotClass(members: [], writes: [], own lifetime)) } else { None },
   )
@@ -133,15 +111,20 @@ fn classify_alone(
       for (kind, area) in memory.list_accesses(function, effect) {
         if kind is Read { continue }
         if area.object().slot() is Some(slot) {
-          let _ = mut slot_classes.record_write(Some(slot), Write(time, copied_from))
-        } else if is_result_object(area.object()) && mut slot_classes.record_write(None, Write(time, copied_from)) {
+          if slot_classes.classes.has(slot) {
+            let written = mut slot_classes.classes.at_mut(slot)
+            mut written.writes.push(Write(time, copied_from))
+          }
+        } else if is_result_object(area.object()) && mut slot_classes.result_class is Some(written) {
+          mut written.writes.push(Write(time, copied_from))
           wrote_result = true
         }
       }
-      if !wrote_result && operator is Call(..) && operands.any(fn(operand) {
-        function.nodes().has(operand) && is_result_object(function.describe_address(operand).object)
-      }) {
-        let _ = mut slot_classes.record_write(None, Write(time, copied_from: None))
+      if !wrote_result && operator is Call(..)
+        && operands.any(fn(operand) { function.nodes().has(operand) && is_result_object(function.describe_address(operand).object) })
+        && mut slot_classes.result_class is Some(written)
+      {
+        mut written.writes.push(Write(time, copied_from: None))
       }
     }
   }
@@ -154,14 +137,22 @@ fn SlotClasses.leader_of(self, slot: tables.Id[ssa.Slot]) -> Target
   if self.leaders.has(slot) { self.leaders.at(slot) } else { Target.Slot(slot) }
 }
 
-fn SlotClasses.class_of(self, leader: Target) -> Option[SlotClass] {
-  match leader {
-    Slot(slot) => if self.classes.has(slot) { Some(copy self.classes.at(slot)) } else { None }
-    Result(_) => copy self.result_class
-  }
+fn SlotClass.can_join(self, other: SlotClass) -> Bool
+  can panic
+{
+  self.members.length() + self.writes.length() + self.lifetime.segments.length()
+    + other.members.length() + other.writes.length() + other.lifetime.segments.length() <= most_events_of_class
+    && !self.disturbs(other) && !other.disturbs(self)
 }
 
-fn SlotClasses.join(mut self, copied: WholeCopy)
+fn SlotClass.absorb(mut self, other: SlotClass) {
+  let joined = self.lifetime.join(other.lifetime)
+  self.lifetime = own joined
+  mut self.members.append_items(other.members)
+  mut self.writes.append_items(other.writes)
+}
+
+fn SlotClasses.join(mut self, copied: WholeCopy) -> Bool
   can panic
 {
   let source_leader = self.leader_of(copied.source)
@@ -169,21 +160,22 @@ fn SlotClasses.join(mut self, copied: WholeCopy)
     Slot(slot) => self.leader_of(slot)
     Result(_) => copied.target
   }
-  if source_leader == target_leader || (source_leader is Result(_) && target_leader is Result(_)) { return }
+  if source_leader == target_leader || (source_leader is Result(_) && target_leader is Result(_)) { return false }
   let (host, guest) = if target_leader is Result(_) { (target_leader, source_leader) } else { (source_leader, target_leader) }
-  let Some(one) = self.class_of(host) else { return }
-  let Some(other) = self.class_of(guest) else { return }
-  if one.count_events() + other.count_events() > most_events_of_class || one.disturbs(other) || other.disturbs(one) { return }
-  for member in other.members { if self.leaders.has(member) { mut self.leaders.set(member, host) } }
-  var (members, writes, lifetime) = own one
-  let joined = lifetime.join(other.lifetime)
-  mut members.append_items(other.members)
-  mut writes.append_items(other.writes)
-  let updated = SlotClass(own members, own writes, lifetime: own joined)
-  match host {
-    Slot(slot) => if self.classes.has(slot) { mut self.classes.set(slot, own updated) }
-    Result(_) => { self.result_class = Some(own updated) }
+  let Slot(guest_slot) = guest else { return false }
+  if !self.classes.has(guest_slot) { return false }
+  let can_join = match host {
+    Slot(host_slot) => self.classes.has(host_slot) && self.classes.at(host_slot).can_join(self.classes.at(guest_slot))
+    Result(_) => self.result_class is Some(one) && one.can_join(self.classes.at(guest_slot))
   }
+  if !can_join { return false }
+  let other = copy self.classes.at(guest_slot)
+  for member in other.members { if self.leaders.has(member) { mut self.leaders.set(member, host) } }
+  match host {
+    Slot(host_slot) => if self.classes.has(host_slot) { mut self.classes.at_mut(host_slot).absorb(other) }
+    Result(_) => if mut self.result_class is Some(written) { mut written.absorb(other) }
+  }
+  true
 }
 
 fn SlotClasses.list_superfluous_bounds(
@@ -265,9 +257,8 @@ public fn join_slots(function: own ssa.Function) -> Result[drafts.Edited, checki
     None
   }
   var classes = classify_alone(function, points, by_slot, indirect_bytes, own result_lifetime)
-  for copied in copies { mut classes.join(copied) }
   var joined_any = false
-  for (index, leader) in classes.leaders.entries().enumerate() { if leader != Target.Slot(tables.Id(index)) { joined_any = true } }
+  for copied in copies { if mut classes.join(copied) { joined_any = true } }
   if !joined_any { return Ok(drafts.Edited.Unchanged(own function)) }
   let superfluous = classes.list_superfluous_bounds(function, points, by_slot)
   let Some(moves) = classes.list_moves(function) else { return Ok(drafts.Edited.Unchanged(own function)) }
