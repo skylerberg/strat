@@ -64,19 +64,6 @@ fn list_prover_roots() -> List[identity.DefinitionId] {
   own roots
 }
 
-fn list_required(
-  store: mut database.Store,
-  roots: List[identity.DefinitionId],
-  compiled: Set[specialization.Instance],
-) -> Result[List[identity.StableKey], kv.Error]
-  can streams.Handles, panic, run_forever
-{
-  let unspecialized = compiled.filter_map(fn(instance) {
-    if instance.arguments.is_empty() { Some(instance.definition.stable_key()) } else { None }
-  })
-  mut store.list_requirements(roots.map(fn(id) { id.stable_key() }), Set.from_elements(own unspecialized))
-}
-
 fn list_loaded(definitions: core.Program, keys: List[identity.StableKey]) -> List[identity.DefinitionId] {
   keys.filter_map(fn(key) { definitions.find_key(key).map(fn(definition) { definition.id() }) })
 }
@@ -91,23 +78,15 @@ public fn prepare_inputs(
 {
   var lowered = mut store.declared_ids(builder.list_implicit_references())?
   mut lowered.append_items(roots)
-  let required = list_required(mut store, lowered, compiled)?
+  let unspecialized = compiled.filter_map(fn(instance) {
+    if instance.arguments.is_empty() { Some(instance.definition.stable_key()) } else { None }
+  })
+  let required = mut store.list_requirements(lowered.map(fn(id) { id.stable_key() }), Set.from_elements(own unspecialized))?
   workspace.load_required(mut store, mut definitions, required)?
   Ok(list_loaded(definitions, required))
 }
 
 let rows_per_job: UInt64 = 64
-
-fn decode_each[Decoded: Storable](
-  rows: List[database.StageBlob],
-  decode: (fn(database.StageBlob) -> Result[Decoded, kv.Error] can panic, run_forever),
-) -> Result[List[Decoded], kv.Error]
-  can panic, run_forever
-{
-  var decoded: List[Decoded] = List.with_capacity(rows.length())
-  for row in rows { mut decoded.push(decode(row)?) }
-  Ok(own decoded)
-}
 
 fn decode_rows[Decoded: Storable](
   rows: List[database.StageBlob],
@@ -116,23 +95,16 @@ fn decode_rows[Decoded: Storable](
 ) -> Result[List[Decoded], kv.Error]
   can panic, run_forever, tasks.Run
 {
-  let job_count = (rows.length() + rows_per_job - 1) / rows_per_job
-  let jobs = List.generate(job_count, fn(job) { job })
+  let jobs = List.generate((rows.length() + rows_per_job - 1) / rows_per_job, fn(job) { job })
   var decoded: List[Decoded] = List.with_capacity(rows.length())
-  let batches = schedule.run_each(own jobs, worker_count, weigh: fn(_) { 1 }, work: fn(job) {
+  let batches: List[Result[List[Decoded], kv.Error]] = schedule.run_each(own jobs, worker_count, weigh: fn(_) { 1 }, work: fn(job) {
     let start = job * rows_per_job
-    decode_each(rows[start..ordering.min(start + rows_per_job, rows.length())], decode)
+    var items: List[Decoded] = []
+    for row in rows[start..ordering.min(start + rows_per_job, rows.length())] { mut items.push(decode(row)?) }
+    Ok(own items)
   })
-  for listed in own batches {
-    mut decoded.append(own listed?)
-  }
+  for batch in own batches { mut decoded.append(own batch?) }
   Ok(own decoded)
-}
-
-fn decode_executable(row: database.StageBlob) -> Result[core.Definition, kv.Error]
-  can panic, run_forever
-{
-  Ok(erasure.erase_proofs(workspace.decode_definition(row.definition_id, row.blob)?))
 }
 
 fn load_executable_program(
@@ -142,7 +114,9 @@ fn load_executable_program(
 {
   var program = core.Program.empty()
   let rows = workspace.read_required(mut store, mut program, definitions)?
-  let decoded = decode_rows(rows, worker_count, decode_executable)?
+  let decoded = decode_rows(rows, worker_count, fn(row) {
+    workspace.decode_definition(row.definition_id, row.blob).map(erasure.erase_proofs)
+  })?
   for definition in own decoded { mut program.insert(own definition) }
   Ok(own program)
 }
@@ -202,16 +176,12 @@ public fn order_entries(definitions: core.Program, started: entries.Entries) -> 
 }
 
 fn is_generic(definitions: core.Program, definition: core.Definition) -> Bool {
-  let is_owner_generic = match definition {
+  let owner_generic = match definition {
     Function(kind: Static(owner) | Method(owner, ..) | CapabilityMethod(owner, ..), ..) =>
       definitions.types.get(owner) is Some((generics, ..)) && !generics.parameters.is_empty()
     _ => false
   }
-  is_owner_generic || match definition {
-    Type(generics, ..) | Function(generics, ..) =>
-      !generics.parameters.is_empty()
-    _ => false
-  }
+  owner_generic || (definition is Type(generics, ..) | Function(generics, ..) && !generics.parameters.is_empty())
 }
 
 fn load_recorded_ownership(
@@ -464,21 +434,14 @@ fn persist_analysis(
       mut ownership_failures.push(definition_id)
       continue
     }
-    let evaluated_calls = match evaluation_dependencies.get(definition_id) {
-      Some(targets) => targets.map(fn(target) { target })
-      None => []
-    }
-    mut analysis_writes.push(
-      database.AnalysisWrite(
-        definition_id,
-        ownership_facts: mut encoded_facts.take(definition_id).expect("missing ownership facts of a checked body"),
-        evaluations: mut encoded_evaluations.take(definition_id),
-        own evaluated_calls,
-      ),
-    )
+    mut analysis_writes.push(database.AnalysisWrite(
+      definition_id,
+      ownership_facts: mut encoded_facts.take(definition_id).expect("missing ownership facts of a checked body"),
+      evaluations: mut encoded_evaluations.take(definition_id),
+      evaluated_calls: evaluation_dependencies.get(definition_id).map(fn(targets) { targets.map(fn(target) { target }) }).unwrap_or([]),
+    ))
   }
-  mut store.write_analysis(analysis_writes, ownership_failures)?
-  Ok(Unit)
+  mut store.write_analysis(analysis_writes, ownership_failures)
 }
 
 public fn lower_and_check(
@@ -691,6 +654,10 @@ public type ProofFailure =
   | Solver(message: String)
   | Store(error: kv.Error)
 
+fn store_failure(error: own kv.Error) -> ProofFailure {
+  ProofFailure.Store(own error)
+}
+
 public fn prove(
   core_definitions: mut core.Program,
   file_table: mut locations.SourceMap,
@@ -704,35 +671,20 @@ public fn prove(
 {
   var proof_graph = ProofGraph.default()
   progress.report_stage(progress.Stage.PrepareProofs)
-  var unproved_ids = match proof_database.select_unproved(
-    mut store,
-    session,
-    mut file_table,
-    mut core_definitions,
-    needs_reliance,
-    mut proof_graph,
-  ) {
-    Ok(pending) => own pending
-    Err(error) => return Err(ProofFailure.Store(own error))
-  }
+  var unproved_ids = proof_database.select_unproved(
+    mut store, session, mut file_table, mut core_definitions, needs_reliance, mut proof_graph,
+  ).map_error(store_failure)?
 
-  workspace.load_required(mut store, mut core_definitions, unproved_ids.map(fn(id) { id.stable_key() })).map_error(fn(error) { ProofFailure.Store(own error) })?
+  workspace.load_required(mut store, mut core_definitions, unproved_ids.map(fn(id) { id.stable_key() })).map_error(store_failure)?
   mut unproved_ids.retain(fn(id) { includes(core_definitions, id) })
   if unproved_ids.is_empty() {
     progress.report_step(progress.Stage.Prove, completed: 0, total: 0, stored: None)
     return Ok(Proved(status: Ok(Unit), own proof_graph))
   }
 
-  let proof_closure = match prepare_proofs(
-    mut core_definitions,
-    mut file_table,
-    mut checked_evaluations,
-    mut store,
-    root_ids: unproved_ids,
-  ) {
-    Ok(value) => own value
-    Err(error) => return Err(ProofFailure.Store(own error))
-  }
+  let proof_closure = prepare_proofs(
+    mut core_definitions, mut file_table, mut checked_evaluations, mut store, root_ids: unproved_ids,
+  ).map_error(store_failure)?
   let analysis = prover.prepare(
     core_definitions,
     proof_closure.mir_table,
@@ -743,36 +695,11 @@ public fn prove(
     unproved_ids,
   )
   let (status, writes) = run_prover_pass(
-    own analysis, file_table,
-    proof_graph: mut proof_graph,
-    needs_reliance: needs_reliance,
+    own analysis, file_table, proof_graph: mut proof_graph, needs_reliance,
   ).map_error(fn(message) { ProofFailure.Solver(own message) })?
 
-  let calls = proof_closure.closure.call_graph()
-  if mut store.write_proof(writes, calls) is Err(error) {
-    return Err(ProofFailure.Store(own error))
-  }
-
+  mut store.write_proof(writes, proof_closure.closure.call_graph()).map_error(store_failure)?
   Ok(Proved(own status, own proof_graph))
-}
-
-fn decode_facts(row: database.StageBlob) -> Result[(identity.DefinitionId, mir.OwnershipFacts), kv.Error] {
-  let decoded: Result[mir.OwnershipFacts, binary.DecodeError] = binary.decode(row.blob)
-  let Ok(facts) = own decoded else {
-    return Err(database.corrupt("Invalid stored ownership facts for ${row.definition_id.stable_key().to_string()}"))
-  }
-  Ok((row.definition_id, own facts))
-}
-
-fn require_facts(
-  definition_ids: List[identity.DefinitionId], facts: Map[identity.DefinitionId, mir.OwnershipFacts],
-) -> Result[Unit, kv.Error] {
-  for definition_id in definition_ids {
-    if !facts.contains(definition_id) {
-      return Err(database.corrupt("Missing ownership facts for ${definition_id.stable_key().to_string()}"))
-    }
-  }
-  Ok(Unit)
 }
 
 public fn load_ownership_facts(
@@ -782,10 +709,17 @@ public fn load_ownership_facts(
 {
   var ownership_facts: Map[identity.DefinitionId, mir.OwnershipFacts] = Map.with_capacity(definition_ids.length())
   for row in mut store.list_ownership_facts(definition_ids)? {
-    let (definition, facts) = decode_facts(row)?
-    mut ownership_facts.insert(definition, own facts)
+    let decoded: Result[mir.OwnershipFacts, binary.DecodeError] = binary.decode(row.blob)
+    let Ok(facts) = own decoded else {
+      return Err(database.corrupt("Invalid stored ownership facts for ${row.definition_id.stable_key().to_string()}"))
+    }
+    mut ownership_facts.insert(row.definition_id, own facts)
   }
-  require_facts(definition_ids, ownership_facts)?
+  for definition_id in definition_ids {
+    if !ownership_facts.contains(definition_id) {
+      return Err(database.corrupt("Missing ownership facts for ${definition_id.stable_key().to_string()}"))
+    }
+  }
   Ok(own ownership_facts)
 }
 
