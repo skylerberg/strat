@@ -136,6 +136,10 @@ public fn history_test() -> Bool can browser.replace_state, browser.history_stat
     browser.page_state() is Ok(state) && state.pixel_ratio > 0.0
 }
 
+public fn denied_service() -> Bool can browser.register_service {
+  browser.register_service("compute") is Err(Denied)
+}
+
 public fn offline_test() -> Bool can browser.CacheStorage, browser.register_service, browser.unregister_service, panic {
   let registration = browser.register_service("offline").expect("register")
   if !browser.unregister_service(registration).expect("unregister") { return false }
@@ -426,4 +430,4 @@ public fn usb_test() -> Bool can browser.usb_devices, browser.usb_descriptor, br
   browser.release_usb(device, 2).is_ok() && browser.close_usb(device).is_ok() && browser.close_device(device).is_ok()
 }
 `
-export const featureExports = ['listen_parent', 'receive_ready', 'usb_test', 'gpu_buffers', 'buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['listen_parent', 'receive_ready', 'usb_test', 'gpu_buffers', 'buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'denied_service', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

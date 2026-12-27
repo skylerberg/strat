@@ -58,7 +58,9 @@ each change and check that unrelated applications omit the new code.
 
 ## Workers and communication
 
-Register trusted same-origin module URLs by name under `modules` in the factory options. The host controls the worker entry point and the capabilities supplied to its own instance. No callbacks, DOM root, namespace or Wasm memory are inherited. The [example bootstrap](../tools/wasm-check/worker-entry.mjs) loads a Strat module for both worker kinds.
+Resource IDs identify entries in one instance. Copies share the same lifetime. Treat all packages with access to a resource operation in that instance as trusted to use it. An opaque record does not isolate mutually untrusted packages. Give separate instances their own host options when authority differs. An unexpected host exception or malformed result yields `HostFailure`.
+
+Replace the former `modules` option with separate maps of trusted same-origin URLs by name. Use `workers` for dedicated and shared workers, `audioWorklets` for processors and `serviceWorkers` for registrations. Each grant applies only to that map. The host controls the worker entry point and the capabilities supplied to its own instance. No callbacks, DOM root, namespace or Wasm memory are inherited. The [example bootstrap](../tools/wasm-check/worker-entry.mjs) loads a Strat module for both worker kinds.
 
 Use `start_worker` with a registered module name, kind and worker name. On the worker side, call `parent_port` and post a ready message before the parent sends work. For shared workers pass the connecting MessagePort to the factory as `parentPort`. Closing a dedicated worker port terminates its worker. Closing a shared worker connection detaches just that port.
 
@@ -90,7 +92,7 @@ Grant `Forms` for validation, reset and ordered form data. Bind the form and its
 
 ## Offline applications
 
-Grant `register_service` to register a trusted service worker module from the `modules` option. The script directory determines the default scope. `release_service` releases a local handle. Only `unregister_service` removes the registration. Registration can persist beyond cancellation or teardown. Install, activate, fetch, push and background sync handlers run in the host service worker module.
+Grant `register_service` to register a trusted service worker module from the `serviceWorkers` option. The script directory determines the default scope. `release_service` releases a local handle. Only `unregister_service` removes the registration. Registration can persist beyond cancellation or teardown. Install, activate, fetch, push and background sync handlers run in the host service worker module.
 
 Use `CacheStorage` for explicit same-origin GET entries. Cache names use the storage namespace prefix `strat:<length>:<namespace>:`, with length in UTF-16 units. Cache values are limited to 16 MiB. Cache storage does not intercept network requests by itself. A service worker must decide which requests it can safely serve from cache.
 

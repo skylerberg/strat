@@ -13,7 +13,7 @@
   })
   host.web_async_audio_load_worklet = audioOperation(async ({ context }, reader) => {
     if (!context.audioWorklet) return unsupported
-    await context.audioWorklet.addModule(moduleURL(reader.text()))
+    await context.audioWorklet.addModule(moduleURL(platform.audioWorklets, reader.text()))
     return 0
   })
   host.web_async_audio_decode_audio = audioOperation(async ({ context, clips }, reader, request) => {

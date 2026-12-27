@@ -1,6 +1,6 @@
   host.web_async_offline_register_service = pending(async (reader, request) => {
     if (!globalThis.navigator?.serviceWorker) return unsupported
-    const url = moduleURL(reader.text())
+    const url = moduleURL(platform.serviceWorkers, reader.text())
     const entry = {}
     const id = registrations.add(entry)
     if (id < 0) return id

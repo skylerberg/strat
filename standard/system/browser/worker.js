@@ -1,5 +1,5 @@
   host.web_workers_start_worker = operation(reader => {
-    const url = moduleURL(reader.text()), shared = reader.flag(), name = reader.text()
+    const url = moduleURL(platform.workers, reader.text()), shared = reader.flag(), name = reader.text()
     const options = { type: 'module', name }
     if (shared) {
       if (!globalThis.SharedWorker) return unsupported

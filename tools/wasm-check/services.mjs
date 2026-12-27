@@ -31,6 +31,10 @@ function portLifetime(drain) {
 }
 
 export function checkServices() {
+  const { webError } = services(['codec', 'operations'], 'webError')
+  assert.equal(webError(new Error('unexpected')), -16)
+  assert.equal(webError(42), -16)
+  assert.equal(webError(new DOMException('offline', 'NetworkError')), -11)
   const { inbox, overflow, remaining } = services(['budget', 'codec', 'queue'],
     'inbox, overflow, remaining: () => availableBytes')
   const first = inbox(8), second = inbox(8)
