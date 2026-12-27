@@ -1,10 +1,11 @@
-  function inbox(maxBytes, { notify, detach, onEnd } = {}) {
+  function inbox(maxBytes, { notify, detach, onEnd, onTake } = {}) {
     const entries = []
     let bytes = 0, waiter, terminal, pending = false
     function take(task, poll, completion) {
       const entry = entries.shift()
       if (entry) {
         bytes -= entry.size
+        onTake?.(entry.owner)
         return supply(task, poll ? [unsigned(1), ...entry.parts] : entry.parts)
       }
       if (!terminal) return supply(task, [unsigned(0)])

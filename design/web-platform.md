@@ -6,7 +6,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 |---|---|---|
 | DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA, observers, editing, hydration, templates and open shadow roots | Scroll-driven timelines |
 | Forms and lifecycle | FormData, validation, native submission, selection, page events and history state | Multipart streaming |
-| HTTP | Buffered and streaming Fetch, incremental SSE, streaming uploads, EventSource, WebSocket details and WebTransport streams | Transport datagrams |
+| HTTP | Buffered and streaming Fetch, incremental SSE, streaming uploads, EventSource, WebSocket details and WebTransport streams and datagrams | Transport send groups and advanced connection options |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads and offline caches | Cache policy belongs to the application |
 | Graphics | Canvas 2D, Path2D, OffscreenCanvas, ImageBitmap, WebGL and WebGPU | General GPU pipelines and extension-specific APIs |
 | Media | Playback, capture, Web Audio, worklets and recording, WebRTC, screen capture and WebCodecs keyframes | Continuous codec pipelines and adaptation |
@@ -33,14 +33,14 @@ They are not a platform-wide conformance score.
 |---|---:|---:|---:|
 | WebGPU | 1 | 5 | 37 |
 | WebGL 1 and 2 | 1 | 50 | 199 |
-| WebRTC | 2 | 13 | 78 |
-| WebCodecs | 0 | 7 | 55 |
-| Web Audio | 5 | 16 | 49 |
-| WebTransport | 0 | 6 | 16 |
+| WebRTC | 27 | 36 | 30 |
+| WebCodecs | 31 | 25 | 6 |
+| Web Audio | 10 | 49 | 11 |
+| WebTransport | 3 | 13 | 6 |
 | WebUSB | 0 | 7 | 31 |
-| **Total** | **9** | **104** | **465** |
+| **Total** | **73** | **185** | **320** |
 
-### Next implementation slices
+### Implementation sequence
 
 1. **WebTransport.** Reuse the body, destination and subscription types
    for incoming streams, unidirectional streams, datagrams and closure
@@ -151,3 +151,24 @@ Bluetooth binds a selected GATT service and characteristic. USB and HID requests
 Use `mark` and `measure_between` for named intervals. Read timestamps and durations in milliseconds relative to the browser time origin. Clear marks and measures by name after use. These names share a document timeline.
 
 `timing_entries` snapshots marks, measures, resources, navigation or paint entries up to a limit of 1,024. `observe_performance` also handles long tasks, event timing, largest contentful paint and layout shifts when the browser supports them. Set buffered to request retained entries. Poll or await the subscription and unsubscribe on completion. Entry names can contain URLs. Remove sensitive fields before sharing diagnostics.
+
+
+## Transport lifecycle
+
+Use `accept_body` and `accept_stream` to pull incoming streams. An end to the incoming stream list returns `None`. Use `create_sender` for outbound bytes without a return stream. A concurrent wait on the same incoming stream list returns `Busy`. Datagrams preserve message boundaries, including empty messages. Each send waits for the writer and checks the negotiated size.
+
+`end_transport` requests closure with a code and reason and releases child streams. Read `transport_closed` for the outcome and call `close_transport` to release the session handle. A peer-closed session also retains its closure details until release. The local browser test substitutes a transport with real Web Streams. Live HTTP/3 interoperability requires a compatible endpoint.
+
+## Offline audio
+
+Create a graph with `offline_audio`. Schedule nodes and parameter curves against the context clock, then call `render_audio` once to store the result under a clip ID. Read at most 65,536 Float32 samples from one channel per call. A context accepts up to 16,777,216 samples across channels. Poll for audio notices before starting playback if you need notifications. Stop using a context after closing it.
+
+## Persistent codecs
+
+Check the configuration before opening a codec. Submit frames or encoded packets, and poll or await outputs. Timestamps use microseconds. A queue with 64 pending inputs returns `Busy`. Drain output during long jobs. Output is bounded by 256 items, 16 MiB of encoded data and the instance limit of 128 frames. Close each received frame independently. Reset discards unclaimed output and requires reconfiguration. Flush completes submitted work without releasing the codec. Packet descriptions can initialize a decoder. Pass the description when configuring it. The decoder does not automatically reconfigure on submission.
+
+## Peer negotiation
+
+Poll a peer once before negotiating to subscribe to events. `begin_description` returns local SDP without waiting for ICE gathering. Exchange candidate snapshots separately with `add_candidate`. An absent candidate signals the end of gathering. Choose `local_description` instead for complete SDP. Inspect the current and pending descriptions, state, transceiver directions and track IDs. Transceiver indexes belong to one peer and survive changes to the ordering of its transceivers.
+
+Use `create_channel` for in-band negotiation. The receiving peer must subscribe before the remote channel arrives. Set the low-water threshold to receive buffer notifications. The event queue is bounded, so close and rebuild a peer after overflow. Statistics expose individual report IDs, timestamps, types and JSON payloads. Treat SDP, candidates and diagnostics as sensitive.

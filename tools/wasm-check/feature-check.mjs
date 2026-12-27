@@ -85,6 +85,27 @@ export async function checkFeatures(check) {
       for (const key of Object.keys(replacements)) delete navigator[key]
     }
     check(await api.timing_test(), 'user measures and resource timing')
+    const nativeTransport = globalThis.WebTransport
+    const writes = []
+    const readable = (...items) => new ReadableStream({ start(controller) {
+      for (const item of items) controller.enqueue(item)
+      controller.close()
+    } })
+    const writable = () => new WritableStream({ write(chunk) { writes.push(String(chunk)) } })
+    try {
+      globalThis.WebTransport = class {
+        ready = Promise.resolve()
+        closed = new Promise(resolve => { this.close = resolve })
+        datagrams = { maxDatagramSize: 2, readable: readable(new Uint8Array(), Uint8Array.of(9)), writable: writable() }
+        incomingUnidirectionalStreams = readable(readable(Uint8Array.of(7)))
+        incomingBidirectionalStreams = readable({ readable: new ReadableStream(), writable: writable() })
+        async createUnidirectionalStream() { return writable() }
+      }
+      check(await api.transport_test() && writes.join('|') === '8|1,2', 'transport boundaries and teardown')
+    } finally { globalThis.WebTransport = nativeTransport }
+    check(await api.offline_samples(), 'offline automation curve samples')
+    if (globalThis.VideoEncoder && globalThis.VideoDecoder) check(await api.codec_test(), 'two VP8 frames and reset')
+    if (globalThis.RTCPeerConnection) check(await api.negotiate(), 'two local peers negotiate and report statistics')
   } finally {
     lifetime.abort()
     root.remove()
