@@ -217,6 +217,10 @@ export function servePlatform(server, directory) {
   })
   return (request, response) => {
     if (streams(request, response)) return true
+    if (request.url === '/offline/app.mjs') {
+      response.writeHead(200, { 'Content-Type': 'text/javascript' }).end("self.addEventListener('install', () => self.skipWaiting())")
+      return true
+    }
     const name = request.url.slice(1)
     if (/^(board|sync|features)\.(wasm|mjs)$/.test(name)) {
       response.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript')

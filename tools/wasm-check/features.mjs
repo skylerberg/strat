@@ -116,5 +116,15 @@ public fn history_test() -> Bool can browser.replace_state, browser.history_stat
   browser.replace_state("/", [0, 255]).is_ok() && browser.history_state() == Ok(Some([0, 255])) &&
     browser.page_state() is Ok(state) && state.pixel_ratio > 0.0
 }
+
+public fn offline_test() -> Bool can browser.CacheStorage, browser.register_service, browser.unregister_service, panic {
+  let registration = browser.register_service("offline").expect("register")
+  if !browser.unregister_service(registration).expect("unregister") { return false }
+  browser.cache_put("assets", "/offline/doc", "text/plain", [65, 66]).expect("cache")
+  browser.cache_match("assets", "/offline/doc", 1) is Err(TooLarge) &&
+    browser.cache_match("assets", "/offline/doc", 2) == Ok(Some([65, 66])) &&
+    browser.cache_remove("assets", "/offline/doc") == Ok(true) &&
+    browser.cache_match("assets", "/offline/doc", 2) == Ok(None) && browser.delete_cache("assets") == Ok(true)
+}
 `
-export const featureExports = ['form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
