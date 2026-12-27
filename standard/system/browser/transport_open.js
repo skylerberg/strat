@@ -24,7 +24,7 @@
       if (writer) abandon(writer)
       throw bodyId
     }
-    const endRead = () => bodies.close(bodyId, closed)
+    const endRead = () => { if (bodyId !== undefined) bodies.close(bodyId, closed) }
     if (input) {
       entry.body = readable(undefined, undefined, () => { clearTail(entry); state.streams.delete(endRead) })
       entry.body.attach(input)

@@ -103,6 +103,7 @@ export async function checkFeatures(check) {
       }
       check(await api.transport_test() && writes.join('|') === '8|1,2', 'transport boundaries and teardown')
     } finally { globalThis.WebTransport = nativeTransport }
+    check(await api.offline_samples(), 'offline automation curve samples')
   } finally {
     lifetime.abort()
     root.remove()

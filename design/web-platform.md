@@ -35,10 +35,10 @@ They are not a platform-wide conformance score.
 | WebGL 1 and 2 | 1 | 50 | 199 |
 | WebRTC | 2 | 13 | 78 |
 | WebCodecs | 0 | 7 | 55 |
-| Web Audio | 5 | 16 | 49 |
+| Web Audio | 10 | 49 | 11 |
 | WebTransport | 3 | 13 | 6 |
 | WebUSB | 0 | 7 | 31 |
-| **Total** | **12** | **111** | **455** |
+| **Total** | **17** | **144** | **417** |
 
 ### Implementation sequence
 
@@ -158,3 +158,7 @@ Use `mark` and `measure_between` for named intervals. Read timestamps and durati
 Use `accept_body` and `accept_stream` to pull incoming streams. An end to the incoming stream list returns `None`. Use `create_sender` for outbound bytes without a return stream. A concurrent wait on the same incoming stream list returns `Busy`. Datagrams preserve message boundaries, including empty messages. Each send waits for the writer and checks the negotiated size.
 
 `end_transport` requests closure with a code and reason and releases child streams. Read `transport_closed` for the outcome and call `close_transport` to release the session handle. A peer-closed session also retains its closure details until release. The local browser test substitutes a transport with real Web Streams. Live HTTP/3 interoperability requires a compatible endpoint.
+
+## Offline audio
+
+Create a graph with `offline_audio`. Schedule nodes and parameter curves against the context clock, then call `render_audio` once to store the result under a clip ID. Read at most 65,536 Float32 samples from one channel per call. A context accepts up to 16,777,216 samples across channels. Poll for audio notices before starting playback if you need notifications. Stop using a context after closing it.

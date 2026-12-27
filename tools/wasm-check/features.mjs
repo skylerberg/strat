@@ -268,5 +268,20 @@ public fn transport_test() -> Bool can browser.open_transport, browser.accept_st
   browser.transport_closed(session) == Ok(reason) && browser.read_into(pair.body, mut bytes, 1) is Err(Closed) &&
     browser.write_from(pair.destination, [0]) is Err(Closed) && browser.close_transport(session).is_ok()
 }
+
+public fn offline_samples() -> Bool can browser.offline_audio, browser.audio_command, browser.automate,
+  browser.render_audio, browser.audio_samples, browser.close_audio, panic {
+  let context = browser.offline_audio(1, 64, 8000.0).expect("offline context")
+  let node = browser.AudioNode(1)
+  browser.audio_command(context, browser.AudioCommand.Constant(node)).expect("constant")
+  let curve = browser.Automation.Curve(values: [0.0, 1.0], time: 0.0, duration: 0.004)
+  browser.automate(context, node, browser.AudioParameter.Offset, curve).expect("curve")
+  browser.audio_command(context, browser.AudioCommand.Connect(source: node, destination: browser.speakers)).expect("route")
+  browser.audio_command(context, browser.AudioCommand.Start(node, time: 0.0)).expect("start")
+  browser.render_audio(context, 1).expect("render")
+  let samples = browser.audio_samples(context, 1, 0, 0, 64).expect("read samples")
+  browser.close_audio(context).is_ok() && samples.length() == 64 && samples[0] == 0.0 &&
+    samples[16] > 0.49 && samples[16] < 0.51 && samples[48] == 1.0
+}
 `
-export const featureExports = ['transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

@@ -78,7 +78,6 @@ partial('BaseAudioContext', 'destination', 'audio_command', 'The speakers ID sel
 partial('BaseAudioContext', 'audioWorklet', 'load_worklet', 'Host-approved modules only.')
 partial('BaseAudioContext', 'decodeAudioData', 'decode_audio', 'Stores a decoded clip by ID and returns duration.')
 partial('BaseAudioContext', 'createBiquadFilter createBufferSource createGain createOscillator createStereoPanner', 'audio_command', 'A command allocates the node. Controls are a subset of native node properties.')
-partial('AudioNode', 'connect disconnect', 'audio_command', 'Node connections only. Disconnect removes all outgoing connections.')
 partial('AudioParam', 'setValueAtTime linearRampToValueAtTime cancelScheduledValues', 'audio_command', 'Available on the parameters in AudioParameter.')
 bound('AudioScheduledSourceNode', 'start stop', 'audio_command', 'Schedules a supported source at the specified context time.')
 
@@ -177,16 +176,12 @@ partial('USBDevice', 'close', 'close_device', 'Initiates close and releases the 
 
 {
   const reason = "The audio graph command set does not expose this member."
-  missing('AudioContext', 'baseLatency outputLatency sinkId onsinkchange onerror playbackStats getOutputTimestamp setSinkId', reason)
-  missing('AudioContext', 'createMediaElementSource createMediaStreamSource createMediaStreamTrackSource @error @sinkchange', reason)
-  missing('BaseAudioContext', 'sampleRate listener state renderQuantumSize onstatechange createAnalyser createBuffer', reason)
-  missing('BaseAudioContext', 'createChannelMerger createChannelSplitter createConstantSource createConvolver createDelay', reason)
-  missing('BaseAudioContext', 'createDynamicsCompressor createIIRFilter createPanner createPeriodicWave createScriptProcessor', reason)
-  missing('BaseAudioContext', 'createWaveShaper @statechange', reason)
-  missing('AudioNode', 'context numberOfInputs numberOfOutputs channelCount channelCountMode channelInterpretation', reason)
-  missing('AudioParam', 'value automationRate defaultValue minValue maxValue exponentialRampToValueAtTime setTargetAtTime', reason)
-  missing('AudioParam', 'setValueCurveAtTime cancelAndHoldAtTime', reason)
-  missing('AudioScheduledSourceNode', 'onended @ended', reason)
+  missing('AudioContext', 'onsinkchange onerror playbackStats', reason)
+  missing('AudioContext', 'createMediaElementSource createMediaStreamSource createMediaStreamTrackSource', reason)
+  missing('BaseAudioContext', 'listener onstatechange', reason)
+  missing('BaseAudioContext', 'createScriptProcessor', reason)
+  missing('AudioNode', 'context', reason)
+  missing('AudioScheduledSourceNode', 'onended', reason)
 }
 
 {
@@ -214,3 +209,18 @@ bound('WebTransport', 'closed', 'transport_closed', 'Reports the final code and 
 bound('WebTransport', 'draining', 'transport_draining', 'Wait for the session draining signal where implemented.')
 partial('WebTransport', 'reliability congestionControl protocol', 'transport_info', 'Snapshot strings with empty values for unavailable browser properties.')
 partial('WebTransport', 'getStats', 'transport_stats', 'Reports sent and received bytes, lost packets and smoothed RTT.')
+bound('BaseAudioContext', 'sampleRate state', 'audio_info', 'Current sample rate in Hz and context state.')
+partial('BaseAudioContext', 'renderQuantumSize', 'audio_info', 'Optional field where supported.')
+partial('BaseAudioContext', 'createAnalyser createChannelMerger createChannelSplitter createConstantSource createConvolver createDelay createDynamicsCompressor createIIRFilter createPanner createPeriodicWave createWaveShaper createBuffer', 'audio_command', 'Managed graph nodes and bounded sample buffers. Node-specific settings are a subset.')
+partial('BaseAudioContext', '@statechange', 'next_audio', 'Queued state changes after the first poll or wait.')
+partial('AudioContext', 'baseLatency outputLatency', 'audio_info', 'Optional latency fields in seconds.')
+bound('AudioContext', 'getOutputTimestamp', 'output_time', 'Context and performance clock values.')
+partial('AudioContext', 'sinkId', 'audio_sink', 'String ID or None for a non-device sink.')
+partial('AudioContext', 'setSinkId', 'set_audio_sink', 'Accepts device IDs only.')
+partial('AudioContext', '@sinkchange @error', 'next_audio', 'Queued notifications without original event objects.')
+bound('AudioNode', 'numberOfInputs numberOfOutputs', 'node_info', 'Counts for managed nodes.')
+partial('AudioNode', 'channelCount channelCountMode channelInterpretation', 'node_info', 'Reads channel configuration.')
+partial('AudioNode', 'connect disconnect', 'audio_command', 'Indexed node routing and per-destination disconnect. No AudioParam connection overload.')
+partial('AudioParam', 'value automationRate defaultValue minValue maxValue', 'parameter_info', 'Inspect supported parameters and change value and rate with automate.')
+partial('AudioParam', 'exponentialRampToValueAtTime setTargetAtTime setValueCurveAtTime cancelAndHoldAtTime', 'automate', 'Automation is limited to parameters selected by AudioParameter.')
+partial('AudioScheduledSourceNode', '@ended', 'next_audio', 'An ended notice identifies the managed source.')
