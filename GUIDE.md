@@ -2043,6 +2043,10 @@ other tasks run.
   (atomic counter; terminates), `Limiter` (concurrency cap), `Pool`
   (resource reuse), and `with_timeout(limit, work)` (cancels work after a
   `Duration`).
+- **`tasks.for_each_chunk(mut items, size, visit)`** calls `visit(index, mut chunk)`
+  in a task for each chunk of `size` elements, without copying. The last chunk
+  may be shorter. A chunk needs enough work to repay its task, so pass bands of
+  many rows of an image instead of single rows.
 - **Shared mutable capabilities:** when `tasks.Run` is in scope, a provider
   with a `mut self` method serializes its calls automatically with a lock (and
   its operations cannot take effectful callbacks). Read-only providers need no
