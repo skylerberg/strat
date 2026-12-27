@@ -55,9 +55,9 @@ and ARM64) and macOS (ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
 override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
 Systems with musl, such as Alpine, are unsupported.
 
-A release includes the native code of the standard library and test runner.
-Programs using these on the release target need no C compiler.
-`standard.sqlite` uses the system SQLite shared library. Packages that supply
+Strat compiles the scheduler and test runner directly on each native target.
+Neither requires a C compiler. Each release includes the native bindings for
+`standard.sqlite`, which uses the system SQLite shared library. Packages that supply
 C code or bind C headers require `clang` or `cc` on `PATH` (override with
 `STRAT_CC`).
 
