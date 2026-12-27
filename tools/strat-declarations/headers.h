@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -33,6 +34,7 @@
 #include <crt_externs.h>
 #include <libproc.h>
 #include <os/lock.h>
+#include <sys/clonefile.h>
 #include <sys/event.h>
 #define st_atim st_atimespec
 #define st_ctim st_ctimespec
