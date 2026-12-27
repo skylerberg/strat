@@ -1923,6 +1923,33 @@ fn invokes_mutable_callback(available: records.Records, call: core.Call) -> Bool
   })
 }
 
+fn qualify_function(
+  callees: Callees, cache: mut Inputs, bounds: type_properties.Bounds, expression: own core.Expression, body: mut Body,
+) -> Result[core.Expression, Failure]
+  can panic, run_forever, CoreInput
+{
+  if !(expression.kind is FunctionValue(..) | Lambda(..)) { return Ok(own expression) }
+  let origin = expression.origin.node()
+  if expression.kind is Lambda(captures, ..) {
+    for capture in captures {
+      if capture.is_proof { continue }
+      if !(capture.access is Owned) {
+        let name = copy body.locals.declarations[capture.local.index].name
+        return Err(Failure.Rejected([inference.InferenceDiagnostic.UnstorableCapture(origin, borrowed: Some(own name))]))
+      }
+      constraints.check(callees, mut cache, bounds, capture.type, language.Bound.Storable, origin, mut body)?
+    }
+  }
+  var qualified = own expression
+  if mut qualified.type is Function(signature) {
+    if signature.effects.modifies_captures {
+      return Err(Failure.Rejected([inference.InferenceDiagnostic.UnstorableCapture(origin, borrowed: None)]))
+    }
+    signature.is_storable = true
+  }
+  Ok(own qualified)
+}
+
 internal fn infer_expression(
   callees: Callees,
   cache: mut Inputs,
@@ -1933,7 +1960,10 @@ internal fn infer_expression(
 ) -> Result[core.Expression, Failure]
   can panic, run_forever, CoreInput
 {
-  let input = infer_narrowed(callees, mut cache, scope, value, expected, mut body)?
+  let inferred = infer_narrowed(callees, mut cache, scope, value, expected, mut body)?
+  let input = if expected is Some(type) && types.strip_view(type) is Function((is_storable: true, ..)) {
+    qualify_function(callees, mut cache, scope.bounds, own inferred, mut body)?
+  } else { own inferred }
   if scope.phase is Proof(can_write: false, ..) && input.kind is Call(call)
     && invokes_mutable_callback(callees.records(cache), call)
   {
@@ -3275,7 +3305,7 @@ internal fn check_argument(
     Some(type) => Some(type)
     None => None
   }
-  let input = if value.syntax is Lambda(..) && formal is Function(_) {
+  let inferred = if value.syntax is Lambda(..) && formal is Function(_) {
     infer_lambda(callees, mut cache, scope, value.syntax, value.id, Some(formal), solutions, mut body)?
   } else if mode is Read && expected is Some(target) {
     let borrowed = read_context(callees.records(cache), scope, value, target)?
@@ -3283,6 +3313,11 @@ internal fn check_argument(
   } else {
     infer_expression(callees, mut cache, scope, value, expected, mut body)?
   }
+  let bounded = expected is None && formal is Parameter(parameter)
+    && solutions.bounds.any(fn(constraint) { constraint.parameter == parameter && constraint.bound is Storable })
+  let input = if bounded || (value.syntax is Lambda(..) && formal is Function((is_storable: true, ..))) {
+    qualify_function(callees, mut cache, scope.bounds, own inferred, mut body)?
+  } else { own inferred }
   let input = if types.strip_wrappers(formal) is Array(length, ..)
     && input.kind is SequenceLiteral(elements) && elements.length() == length
     && sequences.list_literal_element(input) is Some(element)
@@ -3339,8 +3374,13 @@ internal fn check_argument(
       return Ok(refinements.step(own input, core.Conversion.ToView, own normalized, mut body))
     }
   }
-  if !(mode is Mut) && requirements.converts_to_once(input.type, target) {
-    return Ok(refinements.step(own input, core.Conversion.ToOnce, own target, mut body))
+  if mode is Mut && actual is Function(supplied) && target is Function(required) && supplied.is_storable != required.is_storable {
+    return Err(Failure.Rejected([inference.InferenceDiagnostic.Mismatch(
+      origin, mismatch: inference.Mismatch.Expected(expected: copy target, actual: copy actual),
+    )]))
+  }
+  if !(mode is Mut) && requirements.once_type(input, target) is Some(converted) {
+    return Ok(refinements.step(own input, core.Conversion.ToOnce, own converted, mut body))
   }
   check_type(input.origin, actual, target)?
   Ok(own input)
@@ -3588,8 +3628,18 @@ fn widen_branch(block: own core.Block, expected: Option[view types.Type], body: 
 
 internal fn branch_type(first: types.Type, second: types.Type, site: core.Origin) -> Result[types.Type, Failure] {
   if first is Never { return Ok(copy second) }
+  if first is Function((is_storable: true, ..)) && second is Function((is_storable: false, ..)) {
+    check_type(site, first, second)?
+    return Ok(copy second)
+  }
   check_type(site, second, first)?
   Ok(copy first)
+}
+
+fn ordinary_callback(type: types.Type) -> Option[types.Type] {
+  if type is Function(signature) && signature.is_storable {
+    Some(types.Type.Function((copy signature) with (is_storable: false)))
+  } else { None }
 }
 
 internal fn as_context(type: view types.Type) -> Option[view types.Type] {
@@ -3664,7 +3714,9 @@ fn infer_if(
         let negative = widen_branch(own negative, expected, mut body)
         let positive_first = body.locals.declarations.length()
         body.locals.facts = copy outcomes.when_true
-        let positive = infer_block(callees, mut cache, scope, then_block, as_context(block_type(negative)), Tail.Arm(positive_first), mut body)?
+        let callback = ordinary_callback(block_type(negative))
+        let hint = if callback is Some(type) { Some(type) } else { as_context(block_type(negative)) }
+        let positive = infer_block(callees, mut cache, scope, then_block, hint, Tail.Arm(positive_first), mut body)?
         (own positive, own negative)
       } else {
         let positive_first = body.locals.declarations.length()
@@ -3673,10 +3725,13 @@ fn infer_if(
         let positive_type = block_type(positive)
         let can_move_positive = expected is None && positive_type is View(inner)
           && positive.value is Some((kind: Read(place), ..)) && place.value_type() == inner
+        let callback = ordinary_callback(positive_type)
         let negative_expected: Option[view types.Type] = if can_move_positive && !needs_context(alternative) {
           None
         } else if expected is Some(_) {
           expected
+        } else if callback is Some(type) {
+          Some(type)
         } else {
           as_context(positive_type)
         }
@@ -3825,8 +3880,10 @@ fn infer_match(
       None => None
     }
     let matched = copy body.locals.facts
+    let callback = ordinary_callback(result)
+    let hint = if callback is Some(type) { expected.or(Some(type)) } else { as_context(result).or(expected) }
     let block = infer_arm(
-      callees, mut cache, scope, arm.syntax.body, as_context(result).or(expected), Tail.Arm(first_local), mut body,
+      callees, mut cache, scope, arm.syntax.body, hint, Tail.Arm(first_local), mut body,
     )?
     if !(block_type(block) is Never) {
       completed = Some(match completed {
@@ -4053,7 +4110,7 @@ fn infer_lambda(
     effects.modifies = copy expected_callback.effects.modifies
   }
   let callback = types.FunctionType(
-    multiplicity,
+    multiplicity, is_storable: false,
     parameters: inputs.map(fn(parameter) { copy parameter.type }),
     own result,
     own effects,
@@ -4185,7 +4242,7 @@ fn function_value(
     }
   }
   let type = types.Type.Function(types.FunctionType(
-    multiplicity: language.Multiplicity.Many,
+    multiplicity: language.Multiplicity.Many, is_storable: false,
     parameters: own inputs,
     result: copy output,
     effects: if receiver is Some(_) { positional_effects(effects) } else { copy effects },

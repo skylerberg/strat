@@ -43,7 +43,6 @@ with diagnostics.
 9. [Lambdas and Function Types](#9-lambdas-and-function-types)
 10. [Concurrency](#10-concurrency)
 11. [Proof Engineering and Cost Bounds](#11-proof-engineering-and-cost-bounds)
-12. [Calling C](#12-calling-c)
 
 Appendix: [The strat Command](#appendix-the-strat-command).
 
@@ -213,7 +212,7 @@ test "primitives and conversions" {
 ### Functions and control flow
 
 - Arguments are passed in parameter order and evaluated left to right; optional
-  labels must match the parameter at that position (`resize(image, width: 800, 600)`).
+  labels must match the parameter at that position (`resize(image, width: 800, height: 600)`).
 - Assignment evaluates target indices first, then the right-hand side, and
   writes the target element; compound assignment (`place += value`) reads
   `place` before evaluating `value`.
@@ -300,10 +299,10 @@ fn add_or_panic(left: UInt8, right: UInt8) -> UInt8
 }
 
 test "overflow handling" {
-  assert add_in_range(100, right: 155) == 255
-  assert add_checked(200, right: 55) == Some(255)
-  assert add_clamped(200, right: 100) == 255
-  assert add_or_panic(100, right: 155) == 255
+  assert add_in_range(100, 155) == 255
+  assert add_checked(200, 55) == Some(255)
+  assert add_clamped(200, 100) == 255
+  assert add_or_panic(100, 155) == 255
 }
 ```
 
@@ -484,8 +483,8 @@ fn double_first(numbers: List[Int64]) -> Option[Int64] {
 }
 
 test "patterns, is, and let else" {
-  assert classify(0, right: 4) == "one zero"
-  assert classify(3, right: 3) == "equal"
+  assert classify(0, 4) == "one zero"
+  assert classify(3, 3) == "equal"
   assert first_long_word(["strat", "go"]) == Some(5)
   assert double_first([21]) == Some(42) && double_first([]) == None
 }
@@ -720,7 +719,7 @@ test "copy and move" {
   var second = copy first
   mut second.push(3)
   assert first == [1, 2] && second == [1, 2, 3]
-  assert collect_names("Ada", second: "Grace") == ["Ada", "Grace"]
+  assert collect_names("Ada", "Grace") == ["Ada", "Grace"]
 }
 ```
 
@@ -911,7 +910,7 @@ test "lists" {
   assert (copy numbers).sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
   assert (own numbers).filter(fn(n) { n % 2 == 0 }) == [8]
   assert ["1", "x", "3"].filter_map(fn(t) { Int64.parse(t).ok() }) == [1, 3]
-  let longest_word: UInt64 = ["ab", "cde"].fold(0, combine: fn(acc, w) {
+  let longest_word: UInt64 = ["ab", "cde"].fold(0, fn(acc, w) {
     if w.length() > acc { w.length() } else { acc }
   })
   assert longest_word == 3
@@ -1622,7 +1621,9 @@ fixtures = []
 - **Standard library overview:** `standard` includes `json`, `toml`, `csv`,
   `html`, `http`, `tls`, `sqlite`, `cryptography`, `regex`, `compression`,
   `arguments`, `time`, `math`, `url`, `uuid`, and `log`. Run
-  `strat-show standard` to explore modules and signatures.
+  `strat-show standard` to explore modules and signatures. Strat also supports
+  C FFI, though its use is discouraged except when an application cannot work
+  without it.
 
 ## 8. Generics, Reflection, and SIMD
 
@@ -1920,6 +1921,45 @@ repeatable function by read-only borrow, or move it with `own`.
   `views in callback`) on a function type or return signature when bounding
   borrow dependencies.
 
+#### Storable closures
+
+Use `fn once storable() -> String` for a job that a channel can retain.
+For example, a function with that return type can return
+`fn() own text { own text }` for an owned string. The receiver owns the
+job. Calling it consumes the job and returns the string. Discarding the
+job releases the string.
+
+Use `fn storable() -> UInt64` for a repeatable handler. The binding
+`let length: fn storable() -> UInt64 = fn() own text { text.length() }`
+keeps the string for repeated calls. Two tasks can invoke the handler
+through separate views of a `tasks.Shared` value. A shared view cannot
+invoke a one-shot job. To run a job from a cell, take it from an
+`Option` inside `Cell.update` and invoke it after the update returns.
+
+Both types satisfy `Storable`. Each runtime capture needs an explicit
+`own` and must itself satisfy `Storable`. This includes scalar captures
+and generic parameters. A record containing a view fails the bound.
+A storable closure cannot declare `modifies captures`. Pass mutable
+state as a `mut` argument or capture a synchronized handle. The usual
+rules for result views, capabilities and contracts apply at invocation.
+
+A qualified expected type or an unresolved `T: Storable` argument
+can qualify a fresh lambda or a named function. The bound alone leaves
+the usual multiplicity inference in place. Write the repeatable type
+explicitly when the lambda owns captures and needs to run repeatedly.
+An ordinary binding stays ordinary even if its initializer captures
+nothing. Moving a qualified owner into an ordinary binding forgets the
+guarantee. Mutable slots require matching types. To turn a repeatable
+owner into a storable one-shot job, wrap it in `fn() own read { read() }`.
+
+A qualified closure with runtime captures allocates one environment
+at construction, even for a scoped call. A named function or a
+captureless lambda needs none. Moving or invoking a job allocates no
+additional environment. A queue can still allocate space for messages.
+A job that captures a handle to its own cell or channel can create a
+reference cycle. Take the job or drain the queue to break the cycle
+before dropping the last external handle.
+
 ### Capability parameters and callback contracts
 
 - **`[capability Granted]`** declares a capability parameter among the generic
@@ -1970,11 +2010,11 @@ fn mapped[capability Granted](value: Option[Int64], transform: (fn(Int64) -> Int
 test "lambdas, capability parameters, and callback contracts" {
   var screen = console.CapturedConsole.new(input: [])
   provide console.Write from mut screen {
-    visit_all(["a", "b"], visit: fn(name) { console.print_line(name) })
+    visit_all(["a", "b"], fn(name) { console.print_line(name) })
   }
   assert screen.captured_output() == "a\nb\n"
-  assert pick([1, 2, 3], choose: fn(count) { count - 1 }) == 3
-  assert mapped(Some(4), transform: fn(inner) { inner / 2 }) == Some(2)
+  assert pick([1, 2, 3], fn(count) { count - 1 }) == 3
+  assert mapped(Some(4), fn(inner) { inner / 2 }) == Some(2)
 }
 ```
 
@@ -2057,7 +2097,7 @@ test "concurrent reads and channels" can panic, run_forever {
   var disk = files.MemoryFiles.new()
     .with_text(files.Path.new("a"), contents: "abc")
     .with_text(files.Path.new("b"), contents: "de")
-  assert (provide files.Read from mut disk, tasks.Run from tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
+  assert (provide files.Read from mut disk, tasks.Run from tasks.SeededTasks.new(1) { same_contents("a", "b") }) == Ok(false)
   assert (provide tasks.Run from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
   var numbers = [1, 2, 3]
   provide tasks.Run from tasks.SeededTasks.new(3) { double_all(mut numbers) }
@@ -2359,185 +2399,6 @@ test "cost bounds" {
   `cost time O(items.length())`). Mutually recursive functions can append a
   literal phase to `decreases` (such as `decreases remaining, 1`) when handing
   off between phases.
-
-## 12. Calling C
-
-Foreign declarations bind C functions, constants, and types to Strat signatures.
-The compiler does not verify foreign C code.
-
-### Foreign functions and constants
-
-`from` names the header declaring the C symbol, and `= "c_name"` specifies the
-C identifier when it differs from the Strat name:
-
-```text
-foreign fn cbrt(x: Float64) -> Float64 from "math.h"
-  cost time O(1)
-
-foreign fn absolute(value: Int32) -> Int32 = "abs" from "stdlib.h"
-
-foreign let row: Int32 = "SQLITE_ROW" from "sqlite3.h"
-```
-
-The scheduler lets other tasks run while a foreign function blocks; write
-`foreign nonblocking fn` for short functions that never wait.
-
-A foreign function without `from` is defined in the module's *companion* C file
-beside it (such as `sound/device.c` for `sound/device.strat`), which includes
-the generated `device.strat.h` header so the C compiler checks signatures:
-
-```text
-foreign fn count_byte(bytes: List[UInt8], byte: UInt8) -> UInt64
-  ensures result <= bytes.length()
-```
-
-```c
-#include "device.strat.h"
-
-uint64_t count_byte(strat_uint8_list bytes, uint8_t byte) {
-  uint64_t count = 0;
-  for (uint64_t index = 0; index < bytes.length; index++) {
-    if (bytes.data[index] == byte) count++;
-  }
-  return count;
-}
-```
-
-Use a companion C file for C macros, structs, variadic functions,
-platform-specific declarations, and reading `errno` before returning.
-
-The compiler rejects C constructors/destructors, thread-local variables,
-`common` symbols, Linux `ifunc`s, and executable stacks in foreign code. Declare
-file-private helpers `static`.
-
-| Strat | In a companion | From a header |
-|---|---|---|
-| A number or `Bool` | The C type of the same width, `bool` | The same |
-| `mut` number | A pointer | The same |
-| `List` of numbers | `strat_uint8_list`, with `data` and `length` | A pointer to the elements |
-| `mut List` of numbers | A pointer to a `strat_uint8_buffer`, whose elements C may change and whose `length` C may set up to `capacity` | A pointer to the elements |
-| `c_string.CString` | `const char *` | The same |
-| A function of numbers | A struct such as `strat_callback_int32_int32`, called as `f.call(f.context, x)` | |
-| Foreign type | Its C type | The same |
-| Result `Option` of a foreign type | Its C type, where `NULL` or a negative integer is `None` | The same |
-
-Callers prove `requires`, while the compiler trusts `ensures`, `modifies`,
-`cost`, and `can`. C must not retain a pointer received from Strat after it
-returns (except a non-capturing function).
-
-### Text
-
-A companion receives text zero-copy via `text.bytes()` (`List[UInt8]`). C
-functions expecting a null-terminated string take `c_string.CString`, which
-guarantees a single trailing NUL byte:
-
-```text
-use standard.c_string
-
-foreign fn measure(text: c_string.CString) -> UInt64 = "strlen" from "string.h"
-```
-
-`CString.from_text(text)` allocates a null-terminated copy, returning `None` if
-`text` contains an interior NUL byte. To return text from C, fill a
-`mut List[UInt8]` buffer and decode it with `String.from_utf8`.
-
-### Foreign types
-
-A foreign type is either a pointer to a quoted C type or an `Int32`/`Int64`
-handle, with `released by` naming the C destructor called when Strat drops the
-value:
-
-```text
-foreign type Statement: "sqlite3_stmt" from "sqlite3.h"
-  released by "sqlite3_finalize"
-
-foreign type Descriptor: Int32 from "unistd.h"
-  released by "close"
-
-foreign fn sqlite3_step(statement: mut Statement) -> Int32 from "sqlite3.h"
-```
-
-Foreign values are created only by C and are never `Copyable`. Pass one as
-`mut` when C may mutate the underlying resource, or as `own` to transfer
-ownership to C without running its destructor. A read-only foreign parameter
-asserts that the C function is side-effect-free, thread-safe for concurrent
-readers, and pure until the next `mut` call on that value—a guarantee the
-prover relies on. Because Strat drops record fields in declaration order, wrap
-dependent C resources in a single opaque record with the dependent resource
-declared first.
-
-### Structs
-
-C structs have platform-dependent layouts and are not represented directly in
-Strat. Keep them opaque behind a companion foreign type and expose accessors so
-the C compiler resolves field layout from the system headers:
-
-```text
-foreign type FileStatus: "struct stat"
-  released by "free_status"
-
-foreign fn read_status(descriptor: Int32, error: mut Int32) -> Option[FileStatus]
-  can system.foreign_io
-
-foreign nonblocking fn read_size(status: FileStatus) -> Int64
-```
-
-```c
-#include <errno.h>
-#include <stdlib.h>
-#include <sys/stat.h>
-
-#include "status.strat.h"
-
-struct stat *read_status(int32_t descriptor, int32_t *error) {
-  struct stat *status = malloc(sizeof *status);
-  if (status != NULL && fstat(descriptor, status) == 0) return status;
-  *error = errno;
-  free(status);
-  return NULL;
-}
-
-int64_t read_size(struct stat *status) { return status->st_size; }
-
-void free_status(struct stat *status) { free(status); }
-```
-
-When returning only a few scalar values, pass `mut` parameters instead of
-allocating an opaque struct.
-
-### Effects, manifests, and tests
-
-A foreign function with external side effects declares `can system.foreign_io`
-(`use standard.system`). Because `system.foreign_io` cannot be faked, wrap it
-in a custom capability that tests can `provide`, and implement that capability
-in `main`. A foreign function may declare only `system.foreign_io`, `panic`,
-and `run_forever`.
-
-A package with foreign code lists its headers and linked libraries (including
-macOS `.framework` names, which Linux builds skip) under `[foreign]`. Projects
-explicitly approve foreign dependency packages under `[project]`:
-
-```toml
-[foreign]
-"math.h" = ["m"]
-"sqlite3.h" = ["sqlite3"]
-"objc/message.h" = ["objc", "AppKit.framework"]
-```
-
-```toml
-[project]
-foreign = ["acme.sqlite"]
-```
-
-Approval trusts the entire package: its C code is not confined by capability
-grants, and a false `ensures` can invalidate proofs elsewhere.
-
-For libraries outside the C compiler's default search path, pass include and
-library directories via `STRAT_CFLAGS`:
-
-```sh
-export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
-```
 
 ## Appendix: The strat Command
 
