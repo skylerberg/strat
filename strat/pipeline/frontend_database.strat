@@ -7,6 +7,7 @@ use packages.manifest
 use packages.project
 use parser
 use pipeline
+use pipeline.definition_hash
 use standard.binary
 use standard.ordering
 use standard.streams
@@ -15,8 +16,6 @@ use support.grant
 use support.path
 use support.progress
 use support.source
-use syntax
-use syntax.walk
 use type_checker.grants
 use type_checker.parsed
 use type_checker.resolve
@@ -31,11 +30,21 @@ type ProjectFileEntry(
   revision: Option[List[UInt8]],
 )
 
-type PackageFiles(entries: List[ProjectFileEntry], source_hash: List[UInt8])
-type ModuleFile(parsed: resolve.ParsedFile, imports: List[names.ImportEntry])
-type ParsedPackage(package_id: UInt64, visible_packages: List[path.Package], files: List[ModuleFile], unchanged: Set[identity.FileId])
-type DiffResult(unchanged: Map[UInt64, Set[identity.FileId]], removed: Map[UInt64, List[identity.FileId]], expected_parsed: UInt64)
-type ImportBinding(alias: view String, module_path: view path.ModulePath)
+type SyncedPackage(
+  package: view project.Package,
+  package_id: UInt64,
+  is_prebuilt: Bool,
+  is_current: Bool,
+  entries: List[ProjectFileEntry],
+  source_hash: List[UInt8],
+  unchanged: Option[Set[identity.FileId]],
+  removed: List[identity.FileId],
+  parsed_files: Option[List[resolve.ParsedFile]],
+)
+
+fn SyncedPackage.has_stale_files(self) -> Bool {
+  !self.is_prebuilt && self.unchanged is Some(unchanged) && unchanged.length() < self.package.files.length()
+}
 
 internal type Prepared(
   symbol_table: resolve.SymbolTable,
@@ -198,212 +207,6 @@ fn list_unchanged_files(
   own unchanged
 }
 
-type EncodeMode = Ast(skip_test_body: Bool) | Runtime
-
-fn is_proof_element[Value: Decomposable](value: Value) -> Bool {
-  reflect Value {
-    Bool => value
-    Record(fields) => {
-      for field in fields {
-        if (Value.name == "Statement" && field.name == "kind")
-          || (Value.name == "Capture" && field.name == "is_proof")
-        {
-          return is_proof_element(field.get(value))
-        }
-      }
-      false
-    }
-    Sum(variants) => {
-      for variant in variants {
-        if variant.matches(value) {
-          if (Value.name == "Assertion" && variant.name == "Proof")
-            || (Value.name == "StatementKind" && (variant.name == "Proof" || variant.name == "Choose"))
-          {
-            return true
-          }
-          for field in variant.fields {
-            if Value.name == "StatementKind"
-              && ((variant.name == "Let" && field.name == "is_proof")
-                || (variant.name == "Assert" && field.name == "assertion"))
-            {
-              return is_proof_element(field.get(value))
-            }
-          }
-        }
-      }
-      false
-    }
-    _ => false
-  }
-}
-
-fn read_uint64[Value](value: Value) -> UInt64 {
-  reflect Value {
-    UInt64 => value
-    _ => 0
-  }
-}
-
-fn write_encoded_list[Element: Decomposable](
-  items: List[Element],
-  mode: EncodeMode,
-  locals: mut Map[UInt64, UInt64],
-  sink: mut binary.Encoder,
-) {
-  let element_name = reflect Element {
-    Record(fields) => Element.name
-    Sum(variants) => Element.name
-    _ => ""
-  }
-  if mode is Runtime && element_name == "LoopClause" { return }
-  let filtered = mode is Runtime && (element_name == "Statement" || element_name == "Capture")
-  var count: UInt64 = if filtered { 0 } else { items.length() }
-  if filtered {
-    for element in items invariant count <= visited.length() {
-      if !is_proof_element(element) { count += 1 }
-    }
-  }
-  mut sink.variable_uint64(count)
-  for element in items {
-    if !filtered || !is_proof_element(element) { write_encoded(element, mode, mut locals, mut sink) }
-  }
-}
-
-fn write_encoded[Value: Decomposable](
-  value: Value,
-  mode: EncodeMode,
-  locals: mut Map[UInt64, UInt64],
-  sink: mut binary.Encoder,
-) {
-  reflect Value {
-    Option[Inner] => {
-      let inner_name = reflect Inner {
-        Record(fields) => Inner.name
-        _ => ""
-      }
-      if mode is Runtime && inner_name == "CallbackContract" { return }
-      mut sink.uint8(if value is Some(_) { 1 } else { 0 })
-      if value is Some(inner) { write_encoded(inner, mode, mut locals, mut sink) }
-    }
-    List[Element] => write_encoded_list(value, mode, mut locals, mut sink)
-    Set[Element] => {
-      mut sink.variable_uint64(value.length())
-      for element in value { write_encoded(element, mode, mut locals, mut sink) }
-    }
-    Map[Key, Member] => {
-      mut sink.variable_uint64(value.length())
-      for (entry_key, entry_value) in value {
-        write_encoded(entry_key, mode, mut locals, mut sink)
-        write_encoded(entry_value, mode, mut locals, mut sink)
-      }
-    }
-    Record(fields) => match mode {
-      Runtime => {
-        if Value.name == "Node" || Value.name == "Contract" || Value.name == "CallbackContract" { return }
-        if Value.name == "LocalId" {
-          for field in fields {
-            let raw = read_uint64(field.get(value))
-            let next = locals.length()
-            binary.write_unsigned(mut locals.get_or_insert(raw, default: next), sink: mut sink)
-          }
-          return
-        }
-        if fields.length() == 0 { mut sink.variable_uint64(0) }
-        for field in fields { write_encoded(field.get(value), mode, mut locals, mut sink) }
-      }
-      Ast(skip_test_body) => {
-        let is_member_test = Value.name == "MemberTest"
-        let is_test_definition = Value.name == "TestDefinition"
-        let child_mode = EncodeMode.Ast(skip_test_body: is_member_test || (skip_test_body && !is_test_definition))
-        for field in fields {
-          if !(is_test_definition && skip_test_body && field.name == "body") {
-            write_encoded(field.get(value), child_mode, mut locals, mut sink)
-          }
-        }
-      }
-    }
-    Sum(variants) => {
-      if mode is Runtime && Value.name == "Origin" { return }
-      let child_mode = if mode is Ast(_) { EncodeMode.Ast(skip_test_body: false) } else { mode }
-      for variant in variants {
-        if variant.matches(value) {
-          mut sink.variable_uint64(variant.index)
-          for field in variant.fields { write_encoded(field.get(value), child_mode, mut locals, mut sink) }
-        }
-      }
-    }
-    Refinement(base) => write_encoded(base.get(value), mode, mut locals, mut sink)
-    Tuple(elements) => for element in elements { write_encoded(element.get(value), mode, mut locals, mut sink) }
-    Array(elements) => {
-      if mode is Runtime && elements.length() == 0 { mut sink.uint8(0) }
-      write_encoded_list(elements.get(value), mode, mut locals, mut sink)
-    }
-    _ => binary.write_value(value, mut sink)
-  }
-}
-
-fn encode_with_mode[Value: Decomposable](value: Value, mode: EncodeMode) -> List[UInt8] {
-  var encoder = binary.Encoder.new()
-  var locals: Map[UInt64, UInt64] = [:]
-  write_encoded(value, mode, mut locals, mut encoder)
-  own encoder.finish()
-}
-
-internal fn encode_runtime[Value: Decomposable](value: Value) -> List[UInt8] {
-  encode_with_mode(value, EncodeMode.Runtime)
-}
-
-fn encode_normalized[Value: Decomposable](value: Value) -> List[UInt8] {
-  encode_with_mode(value, EncodeMode.Ast(skip_test_body: false))
-}
-
-fn hash_encoded_definition(encoded: List[UInt8], imports: List[names.ImportEntry], referenced_names: Set[String]) -> List[UInt8] {
-  var bindings = imports.filter_map(fn(entry) {
-    if referenced_names.contains(entry.alias) { Some(ImportBinding(alias: entry.alias, module_path: entry.module_path)) } else { None }
-  })
-  if bindings.is_empty() { return workspace.sha256_bytes(encoded) }
-  mut bindings.sort_unique()
-  var encoder = binary.Encoder.new()
-  workspace.write_length_prefixed_bytes(mut encoder, encoded)
-  for (alias, module_path) in bindings {
-    binary.write_text(alias, sink: mut encoder)
-    identity.write_hash_module_path(mut encoder, module_path)
-  }
-  workspace.sha256_bytes(own encoder.finish())
-}
-
-fn declaration_hashes(
-  definition: syntax.Node[syntax.Definition],
-  positions: source.Positions,
-  imports: List[names.ImportEntry],
-) -> (List[UInt8], List[UInt8]) can panic {
-  let signature: Option[(UInt64, List[UInt8])] = match definition.syntax {
-    Function(visibility, definition: function) if function.signature.kind is Runtime | Proof =>
-      Some((positions.locate(function.body.id).start, encode_normalized((false, visibility, function.signature))))
-    CapabilityMethod(visibility, implemented, definition: function) if function.signature.kind is Runtime | Proof =>
-      Some((positions.locate(function.body.id).start, encode_normalized((true, visibility, implemented, function.signature))))
-    _ => None
-  }
-  var referenced: Set[String] = []
-  var signature_names: Set[String] = []
-  if !imports.is_empty() {
-    walk.walk_definition(fn(node) modifies referenced, signature_names {
-      if node is Name(name) | Reference(name, ..) {
-        mut referenced.insert(copy name.syntax.text)
-        if signature is Some((stop, _)) && positions.locate(name.id).start < stop {
-          mut signature_names.insert(copy name.syntax.text)
-        }
-      }
-    }, definition)
-  }
-  let text_hash = hash_encoded_definition(encode_normalized(definition.syntax), imports, referenced)
-  let signature_text_hash = match signature {
-    Some((_, encoded)) => hash_encoded_definition(encoded, imports, signature_names)
-    None => copy text_hash
-  }
-  (own text_hash, own signature_text_hash)
-}
-
 fn build_package_file_inputs(
   entries: List[ProjectFileEntry],
   affected: Set[identity.FileId],
@@ -422,7 +225,7 @@ fn build_package_file_inputs(
       let location = file_table.sources.definition_locations[definition_id.stable_key()]
       let definition = file_table.read_definition(definition_id)
       let positions = file_table.sources.read_positions(definition_id)
-      let (text_hash, signature_text_hash) = declaration_hashes(definition, positions, imports)
+      let (text_hash, signature_text_hash) = definition_hash.declaration_hashes(definition, positions, imports)
       mut declaration_inputs.push(database.DeclarationInput(
         definition_id,
         syntax_kind: declaration.kind,
@@ -470,6 +273,18 @@ fn parse_and_register_file(
   }
 }
 
+fn decode_and_parse_file(
+  store: mut database.Store,
+  package_file: project.PackageFile,
+  file_id: identity.FileId,
+  symbols: mut resolve.SymbolTable,
+) -> Result[Result[resolve.ParsedFile, (source.Source, List[diagnostic.Description[source.Span]])], kv.Error]
+  can streams.Handles, panic, run_forever
+{
+  let file_source = decode_package_file(mut store, package_file, file_id)?
+  Ok(parse_and_register_file(package_file.file, own file_source, mut symbols))
+}
+
 fn recover_pending_files(
   store: mut database.Store,
   invalid: List[database.PendingDefinition],
@@ -483,20 +298,25 @@ fn recover_pending_files(
   can streams.Handles, panic, run_forever
 {
   if !missing.is_empty() {
-    var ordinals = resolve.Ordinals.default()
+    var recovered: List[(List[path.Package], List[resolve.ParsedFile])] = []
     for package in packages {
-      var visible: Option[List[path.Package]] = None
+      var parsed_files: List[resolve.ParsedFile] = []
       for file in package.files {
         let file_id = identity.make_file_id(file.file)
         if !missing.contains(file_id) { continue }
-        let file_source = decode_package_file(mut store, file, file_id)?
-        let Ok(input) = parse_and_register_file(file.file, own file_source, mut symbols) else {
+        let Ok(input) = decode_and_parse_file(mut store, file, file_id, mut symbols)? else {
           return Err(database.corrupt("Cannot parse previously accepted file ${file.file.to_string()}"))
         }
-        if visible is None { visible = Some(visibility.list_visible_packages(package_graph, package.name)) }
-        if visible is Some(visible_packages) {
-          resolve.install_file(symbols, visible_packages, mut files, mut declarations, mut ordinals, own input)
-        }
+        mut parsed_files.push(own input)
+      }
+      if !parsed_files.is_empty() {
+        mut recovered.push((visibility.list_visible_packages(package_graph, package.name), own parsed_files))
+      }
+    }
+    var ordinals = resolve.Ordinals.default()
+    for (visible_packages, parsed_files) in own recovered {
+      for input in own parsed_files {
+        resolve.install_file(symbols, visible_packages, mut files, mut declarations, mut ordinals, own input)
       }
     }
   }
@@ -559,85 +379,87 @@ fn check_retained_names(
 
 fn diff_packages(
   store: mut database.Store,
-  package_files: Map[UInt64, PackageFiles],
+  packages: mut List[SyncedPackage],
   synced_ids: List[UInt64],
-  current: Set[UInt64],
   invalid: List[database.PendingDefinition],
-) -> Result[DiffResult, kv.Error]
+) -> Result[UInt64, kv.Error]
   can streams.Handles, panic, run_forever
 {
   let incomplete_files = Set.from_elements(invalid.map(fn(item) { item.file }))
+  var index_by_id: Map[UInt64, UInt64] = Map.with_capacity(packages.length())
   var stale_ids: List[UInt64] = []
-  for (package_id, files) in package_files {
-    if !current.contains(package_id) || files.entries.any(fn(file) { incomplete_files.contains(file.file_id) }) {
-      mut stale_ids.push(package_id)
+  for (index, item) in packages.enumerate() {
+    if item.is_prebuilt { continue }
+    mut index_by_id.insert(item.package_id, value: index)
+    if !item.is_current || item.entries.any(fn(file) { incomplete_files.contains(file.file_id) }) {
+      mut stale_ids.push(item.package_id)
     }
   }
-  var unchanged_by_package: Map[UInt64, Set[identity.FileId]] = [:]
-  var removed_by_package: Map[UInt64, List[identity.FileId]] = [:]
   var expected_parsed: UInt64 = 0
   var removed_modules: Set[identity.FileId] = []
   for (package_id, stored) in mut store.file_stamps(stale_ids)? {
-    let files = package_files[package_id]
-    let unchanged = list_unchanged_files(files.entries, stored)
-    expected_parsed += files.entries.length() - unchanged.length()
-    mut unchanged_by_package.insert(package_id, value: copy unchanged)
-    if unchanged.length() == stored.length() { continue }
-    let present = Set.from_elements(files.entries.map(fn(file) { file.file_id }))
-    for stamp in stored {
-      if unchanged.contains(stamp.file_id) || present.contains(stamp.file_id) { continue }
-      mut removed_by_package.get_or_insert(package_id, default: []).push(stamp.file_id)
-      if !present.contains(stamp.file_id.companion()) { mut removed_modules.insert(stamp.file_id.production()) }
+    let Some(index) = index_by_id.get(package_id) else { continue }
+    if index >= packages.length() { continue }
+    let unchanged = list_unchanged_files(packages[index].entries, stored)
+    expected_parsed += packages[index].entries.length() - unchanged.length()
+    if unchanged.length() != stored.length() {
+      let present = Set.from_elements(packages[index].entries.map(fn(file) { file.file_id }))
+      for stamp in stored {
+        if unchanged.contains(stamp.file_id) || present.contains(stamp.file_id) { continue }
+        mut packages[index].removed.push(stamp.file_id)
+        if !present.contains(stamp.file_id.companion()) { mut removed_modules.insert(stamp.file_id.production()) }
+      }
     }
+    packages[index].unchanged = Some(own unchanged)
   }
   if !removed_modules.is_empty() {
     for (package_id, importer) in mut store.importers(synced_ids, removed_modules.map(fn(id) { id }))? {
-      if !unchanged_by_package.contains(package_id) {
-        let Some(files) = package_files.get(package_id) else { continue }
-        mut unchanged_by_package.insert(package_id, value: Set.from_elements(files.entries.map(fn(file) { file.file_id })))
+      let Some(index) = index_by_id.get(package_id) else { continue }
+      if index >= packages.length() { continue }
+      var unchanged = match mut packages[index].unchanged.take() {
+        Some(existing) => own existing
+        None => Set.from_elements(packages[index].entries.map(fn(file) { file.file_id }))
       }
-      if mut unchanged_by_package.get_mut(package_id) is Some(unchanged) && unchanged.contains(importer) {
+      if unchanged.contains(importer) {
         let _ = mut unchanged.remove(importer)
         expected_parsed += 1
       }
+      packages[index].unchanged = Some(own unchanged)
     }
   }
-  Ok(DiffResult(unchanged: own unchanged_by_package, removed: own removed_by_package, expected_parsed))
+  Ok(expected_parsed)
 }
 
 fn register_visible_modules(
   store: mut database.Store,
-  all_packages: List[project.Package],
-  ordered_packages: List[(UInt64, UInt64)],
-  prebuilt_ids: Set[UInt64],
+  packages: List[SyncedPackage],
   package_graph: visibility.PackageGraph,
-  stale_packages: Set[path.Package],
+  targets: List[view path.Package],
   registered: mut Set[path.Package],
   symbol_table: mut resolve.SymbolTable,
 ) -> Result[UInt64, kv.Error]
   can streams.Handles, panic, run_forever
 {
   var needed: Set[path.Package] = []
-  for package in stale_packages {
+  for package in targets {
     for visible in own (visibility.list_visible_packages(package_graph, package)) {
       if !registered.contains(visible) { mut needed.insert(own visible) }
     }
   }
   if needed.is_empty() { return Ok(0) }
-  let needed_prebuilt_ids = ordered_packages.filter_map(fn((index, package_id)) {
-    if needed.contains(all_packages[index].name) && prebuilt_ids.contains(package_id) { Some(package_id) } else { None }
+  let needed_prebuilt_ids = packages.filter_map(fn(item) {
+    if item.is_prebuilt && needed.contains(item.package.name) { Some(item.package_id) } else { None }
   })
   let prebuilt_modules = if needed_prebuilt_ids.is_empty() { [:] } else { mut store.list_source_modules(needed_prebuilt_ids)? }
   var prebuilt_files_count: UInt64 = 0
-  for (index, package_id) in ordered_packages {
-    let package = all_packages[index]
-    if !needed.contains(package.name) { continue }
-    mut registered.insert(copy package.name)
-    if prebuilt_modules.get(package_id) is Some(modules) {
-      install_stored_package_modules(package.name, modules, mut symbol_table)?
+  for item in packages {
+    if !needed.contains(item.package.name) { continue }
+    mut registered.insert(copy item.package.name)
+    if prebuilt_modules.get(item.package_id) is Some(modules) {
+      install_stored_package_modules(item.package.name, modules, mut symbol_table)?
       prebuilt_files_count += modules.length()
     } else {
-      for file in package.files { mut symbol_table.add_module(copy file.file.module_path) }
+      for file in item.package.files { mut symbol_table.add_module(copy file.file.module_path) }
     }
   }
   Ok(prebuilt_files_count)
@@ -656,9 +478,9 @@ internal fn prepare_and_sync_frontend(
   can streams.Handles, panic, run_forever
 {
   let (package_graph, checked_packages, active, targets) = own selection
-  var package_indices: Map[path.Package, UInt64] = Map.with_capacity(all_packages.length())
-  for (index, package) in all_packages.enumerate() {
-    if active.contains(package.name) { mut package_indices.insert(copy package.name, value: index) }
+  var active_packages: Map[path.Package, view project.Package] = Map.with_capacity(all_packages.length())
+  for package in all_packages {
+    if active.contains(package.name) { mut active_packages.insert(copy package.name, value: package) }
   }
 
   var symbol_table = resolve.builtin_symbols()
@@ -666,23 +488,19 @@ internal fn prepare_and_sync_frontend(
   var declaration_table = names.DeclarationTable.create()
   var package_grants: Map[(path.Package, path.Package), grants.Grant] = [:]
   var session = workspace.DatabaseSession(
-    package_ids: Map.with_capacity(package_indices.length()),
-    active_package_ids: List.with_capacity(package_indices.length()),
+    package_ids: Map.with_capacity(active_packages.length()),
+    active_package_ids: List.with_capacity(active_packages.length()),
     checked_package_ids: List.with_capacity(checked_packages.length()),
   )
-  var ordered_packages: List[(UInt64, UInt64)] = List.with_capacity(package_indices.length())
-  var package_files: Map[UInt64, PackageFiles] = Map.with_capacity(package_indices.length())
-  var package_sources: List[database.PackageSource] = List.with_capacity(package_indices.length())
-  var prebuilt_ids: Set[UInt64] = []
+  var synced_packages: List[SyncedPackage] = List.with_capacity(active_packages.length())
+  var package_sources: List[database.PackageSource] = List.with_capacity(active_packages.length())
 
   for members in project.dependency_components(all_packages, include_tests: true) {
     for member in members {
-      let Some(index) = package_indices.get(member) else { continue }
-      let package = all_packages[index]
+      let Some(package) = active_packages.get(member) else { continue }
       let package_id = database.package_id(package.name.to_string())
       mut session.package_ids.insert(copy package.name, value: package_id)
       mut session.active_package_ids.push(package_id)
-      mut ordered_packages.push((index, package_id))
       var dependencies: List[database.SourceDependency] = List.with_capacity(package.dependencies.length() + 1)
       for dependency in package.dependencies {
         let granted = locate_grant(package_graph, dependency)
@@ -693,7 +511,17 @@ internal fn prepare_and_sync_frontend(
         mut package_grants.insert((copy package.name, copy dependency.package()), own granted)
       }
       if prebuilt_packages.contains(package.name) && !targets.contains(package.name) {
-        mut prebuilt_ids.insert(package_id)
+        mut synced_packages.push(SyncedPackage(
+          package,
+          package_id,
+          is_prebuilt: true,
+          is_current: true,
+          entries: [],
+          source_hash: [],
+          unchanged: None,
+          removed: [],
+          parsed_files: None,
+        ))
         continue
       }
       if checked_packages.contains(package.name) { mut session.checked_package_ids.push(package_id) }
@@ -703,7 +531,17 @@ internal fn prepare_and_sync_frontend(
       let entries = collect_project_file_entries(package, mut file_table.sources.paths)
       let source_hash = compute_package_source_hash(entries, package)
       mut package_sources.push(database.PackageSource(name: package.name.to_string(), source_hash: copy source_hash, own dependencies))
-      mut package_files.insert(package_id, value: PackageFiles(own entries, own source_hash))
+      mut synced_packages.push(SyncedPackage(
+        package,
+        package_id,
+        is_prebuilt: false,
+        is_current: false,
+        own entries,
+        own source_hash,
+        unchanged: None,
+        removed: [],
+        parsed_files: None,
+      ))
     }
   }
 
@@ -711,63 +549,60 @@ internal fn prepare_and_sync_frontend(
   let synced = mut store.sync_packages(package_sources).map_error(store_error)?
   let synced_ids = synced.map(fn(package) { package.package_id })
   let current = Set.from_elements(synced.filter_map(fn(package) { if package.is_current { Some(package.package_id) } else { None } }))
+  for index in 0..synced_packages.length() {
+    if !synced_packages[index].is_prebuilt {
+      synced_packages[index].is_current = current.contains(synced_packages[index].package_id)
+    }
+  }
   let invalid = mut store.list_invalid_definitions(synced_ids).map_error(store_error)?
   let warm = current.length() == synced.length() && invalid.is_empty()
 
   var pending: List[identity.DefinitionId] = []
   if warm {
     var stored_files_count: UInt64 = 0
-    for (_, files) in package_files { stored_files_count += files.entries.length() }
+    for item in synced_packages { stored_files_count += item.entries.length() }
     if stored_files_count > 0 { report_parse(completed: 0, total: 0, stored: stored_files_count) }
   } else {
-    var diff = diff_packages(mut store, package_files, synced_ids, current, invalid).map_error(store_error)?
-    var stale_packages: Set[path.Package] = []
-    for (index, package_id) in ordered_packages {
-      let package = all_packages[index]
-      if diff.unchanged.get(package_id) is Some(unchanged) && unchanged.length() < package.files.length() {
-        mut stale_packages.insert(copy package.name)
-      }
-    }
+    let expected_parsed = diff_packages(mut store, mut synced_packages, synced_ids, invalid).map_error(store_error)?
     var registered_packages: Set[path.Package] = []
+    let stale_packages = synced_packages.filter_map(fn(item) {
+      if item.has_stale_files() { Some(item.package.name) } else { None }
+    })
     var stored_files_count = register_visible_modules(
-      mut store, all_packages, ordered_packages, prebuilt_ids, package_graph,
-      stale_packages, mut registered_packages, mut symbol_table,
+      mut store, synced_packages, package_graph, stale_packages, mut registered_packages, mut symbol_table,
     ).map_error(store_error)?
 
     var parsed_files_count: UInt64 = 0
     var rejection: List[workspace.Reported] = []
     var unparsed_sources: List[workspace.SourceFile] = []
-    var parsed_packages: List[ParsedPackage] = []
     var updates: List[database.PackageUpdate] = []
 
-    for (index, package_id) in ordered_packages {
-      let Some(files) = package_files.get(package_id) else { continue }
-      let package = all_packages[index]
-      let Some(unchanged) = mut diff.unchanged.take(package_id) else {
-        stored_files_count += package.files.length()
+    for index in 0..synced_packages.length() {
+      if synced_packages[index].is_prebuilt { continue }
+      let Some(unchanged) = synced_packages[index].unchanged else {
+        stored_files_count += synced_packages[index].package.files.length()
         continue
       }
       stored_files_count += unchanged.length()
-      if unchanged.length() == package.files.length() {
-        let removed_files = (mut diff.removed.take(package_id)).unwrap_or([])
-        if !removed_files.is_empty() || !current.contains(package_id) {
-          mut updates.push(database.PackageUpdate(package_id, source_hash: copy files.source_hash, files: [], own removed_files))
+      if unchanged.length() == synced_packages[index].package.files.length() {
+        if !synced_packages[index].removed.is_empty() || !synced_packages[index].is_current {
+          mut updates.push(database.PackageUpdate(
+            package_id: synced_packages[index].package_id,
+            source_hash: copy synced_packages[index].source_hash,
+            files: [],
+            removed_files: copy synced_packages[index].removed,
+          ))
         }
         continue
       }
-      let visible_packages = visibility.list_visible_packages(package_graph, package.name)
-      var module_inputs: List[ModuleFile] = []
-      for package_file in package.files {
+      var parsed_files: List[resolve.ParsedFile] = []
+      for package_file in synced_packages[index].package.files {
         let file_id = identity.make_file_id(package_file.file)
         if unchanged.contains(file_id) { continue }
-        let file_source = decode_package_file(mut store, package_file, file_id).map_error(store_error)?
-        report_parse(completed: parsed_files_count, total: diff.expected_parsed, stored: stored_files_count)
+        report_parse(completed: parsed_files_count, total: expected_parsed, stored: stored_files_count)
         parsed_files_count += 1
-        match parse_and_register_file(package_file.file, own file_source, mut symbol_table) {
-          Ok(parsed) => {
-            let imports = resolve.list_imports(visible_packages, parsed)
-            mut module_inputs.push(ModuleFile(own parsed, own imports))
-          }
+        match decode_and_parse_file(mut store, package_file, file_id, mut symbol_table).map_error(store_error)? {
+          Ok(parsed) => mut parsed_files.push(own parsed)
           Err((file_source, descriptions)) => {
             for item in own (diagnostic.render_all(file_source.text, own descriptions)) {
               let pass = if item.code is Lexer(_) { workspace.Pass.Lexing } else { workspace.Pass.Parsing }
@@ -777,27 +612,23 @@ internal fn prepare_and_sync_frontend(
           }
         }
       }
-      mut parsed_packages.push(ParsedPackage(package_id, own visible_packages, files: own module_inputs, own unchanged))
+      synced_packages[index].parsed_files = Some(own parsed_files)
     }
 
     if parsed_files_count > 0 || stored_files_count > 0 {
       report_parse(completed: parsed_files_count, total: parsed_files_count, stored: stored_files_count)
     }
-    for package in own parsed_packages {
+    for index in 0..synced_packages.length() {
       if !rejection.is_empty() { break }
-      let package_id = package.package_id
-      let files = package_files[package_id]
+      let Some(parsed_files) = mut synced_packages[index].parsed_files.take() else { continue }
+      let visible_packages = visibility.list_visible_packages(package_graph, synced_packages[index].package.name)
       var affected_files: Set[identity.FileId] = []
       var ordinals = resolve.Ordinals.default()
-      for file in own package.files {
-        let file_path = copy file.parsed.file_path
+      for parsed in own parsed_files {
+        let file_path = copy parsed.file_path
         let file_id = identity.make_file_id(file_path)
-        let written = resolve.declare_written(symbol_table, package.visible_packages, file.parsed, file.imports)
-        let declared = resolve.declare_file(mut file_table, mut ordinals, own file.parsed, own file.imports, own written)
+        resolve.install_file(symbol_table, visible_packages, mut file_table, mut declaration_table, mut ordinals, own parsed)
         mut affected_files.insert(file_id)
-        for item in own declared {
-          let _ = names.install_declaration(mut file_table.sources, mut declaration_table, entry: own item)
-        }
         let module_path = file_path.module_path
         if resolve.check_imports(
           symbol_table, module_path, package_graph.list_dependency_names(module_path.package), file_table.imports[file_id],
@@ -811,16 +642,18 @@ internal fn prepare_and_sync_frontend(
           }
         }
       }
-      if !package.unchanged.is_empty() {
+      if synced_packages[index].unchanged is Some(unchanged) && !unchanged.is_empty() {
         mut rejection.append(check_retained_names(
-          mut store, package.unchanged, affected_files, declaration_table, mut file_table.sources,
+          mut store, unchanged, affected_files, declaration_table, mut file_table.sources,
         ).map_error(store_error)?)
       }
       if !rejection.is_empty() { break }
-      let removed_files = (mut diff.removed.take(package_id)).unwrap_or([])
-      let file_inputs = build_package_file_inputs(files.entries, affected_files, file_table, declaration_table)
+      let file_inputs = build_package_file_inputs(synced_packages[index].entries, affected_files, file_table, declaration_table)
       mut updates.push(database.PackageUpdate(
-        package_id, source_hash: copy files.source_hash, files: own file_inputs, own removed_files,
+        package_id: synced_packages[index].package_id,
+        source_hash: copy synced_packages[index].source_hash,
+        files: own file_inputs,
+        removed_files: copy synced_packages[index].removed,
       ))
     }
 
@@ -838,16 +671,15 @@ internal fn prepare_and_sync_frontend(
       if file_table.sources.files.contains(item.file) { None } else { Some(item.file) }
     }))
     if !missing_files.is_empty() {
-      let recovered_packages = Set.from_elements(ordered_packages.filter_map(fn((index, package_id)) {
-        if package_files.get(package_id) is Some(files) && files.entries.any(fn(entry) { missing_files.contains(entry.file_id) }) {
-          Some(copy all_packages[index].name)
+      let recovered_packages = synced_packages.filter_map(fn(item) {
+        if !item.is_prebuilt && item.entries.any(fn(entry) { missing_files.contains(entry.file_id) }) {
+          Some(item.package.name)
         } else {
           None
         }
-      }))
+      })
       let _ = register_visible_modules(
-        mut store, all_packages, ordered_packages, prebuilt_ids, package_graph,
-        recovered_packages, mut registered_packages, mut symbol_table,
+        mut store, synced_packages, package_graph, recovered_packages, mut registered_packages, mut symbol_table,
       ).map_error(store_error)?
     }
     pending = recover_pending_files(
