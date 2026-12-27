@@ -110,7 +110,7 @@
     if (codecDepth(codec) >= 64) return busy
     const type = reader.flag() ? 'key' : 'delta', timestamp = reader.double()
     const duration = reader.flag() ? reader.double() : undefined
-    const data = reader.data()
+    const data = reader.payload
     if (data.length > 16777216) return tooLarge
     const Chunk = kind === 1 ? EncodedVideoChunk : EncodedAudioChunk
     codec.decode(new Chunk({ type, timestamp, duration, data }))

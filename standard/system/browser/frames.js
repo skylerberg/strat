@@ -25,7 +25,7 @@
   })
   host.web_async_rtc_decode_frame = pending(async (reader, request) => {
     if (!globalThis.VideoDecoder || !globalThis.createImageBitmap) return unsupported
-    const codec = reader.text(), data = reader.data()
+    const codec = reader.text(), data = reader.payload
     if (data.length > 16777216) return tooLarge
     let frame
     const decoder = new VideoDecoder({

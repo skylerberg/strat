@@ -17,7 +17,7 @@
     return 0
   })
   host.web_async_audio_decode_audio = audioOperation(async ({ context, clips }, reader, request) => {
-    const id = reader.number(), encoded = reader.data()
+    const id = reader.number(), encoded = reader.payload
     if (clips.has(id)) return busy
     if (clips.size >= 128) return overflow
     if (encoded.length > 16777216) return tooLarge

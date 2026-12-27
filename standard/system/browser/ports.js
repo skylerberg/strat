@@ -58,28 +58,33 @@
     const port = new BroadcastChannel(storagePrefix + reader.text())
     return [unsigned(registerPort(port, () => port.close(), false))]
   })
-  host.web_workers_post = operation(reader => {
-    const entry = ports.get(reader.number())
+  host.web_workers_post = (id, address, length) => {
+    const entry = ports.get(id >>> 0)
     if (!entry) return closed
-    const bytes = reader.data()
+    const bytes = view(address, length)
     if (bytes.length > messageLimit) return tooLarge
-    const message = bytes.slice()
-    if (typeof entry.port.send === 'function') {
-      if (entry.port.readyState !== 'open') return entry.port.readyState === 'connecting' ? busy : closed
-      if (message.length + entry.port.bufferedAmount > messageLimit) return overflow
-      entry.port.send(message)
-    } else if (entry.transferable) entry.port.postMessage(message, [message.buffer])
-    else entry.port.postMessage(message)
-    return 0
-  })
-  host.web_workers_transfer_buffer = operation(reader => {
-    const bytes = reader.data()
+    try {
+      if (typeof entry.port.send === 'function') {
+        if (entry.port.readyState !== 'open') return entry.port.readyState === 'connecting' ? busy : closed
+        if (bytes.length + entry.port.bufferedAmount > messageLimit) return overflow
+        entry.port.send(bytes)
+      } else {
+        const message = bytes.slice()
+        if (entry.transferable) entry.port.postMessage(message, [message.buffer])
+        else entry.port.postMessage(message)
+      }
+      return 0
+    } catch (error) { return webError(error) }
+  }
+  host.web_workers_transfer_buffer = (address, length) => {
+    const bytes = view(address, length)
     if (bytes.length > messageLimit) return tooLarge
     if (bytes.length > availableBytes) return overflow
     const id = transfers.add({ buffer: bytes.slice().buffer, size: bytes.length })
-    if (id > 0) availableBytes -= bytes.length
-    return id < 0 ? id : [unsigned(id)]
-  })
+    if (id < 0) return id
+    availableBytes -= bytes.length
+    return supply(active, [unsigned(id)])
+  }
   host.web_workers_transfer = operation(reader => {
     const entry = ports.get(reader.number()), id = reader.number()
     const buffer = transfers.get(id)?.buffer

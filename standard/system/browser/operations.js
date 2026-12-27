@@ -24,8 +24,8 @@
     }
   }
   function operation(run) {
-    return (address, length) => {
-      try { return supply(active, run(input(address, length))) }
+    return (address, length, payload, size) => {
+      try { return supply(active, run(input(address, length, payload, size))) }
       catch (error) { return webError(error) }
     }
   }

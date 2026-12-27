@@ -2,7 +2,7 @@
   host.web_async_gpu_compute_gpu = pending(async (reader, request) => {
     const device = devices.get(reader.number())
     if (!device) return closed
-    const code = reader.text(), bytes = reader.data(), groups = reader.number()
+    const code = reader.text(), bytes = reader.payload, groups = reader.number()
     if (!groups || groups > device.limits.maxComputeWorkgroupsPerDimension || !bytes.length || bytes.length % 4) return invalid
     if (bytes.length > 16777216) return tooLarge
     const data = bytes.slice()

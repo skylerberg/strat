@@ -9,7 +9,7 @@
     return new Request(url)
   }
   host.web_async_offline_cache_put = pending(async (reader, request) => {
-    const name = cacheName(reader), key = cacheRequest(reader), type = reader.text(), data = reader.data()
+    const name = cacheName(reader), key = cacheRequest(reader), type = reader.text(), data = reader.payload
     if (data.length > 16777216) return tooLarge
     const response = new Response(data, { headers: { 'Content-Type': type } })
     const cache = await caches.open(name)

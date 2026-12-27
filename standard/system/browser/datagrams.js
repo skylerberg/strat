@@ -5,7 +5,7 @@
   })
   host.web_async_wt_send_datagram = pending(async (reader, request) => {
     const state = transportState(reader)
-    const datagrams = state.transport.datagrams, bytes = reader.data()
+    const datagrams = state.transport.datagrams, bytes = reader.payload
     if (bytes.length > Math.min(datagrams.maxDatagramSize, 1048576)) return tooLarge
     const sink = state.sink ??= datagrams.writable ?? datagrams.createWritable()
     if (sink.locked) return busy

@@ -12,7 +12,7 @@
   host.web_async_offline_subscribe_push = pending(async reader => {
     const manager = serviceRegistration(reader).registration.pushManager
     if (!manager) return unsupported
-    const subscription = await manager.subscribe({ userVisibleOnly: true, applicationServerKey: reader.data().slice() })
+    const subscription = await manager.subscribe({ userVisibleOnly: true, applicationServerKey: reader.payload.slice() })
     return field(JSON.stringify(subscription))
   })
   host.web_async_offline_unsubscribe_push = pending(async (reader, request) => {

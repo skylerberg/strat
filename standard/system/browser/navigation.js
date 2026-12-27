@@ -4,12 +4,12 @@
   }
   host.web_navigation_current = () => globalThis.location ? supply(active, locationFields()) : unsupported
   function navigate(operation, withState = false) {
-    return (address, length) => {
+    return (address, length, payload, size) => {
       if (!globalThis.history) return unsupported
       try {
         const reader = input(address, length)
         const url = new URL(reader.text(), location.href)
-        const state = withState ? reader.data() : null
+        const state = withState ? view(payload, size) : null
         if (state && state.length > 1048576) return -2
         if (url.origin !== location.origin || !['http:', 'https:'].includes(url.protocol)) return invalid
         history[operation](state?.slice() ?? null, '', url)

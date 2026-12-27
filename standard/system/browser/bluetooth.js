@@ -16,7 +16,7 @@
   host.web_async_device_bluetooth_read = deviceOperation('bluetooth', async value => deviceBytes(await value.readValue()))
   host.web_async_device_bluetooth_write = deviceOperation('bluetooth', async (value, reader) => {
     if (!value.writeValueWithResponse) return unsupported
-    const bytes = reader.data()
+    const bytes = reader.payload
     if (bytes.length > 512) return tooLarge
     await value.writeValueWithResponse(bytes)
     return 0

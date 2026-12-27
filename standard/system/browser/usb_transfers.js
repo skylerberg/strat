@@ -21,7 +21,7 @@
       const endpoint = control ? setupPacket(reader) : reader.number()
       if (!control && (!endpoint || endpoint > 15)) return invalid
       const args = [endpoint]
-      const payload = incoming ? undefined : reader.data()
+      const payload = incoming ? undefined : reader.payload
       const limit = control ? 65535 : 1048576
       if (payload) {
         if (payload.length > limit) return tooLarge

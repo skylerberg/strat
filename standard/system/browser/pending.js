@@ -1,5 +1,5 @@
   function pending(run) {
-    return suspendOperation((request, address, length) => run(input(address, length), request))
+    return suspendOperation((request, address, length, payload, size) => run(input(address, length, payload, size), request))
   }
   function suspendOperation(run) {
     return runtime.suspend((...args) => new Promise(resolve => {

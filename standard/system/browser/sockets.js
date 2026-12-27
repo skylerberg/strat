@@ -1,10 +1,8 @@
   const sockets = resources(64, state => state.queue?.stop(closed))
-  host.web_ws_send = (address, length) => {
-    const reader = input(address, length)
-    const state = sockets.get(reader.number())
+  host.web_ws_send = (id, binary, address, length) => {
+    const state = sockets.get(id >>> 0)
     if (!state || state.socket.readyState !== WebSocket.OPEN) return closed
-    const binary = reader.flag()
-    const bytes = reader.data()
+    const bytes = view(address, length)
     if (bytes.length > state.limit) return -2
     if (state.socket.bufferedAmount + bytes.length > state.capacity) return overflow
     try {

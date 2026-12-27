@@ -14,7 +14,7 @@
     return [unsigned(id)]
   })
   host.web_async_device_send_report = deviceOperation('hid', async (device, reader) => {
-    const report = reader.number(), bytes = reader.data()
+    const report = reader.number(), bytes = reader.payload
     if (report > 255 || bytes.length > 1048576) return invalid
     await device.sendReport(report, bytes)
     return 0

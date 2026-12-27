@@ -24,7 +24,7 @@
     return result.status === 'ok' ? deviceBytes(result.data) : unavailable
   })
   host.web_async_device_usb_write = deviceOperation('usb', async (device, reader) => {
-    const endpoint = reader.number(), data = reader.data()
+    const endpoint = reader.number(), data = reader.payload
     if (endpoint < 1 || endpoint > 15 || data.length > 1048576) return invalid
     const result = await device.transferOut(endpoint, data)
     return result.status === 'ok' ? [unsigned(result.bytesWritten)] : unavailable
