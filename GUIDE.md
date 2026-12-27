@@ -1722,7 +1722,8 @@ test "tagged templates" {
 ### Maps, sets, and `standard.collections`
 
 `Map[Key, Value]` and `Set[Element]` preserve insertion order and require
-`Comparable` on keys and elements.
+`Comparable` on keys and elements. `SortedMap` requires `Ordered` on keys.
+`SortedSet` and `Heap` require `Ordered` on elements.
 
 - **Map literals and indexing:** `[:]` is an empty map; `["http": 80]` is a
   non-empty map. `ports[key] = value` inserts or replaces, `ports[key]`
@@ -1789,9 +1790,9 @@ test "maps, sets, and deque" can panic {
   generic functions and methods infer their type arguments from the expected
   result type (such as a `let` type annotation) and the call arguments.
 - Methods inherit the bounds of the type's parameters by position. For
-  `Map[Key: Comparable, Value]`, a method on `Map[K, V]` can hash and compare a
-  `K`. A method can add bounds. For example, `Map[K, V: Comparable]` also
-  permits comparing `V`.
+  `Map[Key: Comparable, Value]`, a method on `Map[K, V]` can hash keys
+  and test them for equality. A method can add bounds. For example,
+  `Map[K, V: Ordered]` also permits ordering values.
 
 ```strat
 fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
@@ -1819,8 +1820,9 @@ test "generics" {
 
 ### Structural operations and named methods
 
-Strat infers `Comparable` for records, tuples, and sums from the types of their
-runtime fields (including all variants of a sum).
+A record, tuple, or sum satisfies `Comparable` if every runtime field
+satisfies `Comparable`. The same rule applies to `Ordered`. For a sum,
+both checks include every variant.
 
 A method named `compare` has no effect on operators or generic ordering.
 For example, `first < second` and `ordering.max(first, second)` use the
@@ -2617,7 +2619,7 @@ test "cost bounds" {
   chosen binding.
 - **`proof` fields**: erased fields on records and sum-type variants (for
   example `type Counter(value: Int64, proof steps: Integer)`). They occupy
-  no runtime memory, are ignored by `Plain`, `Copyable`, `Comparable`,
+  no runtime memory, are ignored by `Plain`, `Copyable`, `Comparable`, `Ordered`,
   and `Decomposable`, may be omitted in patterns without
   `..`, and may be read or mutated only in specifications and `proof` blocks.
 - **`proof` parameters**: erased parameters on functions, function types, and
