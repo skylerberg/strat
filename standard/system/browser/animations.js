@@ -41,14 +41,14 @@
   host.web_motion_control_animation = operation(reader => {
     const { animation } = animationEntry(reader)
     switch (reader.number()) {
-      case 0: animation.play(); break
-      case 1: animation.pause(); break
-      case 2: animation.reverse(); break
-      case 3: animation.finish(); break
-      case 4: animation.cancel(); break
-      case 5: animation.currentTime = reader.double(); break
-      case 6: animation.updatePlaybackRate(reader.double()); break
-      case 7:
+      case $$browserPlaybackCommand.Play$$: animation.play(); break
+      case $$browserPlaybackCommand.Pause$$: animation.pause(); break
+      case $$browserPlaybackCommand.Reverse$$: animation.reverse(); break
+      case $$browserPlaybackCommand.Finish$$: animation.finish(); break
+      case $$browserPlaybackCommand.Cancel$$: animation.cancel(); break
+      case $$browserPlaybackCommand.Seek$$: animation.currentTime = reader.double(); break
+      case $$browserPlaybackCommand.Rate$$: animation.updatePlaybackRate(reader.double()); break
+      case $$browserPlaybackCommand.Commit$$:
         if (!animation.commitStyles) return unsupported
         animation.commitStyles()
         break

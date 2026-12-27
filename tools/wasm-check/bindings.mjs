@@ -85,3 +85,26 @@ export function providers(imports) {
   if (services.size) throw new Error('Unused services ' + [...services.values()].join(', '))
   generated(file, methods.join('\n\n') + '\n')
 }
+
+export function commandTags(sources) {
+  const used = new Map()
+  for (const source of sources) {
+    for (const [, type, variant] of source.text.matchAll(/\$\$(\w+)\.(\w+)\$\$/g)) {
+      if (!used.has(type)) used.set(type, new Set())
+      used.get(type).add(variant)
+    }
+  }
+  const lines = []
+  for (const [name, variants] of used) {
+    const [, module, type] = /^([a-z]+)([A-Z]\w*)$/.exec(name)
+    const source = module === 'browser' ? api : readFileSync(new URL('browser/' + module + '.strat', standard), 'utf8')
+    const declaration = source.split('public type ' + type + ' =')[1].split(/\n(?=[a-z])/)[0]
+    const tags = [...declaration.matchAll(/(?:^|\|)\s*([A-Z]\w*)/g)].map(match => match[1])
+    for (const tag of tags) {
+      if (!variants.delete(tag)) throw new Error('Unhandled variant ' + name + '.' + tag)
+    }
+    if (variants.size) throw new Error('Unknown ' + name + ' variants ' + [...variants].join(', '))
+    lines.push('enum ' + name + ' ' + tags.join(' '))
+  }
+  return lines
+}

@@ -18,38 +18,39 @@
     try {
       for (; index < count; index++) {
         const command = number()
-        if ([18, 19, 20, 23].includes(command) && state.version !== 'webgl2') return unsupported
+        if ([$$webglCommand.BindVertexArray$$, $$webglCommand.Divisor$$,
+          $$webglCommand.DrawInstances$$, $$webglCommand.DeleteVertexArray$$].includes(command) && state.version !== 'webgl2') return unsupported
         switch (command) {
-          case 0: gl.viewport(number(), number(), number(), number()); break
-          case 1:
+          case $$webglCommand.Viewport$$: gl.viewport(number(), number(), number(), number()); break
+          case $$webglCommand.Clear$$:
             gl.clearColor(single(), single(), single(), single())
             gl.clear(gl.COLOR_BUFFER_BIT | (flag() ? gl.DEPTH_BUFFER_BIT : 0) | (flag() ? gl.STENCIL_BUFFER_BIT : 0))
             break
-          case 2: {
+          case $$webglCommand.Toggle$$: {
             const capability = [gl.DEPTH_TEST, gl.BLEND, gl.CULL_FACE, gl.SCISSOR_TEST, gl.STENCIL_TEST, gl.DITHER, gl.POLYGON_OFFSET_FILL][number()]
             if (flag()) gl.enable(capability)
             else gl.disable(capability)
             break
           }
-          case 3: gl.blendFunc(factor(), factor()); break
-          case 4: gl.scissor(number(), number(), number(), number()); break
-          case 5: {
+          case $$webglCommand.Blend$$: gl.blendFunc(factor(), factor()); break
+          case $$webglCommand.Scissor$$: gl.scissor(number(), number(), number(), number()); break
+          case $$webglCommand.Link$$: {
             const id = number()
             if (programs.has(id)) throw new Error('Duplicate WebGL program')
             programs.set(id, linkProgram(gl, text(), text()))
             break
           }
-          case 6:
+          case $$webglCommand.Use$$:
             state.current = resource(programs, number())
             gl.useProgram(state.current)
             break
-          case 7:
-          case 8: {
+          case $$webglCommand.Vertices$$:
+          case $$webglCommand.Indices$$: {
             const buffer = resource(buffers, number(), () => gl.createBuffer())
-            const target = command === 7 ? gl.ARRAY_BUFFER : gl.ELEMENT_ARRAY_BUFFER
+            const target = command === $$webglCommand.Vertices$$ ? gl.ARRAY_BUFFER : gl.ELEMENT_ARRAY_BUFFER
             gl.bindBuffer(target, buffer)
             let data
-            if (command === 7) data = floatArray(reader)
+            if (command === $$webglCommand.Vertices$$) data = floatArray(reader)
             else {
               const count = number()
               if (count > 16777216) return tooLarge
@@ -59,7 +60,7 @@
             gl.bufferData(target, data, [gl.STATIC_DRAW, gl.DYNAMIC_DRAW, gl.STREAM_DRAW][number()])
             break
           }
-          case 9: {
+          case $$webglCommand.Attribute$$: {
             gl.bindBuffer(gl.ARRAY_BUFFER, resource(buffers, number()))
             const location = gl.getAttribLocation(state.current, text())
             if (location < 0) throw new Error('Unknown vertex attribute')
@@ -67,8 +68,8 @@
             gl.enableVertexAttribArray(location)
             break
           }
-          case 10: uniform(gl, state.current, reader); break
-          case 11: {
+          case $$webglCommand.SetUniform$$: uniform(gl, state.current, reader); break
+          case $$webglCommand.Upload$$: {
             const id = number(), width = number(), height = number(), bytes = reader.data()
             if (!width || !height || width * height * 4 !== bytes.length) return invalid
             const filter = flag() ? gl.LINEAR : gl.NEAREST
@@ -80,20 +81,20 @@
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes)
             break
           }
-          case 12: {
+          case $$webglCommand.Bind$$: {
             const texture = resource(textures, number())
             gl.activeTexture(gl.TEXTURE0 + number())
             gl.bindTexture(gl.TEXTURE_2D, texture)
             break
           }
-          case 13: gl.drawArrays(primitive(), number(), number()); break
-          case 14: {
+          case $$webglCommand.Draw$$: gl.drawArrays(primitive(), number(), number()); break
+          case $$webglCommand.DrawIndexed$$: {
             const mode = primitive()
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, resource(buffers, number()))
             gl.drawElements(mode, number(), gl.UNSIGNED_SHORT, number())
             break
           }
-          case 15: {
+          case $$webglCommand.DeleteProgram$$: {
             const id = number(), program = resource(programs, id)
             if (state.current === program) {
               gl.useProgram(null)
@@ -103,39 +104,39 @@
             programs.delete(id)
             break
           }
-          case 16: {
+          case $$webglCommand.DeleteBuffer$$: {
             const id = number()
             gl.deleteBuffer(resource(buffers, id))
             buffers.delete(id)
             break
           }
-          case 17: {
+          case $$webglCommand.DeleteTexture$$: {
             const id = number()
             gl.deleteTexture(resource(textures, id))
             textures.delete(id)
             break
           }
-          case 18: gl.bindVertexArray(flag() ? resource(state.arrays, number(), () => gl.createVertexArray()) : null); break
-          case 19: gl.vertexAttribDivisor(number(), number()); break
-          case 20: gl.drawArraysInstanced(primitive(), number(), number(), number()); break
-          case 21: gl.bindFramebuffer(gl.FRAMEBUFFER, flag() ? resource(state.framebuffers, number(), () => gl.createFramebuffer()) : null); break
-          case 22:
+          case $$webglCommand.BindVertexArray$$: gl.bindVertexArray(flag() ? resource(state.arrays, number(), () => gl.createVertexArray()) : null); break
+          case $$webglCommand.Divisor$$: gl.vertexAttribDivisor(number(), number()); break
+          case $$webglCommand.DrawInstances$$: gl.drawArraysInstanced(primitive(), number(), number(), number()); break
+          case $$webglCommand.BindFramebuffer$$: gl.bindFramebuffer(gl.FRAMEBUFFER, flag() ? resource(state.framebuffers, number(), () => gl.createFramebuffer()) : null); break
+          case $$webglCommand.AttachColor$$:
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, resource(textures, number()), 0)
             if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Incomplete framebuffer')
             break
-          case 23: {
+          case $$webglCommand.DeleteVertexArray$$: {
             const id = number()
             gl.deleteVertexArray(resource(state.arrays, id))
             state.arrays.delete(id)
             break
           }
-          case 24: {
+          case $$webglCommand.DeleteFramebuffer$$: {
             const id = number()
             gl.deleteFramebuffer(resource(state.framebuffers, id))
             state.framebuffers.delete(id)
             break
           }
-          case 25: glOperation(state, reader, false); break
+          case $$webglCommand.Apply$$: glOperation(state, reader, false); break
           default: return invalid
         }
         const error = gl.getError()

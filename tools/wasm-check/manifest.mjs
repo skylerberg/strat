@@ -1,4 +1,4 @@
-import { generated, providers } from './bindings.mjs'
+import { commandTags, generated, providers } from './bindings.mjs'
 import { createRequire } from 'node:module'
 import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +35,7 @@ for (const source of program.getSourceFiles()) {
   }
   visit(source)
 }
-const lines = []
+const lines = commandTags(program.getSourceFiles())
 const visiting = new Set()
 function emit(file) {
   if (!consumers.has(file)) return

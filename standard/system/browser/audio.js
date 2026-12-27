@@ -59,8 +59,8 @@
     const { context, nodes, clips } = state
     const { number, double, text } = reader
     const command = number(), id = number()
-    if (command === 14) return clips.get(id) && clips.delete(id) ? 0 : invalid
-    if (command === 25) {
+    if (command === $$browserAudioCommand.Forget$$) return clips.get(id) && clips.delete(id) ? 0 : invalid
+    if (command === $$browserAudioCommand.Buffer$$) {
       const count = number()
       if (!count || count > 32 || clips.has(id)) return invalid
       if (clips.size >= 128) return overflow
@@ -76,22 +76,22 @@
       return 0
     }
     if (!id) return invalid
-    if (command <= 5 || (command >= 15 && command <= 24)) {
+    if (command <= $$browserAudioCommand.Worklet$$ || (command >= $$browserAudioCommand.Constant$$ && command <= $$browserAudioCommand.IIR$$)) {
       if (nodes.has(id)) return invalid
       if (nodes.size >= 1024) return overflow
       let node
       switch (command) {
-        case 0:
+        case $$browserAudioCommand.Oscillator$$:
           node = context.createOscillator()
           node.type = ['sine', 'square', 'sawtooth', 'triangle'][number()]
           break
-        case 1: node = context.createGain(); break
-        case 2: node = context.createStereoPanner(); break
-        case 3:
+        case $$browserAudioCommand.Gain$$: node = context.createGain(); break
+        case $$browserAudioCommand.Panner$$: node = context.createStereoPanner(); break
+        case $$browserAudioCommand.Filter$$:
           node = context.createBiquadFilter()
           node.type = ['lowpass', 'highpass', 'bandpass', 'notch', 'allpass'][number()]
           break
-        case 4: {
+        case $$browserAudioCommand.Sample$$: {
           const clip = clips.get(number())
           if (!clip) return invalid
           node = context.createBufferSource()
@@ -99,26 +99,26 @@
           node.loop = reader.flag()
           break
         }
-        case 5:
+        case $$browserAudioCommand.Worklet$$:
           if (!globalThis.AudioWorkletNode) return unsupported
           node = new AudioWorkletNode(context, text())
           break
-        case 15: node = context.createConstantSource(); break
-        case 16: node = context.createDelay(double()); break
-        case 17: node = context.createAnalyser(); node.fftSize = number(); break
-        case 18: node = context.createDynamicsCompressor(); break
-        case 19: node = context.createChannelSplitter(number()); break
-        case 20: node = context.createChannelMerger(number()); break
-        case 21: node = context.createPanner(); break
-        case 22: {
+        case $$browserAudioCommand.Constant$$: node = context.createConstantSource(); break
+        case $$browserAudioCommand.Delay$$: node = context.createDelay(double()); break
+        case $$browserAudioCommand.Analyser$$: node = context.createAnalyser(); node.fftSize = number(); break
+        case $$browserAudioCommand.Compressor$$: node = context.createDynamicsCompressor(); break
+        case $$browserAudioCommand.Splitter$$: node = context.createChannelSplitter(number()); break
+        case $$browserAudioCommand.Merger$$: node = context.createChannelMerger(number()); break
+        case $$browserAudioCommand.Spatial$$: node = context.createPanner(); break
+        case $$browserAudioCommand.Convolver$$: {
           const buffer = clips.get(number())
           if (!buffer) return invalid
           node = context.createConvolver()
           node.buffer = buffer
           break
         }
-        case 23: node = context.createWaveShaper(); node.curve = audioValues(reader); break
-        case 24: node = context.createIIRFilter(audioValues(reader, true), audioValues(reader, true)); break
+        case $$browserAudioCommand.Shaper$$: node = context.createWaveShaper(); node.curve = audioValues(reader); break
+        case $$browserAudioCommand.IIR$$: node = context.createIIRFilter(audioValues(reader, true), audioValues(reader, true)); break
       }
       if ('onended' in node) node.onended = () => state.notices?.push([unsigned(1), unsigned(id)], node)
       nodes.set(id, node)
@@ -126,27 +126,27 @@
     }
     const node = audioNode(state, id)
     switch (command) {
-      case 6: node.connect(audioNode(state, number())); break
-      case 7: node.disconnect(); break
-      case 8:
-      case 9:
-      case 10: {
+      case $$browserAudioCommand.Connect$$: node.connect(audioNode(state, number())); break
+      case $$browserAudioCommand.Disconnect$$: node.disconnect(); break
+      case $$browserAudioCommand.Set$$:
+      case $$browserAudioCommand.Ramp$$:
+      case $$browserAudioCommand.Cancel$$: {
         const param = audioParameter(node, number())
-        if (command === 8) param.setValueAtTime(double(), double())
-        if (command === 9) param.linearRampToValueAtTime(double(), double())
-        if (command === 10) param.cancelScheduledValues(double())
+        if (command === $$browserAudioCommand.Set$$) param.setValueAtTime(double(), double())
+        if (command === $$browserAudioCommand.Ramp$$) param.linearRampToValueAtTime(double(), double())
+        if (command === $$browserAudioCommand.Cancel$$) param.cancelScheduledValues(double())
         break
       }
-      case 11: node.start(double()); break
-      case 12: node.stop(double()); break
-      case 13:
+      case $$browserAudioCommand.Start$$: node.start(double()); break
+      case $$browserAudioCommand.Stop$$: node.stop(double()); break
+      case $$browserAudioCommand.Release$$:
         state.notices?.remove(node)
         releaseAudioNode(node)
         nodes.delete(id)
         break
-      case 26: node.connect(audioNode(state, number()), number(), number()); break
-      case 27: node.disconnect(audioNode(state, number())); break
-      case 28: node.setPeriodicWave(context.createPeriodicWave(audioValues(reader), audioValues(reader))); break
+      case $$browserAudioCommand.Route$$: node.connect(audioNode(state, number()), number(), number()); break
+      case $$browserAudioCommand.Unroute$$: node.disconnect(audioNode(state, number())); break
+      case $$browserAudioCommand.Periodic$$: node.setPeriodicWave(context.createPeriodicWave(audioValues(reader), audioValues(reader))); break
       default: return invalid
     }
     return 0

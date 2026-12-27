@@ -17,8 +17,10 @@
     }
     function binding() {
       const kind = number(), binding = number()
-      if (kind === 0) return { binding, resource: { buffer: get(buffers), offset: number(), size: number() } }
-      return { binding, resource: kind === 1 ? get(textures).createView() : get(samplers) }
+      if (kind === $$webgpuBinding.Buffer$$) return { binding, resource: { buffer: get(buffers), offset: number(), size: number() } }
+      if (kind === $$webgpuBinding.Texture$$) return { binding, resource: get(textures).createView() }
+      if (kind === $$webgpuBinding.Sampler$$) return { binding, resource: get(samplers) }
+      throw invalid
     }
     function layout() {
       const arrayStride = number(), stepMode = flag() ? 'instance' : 'vertex'
@@ -27,8 +29,9 @@
     }
     function layoutEntry() {
       const kind = number(), binding = number(), visibility = number(), type = text()
-      if (kind === 0) return { binding, visibility, buffer: { type } }
-      if (kind === 1) return { binding, visibility, texture: { sampleType: type } }
+      if (kind === $$webgpuBindingLayout.Buffer$$) return { binding, visibility, buffer: { type } }
+      if (kind === $$webgpuBindingLayout.Texture$$) return { binding, visibility, texture: { sampleType: type } }
+      if (kind !== $$webgpuBindingLayout.Sampler$$) throw invalid
       return { binding, visibility, sampler: { type } }
     }
     function bind(pass, pipeline) {
@@ -40,39 +43,39 @@
     function dispatch() {
       const command = number()
       switch (command) {
-        case 0: create(buffers, () => device.createBuffer({ size: number(), usage: number() })); break
-        case 1: device.queue.writeBuffer(get(buffers), number(), reader.data()); break
-        case 2: {
+        case $$webgpuCommand.Buffer$$: create(buffers, () => device.createBuffer({ size: number(), usage: number() })); break
+        case $$webgpuCommand.Write$$: device.queue.writeBuffer(get(buffers), number(), reader.data()); break
+        case $$webgpuCommand.Copy$$: {
           const encoder = device.createCommandEncoder()
           encoder.copyBufferToBuffer(get(buffers), number(), get(buffers), number(), number())
           device.queue.submit([encoder.finish()])
           break
         }
-        case 3: create(textures, () => device.createTexture({ size: [number(), number()], format: text(), usage: number() })); break
-        case 4: {
+        case $$webgpuCommand.Texture$$: create(textures, () => device.createTexture({ size: [number(), number()], format: text(), usage: number() })); break
+        case $$webgpuCommand.WriteTexture$$: {
           const texture = get(textures), size = [number(), number()], bytesPerRow = number()
           device.queue.writeTexture({ texture }, reader.data(), { bytesPerRow }, size)
           break
         }
-        case 5: create(samplers, () => {
+        case $$webgpuCommand.Sampler$$: create(samplers, () => {
           const filter = flag() ? 'linear' : 'nearest', mode = flag() ? 'repeat' : 'clamp-to-edge'
           return device.createSampler({ minFilter: filter, magFilter: filter, addressModeU: mode, addressModeV: mode })
         }); break
-        case 6: create(shaders, () => device.createShaderModule({ code: text() })); break
-        case 7: create(pipelines, () => device.createComputePipeline({
+        case $$webgpuCommand.Shader$$: create(shaders, () => device.createShaderModule({ code: text() })); break
+        case $$webgpuCommand.Compute$$: create(pipelines, () => device.createComputePipeline({
           compute: { module: get(shaders), entryPoint: text() }, layout: flag() ? get(pipelineLayouts) : 'auto'
         })); break
-        case 8: create(pipelines, () => {
+        case $$webgpuCommand.Render$$: create(pipelines, () => {
           const module = get(shaders), vertex = text(), fragment = text(), format = text(), topology = text()
           return device.createRenderPipeline({
             vertex: { module, entryPoint: vertex, buffers: list(layout) }, layout: flag() ? get(pipelineLayouts) : 'auto',
             fragment: { module, entryPoint: fragment, targets: [{ format }] }, primitive: { topology }
           })
         }); break
-        case 9: create(groups, () => device.createBindGroup({
+        case $$webgpuCommand.Bind$$: create(groups, () => device.createBindGroup({
           layout: get(pipelines).getBindGroupLayout(number()), entries: list(binding)
         })); break
-        case 10: {
+        case $$webgpuCommand.Dispatch$$: {
           const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass()
           bind(pass, get(pipelines))
           pass.dispatchWorkgroups(number(), number(), number())
@@ -80,7 +83,7 @@
           device.queue.submit([encoder.finish()])
           break
         }
-        case 11: {
+        case $$webgpuCommand.Draw$$: {
           const pipeline = get(pipelines)
           const slots = list(() => [number(), get(groups)])
           let texture
@@ -101,18 +104,18 @@
           device.queue.submit([encoder.finish()])
           break
         }
-        case 12: get(objects[number()]).label = text(); break
-        case 13: {
+        case $$webgpuCommand.Label$$: get(objects[number()]).label = text(); break
+        case $$webgpuCommand.Release$$: {
           const table = objects[number()], id = number()
           gpuResource(table, id).destroy?.()
           table.delete(id)
           break
         }
-        case 14: device.queue.copyExternalImageToTexture({ source: getBitmap(number()) },
+        case $$webgpuCommand.CopyBitmap$$: device.queue.copyExternalImageToTexture({ source: getBitmap(number()) },
           { texture: get(textures) }, [number(), number()]); break
-        case 15: create(groupLayouts, () => device.createBindGroupLayout({ entries: list(layoutEntry) })); break
-        case 16: create(pipelineLayouts, () => device.createPipelineLayout({ bindGroupLayouts: list(() => get(groupLayouts)) })); break
-        case 17: {
+        case $$webgpuCommand.GroupLayout$$: create(groupLayouts, () => device.createBindGroupLayout({ entries: list(layoutEntry) })); break
+        case $$webgpuCommand.PipelineLayout$$: create(pipelineLayouts, () => device.createPipelineLayout({ bindGroupLayouts: list(() => get(groupLayouts)) })); break
+        case $$webgpuCommand.CopyTexture$$: {
           const encoder = device.createCommandEncoder()
           encoder.copyTextureToBuffer({ texture: get(textures) }, { buffer: get(buffers), bytesPerRow: number() }, [number(), number()])
           device.queue.submit([encoder.finish()])

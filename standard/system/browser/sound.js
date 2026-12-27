@@ -44,15 +44,15 @@
   host.web_sound_automate = operation(reader => {
     const param = audioParameter(audioNode(audioState(reader), reader.number()), reader.number())
     switch (reader.number()) {
-      case 0: param.exponentialRampToValueAtTime(reader.double(), reader.double()); break
-      case 1: param.setTargetAtTime(reader.double(), reader.double(), reader.double()); break
-      case 2: param.setValueCurveAtTime(audioValues(reader), reader.double(), reader.double()); break
-      case 3:
+      case $$browserAutomation.Exponential$$: param.exponentialRampToValueAtTime(reader.double(), reader.double()); break
+      case $$browserAutomation.Target$$: param.setTargetAtTime(reader.double(), reader.double(), reader.double()); break
+      case $$browserAutomation.Curve$$: param.setValueCurveAtTime(audioValues(reader), reader.double(), reader.double()); break
+      case $$browserAutomation.Hold$$:
         if (!param.cancelAndHoldAtTime) return unsupported
         param.cancelAndHoldAtTime(reader.double())
         break
-      case 4: param.value = reader.double(); break
-      case 5: param.automationRate = reader.flag() ? 'k-rate' : 'a-rate'; break
+      case $$browserAutomation.Value$$: param.value = reader.double(); break
+      case $$browserAutomation.BlockRate$$: param.automationRate = reader.flag() ? 'k-rate' : 'a-rate'; break
       default: return invalid
     }
     return 0

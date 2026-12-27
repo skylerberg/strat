@@ -6,15 +6,15 @@
   host.web_dom_media_control = operation(reader => {
     const node = mediaElement(reader)
     switch (reader.number()) {
-      case 0: node.pause(); break
-      case 1: node.load(); break
-      case 2: node.currentTime = reader.double(); break
-      case 3: node.volume = reader.double(); break
-      case 4: node.muted = reader.flag(); break
-      case 5: node.playbackRate = reader.double(); break
-      case 6: node.loop = reader.flag(); break
-      case 7: node.controls = reader.flag(); break
-      case 8: {
+      case $$mediaCommand.Pause$$: node.pause(); break
+      case $$mediaCommand.Load$$: node.load(); break
+      case $$mediaCommand.Seek$$: node.currentTime = reader.double(); break
+      case $$mediaCommand.Volume$$: node.volume = reader.double(); break
+      case $$mediaCommand.Muted$$: node.muted = reader.flag(); break
+      case $$mediaCommand.Rate$$: node.playbackRate = reader.double(); break
+      case $$mediaCommand.Loop$$: node.loop = reader.flag(); break
+      case $$mediaCommand.Controls$$: node.controls = reader.flag(); break
+      case $$mediaCommand.Captions$$: {
         const index = reader.flag() ? reader.number() : -1
         if (index >= node.textTracks.length) return invalid
         for (let i = 0; i < node.textTracks.length; i++) node.textTracks[i].mode = i === index ? 'showing' : 'disabled'
