@@ -322,8 +322,9 @@ test "overflow handling" {
   source order. A bare variable matching a field name is shorthand for
   `name: name` (`Rectangle(width, height)`), and single-field records
   (newtypes) may omit the label (`UserId(7)`).
-- **Updating and destructuring:** `frame with (width: 60)` produces a copy with
-  updated fields; for a nested record, nest `with`
+- **Updating and destructuring:** `with` replaces one or more fields.
+  `frame with (width: 60)` produces a copy with the new width.
+  For a nested record, nest `with`
   (`mark with (point: mark.point with (x: 4))`). The base evaluates once before
   the replacement expressions, which evaluate in source order. The pattern
   `let (width, height) = frame` destructures a record by field name.
