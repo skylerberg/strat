@@ -1193,7 +1193,9 @@ internal fn Callees.lookup(
   Ok(callable)
 }
 
-internal type Phase = Runtime | Proof(element: Option[view types.Type], can_write: Bool) | Test(file: view source.Source, positions: view source.Positions)
+internal type ProofContext = ReadOnly | Writable | ProofBlock
+
+internal type Phase = Runtime | Proof(element: Option[view types.Type], context: ProofContext) | Test(file: view source.Source, positions: view source.Positions)
 
 internal type Scope(
   bounds: view type_properties.Bounds,
@@ -1234,7 +1236,7 @@ fn check_block(
   }
   let scope = Scope(
     bounds, module: function.declaration.header.module, resolved: function.resolved, owner, receiver, result: expected,
-    enclosing_uses: function.effects.capabilities, phase: if function.phase.is_proof() { Phase.Proof(element: None, can_write: true) } else { Phase.Runtime },
+    enclosing_uses: function.effects.capabilities, phase: if function.phase.is_proof() { Phase.Proof(element: None, context: ProofContext.Writable) } else { Phase.Runtime },
   )
   let (parameters, output): (view List[syntax.Node[syntax.Parameter]], Option[view syntax.Node[syntax.TypeExpression]]) = match definition {
     Theorem(parameters, ..) => (parameters, None)
@@ -1311,7 +1313,7 @@ internal fn block_type(block: core.Block) -> types.Type
   }
 }
 
-internal type Tail = Inferred | Lambda(storable: Bool) | Arm(first_local: UInt64)
+internal type Tail = Inferred | Discarded | Lambda(storable: Bool) | Arm(first_local: UInt64)
 
 fn result_value(
   available: view records.Records,
@@ -1336,7 +1338,7 @@ fn result_value(
   }
   if input.type == target || target is Mut(_) | View(_) || !convertible { return own input }
   let acquire = match tail {
-    Inferred => false
+    Inferred | Discarded => false
     Lambda(storable) => storable || (place.root is Local(local, ..) && declarations.get(local.index) is Some((mode: Own, ..)))
     Arm(first_local) => place.root is Local(local, ..) && local.index >= first_local
       && declarations.get(local.index) is Some((mode: Own, type, ..))
@@ -1358,6 +1360,28 @@ fn check_result(expression: core.Expression, expected: Option[view types.Type], 
   Ok(Unit)
 }
 
+fn infer_tail(
+  callees: Callees,
+  cache: mut Inputs,
+  scope: Scope,
+  value: syntax.Node[syntax.Expression],
+  expected: Option[view types.Type],
+  tail: Tail,
+  body: mut Body,
+) -> Result[core.Expression, Failure]
+  can panic, run_forever, CoreInput
+{
+  let context: Option[view types.Type] = if expected is Some(Primitive(Unit)) && !(value.syntax is Todo) { None } else { expected }
+  let expression = infer_expression(callees, mut cache, scope, value, context, mut body)?
+  let expression = result_value(callees.records(cache), scope.bounds, body.locals.declarations, own expression, expected, tail)
+  let expression = match expected {
+    Some(type) => refinements.convert(callees, mut cache, scope, own expression, type, mut body)?
+    None => own expression
+  }
+  check_result(expression, expected, value.id)?
+  Ok(if tail is Lambda(_) && expected is None { widen_inferred(own expression, mut body) } else { own expression })
+}
+
 internal fn infer_block(
   callees: Callees,
   cache: mut Inputs,
@@ -1377,26 +1401,17 @@ internal fn infer_block(
     if index + 1 == block.syntax.statements.length() && statement.syntax is Expression(value) {
       let inferred = if tail is Lambda(_) && expected is None { body.locals.result(scope.result).map(fn(type) { copy type }) } else { None }
       let expected: Option[view types.Type] = if inferred is Some(type) { Some(type) } else { expected }
-      let context: Option[view types.Type] = if expected is Some(Primitive(Unit)) && !(value.syntax is Todo) { None } else { expected }
-      let expression = infer_expression(callees, mut cache, scope, value, context, mut body)?
-      let expression = result_value(callees.records(cache), scope.bounds, body.locals.declarations, own expression, expected, tail)
-      let expression = match expected {
-        Some(type) => refinements.convert(callees, mut cache, scope, own expression, type, mut body)?
-        None => own expression
-      }
-      check_result(expression, expected, value.id)?
-      final_value = Some(if tail is Lambda(_) && expected is None { widen_inferred(own expression, mut body) } else { own expression })
+      final_value = Some(infer_tail(callees, mut cache, scope, value, expected, tail, mut body)?)
       break
     }
-    if tail is Lambda(_) && body.locals.result(scope.result) is None
+    if tail is Lambda(_) && !(scope.phase is Proof(..)) && body.locals.result(scope.result) is None
       && statement.syntax is Let(value, ..) | Expression(value) && value.syntax is Try(inner)
     {
-      let is_proof = statement.syntax is Let(is_proof: true, ..)
-      let input = infer_expression(callees, mut cache, scope.in_phase(is_proof), inner, None, mut body)?
+      let input = infer_expression(callees, mut cache, scope, inner, None, mut body)?
       let success = propagation.success_type(input, value.id)?
       let binding = if statement.syntax is Let(is_var, annotation, ..) {
         if annotation is Some(written) {
-          let type = body_annotation(callees, mut cache, scope.in_phase(is_proof), written, mut body)?
+          let type = body_annotation(callees, mut cache, scope, written, mut body)?
           check_type(core.Origin.Written(node: value.id), success, type)?
         }
         let mode = if !is_var && success is View(_) { language.Mode.Read } else { language.Mode.Own }
@@ -1476,11 +1491,13 @@ fn write_expression(
   }
 }
 
-fn is_proof_place(
+fn ProofContext.can_write(
+  self,
   available: view records.Records,
   locals: view locals.Locals,
   place: view core.Place,
 ) -> Bool {
+  if self is ReadOnly { return false }
   var current: Option[view types.Type] = None
   match place.root {
     Local(local: id, ..) => {
@@ -1557,7 +1574,7 @@ fn assignment(
     mut place.projections.push(core.Projection(origin: target_origin, own result, kind: core.ProjectionKind.Deref))
   }
   mut body.locals.write(place, target.id, inference.Mutation.Assignment)?
-  if scope.phase is Proof(can_write, ..) && !(can_write && is_proof_place(callees.records(cache), body.locals, place)) {
+  if scope.phase is Proof(context, ..) && !context.can_write(callees.records(cache), body.locals, place) {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.MutationInFormula(
       origin: target.id, mutation: inference.Mutation.Assignment,
     )]))
@@ -1587,7 +1604,7 @@ fn bind_let(
 ) -> Result[propagation.Binding, Failure]
   can panic, run_forever, CoreInput
 {
-  let Let(is_proof, is_var, pattern, annotation, else_block, ..) = statement
+  let Let(is_var, pattern, annotation, else_block, ..) = statement
   let otherwise = match else_block {
     Some(block) => {
       let failure = infer_block(callees, mut cache, scope, block, expected: None, Tail.Inferred, mut body)?
@@ -1603,9 +1620,82 @@ fn bind_let(
     None => core.TypeAnnotation.Inferred
   }
   let first_local = body.locals.declarations.length()
-  let binding = patterns.bind(callees, mut cache, scope, pattern, bound, mode, mutable: is_var || mode is Mut, is_proof, written, mut body)?
+  let binding = patterns.bind(
+    callees, mut cache, scope, pattern, bound, mode, mutable: is_var || mode is Mut,
+    is_proof: scope.phase is Proof(..), written, mut body,
+  )?
   lending.record_lenders(callees.records(cache), scope.bounds, mut body.locals, first_local, value)
-  Ok(propagation.Binding(pattern: own binding, own otherwise, is_proof))
+  Ok(propagation.Binding(pattern: own binding, own otherwise))
+}
+
+fn infer_let(
+  callees: Callees,
+  cache: mut Inputs,
+  scope: Scope,
+  statement: syntax.Statement.Let,
+  body: mut Body,
+) -> Result[core.StatementKind, Failure]
+  can panic, run_forever, CoreInput
+{
+  let Let(is_var, pattern, annotation, value, ..) = statement
+  let declared = match annotation {
+    Some(written) => Some(body_annotation(callees, mut cache, scope, written, mut body)?)
+    None => None
+  }
+  let expected: Option[view types.Type] = match declared {
+    Some(type) => Some(type)
+    None => None
+  }
+  let input = if expected is None && value.syntax is Try(inner) {
+    infer_try(callees, mut cache, scope, inner, value.id, language.Mode.Read, expected, move_success: true, mut body)?
+  } else if is_var {
+    infer_owned(callees, mut cache, scope, value, expected, mut body)?
+  } else {
+    infer_expression(callees, mut cache, scope, value, expected, mut body)?
+  }
+  let input = if is_var && expected is None {
+    let owned = refinements.acquire(callees.records(cache), scope.bounds, own input, mut body)
+    widen_inferred(own owned, mut body)
+  } else { own input }
+  let is_viewed_text = !is_var && expected is None && input.kind is Literal(Text(_))
+  let input = if is_viewed_text {
+    let origin = input.origin
+    core.Expression(
+      node: mut body.fresh_node(),
+      origin,
+      type: types.make_view(types.string_type()),
+      kind: core.ExpressionKind.Convert(conversion: core.Conversion.ToView, value: own input),
+    )
+  } else { own input }
+  let input = match expected {
+    Some(type) if !is_var && !(type is View(_)) && input.kind is Read(_) && input.type is View(_) => {
+      let target = read_type(callees.records(cache), scope.bounds, type)
+      refinements.convert(callees, mut cache, scope, own input, target, mut body)?
+    }
+    _ => own input
+  }
+  let matched = patterns.matched_type(input)
+  let bound: view types.Type = match expected {
+    Some(type) if !is_var && input.kind is Read(place) && place.value_type() == type => matched
+    Some(type) if !is_var && matched is View(inner) && inner == type => matched
+    Some(type) => {
+      check_type(input.origin, matched, type)?
+      type
+    }
+    None if !is_var && pattern.syntax is Binding(_) && input.kind is Read(place)
+      && matched is View(inner) && inner == place.value_type() => inner
+    None => matched
+  }
+  let mode = if input.kind is BorrowMut(_) { language.Mode.Mut }
+    else if !is_var && (matched is View(_) || is_viewed_text) { language.Mode.Read }
+    else { language.Mode.Own }
+  let binding = bind_let(callees, mut cache, scope, statement, input, bound, mode, mut body)?
+  mut body.locals.facts.assume(
+    callees.records(cache), body.locals.path_of(input), input.type, patterns.matched_variants(binding.pattern),
+  )
+  Ok(core.StatementKind.Let(
+    pattern: own binding.pattern, value: own input, otherwise: own binding.otherwise, is_proof: scope.phase is Proof(..),
+  ))
 }
 
 fn infer_statement(
@@ -1624,75 +1714,27 @@ fn infer_statement(
       check_result(expression, Some(unit_type()), value.id)?
       core.StatementKind.Evaluate(own expression)
     }
-    Let(is_proof, is_var, pattern, annotation, value, ..) => {
-      if is_var && !is_proof && scope.phase is Proof(..) {
+    Let(is_var, ..) => {
+      if is_var && scope.phase is Proof(context, ..) && !(context is ProofBlock) {
         return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(
           origin: statement.id, construct: inference.FormulaConstruct.VarBinding,
         )]))
       }
-      let declared = match annotation {
-        Some(written) => Some(body_annotation(callees, mut cache, scope.in_phase(is_proof), written, mut body)?)
-        None => None
-      }
-      let expected: Option[view types.Type] = match declared {
-        Some(type) => Some(type)
-        None => None
-      }
-      let input = if expected is None && value.syntax is Try(inner) {
-        infer_try(callees, mut cache, scope.in_phase(is_proof), inner, value.id, language.Mode.Read, expected, move_success: true, mut body)?
-      } else if is_var {
-        infer_owned(callees, mut cache, scope.in_phase(is_proof), value, expected, mut body)?
-      } else {
-        infer_expression(callees, mut cache, scope.in_phase(is_proof), value, expected, mut body)?
-      }
-      let input = if is_var && expected is None {
-        let owned = refinements.acquire(callees.records(cache), scope.bounds, own input, mut body)
-        widen_inferred(own owned, mut body)
-      } else { own input }
-      let is_viewed_text = !is_var && expected is None && input.kind is Literal(Text(_))
-      let input = if is_viewed_text {
-        let origin = input.origin
-        core.Expression(
-          node: mut body.fresh_node(),
-          origin,
-          type: types.make_view(types.string_type()),
-          kind: core.ExpressionKind.Convert(conversion: core.Conversion.ToView, value: own input),
-        )
-      } else { own input }
-      let input = match expected {
-        Some(type) if !is_var && !(type is View(_)) && input.kind is Read(_) && input.type is View(_) => {
-          let target = read_type(callees.records(cache), scope.bounds, type)
-          refinements.convert(callees, mut cache, scope, own input, target, mut body)?
-        }
-        _ => own input
-      }
-      let matched = patterns.matched_type(input)
-      let bound: view types.Type = match expected {
-        Some(type) if !is_var && input.kind is Read(place) && place.value_type() == type => matched
-        Some(type) if !is_var && matched is View(inner) && inner == type => matched
-        Some(type) => {
-          check_type(input.origin, matched, type)?
-          type
-        }
-        None if !is_var && pattern.syntax is Binding(_) && input.kind is Read(place)
-          && matched is View(inner) && inner == place.value_type() => inner
-        None => matched
-      }
-      let mode = if input.kind is BorrowMut(_) { language.Mode.Mut }
-        else if !is_var && (matched is View(_) || is_viewed_text) { language.Mode.Read }
-        else { language.Mode.Own }
-      let binding = bind_let(callees, mut cache, scope, statement.syntax, input, bound, mode, mut body)?
-      mut body.locals.facts.assume(
-        callees.records(cache), body.locals.path_of(input), input.type, patterns.matched_variants(binding.pattern),
-      )
-      core.StatementKind.Let(pattern: own binding.pattern, value: own input, otherwise: own binding.otherwise, is_proof)
+      infer_let(callees, mut cache, scope, statement.syntax, mut body)?
     }
     Assignment(target, operator, value) =>
       assignment(callees, mut cache, scope, target, operator, value, statement.id, mut body)?
-    Proof(block) => {
-      let checked = infer_block(callees, mut cache, scope.in_proof_block(), block, Some(unit_type()), Tail.Inferred, mut body)?
-      core.StatementKind.Proof(body: own checked)
+    Proof(inner) if inner.syntax is Let(..) =>
+      infer_let(callees, mut cache, scope.in_phase(is_proof: true), inner.syntax, mut body)?
+    Choose(binder, condition) | Proof((syntax: Choose(binder, condition), ..)) => {
+      let specification = scope.in_phase(is_proof: true)
+      let binding = loops.binder(callees, mut cache, specification, binder, is_proof: true, mut body)?
+      let predicate = check_expression(callees, mut cache, specification, condition, bool_type(), mut body)?
+      core.StatementKind.Choose(binder: own binding, condition: own predicate)
     }
+    Proof(inner) => core.StatementKind.Proof(infer_statement_block(
+      callees, mut cache, scope.in_proof_block(), inner, Some(unit_type()), Tail.Discarded, mut body,
+    )?)
     Test(member) => core.StatementKind.RunTest(identity.DefinitionId.Test(identity.make_definition_key(
       path.ItemPath.Test(module_path: copy scope.module, name: copy member.definition.syntax.name.syntax.first.syntax),
     )))
@@ -1723,12 +1765,6 @@ fn infer_statement(
         }
       }
       core.StatementKind.Assert(own assertion)
-    }
-    Choose(is_proof, binder, condition) => {
-      let specification = scope.in_phase(is_proof)
-      let binding = loops.binder(callees, mut cache, specification, binder, is_proof, mut body)?
-      let predicate = check_expression(callees, mut cache, specification, condition, bool_type(), mut body)?
-      core.StatementKind.Choose(binder: own binding, condition: own predicate)
     }
     Concurrent(block) => {
       if scope.phase is Proof(..) {
@@ -1974,7 +2010,7 @@ internal fn infer_expression(
   let input = if expected is Some(type) && types.strip_view(type) is Function((is_storable: true, ..)) {
     qualify_function(callees, mut cache, scope.bounds, own inferred, mut body)?
   } else { own inferred }
-  if scope.phase is Proof(can_write: false, ..) && input.kind is Call(call)
+  if scope.phase is Proof(context: ReadOnly, ..) && input.kind is Call(call)
     && invokes_mutable_callback(callees.records(cache), call)
   {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.RunsInFormula(origin: value.id, construct: inference.FormulaConstruct.MutatingCall)]))
@@ -3339,8 +3375,8 @@ internal fn check_argument(
   if mode is Mut && !(input.type is Mut(_)) {
     return Err(Failure.Rejected([inference.InferenceDiagnostic.TemporaryPassedMut(origin, own recipient)]))
   }
-  if mode is Mut && scope.phase is Proof(can_write, ..) {
-    if !(can_write && input.kind is BorrowMut(place) && is_proof_place(callees.records(cache), body.locals, place)) {
+  if mode is Mut && scope.phase is Proof(context, ..) {
+    if !(input.kind is BorrowMut(place) && context.can_write(callees.records(cache), body.locals, place)) {
       return Err(Failure.Rejected([inference.InferenceDiagnostic.MutationInFormula(
         origin, mutation: inference.Mutation.PassedMut,
       )]))
@@ -3668,13 +3704,18 @@ fn infer_branch(
   can panic, run_forever, CoreInput
 {
   if expression.syntax is Block(block) { return infer_block(callees, mut cache, scope, block, expected, tail, mut body) }
-  let value = infer_expression(callees, mut cache, scope, expression, expected, mut body)?
-  let value = result_value(callees.records(cache), scope.bounds, body.locals.declarations, own value, expected, tail)
-  check_result(value, expected, expression.id)?
+  let value = if tail is Discarded {
+    infer_tail(callees, mut cache, scope, expression, expected, tail, mut body)?
+  } else {
+    let value = infer_expression(callees, mut cache, scope, expression, expected, mut body)?
+    let value = result_value(callees.records(cache), scope.bounds, body.locals.declarations, own value, expected, tail)
+    check_result(value, expected, expression.id)?
+    own value
+  }
   Ok(core.Block(statements: [], value: Some(own value)))
 }
 
-internal fn infer_arm(
+internal fn infer_statement_block(
   callees: Callees,
   cache: mut Inputs,
   scope: Scope,
@@ -3685,10 +3726,15 @@ internal fn infer_arm(
 ) -> Result[core.Block, Failure]
   can panic, run_forever, CoreInput
 {
+  let entered = if tail is Discarded && !(statement.syntax is Expression((syntax: Block(_), ..))) {
+    Some(copy body.locals.facts)
+  } else { None }
   let block = match statement.syntax {
-    Expression(expression) => infer_branch(callees, mut cache, scope, expression, expected, tail, mut body)?
+    Expression(value) => infer_branch(callees, mut cache, scope, value, expected, tail, mut body)?
     _ => core.Block(statements: [infer_statement(callees, mut cache, scope, statement, mut body)?], value: None)
   }
+  if own entered is Some(facts) { body.locals.facts = own facts }
+  if tail is Discarded { return Ok(own block) }
   let widened = widen_branch(own block, expected, mut body)
   if expected is Some(target) { check_type(core.Origin.Written(node: statement.id), block_type(widened), target)? }
   Ok(own widened)
@@ -3894,7 +3940,7 @@ fn infer_match(
     let hint = if expected is Some(Function(_)) { expected }
       else if callback is Some(type) { Some(type) }
       else { as_context(result).or(expected) }
-    let block = infer_arm(
+    let block = infer_statement_block(
       callees, mut cache, scope, arm.syntax.body, hint, Tail.Arm(first_local), mut body,
     )?
     if !(block_type(block) is Never) {
@@ -4314,7 +4360,7 @@ fn check_item(
   match id, definition.syntax {
     Constant(_), Constant(value, type: annotation, ..) => {
       let Some(constant) = callees.constants.get(id) else { return Err(Failure.MissingInput) }
-      let phase = if constant.phase is Proof { Phase.Proof(element: None, can_write: false) } else { Phase.Runtime }
+      let phase = if constant.phase is Proof { Phase.Proof(element: None, context: ProofContext.ReadOnly) } else { Phase.Runtime }
       let enclosing_uses = types.capability_set([])
       let owner = enclosing_type(constant.owner)
       let scope = Scope(bounds, module: header.module, resolved, owner, receiver: None, result: constant.type, enclosing_uses, phase)
@@ -4388,14 +4434,14 @@ fn Scope.in_proof_block(self) -> Scope
     Proof(element: Some(type), ..) => Some(type)
     _ => None
   }
-  (copy self) with (phase: Phase.Proof(element, can_write: true))
+  (copy self) with (phase: Phase.Proof(element, context: ProofContext.ProofBlock))
 }
 
 fn Scope.for_argument(self, mode: language.Mode, is_proof: Bool) -> Scope
   views in self
 {
   if !is_proof || self.phase is Proof(..) { return copy self }
-  (copy self) with (phase: Phase.Proof(element: None, can_write: mode is Mut))
+  (copy self) with (phase: Phase.Proof(element: None, context: if mode is Mut { ProofContext.Writable } else { ProofContext.ReadOnly }))
 }
 
 fn Scope.type_usage(self) -> records.TypeUsage {
