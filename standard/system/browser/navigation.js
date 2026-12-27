@@ -1,5 +1,5 @@
-  function locationFields() {
-    const { origin, pathname, search, hash } = location
+  function locationFields(url = location) {
+    const { origin, pathname, search, hash } = url
     return [origin, pathname, search, hash].flatMap(field)
   }
   host.web_navigation_current = () => globalThis.location ? supply(active, locationFields()) : unsupported

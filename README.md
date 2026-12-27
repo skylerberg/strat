@@ -250,7 +250,7 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   `browser.try_next_event` until it returns `Ok(None)`. Choose one consumer.
   Each queue admits one waiter. Modifier bits represent Shift, Control,
   Alt and Meta from low to high. The queue coalesces adjacent pointer
-  moves, scrolls and resizes for the same listener. It reports `Overflow`
+  moves, scrolls and resizes for the same listener, target and pointer. It reports `Overflow`
   after 256 entries or 1 MiB. Remount to resynchronize. Unmounting wakes
   a pending event wait with `Closed`.
 - `browser.next_frame` suspends until the next animation frame and returns
@@ -261,9 +261,12 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   The browser controls header visibility. Request metadata and response
   headers each have a 64 KiB limit. The caller limits the response body.
 - `browser.Navigation` reads the current URL and manages same-origin
-  history entries. `next_change` subscribes on its first call and queues
-  browser history and fragment changes. Read `current` after a push or
-  replacement.
+  history entries. The first `next_change()` or `try_next_change()`
+  subscribes to browser history and fragment changes. Read `current`
+  after a push or replacement. `stop_changes()` releases the listeners
+  and wakes a pending wait with `Closed`. A later call starts a fresh
+  queue. Grant `browser.HistoryChanges` to poll, wait and unsubscribe
+  without granting history writes.
 - `browser.Storage` needs a nonempty `storageNamespace` in the factory
   options. Keys and clear operations apply only to this namespace in the
   selected local or session area. The prefix separates applications that
@@ -278,6 +281,43 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   are bounded. An incoming overflow closes the connection. On outgoing
   overflow the caller can retry later. Instance teardown closes remaining
   connections.
+
+#### Element observations
+
+Grant individual observation capabilities or the `browser.Observations`
+group. Each registration targets a mounted element and returns a
+`browser.Subscription`. An instance supports 256 live subscriptions.
+
+- `observe_resize(node, box)` reports the content rectangle and a list of
+  inline and block sizes for the requested box. Choose `Content`,
+  `Border` or `DevicePixelContent`. The last reports sizes in device
+  pixels. The content rectangle remains in CSS pixels.
+- `observe_intersection(node, browser.viewport_intersection)` tracks
+  visibility in the viewport. `IntersectionOptions` also accepts a
+  mounted ancestor as the root, a root margin and up to 1,024 thresholds
+  between zero and one. Observations include the ratio, intersection
+  flag, timestamp, element and intersection rectangles and optional
+  root bounds.
+- `observe_mutations(node, options)` reports ordered batches of child
+  counts, attribute names and text changes on managed nodes. Select at
+  least one kind. Set `subtree` to include descendants. A batch can
+  contain up to 256 records.
+
+Call `try_next_observation(subscription)` to poll or
+`next_observation(subscription)` to suspend with JSPI. Each queue admits
+one waiter. Another wait or poll while a wait is pending returns `Busy`.
+Cancelling a wait leaves the subscription active. A synchronous host can
+use `onEvents` to drain each queue until it returns `Ok(None)`. A queue
+schedules a notification when it becomes nonempty. Adjacent resize and
+intersection updates keep only the latest snapshot for the target.
+
+Each queue holds up to 256 entries or 1 MiB. On `Overflow`, unsubscribe,
+take a fresh snapshot and register again. `unsubscribe` is idempotent.
+It disconnects the observer, discards queued updates and wakes a waiter
+with `Closed`. All copies of the subscription become stale. Removing
+the element, removing its intersection root or unmounting the application
+has the same effect. The [browser checks](tools/wasm-check/subscriptions.mjs)
+exercise these operations through both delivery modes.
 
 #### Streaming HTTP and server-sent events
 

@@ -1,67 +1,85 @@
-  function inbox(maxBytes, notify) {
+  function inbox(maxBytes, { notify, detach, onEnd } = {}) {
     const entries = []
-    let bytes = 0, waiter, failure, terminal, pending = false
-    function take() {
-      if (failure) return failure
+    let bytes = 0, waiter, terminal, pending = false
+    function take(task, poll) {
       const entry = entries.shift()
-      if (!entry) return terminal
-      bytes -= entry.size
-      return entry.parts
+      if (entry) {
+        bytes -= entry.size
+        return supply(task, poll ? [unsigned(1), ...entry.parts] : entry.parts)
+      }
+      if (!terminal) return supply(task, [unsigned(0)])
+      const result = supply(task, terminal.result)
+      onEnd?.()
+      return result
+    }
+    function announce() {
+      if (!entries.length && (!terminal || terminal.result === closed)) {
+        pending = false
+        return
+      }
+      if (active) {
+        setTimeout(announce, 0)
+        return
+      }
+      pending = false
+      notify()
     }
     function wake() {
-      if (waiter) waiter(take())
+      if (waiter) waiter()
       else if (notify && !pending) {
         pending = true
-        queueMicrotask(() => {
-          pending = false
-          if (failure || entries.length) notify()
-        })
+        queueMicrotask(announce)
       }
+    }
+    function finish(result) {
+      if (terminal) return
+      terminal = { result }
+      detach?.()
+      if (!entries.length) wake()
     }
     function stop(reason) {
       entries.length = bytes = 0
-      failure = reason
-      wake()
+      if (terminal) {
+        if (reason === closed) terminal = { result: closed }
+        return
+      }
+      finish(reason)
     }
-    function push(parts, owner, continuous) {
-      if (failure || terminal) return false
+    function push(parts, owner, continuous, target, pointer) {
+      if (terminal) return
       const size = parts.reduce((total, part) => total + part.length, 0)
       const last = entries.at(-1)
-      if (continuous && last && last.owner === owner) {
+      if (continuous && last && last.owner === owner && last.target === target && last.pointer === pointer) {
         bytes -= last.size
         entries.pop()
       }
-      if (entries.length >= 256 || size > maxBytes - bytes) {
-        stop(overflow)
-        return false
-      }
-      entries.push({ parts, size, owner })
+      if (entries.length >= 256 || size > maxBytes - bytes) return stop(overflow)
+      entries.push({ parts, size, owner, target, pointer })
       bytes += size
-      if (entries.length === 1) wake()
-      return true
+      if (!last) wake()
     }
-    function remove(owner) {
+    function remove(source) {
       for (let index = entries.length - 1; index >= 0; index--) {
-        if (entries[index].owner !== owner) continue
+        if (entries[index].owner !== source && entries[index].target !== source) continue
         bytes -= entries[index].size
         entries.splice(index, 1)
       }
     }
+    function poll(task) {
+      return waiter ? busy : take(task, true)
+    }
     function wait(task) {
       if (waiter) return Promise.resolve(busy)
-      if (entries.length || failure || terminal) return Promise.resolve(supply(task, take()))
+      if (entries.length || terminal) return Promise.resolve(take(task, false))
       return new Promise(resolve => {
-        waiter = parts => {
+        function settle(cancelled) {
           waiter = undefined
           task.cancel = undefined
-          resolve(supply(task, parts))
+          resolve(cancelled ? -3 : take(task, false))
         }
-        task.cancel = () => waiter(-3)
+        waiter = () => settle(false)
+        task.cancel = () => settle(true)
       })
     }
-    function finish(parts) {
-      terminal = parts
-      if (waiter) wake()
-    }
-    return { push, take, wait, remove, stop, finish }
+    return { push, poll, wait, remove, stop, finish }
   }

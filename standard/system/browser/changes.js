@@ -1,14 +1,31 @@
   let changes
-  host.web_async_navigation_next_change = runtime.suspend(async () => {
-    if (!globalThis.history) return unsupported
-    if (!changes) {
-      changes = inbox(1048576)
-      let previous
-      const changed = event => {
-        if (event.type !== 'hashchange' || previous !== event.newURL) changes.push(locationFields())
-        previous = event.type === 'popstate' ? location.href : undefined
+  function navigationChanges() {
+    if (changes) return changes
+    const controller = new AbortController()
+    const queue = inbox(1048576, { notify: platform.onEvents, detach: () => controller.abort() })
+    let previous
+    const changed = event => {
+      if (event.type === 'popstate') {
+        previous = location.href
+        queue.push(locationFields())
+      } else {
+        const href = event.newURL || location.href
+        if (previous !== href) {
+          let url
+          try { url = new URL(href) } catch { return }
+          if (url.origin === location.origin) queue.push(locationFields(url))
+        }
+        previous = undefined
       }
-      for (const name of ['popstate', 'hashchange']) addEventListener(name, changed, { signal: lifetime.signal })
     }
-    return changes.wait(active)
-  }, -3)
+    for (const name of ['popstate', 'hashchange']) addEventListener(name, changed, { signal: controller.signal })
+    changes = queue
+    return queue
+  }
+  host.web_navigation_stop_changes = () => {
+    changes?.stop(closed)
+    changes = undefined
+    return 0
+  }
+  lifetime.signal.addEventListener('abort', host.web_navigation_stop_changes)
+  host.web_navigation_try_next_change = () => globalThis.history ? navigationChanges().poll(active) : unsupported
