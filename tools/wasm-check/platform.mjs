@@ -1,3 +1,4 @@
+import { featureSource, featureExports } from './features.mjs'
 import { persistence, persistenceExports } from './persistence.mjs'
 import { observers, subscriptions, waits } from './subscriptions.mjs'
 import { files } from './files.mjs'
@@ -189,20 +190,22 @@ export function buildPlatform(compiler, directory) {
   mkdirSync(directory, { recursive: true })
   const board = readFileSync(new URL('../../examples/browser-tasks/root.strat', import.meta.url), 'utf8')
   writeFileSync(join(directory, 'root.strat'), imports + 'use standard.http\n' + board + sync + asyncSource + features + streaming + files + subscriptions + persistence)
-  function build(name, exports) {
+  function build(name, exports, types = []) {
     writeFileSync(join(directory, 'strat.toml'), `[package]
 name = "platform"
 strat = "0.1"
 [browser]
-types = ${JSON.stringify(exports.includes("connect") ? ["Connection", "Download", "Watch"] : ["Watch"])}
+types = ${JSON.stringify(types)}
 exports = ${JSON.stringify(exports)}
 `)
     execFileSync(compiler, ['build', '--skip-proofs', '--target', 'wasm32-browser', '-C', directory,
       '-o', join(directory, name + '.wasm')], { stdio: ['ignore', 'pipe', 'inherit'] })
   }
-  build('sync', [...observers, 'blob_lifetime', 'paint_pixel', 'render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
+  build('sync', [...observers, 'blob_lifetime', 'paint_pixel', 'render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'], ['Watch'])
   assert.doesNotMatch(readFileSync(join(directory, 'sync.mjs'), 'utf8'), /WebAssembly.Suspending|createScheduler|WebSocket/)
-  build('board', [...persistenceExports, ...observers, ...waits, ...webExports, 'file_slice', 'preview', 'save', 'cancel_save', 'events_stream', 'acknowledge', 'cancel_open', 'scoped_error', 'download_stream', 'Download.cancel', 'Download.read', 'Download.close', 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
+  build('board', [...persistenceExports, ...observers, ...waits, ...webExports, 'file_slice', 'preview', 'save', 'cancel_save', 'events_stream', 'acknowledge', 'cancel_open', 'scoped_error', 'download_stream', 'Download.cancel', 'Download.read', 'Download.close', 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'], ['Connection', 'Download', 'Watch'])
+  writeFileSync(join(directory, 'root.strat'), featureSource)
+  build('features', featureExports)
 }
 
 export function servePlatform(server, directory) {
@@ -215,10 +218,10 @@ export function servePlatform(server, directory) {
   return (request, response) => {
     if (streams(request, response)) return true
     const name = request.url.slice(1)
-    if (/^(board|sync)\.(wasm|mjs)$/.test(name)) {
+    if (/^(board|sync|features)\.(wasm|mjs)$/.test(name)) {
       response.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript')
       response.end(readFileSync(join(directory, name)))
-    } else if (name === 'persistence-check.mjs' || name === 'subscription-check.mjs' || name === 'file-check.mjs' || name === 'platform-check.mjs' || name === 'web-check.mjs' || name === 'stream-check.mjs') {
+    } else if (/^[a-z]+-check\.mjs$/.test(name) || name === 'worker-entry.mjs') {
       response.setHeader('Content-Type', 'text/javascript')
       response.end(readFileSync(new URL(name, import.meta.url)))
     } else if (name === 'stall') {

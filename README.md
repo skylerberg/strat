@@ -64,6 +64,8 @@ directories and `0644` otherwise. These modes convey no host access rights.
 
 ### Browser libraries
 
+See the [Web platform coverage and usage guide](design/web-platform.md) for supported APIs and remaining gaps.
+
 Use `strat build --target wasm32-browser` in a package with a `[browser]`
 table. For example, put this in `strat.toml`.
 
