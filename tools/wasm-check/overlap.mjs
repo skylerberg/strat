@@ -89,7 +89,7 @@ export async function observeMemory(instantiate, module, pause, inspectAllocator
     }
   }
   try {
-    const api = await instantiate(module, { pause })
+    const api = await instantiate(module, { application: { pause } })
     return { api, raw }
   } finally {
     WebAssembly.Instance = Original
@@ -150,7 +150,7 @@ export async function checkOverlap(compiler, directory) {
   assert.deepEqual(results.map(result => result[0]), Array.from({ length: 16 }, (_, i) => i))
   assert.equal(raw.strat_live_blocks(), baseline)
   assert(inspected > 0)
-  const immediate = await instantiate(module, { pause: id => id })
+  const immediate = await instantiate(module, { application: { pause: id => id } })
   let fired = false
   const channel = new MessageChannel()
   channel.port1.onmessage = () => { fired = true }
@@ -165,7 +165,7 @@ export async function checkOverlap(compiler, directory) {
   const original = globalThis.MessageChannel
   try {
     globalThis.MessageChannel = undefined
-    const fallback = await instantiate(module, { pause: id => id })
+    const fallback = await instantiate(module, { application: { pause: id => id } })
     await fallback.repeat(130)
   } finally {
     globalThis.MessageChannel = original

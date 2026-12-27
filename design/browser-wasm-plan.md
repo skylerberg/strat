@@ -362,8 +362,8 @@ The import and export names in the raw module include the result and
 parameter types. A stale loader cannot pass bytes to an adapter that now
 expects a string. The linker lists only retained imports. The loader
 validates the application's required functions before initialization.
-The declaration generator uses the same names to type the second argument
-to `instantiate`. The host must honor Strat's capability semantics.
+The declaration generator uses the same names to type the `application`
+field of the options object passed to `instantiate`. The host must honor Strat's capability semantics.
 Imports cannot declare postconditions or receive references to mutable
 Strat storage.
 
@@ -446,13 +446,30 @@ execute on parallel threads. The scheduler relies on JSPI for suspension
 and has no CPS fallback. An application that needs to run on an engine
 without JSPI can drive a synchronous instance from JavaScript events.
 
+## Standard library host services
+
+The installed [browser library](../standard/system/browser/) supplies the
+JavaScript host services and factory options. Foreign imports in
+`standard.system.browser` use the `web_` prefix. The `web_async_` prefix
+marks suspending imports. The linker retains the imports reachable from
+the selected exports.
+
+Each line of [services.txt](../standard/system/browser/services.txt) names
+a JavaScript file followed by the import prefixes that need it, omitting
+the common `web_` prefix. The loader generator includes a matching file
+once in manifest order. The application deploys only its own generated
+module and Wasm file. The browser reads no library files at runtime.
+
 ## Reproducing the checks
 
 Build the [checkout compiler](../README.md#building-the-compiler).
-Put Node and `tsc` on `PATH`. Set `CHROME` to the Chrome or Chromium
+Install the browser check dependencies in the worktree. Set `CHROME` to the Chrome or Chromium
 executable if the system default is unavailable.
 
 ```sh
+npm install --prefix _build/browser-tools --ignore-scripts --no-audit --no-fund typescript@5.9.3 ws@8.23.4
+export NODE_PATH="$PWD/_build/browser-tools/node_modules"
+export PATH="$NODE_PATH/.bin:$PATH"
 node tools/wasm-check/browser.mjs _build/toolchain/bin/strat
 node tools/wasm-check/benchmark.mjs _build/toolchain/bin/strat
 ```
