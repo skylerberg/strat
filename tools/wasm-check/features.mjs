@@ -3,6 +3,10 @@ use standard.browser.canvas
 use standard.browser
 use standard.tasks
 
+public fn unmounted_form() -> Bool can browser.form_data {
+  browser.form_data(browser.root, None) is Err(Closed)
+}
+
 public fn transfer_bytes() -> Bool can browser.channel, browser.Messaging, browser.Transfers, panic {
   let pair = browser.channel().expect("channel")
   let buffer = browser.transfer_buffer([0, 255]).expect("buffer")
