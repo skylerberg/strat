@@ -35,7 +35,6 @@ type PackageFiles(entries: List[ProjectFileEntry], source_hash: List[UInt8])
 type ModuleFile(parsed: resolve.ParsedFile, imports: List[names.ImportEntry])
 type ParsedPackage(package_id: UInt64, visible_packages: List[path.Package], files: List[ModuleFile], unchanged: Set[identity.FileId])
 type DiffResult(unchanged: Map[UInt64, Set[identity.FileId]], removed: Map[UInt64, List[identity.FileId]], expected_parsed: UInt64)
-type LocatedGrant(undeclared: project.Problem, sink: project.Problem, atom: identity.DefinitionId, set: identity.DefinitionId)
 type ImportBinding(alias: view String, module_path: view path.ModulePath)
 
 internal type Prepared(
@@ -79,35 +78,34 @@ fn find_invalid_grants(
 ) -> Result[List[project.Problem], kv.Error]
   can streams.Handles, panic, run_forever
 {
-  var located: List[LocatedGrant] = []
+  var located: List[(view project.Package, view path.Package, view grant.Capability, identity.DefinitionId, identity.DefinitionId)] = []
   var candidates: List[identity.DefinitionId] = []
   for package in packages {
     if !synced.contains(package.name) { continue }
     for dependency in package.dependencies {
-      var granted: List[grant.Capability] = match dependency {
-        Runtime(capabilities, ..) | TestOnly(capabilities, ..) => copy capabilities
+      let groups = match dependency {
+        Runtime(capabilities, test_capabilities, ..) => [capabilities, test_capabilities]
+        TestOnly(capabilities, ..) => [capabilities]
       }
-      if dependency is Runtime(test_capabilities, ..) { mut granted.append_items(test_capabilities) }
-      for capability in granted {
-        let item = capability.locate(fn(name) { package_graph.is_known(name) })
-        let key = identity.make_definition_key(item)
-        if identity.find_builtin_capability(key) is Some(_) { continue }
-        if item is Top(module_path, ..) && !synced.contains(module_path.package) { continue }
-        let atom: identity.DefinitionId = identity.DefinitionId.Capability(key)
-        let set: identity.DefinitionId = identity.DefinitionId.CapabilitySet(key)
-        mut candidates.append_items([atom, set])
-        mut located.push(LocatedGrant(
-          undeclared: project.describe_undeclared_grant(package, dependency.package(), capability),
-          sink: project.describe_sink_grant(package, dependency.package(), capability), atom, set,
-        ))
+      for group in groups {
+        for capability in group {
+          let item = capability.locate(fn(name) { package_graph.is_known(name) })
+          let key = identity.make_definition_key(item)
+          if identity.find_builtin_capability(key) is Some(_) { continue }
+          if item is Top(module_path, ..) && !synced.contains(module_path.package) { continue }
+          let atom = identity.DefinitionId.Capability(key)
+          let set = identity.DefinitionId.CapabilitySet(key)
+          mut candidates.append_items([atom, set])
+          mut located.push((package, dependency.package(), capability, atom, set))
+        }
       }
     }
   }
   let kinds = mut store.declared_kinds(candidates)?
-  Ok(located.filter_map(fn(entry) {
-    match kinds.get(entry.atom).or(kinds.get(entry.set)) {
-      None => Some(copy entry.undeclared)
-      Some(SinkCapability | SinkCapabilitySet) => Some(copy entry.sink)
+  Ok(located.filter_map(fn((package, target, capability, atom, set)) {
+    match kinds.get(atom).or(kinds.get(set)) {
+      None => Some(project.describe_undeclared_grant(package, target, capability))
+      Some(SinkCapability | SinkCapabilitySet) => Some(project.describe_sink_grant(package, target, capability))
       Some(_) => None
     }
   }))
@@ -166,35 +164,20 @@ fn collect_project_file_entries(package: project.Package, paths: mut Map[identit
   entries
 }
 
-fn parse_package_module_path(package: path.Package, module_name: String) -> Option[path.ModulePath] {
-  let parts = path.parse_names(module_name)?
-  let prefix = package.parts.length()
-  if parts.length() < prefix || parts[0..prefix] != package.parts { return None }
-  Some(path.ModulePath(package: copy package, modules: copy parts[prefix..]))
-}
-
 fn install_stored_package_modules(
   package: path.Package, modules: List[database.SourceModule], symbol_table: mut resolve.SymbolTable,
 ) -> Result[Unit, kv.Error] {
+  let prefix = package.parts.length()
   for entry in modules {
-    let Some(module_path) = parse_package_module_path(package, entry.module) else {
-      return Err(database.corrupt(
-        "Frontend database: stored module ${entry.module} does not belong to package ${package.to_string()}",
-      ))
+    let Some(parts) = path.parse_names(entry.module) else {
+      return Err(database.corrupt("Frontend database: stored module ${entry.module} does not belong to package ${package.to_string()}"))
     }
-    mut symbol_table.add_module(own module_path)
+    if parts.length() < prefix || parts[0..prefix] != package.parts {
+      return Err(database.corrupt("Frontend database: stored module ${entry.module} does not belong to package ${package.to_string()}"))
+    }
+    mut symbol_table.add_module(path.ModulePath(package: copy package, modules: copy parts[prefix..]))
   }
   Ok(Unit)
-}
-
-fn reparse(file_path: path.FilePath, file_source: own source.Source) -> Result[resolve.ParsedFile, kv.Error] can panic {
-  let (parsed, _) = parser.parse_source(file_source)
-  match own parsed {
-    Ok((syntax_file, positions)) => Ok(resolve.ParsedFile(
-      file_path: copy file_path, own file_source, own syntax_file, own positions,
-    ))
-    Err(_) => Err(database.corrupt("Cannot parse previously accepted file ${file_path.to_string()}"))
-  }
 }
 
 fn list_unchanged_files(
@@ -302,41 +285,33 @@ fn encode_normalized[Value](value: Value) -> List[UInt8] {
   own encoder.finish()
 }
 
-fn encode_function_signature(definition: syntax.Definition) -> Option[List[UInt8]] {
-  match definition {
-    Function(visibility, definition: function) if function.signature.kind is Runtime | Proof =>
-      Some(encode_normalized((false, visibility, function.signature)))
-    CapabilityMethod(visibility, implemented, definition: function) if function.signature.kind is Runtime | Proof =>
-      Some(encode_normalized((true, visibility, implemented, function.signature)))
-    _ => None
-  }
-}
-
 fn declaration_hashes(
   definition: syntax.Node[syntax.Definition],
   positions: source.Positions,
   imports: List[names.ImportEntry],
 ) -> (List[UInt8], List[UInt8]) can panic {
-  let signature_stop: Option[UInt64] = match definition.syntax {
-    Function(definition: function, ..) | CapabilityMethod(definition: function, ..) if function.signature.kind is Runtime | Proof =>
-      Some(positions.locate(function.body.id).start)
+  let signature: Option[(UInt64, List[UInt8])] = match definition.syntax {
+    Function(visibility, definition: function) if function.signature.kind is Runtime | Proof =>
+      Some((positions.locate(function.body.id).start, encode_normalized((false, visibility, function.signature))))
+    CapabilityMethod(visibility, implemented, definition: function) if function.signature.kind is Runtime | Proof =>
+      Some((positions.locate(function.body.id).start, encode_normalized((true, visibility, implemented, function.signature))))
     _ => None
   }
-  var names: Set[String] = []
+  var referenced: Set[String] = []
   var signature_names: Set[String] = []
   if !imports.is_empty() {
-    walk.walk_definition(fn(node) modifies names, signature_names {
+    walk.walk_definition(fn(node) modifies referenced, signature_names {
       if node is Name(name) | Reference(name, ..) {
-        mut names.insert(copy name.syntax.text)
-        if signature_stop is Some(stop) && positions.locate(name.id).start < stop {
+        mut referenced.insert(copy name.syntax.text)
+        if signature is Some((stop, _)) && positions.locate(name.id).start < stop {
           mut signature_names.insert(copy name.syntax.text)
         }
       }
     }, definition)
   }
-  let text_hash = hash_encoded_definition(encode_normalized(definition.syntax), imports, names)
-  let signature_text_hash = match encode_function_signature(definition.syntax) {
-    Some(encoded) => hash_encoded_definition(encoded, imports, signature_names)
+  let text_hash = hash_encoded_definition(encode_normalized(definition.syntax), imports, referenced)
+  let signature_text_hash = match signature {
+    Some((_, encoded)) => hash_encoded_definition(encoded, imports, signature_names)
     None => copy text_hash
   }
   (own text_hash, own signature_text_hash)
@@ -409,7 +384,11 @@ fn recover_pending_files(
         let file_id = identity.make_file_id(file.file)
         if !missing.contains(file_id) { continue }
         let file_source = decode_package_file(mut store, file, file_id)?
-        let input = reparse(file.file, own file_source)?
+        let (parsed, _) = parser.parse_source(file_source)
+        let Ok((syntax_file, positions)) = own parsed else {
+          return Err(database.corrupt("Cannot parse previously accepted file ${file.file.to_string()}"))
+        }
+        let input = resolve.ParsedFile(file_path: copy file.file, own file_source, own syntax_file, own positions)
         for entry in resolve.list_entries(input.syntax_file) {
           mut symbols.insert_entry(file.file.module_path, entry.name, copy entry)
         }
@@ -439,24 +418,24 @@ fn check_retained_names(
   changed: Set[identity.FileId],
   declarations: names.DeclarationTable,
   sources: mut locations.SourceMap,
-) -> Result[Option[List[workspace.Reported]], kv.Error]
+) -> Result[List[workspace.Reported], kv.Error]
   can streams.Handles, panic, run_forever
 {
   var companions: List[identity.FileId] = []
-  for id in changed {
-    let companion = id.companion()
-    if unchanged.contains(companion) { mut companions.push(companion) }
-  }
-  if companions.is_empty() { return Ok(None) }
-  var duplicates: Option[List[workspace.Reported]] = None
-  for row in mut store.read_file_sources(companions)? {
+  for id in changed { if unchanged.contains(id.companion()) { mut companions.push(id.companion()) } }
+  if companions.is_empty() { return Ok([]) }
+  var duplicates: List[workspace.Reported] = []
+  for row in own (mut store.read_file_sources(companions)?) {
     let index = workspace.decode_source_index(row.source_index)?
+    var pending_source: Option[String] = Some(own row.source)
     for (key, location) in index.definitions {
       let Some(declaration) = declarations.declarations.get(key) else { continue }
       if !changed.contains(declaration.header.file) { continue }
       let path = copy sources.read_file(declaration.header.file).file_path
       let (first, duplicate, duplicate_location) = if ordering.compare(path, index.file_path) is Less {
-        workspace.load_file_sources_for_files(mut store, mut sources, [row.file_id])?
+        if mut pending_source.take() is Some(text) {
+          workspace.insert_file_source(mut sources, row.file_id, index, own text)?
+        }
         (own path, row.file_id, location)
       } else {
         (copy index.file_path, declaration.header.file, sources.definition_locations[declaration.header.id.stable_key()])
@@ -468,7 +447,7 @@ fn check_retained_names(
         message: [diagnostic.Piece.Text(resolve.duplicate_message(declaration.header.path, Some(own first)))],
         notes: [],
       )
-      mut duplicates.get_or_insert([]).push(workspace.Reported(
+      mut duplicates.push(workspace.Reported(
         pass: workspace.Pass.Resolution, file: copy file.file_path,
         diagnostic: diagnostic.render_file(file.file_source.text, description),
       ))
@@ -616,7 +595,7 @@ internal fn prepare_and_sync_frontend(
     }
 
     var parsed_files_count: UInt64 = 0
-    var rejection: Option[List[workspace.Reported]] = None
+    var rejection: List[workspace.Reported] = []
     var unparsed_sources: List[workspace.SourceFile] = []
     var parsed_packages: List[ParsedPackage] = []
     var updates: List[database.PackageUpdate] = []
@@ -657,11 +636,9 @@ internal fn prepare_and_sync_frontend(
             mut module_inputs.push(ModuleFile(own parsed, own imports))
           }
           Err(_) => {
-            let rejected = mut rejection.get_or_insert([])
-            let rendered = diagnostic.render_all(file_source.text, own descriptions)
-            for item in own rendered {
+            for item in own (diagnostic.render_all(file_source.text, own descriptions)) {
               let pass = if item.code is Lexer(_) { workspace.Pass.Lexing } else { workspace.Pass.Parsing }
-              mut rejected.push(workspace.Reported(pass, file: copy package_file.file, diagnostic: own item))
+              mut rejection.push(workspace.Reported(pass, file: copy package_file.file, diagnostic: own item))
             }
             mut unparsed_sources.push(workspace.SourceFile(file: copy package_file.file, own file_source))
           }
@@ -674,7 +651,7 @@ internal fn prepare_and_sync_frontend(
       report_parse(completed: parsed_files_count, total: parsed_files_count, stored: stored_files_count)
     }
     for package in own parsed_packages {
-      if rejection is Some(_) { break }
+      if !rejection.is_empty() { break }
       let package_id = package.package_id
       let files = package_files[package_id]
       var affected_files: Set[identity.FileId] = []
@@ -693,9 +670,8 @@ internal fn prepare_and_sync_frontend(
           symbol_table, module_path, package_graph.list_dependency_names(module_path.package), file_table.imports[file_id],
         ) is Err(errors) {
           let file = file_table.sources.read_file(file_id)
-          let rejected = mut rejection.get_or_insert([])
           for item in errors {
-            mut rejected.push(workspace.Reported(
+            mut rejection.push(workspace.Reported(
               pass: workspace.Pass.Imports, file: copy file_path,
               diagnostic: diagnostic.render_file(file.file_source.text, resolve.describe_import(item)),
             ))
@@ -703,12 +679,11 @@ internal fn prepare_and_sync_frontend(
         }
       }
       if !package.unchanged.is_empty() {
-        let duplicates = check_retained_names(
+        mut rejection.append(check_retained_names(
           mut store, package.unchanged, affected_files, declaration_table, mut file_table.sources,
-        ).map_error(store_error)?
-        if own duplicates is Some(errors) { mut rejection.get_or_insert([]).append(own errors) }
+        ).map_error(store_error)?)
       }
-      if rejection is Some(_) { break }
+      if !rejection.is_empty() { break }
       let removed_files = (mut diff.removed.take(package_id)).unwrap_or([])
       let file_inputs = build_package_file_inputs(files.entries, affected_files, file_table, declaration_table)
       mut updates.push(database.PackageUpdate(
@@ -716,10 +691,10 @@ internal fn prepare_and_sync_frontend(
       ))
     }
 
-    if own rejection is Some(rejected) {
-      mut unparsed_sources.append(workspace.list_reported_sources(file_table.sources, rejected))
+    if !rejection.is_empty() {
+      mut unparsed_sources.append(workspace.list_reported_sources(file_table.sources, rejection))
       return Err(pipeline.Failure.Rejected(
-        errors: workspace.Errors(diagnostics: own rejected, sources: own unparsed_sources), definitions: [],
+        errors: workspace.Errors(diagnostics: own rejection, sources: own unparsed_sources), definitions: [],
       ))
     }
 
