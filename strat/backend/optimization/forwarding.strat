@@ -1,4 +1,7 @@
 use backend.optimization.bit_parts
+use backend.optimization.counters
+use backend.optimization.linear
+use backend.optimization.loops
 use backend.scalar
 use backend.ssa
 use backend.ssa.checking
@@ -9,6 +12,7 @@ use backend.ssa.graph
 use backend.ssa.latest_changes
 use backend.ssa.memory
 use backend.ssa.operators
+use standard.numbers.integers
 use support.tables
 
 type LoadedArea(area: memory.Area, type: scalar.Scalar, change: latest_changes.Change)
@@ -22,6 +26,10 @@ type Source =
   | Preloaded(
       block: tables.Id[ssa.Block], type: scalar.Scalar, hot_edge: graph.IncomingEdge, hot_value: tables.Id[ssa.Node],
       cold_edge: graph.IncomingEdge, address: tables.Id[ssa.Node],
+    )
+  | Carried(
+      header: tables.Id[ssa.Block], type: scalar.Scalar, entry_edge: graph.IncomingEdge, back_edge: graph.IncomingEdge,
+      base: tables.Id[ssa.Node], start: tables.Id[ssa.Node], stride: UInt64, offset: UInt64, next_value: tables.Id[ssa.Node],
     )
 
 fn find_stored_value(function: ssa.Function, store: tables.Id[ssa.Node], loaded: LoadedArea) -> Option[Source] {
@@ -199,6 +207,151 @@ fn find_forwardings(function: ssa.Function, exposures: exposure.Exposures) -> Li
   own forwardings
 }
 
+type IndexedAddress(base: tables.Id[ssa.Node], counter: tables.Id[ssa.Node], position: UInt64, stride: UInt64, offset: UInt64)
+
+fn peel_fields(nodes: tables.Table[ssa.Node, ssa.Node], address: tables.Id[ssa.Node]) -> Option[(tables.Id[ssa.Node], UInt64)]
+  ensures result is Some((node, _)) ==> nodes.knows(node)
+{
+  var current = address
+  var offset: UInt64 = 0
+  for _ in 0..16 {
+    if !nodes.has(current) { return None }
+    let (operator: FieldAddress(distance), operands) = nodes.at(current) else { break }
+    let Some(inner) = operands.first() else { return None }
+    offset = integers.wrapping_add(offset, distance.to_unsigned_bits())
+    current = copy inner
+  }
+  if nodes.has(current) { Some((current, offset)) } else { None }
+}
+
+fn describe_indexed_address(
+  function: ssa.Function, loop: loops.Loop, loop_counters: Map[tables.Id[ssa.Node], counters.Counter], address: tables.Id[ssa.Node],
+) -> Option[IndexedAddress] {
+  let nodes = function.nodes()
+  let (element, outer_offset) = peel_fields(nodes, address)?
+  let (operator: ElementAddress(stride), operands) = nodes.at(element) else { return None }
+  if stride == 0 || operands.length() != 2 { return None }
+  let (base, base_offset) = peel_fields(nodes, operands[0])?
+  if loop.varies(function, base) { return None }
+  let (base: counter, displacement) = linear.find_displaced(nodes, scalar.Width.Bits64, operands[1])
+  let Some((position, advance, width, ..)) = loop_counters.get(counter) else { return None }
+  if !(width is Bits64) || advance != 1 { return None }
+  let offset = integers.wrapping_add(integers.wrapping_add(outer_offset, base_offset), integers.wrapping_multiply(stride, displacement))
+  Some(IndexedAddress(base, counter, position, stride, offset))
+}
+
+fn has_aliasing_write(function: ssa.Function, exposures: exposure.Exposures, block: tables.Id[ssa.Block], target: memory.Area) -> Bool {
+  if !function.blocks().has(block) { return true }
+  let nodes = function.nodes()
+  for effect in function.block(block).effects {
+    if !nodes.has(effect) { return true }
+    for (kind, area) in memory.list_accesses(function, effect) {
+      if !(kind is Read) && exposures.may_meet(area, target) { return true }
+    }
+  }
+  false
+}
+
+fn find_next_value_in(
+  function: ssa.Function, exposures: exposure.Exposures, loop: loops.Loop, loop_counters: Map[tables.Id[ssa.Node], counters.Counter],
+  block: tables.Id[ssa.Block], loaded_type: scalar.Scalar, target: IndexedAddress, extra_blocks: List[tables.Id[ssa.Block]],
+) -> Option[tables.Id[ssa.Node]] {
+  if !function.blocks().has(block) { return None }
+  let nodes = function.nodes()
+  var writes_after: List[memory.Area] = []
+  for effect in function.block(block).effects.reversed() {
+    if !nodes.has(effect) { return None }
+    let (operator, operands) = function.node(effect)
+    let candidate = match operator {
+      Store(type) if type == loaded_type && operands.length() >= 2 => Some((operands[0], operands[1]))
+      Load(other) if other.scalar() == loaded_type && operands.length() >= 1 => Some((operands[0], effect))
+      _ => None
+    }
+    if candidate is Some((address, value)) && describe_indexed_address(function, loop, loop_counters, address) is Some(next)
+      && next.base == target.base && next.counter == target.counter && next.stride == target.stride
+      && integers.wrapping_subtract(next.offset, target.offset) == target.stride
+    {
+      let area = memory.Area.Bytes(address: function.describe_address(address), count: loaded_type.bytes())
+      let clobbered = writes_after.any(fn(write) { exposures.may_meet(write, area) })
+        || extra_blocks.any(fn(other) { has_aliasing_write(function, exposures, other, area) })
+      if !clobbered { return Some(value) }
+    }
+    for (kind, area) in memory.list_accesses(function, effect) {
+      if !(kind is Read) { mut writes_after.push(own area) }
+    }
+  }
+  None
+}
+
+fn find_loop_carried(
+  function: ssa.Function, exposures: exposure.Exposures, already_forwarded: Set[tables.Id[ssa.Node]],
+) -> List[Forwarding] {
+  let nodes = function.nodes()
+  let blocks = function.blocks()
+  var forwardings: List[Forwarding] = []
+  for loop in loops.list_loops(function) {
+    if !loop.is_innermost() || loop.entries.length() != 1 || loop.back_edges.length() != 1 { continue }
+    let (entry_edge, back_edge) = (loop.entries[0], loop.back_edges[0])
+    if !blocks.has(loop.header) || !blocks.has(entry_edge.source) || !blocks.has(back_edge.source) { continue }
+    if !(function.block(entry_edge.source).exit.kind is Jump) { continue }
+    let loop_counters = counters.find_counters(function, loop)
+    if loop_counters.is_empty() { continue }
+    let other_blocks = if back_edge.source == loop.header { [] } else { (copy loop.blocks).filter(fn(block) { block != loop.header }) }
+    var writes_before: List[memory.Area] = []
+    for effect in function.block(loop.header).effects {
+      if !nodes.has(effect) { break }
+      let (operator, operands) = function.node(effect)
+      if operator is Load(loaded) && !already_forwarded.contains(effect) && operands.first() is Some(address) {
+        let type = loaded.scalar()
+        let load_area = memory.Area.Bytes(address: function.describe_address(address), count: type.bytes())
+        if !writes_before.any(fn(write) { exposures.may_meet(write, load_area) })
+          && describe_indexed_address(function, loop, loop_counters, address) is Some(indexed)
+          && can_reload_in(function, entry_edge.source, indexed.base)
+          && entry_edge.find_argument(blocks.entries(), indexed.position) is Some(start) && nodes.has(start)
+        {
+          let next_value = match find_next_value_in(function, exposures, loop, loop_counters, back_edge.source, type, indexed, extra_blocks: []) {
+            Some(value) => Some(value)
+            None if back_edge.source != loop.header =>
+              find_next_value_in(function, exposures, loop, loop_counters, loop.header, type, indexed, extra_blocks: other_blocks)
+            None => None
+          }
+          if next_value is Some(value) {
+            mut forwardings.push(Forwarding(
+              load: effect,
+              source: Source.Carried(
+                header: loop.header, type, entry_edge, back_edge, base: indexed.base, start, stride: indexed.stride, offset: indexed.offset,
+                next_value: value,
+              ),
+            ))
+          }
+        }
+      }
+      if operators.may_stop(operator) || operators.may_be_undefined(nodes, nodes.at(effect)) { break }
+      for (kind, area) in memory.list_accesses(function, effect) {
+        if !(kind is Read) { mut writes_before.push(own area) }
+      }
+    }
+  }
+  own forwardings
+}
+
+fn preload_across(
+  draft: mut drafts.Draft, load: tables.Id[ssa.Node], block: tables.Id[ssa.Block], type: scalar.Scalar,
+  hot_edge: graph.IncomingEdge, hot_value: tables.Id[ssa.Node], cold_edge: graph.IncomingEdge, address: tables.Id[ssa.Node],
+) {
+  if !draft.nodes().has(load) || !draft.blocks().has(block) || !draft.blocks().has(hot_edge.source) || !draft.blocks().has(cold_edge.source) {
+    return
+  }
+  let operator = copy draft.nodes().at(load).operator
+  let parameter = mut draft.add_apart(ssa.Node(operator: ssa.Operator.Parameter(type), operands: []))
+  let reloaded = mut draft.add_apart(ssa.Node(own operator, operands: [address]))
+  mut draft.add_parameter(block, parameter)
+  let _ = mut draft.pass_along(hot_edge.source, hot_edge.position, hot_value)
+  mut draft.append_effects(cold_edge.source, [reloaded])
+  let _ = mut draft.pass_along(cold_edge.source, cold_edge.position, reloaded)
+  mut draft.replace(load, parameter)
+}
+
 public fn forward_loads(function: own ssa.Function) -> Result[drafts.Edited, checking.Defect]
   can panic
 {
@@ -207,7 +360,12 @@ public fn forward_loads(function: own ssa.Function) -> Result[drafts.Edited, che
   if !has_loads && !has_stores { return Ok(drafts.Edited.Unchanged(own function)) }
   let exposures = exposure.Exposures.of(function)
   let dead_stores = if has_stores { find_dead_stores(function, exposures) } else { [] }
-  let forwardings = if has_loads { find_forwardings(function, exposures) } else { [] }
+  var forwardings = if has_loads { find_forwardings(function, exposures) } else { [] }
+  if has_loads {
+    var forwarded: Set[tables.Id[ssa.Node]] = []
+    for (load, ..) in forwardings { mut forwarded.insert(load) }
+    mut forwardings.append(find_loop_carried(function, exposures, forwarded))
+  }
   if forwardings.is_empty() && dead_stores.is_empty() { return Ok(drafts.Edited.Unchanged(own function)) }
   var draft = (own function).edit()
   for (load, source) in forwardings {
@@ -220,18 +378,12 @@ public fn forward_loads(function: own ssa.Function) -> Result[drafts.Edited, che
         let operator = copy draft.nodes().at(load).operator
         mut draft.restate(load, ssa.Node(own operator, operands: [address]))
       }
-      Preloaded(block, type, hot_edge, hot_value, cold_edge, address) => {
-        if !draft.nodes().has(load) || !draft.blocks().has(block) || !draft.blocks().has(hot_edge.source) || !draft.blocks().has(cold_edge.source) {
-          continue
-        }
-        let operator = copy draft.nodes().at(load).operator
-        let parameter = mut draft.add_apart(ssa.Node(operator: ssa.Operator.Parameter(type), operands: []))
-        let reloaded = mut draft.add_apart(ssa.Node(own operator, operands: [address]))
-        mut draft.add_parameter(block, parameter)
-        let _ = mut draft.pass_along(hot_edge.source, hot_edge.position, hot_value)
-        mut draft.append_effects(cold_edge.source, [reloaded])
-        let _ = mut draft.pass_along(cold_edge.source, cold_edge.position, reloaded)
-        mut draft.replace(load, parameter)
+      Preloaded(block, type, hot_edge, hot_value, cold_edge, address) =>
+        preload_across(mut draft, load, block, type, hot_edge, hot_value, cold_edge, address)
+      Carried(header, type, entry_edge, back_edge, base, start, stride, offset, next_value) => {
+        let indexed = mut draft.compute(ssa.Operator.ElementAddress(stride), [base, start])
+        let address = bit_parts.displace(mut draft, indexed, distance: offset)
+        preload_across(mut draft, load, block: header, type, hot_edge: back_edge, hot_value: next_value, cold_edge: entry_edge, address)
       }
     }
   }
