@@ -71,6 +71,7 @@ export async function checkFeatures(check) {
       globalThis.fetch = async request => new Response(await request.arrayBuffer())
       check(await api.upload_test(), 'streaming request body')
     } finally { globalThis.fetch = nativeFetch }
+    check(await api.intl_test(), 'locale operations and UTF-8 segment boundaries')
   } finally {
     lifetime.abort()
     root.remove()
