@@ -683,6 +683,10 @@ Sum types list variants separated by `|`. Variants are qualified in expressions
 fields match by name (`Move(x: column, ..)` renames `x`). Mark recursive
 variants `indirect` to heap-allocate their fields.
 
+A fieldless variant omits parentheses in its declaration, construction, and
+patterns. For `type Signal = Stop | Go`, construct `Signal.Stop` and match
+`Stop`. Empty records keep their parentheses.
+
 Strat has no null. The prelude defines `Option[Value]` (`Some(value)` / `None`)
 and `Result[Value, Error]` (`Ok(value)` / `Err(error)`), whose variants are
 written unqualified. Postfix `?` unwraps `Some`/`Ok` or returns `None`/`Err`
