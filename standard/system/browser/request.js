@@ -25,6 +25,3 @@
       })
     } catch { return invalid }
   }, -3)
-  host.web_http_headers = () => {
-    return active.headers.reduce((size, bytes) => size + bytes.length, 0)
-  }

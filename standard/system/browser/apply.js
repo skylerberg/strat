@@ -1,5 +1,7 @@
   const eventKinds = ['click', 'dblclick', 'input', 'change', 'submit', 'keydown', 'keyup',
-    'focus', 'blur', 'pointerdown', 'pointerup', 'pointermove', 'resize', 'scroll']
+    'focus', 'blur', 'pointerdown', 'pointerup', 'pointermove', 'resize', 'scroll',
+    null, 'dragstart', 'drag', 'dragenter', 'dragleave', 'dragover', 'drop', 'dragend', 'paste', 'copy', 'cut']
+  const namedEvent = eventKinds.indexOf(null)
   function subscribe(state, node, id, index, kind, prevent, stop, passive, capturing, once) {
     const target = kind === 'resize' ? window : node
     function capture(event) {
@@ -7,7 +9,7 @@
       if (stop) event.stopPropagation()
       const modifiers = +event.shiftKey | event.ctrlKey << 1 | event.altKey << 2 | event.metaKey << 3
       const parts = [unsigned(id), unsigned(index)]
-      if (index === eventKinds.length) parts.push(...field(kind))
+      if (index === namedEvent) parts.push(...field(kind))
       const targetId = state.identities.get(event.target)
       if (targetId === undefined) parts.push(unsigned(0))
       else parts.push(unsigned(1), unsigned(targetId))
@@ -18,11 +20,13 @@
       } else if (kind === 'keydown' || kind === 'keyup') {
         parts.push(unsigned(2), ...field(event.key ?? ''), unsigned(modifiers), unsigned(+!!event.repeat), unsigned(+!!event.isComposing))
       } else if (kind === 'click' || kind === 'dblclick' || kind.startsWith('pointer')) {
-        parts.push(unsigned(3), doubles(event.clientX ?? 0, event.clientY ?? 0), unsigned(modifiers), unsigned(event.buttons ?? 0))
+        parts.push(unsigned(3), doubles(event.clientX ?? 0, event.clientY ?? 0), unsigned(modifiers), unsigned(event.buttons ?? 0), unsigned((event.pointerId ?? 0) >>> 0))
       } else if (kind === 'wheel') {
         parts.push(unsigned(4), doubles(event.deltaX, event.deltaY, event.deltaZ), unsigned(event.deltaMode), unsigned(modifiers))
       } else if (kind.startsWith('composition')) {
         parts.push(unsigned(5), ...field(event.data ?? ''))
+      } else if (event.dataTransfer || event.clipboardData) {
+        if (!transferDetail(state, node, event, parts)) return state.queue.stop(overflow)
       } else parts.push(unsigned(0))
       state.queue.push(parts, capture, ['pointermove', 'resize', 'scroll'].includes(kind))
     }
@@ -105,6 +109,11 @@
             const descendant = stack.pop()
             for (const child of descendant.childNodes) stack.push(child)
             for (const key of subscriptions.get(descendant) ?? []) listeners.get(key)()
+            releaseNode(state, descendant)
+            state.drops.delete(descendant)
+            state.drag.delete(descendant)
+            state.clipboard.delete(descendant)
+            state.effects.delete(descendant)
             nodes.delete(state.identities.get(descendant))
           }
           node.remove()
@@ -130,7 +139,7 @@
       }
       if (command === 14) {
         const listener = reader.number(), index = reader.number()
-        const kind = index === eventKinds.length ? reader.text() : eventKinds[index]
+        const kind = index === namedEvent ? reader.text() : eventKinds[index]
         const prevent = reader.flag(), stop = reader.flag(), passive = reader.flag()
         const capturing = reader.flag(), once = reader.flag()
         requireDom(!(registrations.get(listener) ?? listeners.has(listener)))
@@ -212,6 +221,36 @@
           requireDom(node instanceof HTMLDialogElement)
           const value = reader.text()
           operations.push(() => node.close(value))
+          break
+        }
+        case 24: {
+          const start = reader.number(), end = reader.number()
+          requireDom(node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement)
+          operations.push(() => node.setSelectionRange(start, end))
+          break
+        }
+        case 25: {
+          const pointer = reader.number(), acquire = reader.flag()
+          operations.push(() => {
+            if (acquire) node.setPointerCapture(pointer)
+            else node.releasePointerCapture(pointer)
+          })
+          break
+        }
+        case 26:
+        case 28: {
+          const entries = []
+          const count = reader.number()
+          requireDom(count <= 256)
+          for (let i = 0; i < count; i++) entries.push([reader.text(), reader.text()])
+          const table = command === 26 ? state.drag : state.clipboard
+          operations.push(() => table.set(node, entries))
+          break
+        }
+        case 27: {
+          const effect = effects[reader.number()]
+          requireDom(effect)
+          operations.push(() => state.effects.set(node, effect))
           break
         }
         default: requireDom(false)

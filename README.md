@@ -242,8 +242,8 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   created by an unsafe batch.
 - `EventKind.Named` subscribes to any DOM event name. The event includes
   the listener ID and the target node ID when available. Input, keyboard,
-  pointer, wheel and composition events have typed payloads. Other events
-  report `Simple`. Capture and once follow DOM listener semantics.
+  pointer, wheel, composition and data transfer events have typed payloads.
+  Other events report `Simple`. Capture and once follow DOM listener semantics.
   Listener flags take effect during dispatch. Passive listeners cannot
   prevent the default action. `browser.next_event` suspends with JSPI.
   A synchronous host can supply `onEvents` and call an export that drains
@@ -278,6 +278,70 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   are bounded. An incoming overflow closes the connection. On outgoing
   overflow the caller can retry later. Instance teardown closes remaining
   connections.
+
+#### Graphics, media and input
+
+[The browser capabilities](standard/browser.strat) use typed values from
+the modules below. Each call targets a mounted node by ID. The browser
+owns the actual drawing contexts, streams and files. Removing a node or
+unmounting the application releases its resources. Capability providers
+can substitute for the browser in tests.
+
+- [Canvas 2D](standard/browser/canvas.strat) uses `browser.draw` to submit
+  a list of drawing commands in one call. A context keeps its transforms,
+  clipping paths and styles between calls. Use `Save` and `Restore` to
+  scope changes. `measure_text` uses the current font. `canvas_pixels` and
+  `Pixels` exchange RGBA bytes from the top left. `encode_canvas` suspends
+  while the browser encodes PNG, JPEG or WebP. Pass a quality from zero
+  to one and a byte limit. A canvas that contains cross-origin images
+  without permission can report `Denied` on readback.
+- [WebGL](standard/browser/webgl.strat) uses `browser.render_gl` to submit
+  WebGL 1 or 2 commands. Choose one context type per canvas. Assign
+  program, buffer and texture IDs per context. Link shaders before use.
+  Vertex data uses Float32, indices use UInt16, and attribute stride and
+  offsets are bytes. Matrices are column-major. `Failed` gives the
+  zero-based command index and the shader log or WebGL error. Commands
+  before a failure can already have run. Delete resources when no longer
+  needed. After context loss, rebuild them when the browser restores the
+  context. `gl_pixels` reads RGBA from the bottom left. Read the drawing
+  buffer before the browser composites it. Both graphics APIs limit
+  pixel regions to 16,777,216 pixels.
+- [Media](standard/browser/media.strat) uses `browser.play` to start
+  playback, `media_control` to pause, seek and adjust playback, and
+  `playback` to inspect the element. Use `browser.Resources` to set
+  the source. Grant `browser.Capture` separately for microphone and
+  camera input. `start_capture` attaches a stream to an audio or video
+  element. Call `stop_capture` to cancel a pending request or stop its
+  tracks. The browser may still show a permission prompt. A stream that
+  arrives after cancellation is stopped immediately.
+- [Clipboard](standard/browser/transfer.strat) operations accept plain
+  text, HTML and PNG. Grant `read_clipboard` and `write_clipboard`
+  independently. Read limits count bytes. Treat pasted markup and
+  dropped URLs as untrusted input. Clipboard access, playback, capture
+  and `fullscreen` depend on browser support, permissions, secure
+  contexts and user activation. Handle `Denied` and `Unsupported`.
+  Pass `Some(node)` to enter fullscreen and `None` to leave it.
+- For drag and drop, register listeners and set `DragData` on the source
+  and `DropEffect` on the destination. Prevent the default action on
+  `DragOver` and `Drop`. `ClipboardData` sets synchronous copy and cut
+  payloads. The host snapshots the transfer during dispatch. A
+  `Detail.Transfer` includes text, HTML, URI list, MIME types and an
+  optional file ticket. Pass the listener's node and ticket to
+  `selected_files` or `read_file` before the next drop or paste on that
+  node. A stale ticket returns `Closed`. Use `transfer.Source.Input` for
+  a file input. A selection supports up to 256 files. Only `read_file`
+  copies file contents, subject to the caller's byte limit.
+- [ARIA](standard/browser/aria.strat) maps typed roles, relationships and
+  states to commands in an ordinary DOM batch. Prefer native controls
+  and use ARIA to supply missing semantics. The task manager gives its
+  inputs accessible names with `aria.attribute`. Use `aria.matches` for
+  reduced motion, high contrast, forced colors and other preferences,
+  or `browser.matches_media` for a CSS media query. `SetSelection` sets
+  a text selection using UTF-16 offsets. `CapturePointer` takes a
+  pointer ID from the event.
+
+The [browser checks](tools/wasm-check/web.mjs) include examples of a
+Canvas pixel round trip, a shader program, a file drop and media control.
 
 #### Persistent browser state
 

@@ -292,7 +292,7 @@ async function chromium() {
   const platform = servePlatform(server, file('_build/platform'))
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  const browser = spawn(chrome, ['--headless', '--disable-gpu', '--no-first-run',
+  const browser = spawn(chrome, ['--headless', '--use-gl=angle', '--use-angle=swiftshader', '--no-first-run',
     '--user-data-dir=' + file('_build/profile'), 'http://127.0.0.1:' + server.address().port])
   const exited = once(browser, 'exit')
   browser.stderr.on('data', () => {})
