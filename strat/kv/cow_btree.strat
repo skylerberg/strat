@@ -17,12 +17,14 @@ internal type Storage(
   schema: kv.Schema,
   superblock: superblock.Superblock,
   nodes: Map[UInt64, node.Node],
-  chunks: Map[UInt64, Chunk],
+  chunks: Chunks,
   fresh: Set[UInt64],
   reusable: List[UInt64],
   released: List[UInt64],
   has_changes: Bool,
 )
+
+type Chunks(pages: Map[UInt64, Chunk], seen: List[UInt8])
 
 type Chunk(next: UInt64, bytes: List[UInt8])
 
@@ -47,7 +49,7 @@ public fn CowBTreeKv.open(schema: own kv.Schema, access: kv.Access) -> Result[Co
         own schema,
         superblock: own latest,
         nodes: [:],
-        chunks: [:],
+        chunks: Chunks(pages: [:], seen: []),
         fresh: [],
         reusable: [],
         released: [],
@@ -90,30 +92,11 @@ fn too_deep() -> kv.Error {
   page_store.corrupt("the tree is deeper than ${maximum_depth} levels")
 }
 
-fn read_payload[Payload: Storable](
-  page: UInt64,
-  decode: fn(List[UInt8]) -> Option[Payload],
-) -> Result[Payload, kv.Error]
-  can page_store.PageStore
-{
-  let bytes = page_store.read_page(page)?
-  match own decode(page_store.unseal(page, bytes)?) {
-    Some(payload) => Ok(own payload)
-    None => Err(page_store.corrupt("page ${page} has another kind than its referrer expects"))
-  }
-}
-
 fn Chunk.encode(self) -> binary.Encoder {
   var encoder = page_store.page_encoder()
   mut encoder.uint64(self.next, order: binary.ByteOrder.LittleEndian)
   mut encoder.bytes(self.bytes)
   own encoder
-}
-
-fn decode_chunk(payload: List[UInt8]) -> Option[Chunk] {
-  var decoder = binary.Decoder.new(payload)
-  let next = mut decoder.uint64(order: binary.ByteOrder.LittleEndian).ok()?
-  Some(Chunk(next, bytes: copy decoder.remaining()))
 }
 
 fn FreeList.encode(self) -> binary.Encoder {
@@ -140,8 +123,18 @@ fn decode_free_list(payload: List[UInt8]) -> Option[FreeList] {
   Some(FreeList(next, own pages))
 }
 
+fn admit_chunk(history: mut List[UInt8], page: UInt64, page_count: UInt64) -> Bool {
+  if page_count <= maximum_cached_pages { return true }
+  if history.is_empty() { history = List.filled(0, count: maximum_cached_pages) }
+  let index = (page / 8) % history.length()
+  let mask: UInt8 = 1 << (page % 8)
+  let seen = (history[index] & mask) != 0
+  history[index] = history[index] | mask
+  seen
+}
+
 fn visit_chunks(
-  chunks: mut Map[UInt64, Chunk],
+  chunks: mut Chunks,
   page_count: UInt64,
   first: UInt64,
   length: UInt64,
@@ -160,27 +153,27 @@ fn visit_chunks(
     if page < 2 || page >= page_count {
       return Err(page_store.corrupt("overflow page ${page} is outside the database"))
     }
-    let loaded: Option[Chunk] = if chunks.contains(page) {
-      None
-    } else {
-      Some(read_payload(page, decode_chunk)?)
-    }
-    let chunk = match loaded {
-      Some(chunk) => chunk
-      None => match chunks.get(page) {
-        Some(chunk) => chunk
-        None => return Err(missing_node(page))
+    let cached = chunks.pages.get(page)
+    var block: List[UInt8] = []
+    let (next, bytes) = match cached {
+      Some(chunk) => (chunk.next, chunk.bytes)
+      None => {
+        block = page_store.read_page(page)?
+        var decoder = binary.Decoder.new(page_store.unseal(page, block)?)
+        let Ok(successor) = mut decoder.uint64(order: binary.ByteOrder.LittleEndian) else {
+          return Err(page_store.corrupt("overflow page ${page} has no successor field"))
+        }
+        (successor, decoder.remaining())
       }
     }
     let expected = if remaining < overflow_capacity { remaining } else { overflow_capacity }
-    if chunk.bytes.length() != expected || (chunk.next == 0) != (expected == remaining) {
-      return Err(page_store.corrupt("page ${page} holds ${chunk.bytes.length()} of ${remaining} remaining bytes"))
+    if bytes.length() != expected || (next == 0) != (expected == remaining) {
+      return Err(page_store.corrupt("page ${page} holds ${bytes.length()} of ${remaining} remaining bytes"))
     }
-    visit(page, chunk.bytes)
-    remaining -= chunk.bytes.length()
-    let next = chunk.next
-    if chunks.length() < maximum_cached_pages && own loaded is Some(decoded) {
-      mut chunks.insert(page, value: own decoded)
+    visit(page, bytes)
+    remaining -= bytes.length()
+    if cached is None && chunks.pages.length() < maximum_cached_pages && admit_chunk(mut chunks.seen, page, page_count) {
+      mut chunks.pages.insert(page, value: Chunk(next, bytes: copy bytes))
     }
     page = next
   }
@@ -188,7 +181,7 @@ fn visit_chunks(
 }
 
 fn read_overflow(
-  chunks: mut Map[UInt64, Chunk],
+  chunks: mut Chunks,
   page_count: UInt64,
   first: UInt64,
   length: UInt64,
@@ -252,7 +245,10 @@ fn Storage.allocate(mut self) -> Result[UInt64, kv.Error]
     if head < 2 || head >= self.superblock.page_count || self.released.contains(head) {
       return Err(page_store.corrupt("invalid free list page ${head}"))
     }
-    let free_list = read_payload(head, decode_free_list)?
+    let bytes = page_store.read_page(head)?
+    let Some(free_list) = own decode_free_list(page_store.unseal(head, bytes)?) else {
+      return Err(page_store.corrupt("invalid free list on page ${head}"))
+    }
     if free_list.next == head || free_list.pages.contains(head) {
       return Err(page_store.corrupt("free list page ${head} refers to itself"))
     }
@@ -270,7 +266,7 @@ fn Storage.reserve_page(mut self) -> Result[UInt64, kv.Error] {
   if page < 2 || page >= self.superblock.page_count {
     return Err(page_store.corrupt("the free list holds page ${page} of ${self.superblock.page_count}"))
   }
-  if self.fresh.contains(page) || self.nodes.contains(page) || self.chunks.contains(page)
+  if self.fresh.contains(page) || self.nodes.contains(page) || self.chunks.pages.contains(page)
     || page == self.superblock.free_list || self.superblock.roots.any(fn(root) { root.page == page })
   {
     return Err(page_store.corrupt("the free list contains live page ${page}"))
@@ -280,7 +276,7 @@ fn Storage.reserve_page(mut self) -> Result[UInt64, kv.Error] {
 
 fn Storage.release(mut self, page: UInt64) {
   mut self.nodes.remove(page)
-  mut self.chunks.remove(page)
+  mut self.chunks.pages.remove(page)
   if self.fresh.contains(page) {
     mut self.fresh.remove(page)
     mut self.reusable.push(page)
@@ -324,7 +320,7 @@ fn Storage.make_value(mut self, value: List[UInt8]) -> Result[node.Value, kv.Err
     let partial = end % overflow_capacity
     let start = end - (if partial == 0 { overflow_capacity } else { partial })
     let page = mut self.allocate()?
-    mut self.chunks.insert(page, value: Chunk(next, bytes: copy value[start..end]))
+    mut self.chunks.pages.insert(page, value: Chunk(next, bytes: copy value[start..end]))
     next = page
     end = start
   }
@@ -667,7 +663,8 @@ fn Storage.begin(mut self, mode: page_store.LockMode) -> Result[Unit, kv.Error]
 
 fn Storage.clear_cache(mut self) {
   mut self.nodes.clear()
-  mut self.chunks.clear()
+  mut self.chunks.pages.clear()
+  mut self.chunks.seen.clear()
 }
 
 fn Storage.finish(mut self)
@@ -677,7 +674,7 @@ fn Storage.finish(mut self)
   mut self.reusable.clear()
   mut self.released.clear()
   self.has_changes = false
-  if self.nodes.length() > maximum_cached_pages || self.chunks.length() > maximum_cached_pages {
+  if self.nodes.length() > maximum_cached_pages || self.chunks.pages.length() > maximum_cached_pages {
     mut self.clear_cache()
   }
   page_store.unlock()
@@ -736,7 +733,7 @@ fn Storage.commit(mut self) -> Result[Unit, kv.Error]
     if mut self.nodes.get_mut(page) is Some(changed) {
       mut changed.seal()
       page_store.write_page(page, bytes: changed.bytes)?
-    } else if self.chunks.get(page) is Some(chunk) {
+    } else if self.chunks.pages.get(page) is Some(chunk) {
       page_store.write_page(page, bytes: page_store.seal(chunk.encode())?)?
     } else {
       return Err(missing_node(page))
