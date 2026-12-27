@@ -21,6 +21,7 @@ public capability fn resolve(path: Path) -> Result[Path, SystemError]
 public capability fn write(file: Path, contents: List[UInt8]) -> Result[Unit, SystemError]
 public capability fn write_text(file: Path, contents: String) -> Result[Unit, SystemError]
 public capability fn open_write(file: Path, mode: WriteMode) -> Result[File, SystemError]
+internal capability fn clone_handle(source: File, destination: Path) -> Result[Unit, SystemError]
 public capability fn create_directory(directory: Path) -> Result[Unit, SystemError]
 public capability fn remove(path: Path) -> Result[Unit, SystemError]
 public capability fn rename(from: Path, to: Path) -> Result[Unit, SystemError]
@@ -35,6 +36,7 @@ public capability Write =
   write,
   write_text,
   open_write,
+  clone_handle,
   create_directory,
   remove,
   rename,
@@ -707,6 +709,13 @@ public fn FileReader.close(own self) -> Result[Unit, SystemError]
   own self.file.close()
 }
 
+public fn FileReader.into_file(own self) -> File
+  cost time O(1)
+  cost allocations == 0
+{
+  own self.file
+}
+
 public fn FileReader.read(mut self, buffer: mut List[UInt8], limit: UInt64) -> Result[UInt64, SystemError]
   can streams.Handles
 {
@@ -745,6 +754,8 @@ public fn FileReader.seek(mut self, to: streams.Position) -> Result[UInt64, Syst
   }
 }
 
+public type LockMode = Shared | Exclusive
+
 public opaque type File(handle: streams.Handle)
 
 internal fn File.opened(simulated_handle: UInt64) -> File {
@@ -773,6 +784,33 @@ public fn File.synchronize(mut self) -> Result[Unit, SystemError]
   can streams.Handles
 {
   streams.synchronize(self.handle)
+}
+
+public fn File.lock(mut self, mode: LockMode, timeout: Duration) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  streams.lock(self.handle, mode: mode, timeout: timeout)
+}
+
+public fn File.unlock(mut self)
+  can streams.Handles
+{
+  streams.unlock(self.handle)
+}
+
+public fn File.clone_to(self, destination: Path) -> Result[Unit, SystemError]
+  can Write
+{
+  clone_handle(self, destination)
+}
+
+public fn clone(source: Path, destination: Path) -> Result[Unit, SystemError]
+  can Read, Write, streams.Handles
+{
+  let file = own open_read(source)?.into_file()
+  let outcome = file.clone_to(destination)
+  let _ = own file.close()
+  outcome
 }
 
 public fn File.metadata(self) -> Result[Metadata, SystemError]
@@ -1435,6 +1473,13 @@ capability fn FilesWithin.write_text(self, file: Path, contents: String) -> Resu
   write_text(self.destination(file)?, contents: contents)
 }
 
+capability fn FilesWithin.clone_handle(self, source: File, destination: Path) -> Result[Unit, SystemError]
+  implements clone_handle
+  can Read, Write
+{
+  clone_handle(source, destination: self.entry(destination)?)
+}
+
 capability fn FilesWithin.open_write(self, file: Path, mode: WriteMode) -> Result[File, SystemError]
   implements open_write
   can Read, Write
@@ -1509,6 +1554,12 @@ capability fn ReadOnlyFiles.write_text(self, file: Path, contents: String) -> Re
   Err(SystemError.PermissionDenied)
 }
 
+capability fn ReadOnlyFiles.clone_handle(self, source: File, destination: Path) -> Result[Unit, SystemError]
+  implements clone_handle
+{
+  Err(SystemError.PermissionDenied)
+}
+
 capability fn ReadOnlyFiles.open_write(self, file: Path, mode: WriteMode) -> Result[File, SystemError]
   implements open_write
 {
@@ -1569,7 +1620,9 @@ fn Inode.record_write(mut self, now: Instant) {
   self.changed = now
 }
 
-type OpenFile(handle: UInt64, inode: UInt64, position: UInt64, readable: Bool, writable: Bool, appending: Bool)
+type OpenFile(
+  handle: UInt64, inode: UInt64, position: UInt64, readable: Bool, writable: Bool, appending: Bool, lock: Option[LockMode],
+)
 
 type Located(path: Path, inode: Option[UInt64])
 
@@ -1643,6 +1696,10 @@ public fn MemoryFiles.contents(self, file: Path) -> Option[List[UInt8]] {
     Ok(bytes) => Some(own bytes)
     Err(_) => None
   }
+}
+
+public fn MemoryFiles.bytes(self, file: Path) -> Option[List[UInt8]] {
+  self.contents(file)
 }
 
 public fn MemoryFiles.text(self, file: Path) -> Option[String] {
@@ -1954,6 +2011,7 @@ internal fn MemoryFiles.add_open_file(mut self, inode: UInt64, readable: Bool, w
       readable: readable,
       writable: writable,
       appending: appending,
+      lock: None,
     ),
   )
   self.handles_made
@@ -2411,6 +2469,54 @@ capability fn MemoryFiles.synchronize(mut self, handle: streams.Handle) -> Resul
     Some(_) => Ok(Unit)
     None => Err(SystemError.Closed)
   }
+}
+
+capability fn MemoryFiles.lock(
+  mut self,
+  handle: streams.Handle,
+  mode: LockMode,
+  timeout: Duration,
+) -> Result[Unit, SystemError]
+  implements streams.lock
+{
+  let Some(index) = self.open_file_index(handle) else { return Err(SystemError.Closed) }
+  let inode = self.open_files[index].inode
+  for (other, file) in self.open_files.enumerate() {
+    if other != index && file.inode == inode && file.lock is Some(held) && (held is Exclusive || mode is Exclusive) {
+      return Err(SystemError.TimedOut)
+    }
+  }
+  self.open_files[index].lock = Some(mode)
+  Ok(Unit)
+}
+
+capability fn MemoryFiles.unlock(mut self, handle: streams.Handle)
+  implements streams.unlock
+{
+  if self.open_file_index(handle) is Some(index) {
+    self.open_files[index].lock = None
+  }
+}
+
+capability fn MemoryFiles.clone_handle(mut self, source: File, destination: Path) -> Result[Unit, SystemError]
+  implements clone_handle
+{
+  let Some(index) = self.open_file_index(source.handle) else { return Err(SystemError.Closed) }
+  if !self.open_files[index].readable { return Err(SystemError.InvalidInput) }
+  let located = self.locate(destination, follow_last: false)?
+  if located.inode is Some(_) { return Err(SystemError.AlreadyExists) }
+  let inode = self.open_files[index].inode
+  let contents = match self.inodes.get(inode) {
+    Some(entry) => match entry.kind {
+      Bytes(bytes) => copy bytes
+      Directory => return Err(SystemError.IsADirectory)
+      Link(_) => return Err(SystemError.InvalidInput)
+    }
+    None => return Err(SystemError.Closed)
+  }
+  let cloned = mut self.add_inode(InodeKind.Bytes(contents: own contents), permissions: Permissions.from_mode(0o644))
+  mut self.add_name(own located.path, cloned)
+  Ok(Unit)
 }
 
 capability fn MemoryFiles.metadata_handle(mut self, handle: streams.Handle) -> Result[Metadata, SystemError]

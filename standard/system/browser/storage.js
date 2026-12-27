@@ -1,13 +1,11 @@
   function storage(operation) {
     return (address, length) => {
-      const namespace = platform.storageNamespace
-      if (!namespace) return unavailable
-      const prefix = 'strat:' + namespace.length + ':' + namespace + ':'
+      if (!storagePrefix) return unavailable
       try {
         const reader = input(address, length)
         const area = reader.flag() ? globalThis.sessionStorage : globalThis.localStorage
         if (!area) return unsupported
-        return operation(area, prefix, reader)
+        return operation(area, storagePrefix, reader)
       } catch (error) {
         return error.name === 'QuotaExceededError' ? -10 : unavailable
       }
