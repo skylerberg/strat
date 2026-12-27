@@ -11,26 +11,20 @@ use backend.ssa.timeline
 use standard.ordering
 use support.tables
 
-type CopyTarget =
+type Target =
   | Slot(slot: tables.Id[ssa.Slot])
   | Result(address: tables.Id[ssa.Node])
 
-type WholeCopy(target: CopyTarget, source: tables.Id[ssa.Slot])
+type WholeCopy(target: Target, source: tables.Id[ssa.Slot])
 
 fn result_bytes(described: signature.Signature) -> Option[UInt64] {
   if !described.has_indirect_result() { return None }
   var largest: Option[UInt64] = None
-  for effect in described.effects() {
-    if effect.access is Write | Create
-      && effect.place.root == signature.Root.Parameter(0)
-      && effect.place.extent is Exact
-      && effect.place.path.length() == 1
-      && effect.place.path[0] is Bytes(offset: 0, length)
+  for (place, access) in described.effects() {
+    if access is Write | Create && place.root is Parameter(0) && place.extent is Exact
+      && place.path.length() == 1 && place.path[0] is Bytes(offset: 0, length)
     {
-      largest = Some(match largest {
-        Some(previous) => ordering.max(previous, length)
-        None => length
-      })
+      largest = Some(ordering.max(largest.unwrap_or(0), length))
     }
   }
   largest
@@ -50,15 +44,12 @@ fn find_whole_copy(function: ssa.Function, effect: tables.Id[ssa.Node], indirect
   if !(operator is Copy) || operands.length() != 3 { return None }
   let bytes = operators.constant_operand(function.nodes(), operands, position: 2)?
   let source = find_whole_slot(function, operands[1], bytes)?
-  if find_whole_slot(function, operands[0], bytes) is Some(target) {
-    return if target == source { None } else { Some(WholeCopy(target: CopyTarget.Slot(target), source)) }
-  }
   let destination = operands[0]
-  if indirect_bytes == Some(bytes) && function.nodes().has(destination) && function.nodes().at(destination).operator is ResultAddress {
-    Some(WholeCopy(target: CopyTarget.Result(destination), source))
-  } else {
-    None
+  if find_whole_slot(function, destination, bytes) is Some(target) {
+    return if target == source { None } else { Some(WholeCopy(target: Target.Slot(target), source)) }
   }
+  let is_result = indirect_bytes == Some(bytes) && function.nodes().has(destination) && function.nodes().at(destination).operator is ResultAddress
+  if is_result { Some(WholeCopy(target: Target.Result(destination), source)) } else { None }
 }
 
 fn is_private(exposures: exposure.Exposures, slot: tables.Id[ssa.Slot]) -> Bool
@@ -72,9 +63,7 @@ fn is_result_private(function: ssa.Function, exposures: exposure.Exposures) -> B
 {
   for position in 0..function.nodes().length() {
     let node = function.nodes().key(position)
-    if function.nodes().at(node).operator is ResultAddress && exposures.of_addresses.at(node) is Known {
-      return false
-    }
+    if function.nodes().at(node).operator is ResultAddress && exposures.of_addresses.at(node) is Known { return false }
   }
   true
 }
@@ -91,15 +80,6 @@ fn list_copies(function: ssa.Function, indirect_bytes: Option[UInt64]) -> List[W
 
 type ResultAccess = Untouched | Use | Overwrite
 
-fn is_whole_result_write(operator: ssa.Operator, access: memory.Access, bytes: UInt64) -> Bool {
-  operator is Store(_) | Copy
-    && access.kind is Write
-    && access.area is Bytes(address, count)
-    && address.offset == 0
-    && address.element is None
-    && count >= bytes
-}
-
 fn accesses_result_operand(function: ssa.Function, operands: List[tables.Id[ssa.Node]]) -> Bool {
   let result_object = memory.Root.ResultMemory.whole()
   operands.any(fn(operand) { function.nodes().has(operand) && function.describe_address(operand).object == result_object })
@@ -110,77 +90,44 @@ fn classify_result_effect(function: ssa.Function, effect: tables.Id[ssa.Node], b
 {
   let (operator, operands) = function.node(effect)
   if operator is Begin(_) | End(_) { return ResultAccess.Untouched }
-  let result_object = memory.Root.ResultMemory.whole()
   if operator is Call(..) && accesses_result_operand(function, operands) { return ResultAccess.Use }
-  let accesses = memory.list_accesses(function, effect)
-  var touches = false
-  var overwrites = true
-  for access in accesses {
-    if access.area.object() != result_object { continue }
-    touches = true
-    if !is_whole_result_write(operator, access, bytes) { overwrites = false }
+  var result = ResultAccess.Untouched
+  for (kind, area) in memory.list_accesses(function, effect) {
+    if area.object() != memory.Root.ResultMemory.whole() { continue }
+    let is_whole = operator is Store(_) | Copy && kind is Write
+      && area is Bytes(address, count) && address.offset == 0 && address.element is None && count >= bytes
+    if !is_whole { return ResultAccess.Use }
+    result = ResultAccess.Overwrite
   }
-  if !touches { ResultAccess.Untouched } else if overwrites { ResultAccess.Overwrite } else { ResultAccess.Use }
+  result
 }
 
-fn append_time(segments: mut List[timeline.Segment], time: UInt64)
-  requires forall i in 1..segments.length() => segments[i - 1].last < segments[i].first
-  requires segments.length() > 0 ==> segments[segments.length() - 1].last < time
-  ensures forall i in 1..segments.length() => segments[i - 1].last < segments[i].first
-  ensures segments.length() > 0 && segments[segments.length() - 1].last == time
-{
-  let count = segments.length()
-  if count > 0 {
-    let (first, last) = segments[count - 1]
-    if last + 1 == time {
-      segments[count - 1] = timeline.Segment(first, last: time)
-      return
-    }
-  }
-  mut segments.push(timeline.Segment(first: time, last: time))
+fn has_live_successor(block: ssa.Block, live_in: List[Option[Bool]]) -> Bool {
+  block.exit.edges.any(fn(edge) { live_in.get(edge.target.index) == Some(Some(true)) })
 }
 
 fn find_result_lifetime(function: ssa.Function, points: timeline.Timeline, bytes: UInt64) -> timeline.Lifetime
   requires points.numbers_effects_of(function)
 {
   let block_count = function.blocks().length()
-  var live_in: List[Bool] = List.filled(false, count: block_count)
-  var killed: List[Bool] = List.filled(false, count: block_count)
-  for index in 0..block_count
-    invariant live_in.length() == block_count && killed.length() == block_count
-  {
+  var live_in: List[Option[Bool]] = List.generate(block_count, fn(index) {
     let block = function.block(function.blocks().key(index))
-    var used = block.exit.kind is Return
-    var cleared = false
-    for offset in 0..block.effects.length() {
-      let position = block.effects.length() - 1 - offset
-      match classify_result_effect(function, block.effects[position], bytes) {
-        Overwrite => {
-          used = false
-          cleared = true
-        }
-        Use => {
-          used = true
-          cleared = false
-        }
-        Untouched => {}
-      }
+    for position in 0..block.effects.length() {
+      let access = classify_result_effect(function, block.effects[position], bytes)
+      if !(access is Untouched) { return Some(access is Use) }
     }
-    live_in[index] = used
-    killed[index] = cleared
-  }
+    if block.exit.kind is Return { Some(true) } else { None }
+  })
   for _ in 0..block_count
-    invariant live_in.length() == block_count && killed.length() == block_count
+    invariant live_in.length() == block_count
   {
     var changed = false
     for offset in 0..block_count
-      invariant live_in.length() == block_count && killed.length() == block_count
+      invariant live_in.length() == block_count
     {
       let index = block_count - 1 - offset
-      if live_in[index] || killed[index] { continue }
-      let block = function.block(function.blocks().key(index))
-      if block.exit.edges.any(fn(edge) { edge.target.index < block_count && live_in[edge.target.index] }) {
-        live_in[index] = true
+      if live_in[index] is None && has_live_successor(function.block(function.blocks().key(index)), live_in) {
+        live_in[index] = Some(true)
         changed = true
       }
     }
@@ -192,31 +139,34 @@ fn find_result_lifetime(function: ssa.Function, points: timeline.Timeline, bytes
     invariant index < block_count && segments.length() > 0 ==> segments[segments.length() - 1].last < points.starts[index]
   {
     let block = function.block(function.blocks().key(index))
-    var live = block.exit.kind is Return
-      || block.exit.edges.any(fn(edge) { edge.target.index < block_count && live_in[edge.target.index] })
+    var live = block.exit.kind is Return || has_live_successor(block, live_in)
     var live_at: List[Bool] = List.filled(false, count: block.effects.length())
     for offset in 0..block.effects.length()
       invariant live_at.length() == block.effects.length()
     {
       let position = block.effects.length() - 1 - offset
-      match classify_result_effect(function, block.effects[position], bytes) {
-        Overwrite => { live = false }
-        Use => { live = true }
-        Untouched => {}
-      }
+      let access = classify_result_effect(function, block.effects[position], bytes)
+      if !(access is Untouched) { live = access is Use }
       live_at[position] = live
     }
     for position in 0..block.effects.length()
       invariant forall i in 1..segments.length() => segments[i - 1].last < segments[i].first
       invariant segments.length() > 0 ==> segments[segments.length() - 1].last < points.starts[index] + position + 1
     {
-      if live_at[position] { append_time(mut segments, points.starts[index] + position + 1) }
+      if !live_at[position] { continue }
+      let time = points.starts[index] + position + 1
+      let count = segments.length()
+      if count > 0 && segments[count - 1].last + 1 == time {
+        segments[count - 1] = timeline.Segment(first: segments[count - 1].first, last: time)
+      } else {
+        mut segments.push(timeline.Segment(first: time, last: time))
+      }
     }
   }
   timeline.Lifetime(own segments)
 }
 
-type Write(time: UInt64, copied: Option[WholeCopy])
+type Write(time: UInt64, copied_from: Option[tables.Id[ssa.Slot]])
 
 type SlotClass(members: List[tables.Id[ssa.Slot]], writes: List[Write], lifetime: timeline.Lifetime)
 
@@ -230,9 +180,9 @@ fn SlotClass.count_events(self) -> UInt64
 }
 
 fn SlotClass.disturbs(self, other: SlotClass) -> Bool {
-  self.writes.any(fn(write) {
-    let keeps_contents = write.copied is Some((source, ..)) && (self.members.contains(source) || other.members.contains(source))
-    !keeps_contents && other.lifetime.contains(write.time)
+  self.writes.any(fn((time, copied_from)) {
+    let keeps_contents = copied_from is Some(source) && (self.members.contains(source) || other.members.contains(source))
+    !keeps_contents && other.lifetime.contains(time)
   })
 }
 
@@ -242,12 +192,8 @@ fn SlotClass.can_join(self, other: SlotClass) -> Bool
   self.count_events() + other.count_events() <= most_events_of_class && !self.disturbs(other) && !other.disturbs(self)
 }
 
-type Leader =
-  | Slot(slot: tables.Id[ssa.Slot])
-  | Result(address: tables.Id[ssa.Node])
-
 type SlotClasses(
-  leaders: tables.Table[ssa.Slot, Leader], classes: tables.Table[ssa.Slot, SlotClass], result_class: Option[SlotClass],
+  leaders: tables.Table[ssa.Slot, Target], classes: tables.Table[ssa.Slot, SlotClass], result_class: Option[SlotClass],
 )
 
 fn classify_alone(
@@ -256,15 +202,10 @@ fn classify_alone(
 ) -> SlotClasses
   requires points.numbers_effects_of(function)
 {
-  let slot_count = by_slot.length()
-  let leaders: List[Leader] = List.generate(slot_count, fn(index) { Leader.Slot(tables.Id(index)) })
   var classes: tables.Table[ssa.Slot, SlotClass] = tables.Table.from(by_slot.enumerate().map(fn((index, lifetime)) {
     SlotClass(members: [tables.Id(index)], writes: [], lifetime: copy lifetime)
   }))
-  var result_class = match own result_lifetime {
-    Some(lifetime) => Some(SlotClass(members: [], writes: [], own lifetime))
-    None => None
-  }
+  var result_class = if own result_lifetime is Some(lifetime) { Some(SlotClass(members: [], writes: [], own lifetime)) } else { None }
   let result_object = memory.Root.ResultMemory.whole()
   for index in 0..function.blocks().length() {
     let effects = function.block(function.blocks().key(index)).effects
@@ -273,43 +214,39 @@ fn classify_alone(
       let (operator, operands) = function.node(effect)
       if operator is Begin(_) | End(_) { continue }
       let time = points.starts[index] + position + 1
-      let copied = find_whole_copy(function, effect, indirect_bytes)
+      let copied_from = if find_whole_copy(function, effect, indirect_bytes) is Some((source, ..)) { Some(source) } else { None }
       var wrote_result = false
       for (kind, area) in memory.list_accesses(function, effect) {
         if kind is Read { continue }
         if area.object().slot() is Some(slot) && classes.has(slot) {
           let written = mut classes.at_mut(slot)
-          mut written.writes.push(Write(time, copied))
+          mut written.writes.push(Write(time, copied_from))
         } else if area.object() == result_object && mut result_class is Some(written) {
-          mut written.writes.push(Write(time, copied))
+          mut written.writes.push(Write(time, copied_from))
           wrote_result = true
         }
       }
       if !wrote_result && operator is Call(..) && accesses_result_operand(function, operands) && mut result_class is Some(written) {
-        mut written.writes.push(Write(time, copied: None))
+        mut written.writes.push(Write(time, copied_from: None))
       }
     }
   }
-  SlotClasses(leaders: tables.Table.from(own leaders), own classes, own result_class)
+  SlotClasses(
+    leaders: tables.Table.from(List.generate(by_slot.length(), fn(index) { Target.Slot(tables.Id(index)) })),
+    own classes, own result_class,
+  )
 }
 
-fn SlotClasses.leader_of(self, slot: tables.Id[ssa.Slot]) -> Leader
+fn SlotClasses.leader_of(self, slot: tables.Id[ssa.Slot]) -> Target
   cost allocations == 0
 {
-  if self.leaders.has(slot) { self.leaders.at(slot) } else { Leader.Slot(slot) }
+  if self.leaders.has(slot) { self.leaders.at(slot) } else { Target.Slot(slot) }
 }
 
-fn SlotClasses.class_of(self, leader: Leader) -> Option[SlotClass] {
+fn SlotClasses.class_of(self, leader: Target) -> Option[SlotClass] {
   match leader {
     Slot(slot) => if self.classes.has(slot) { Some(copy self.classes.at(slot)) } else { None }
     Result(_) => copy self.result_class
-  }
-}
-
-fn SlotClasses.set_class(mut self, leader: Leader, updated: own SlotClass) {
-  match leader {
-    Slot(slot) => if self.classes.has(slot) { mut self.classes.set(slot, own updated) }
-    Result(_) => { self.result_class = Some(own updated) }
   }
 }
 
@@ -319,9 +256,9 @@ fn SlotClasses.join(mut self, copied: WholeCopy)
   let source_leader = self.leader_of(copied.source)
   let target_leader = match copied.target {
     Slot(slot) => self.leader_of(slot)
-    Result(address) => Leader.Result(address)
+    Result(_) => copied.target
   }
-  if source_leader == target_leader { return }
+  if source_leader == target_leader || (source_leader is Result(_) && target_leader is Result(_)) { return }
   let (host, guest) = if target_leader is Result(_) { (target_leader, source_leader) } else { (source_leader, target_leader) }
   let Some(one) = self.class_of(host) else { return }
   let Some(other) = self.class_of(guest) else { return }
@@ -331,26 +268,18 @@ fn SlotClasses.join(mut self, copied: WholeCopy)
   let joined = lifetime.join(other.lifetime)
   mut members.append_items(other.members)
   mut writes.append_items(other.writes)
-  mut self.set_class(host, SlotClass(own members, own writes, lifetime: own joined))
-}
-
-fn SlotClasses.members_with(self, slot: tables.Id[ssa.Slot]) -> List[tables.Id[ssa.Slot]] {
-  match self.leader_of(slot) {
-    Slot(leader) if self.classes.has(leader) => copy self.classes.at(leader).members
-    Result(_) if self.result_class is Some(joined) => copy joined.members
-    _ => [slot]
+  let updated = SlotClass(own members, own writes, lifetime: own joined)
+  match host {
+    Slot(slot) => if self.classes.has(slot) { mut self.classes.set(slot, own updated) }
+    Result(_) => { self.result_class = Some(own updated) }
   }
 }
 
 fn SlotClasses.joins_any(self) -> Bool {
   for (index, leader) in self.leaders.entries().enumerate() {
-    if leader != Leader.Slot(tables.Id(index)) { return true }
+    if leader != Target.Slot(tables.Id(index)) { return true }
   }
   false
-}
-
-fn is_another_needed(by_slot: List[timeline.Lifetime], members: List[tables.Id[ssa.Slot]], slot: tables.Id[ssa.Slot], time: UInt64) -> Bool {
-  members.any(fn(member) { member != slot && by_slot.get(member.index) is Some(lifetime) && lifetime.contains(time) })
 }
 
 fn SlotClasses.list_superfluous_bounds(
@@ -363,15 +292,19 @@ fn SlotClasses.list_superfluous_bounds(
     let effects = function.block(function.blocks().key(index)).effects
     for position in 0..effects.length() {
       let effect = effects[position]
-      match function.node(effect).operator {
-        Begin(slot) if self.leader_of(slot) is Slot(_)
-          && is_another_needed(by_slot, self.members_with(slot), slot, time: points.starts[index] + position + 1) =>
-        {
-          mut removed.insert(effect)
-        }
-        End(slot) if self.leader_of(slot) is Slot(_) && self.members_with(slot).length() > 1 => { mut removed.insert(effect) }
-        _ => {}
+      let operator = function.node(effect).operator
+      let Begin(slot) | End(slot) = operator else { continue }
+      let Slot(leader) = self.leader_of(slot) else { continue }
+      if !self.classes.has(leader) { continue }
+      let members = self.classes.at(leader).members
+      let is_superfluous = if operator is End(_) {
+        members.length() > 1
+      } else {
+        members.any(fn(member) {
+          member != slot && by_slot.get(member.index) is Some(lifetime) && lifetime.contains(points.starts[index] + position + 1)
+        })
       }
+      if is_superfluous { mut removed.insert(effect) }
     }
   }
   own removed
@@ -381,17 +314,12 @@ fn SlotClasses.list_moves(self, function: ssa.Function) -> Option[moved_objects.
   var moves = moved_objects.Moves.none()
   for (index, leader) in self.leaders.entries().enumerate() {
     let slot: tables.Id[ssa.Slot] = tables.Id(index)
-    match leader {
-      Slot(target) if target != slot => {
-        if !(mut moves.add_to_slot(memory.Root.Slot(slot), target)) { return None }
-      }
-      Result(address) => {
-        if !function.nodes().has(address) || !(mut moves.add_within(function, memory.Root.Slot(slot), outliving: address)) {
-          return None
-        }
-      }
-      Slot(_) => {}
+    let added = match leader {
+      Slot(target) if target != slot => mut moves.add_to_slot(memory.Root.Slot(slot), target)
+      Result(address) => function.nodes().has(address) && mut moves.add_within(function, memory.Root.Slot(slot), outliving: address)
+      Slot(_) => true
     }
+    if !added { return None }
   }
   Some(own moves)
 }
@@ -424,8 +352,7 @@ public fn join_slots(function: own ssa.Function) -> Result[drafts.Edited, checki
   let points = timeline.Timeline.of(function)
   if points.length() == 0 { return Ok(drafts.Edited.Unchanged(own function)) }
   let by_slot = slot_lifetimes.find_slot_lifetimes(function, exposures.of_slots, points)
-  let has_result_copy = copies.any(fn((target, ..)) { target is Result(_) })
-  let result_lifetime = if has_result_copy && indirect_bytes is Some(bytes) {
+  let result_lifetime = if indirect_bytes is Some(bytes) && copies.any(fn((target, ..)) { target is Result(_) }) {
     Some(find_result_lifetime(function, points, bytes))
   } else {
     None
