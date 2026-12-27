@@ -166,14 +166,16 @@ fn OwnershipResult.compare(mut self, first: Access, second: Access, schedule: ke
 
 fn OwnershipResult.activate(
   mut self, flow: kernel.Flow, loans: kernel.Active, operation: kernel.Operation, origin: core.Origin,
-  simultaneous: mut List[Access], accesses: mut Option[List[Access]],
-) {
+  analysis: moves.Analysis, initialized: moves.State, simultaneous: mut List[Access], accesses: mut Option[List[Access]],
+) can panic {
   let effects = operation.activate(flow,
     check: fn(decision) modifies self {
       if mut self.conflict(decision) { mut self.reject(diagnostic.OwnershipCode.ConflictingLoan, origin) }
     },
     access: fn(request) modifies self {
-      let _ = mut self.admit(flow, loans, request, origin, kernel.Availability.Initialized, None)
+      let missing = if find_fixed_path(request.address.place) is Some(path) { analysis.find_possibly_empty(initialized, path) } else { None }
+      if missing is Some(previous) { mut self.unavailable(origin, previous) }
+      else { let _ = mut self.admit(flow, loans, request, origin, kernel.Availability.Initialized, None) }
     },
   )
   for effect in own effects {
@@ -185,17 +187,17 @@ fn OwnershipResult.activate(
 
 fn OwnershipResult.arguments(
   mut self, flow: kernel.Flow, origin: core.Origin, invocation: Invocation, loans: kernel.Active,
-  accesses: mut Option[List[Access]],
-) {
+  analysis: moves.Analysis, initialized: moves.State, accesses: mut Option[List[Access]],
+) can panic {
   var simultaneous: List[Access] = []
   if invocation.indirect is Some(operation) {
-    mut self.activate(flow, loans, operation, origin, mut simultaneous, mut accesses)
+    mut self.activate(flow, loans, operation, origin, analysis, initialized, mut simultaneous, mut accesses)
   }
   let callee_count = simultaneous.length()
   let scoped = invocation.result is Some(output) && output.destination is Scope(_)
   for actual in invocation.arguments {
     let prior = simultaneous.length()
-    mut self.activate(flow, loans, actual.access, actual.origin, mut simultaneous, mut accesses)
+    mut self.activate(flow, loans, actual.access, actual.origin, analysis, initialized, mut simultaneous, mut accesses)
     if actual.opaque_callback && mut accesses is Some(events) {
       let carried = actual.access.address.carried(flow)
       for index in 0..carried.count() {
@@ -290,7 +292,7 @@ fn transfer_environment(
   captures(mut transfers, operation, requested, extent)
 }
 
-fn Sources.transfers(self, destination: List[types.Carrier], root: kernel.Root) -> List[kernel.Transfer] {
+fn Sources.transfers(self, properties: Properties, destination: List[types.Carrier], root: kernel.Root) -> List[kernel.Transfer] can panic {
   if destination.is_empty() { return [] }
   let requested = dependencies(destination)
   var transfers: List[kernel.Transfer] = []
@@ -307,6 +309,10 @@ fn Sources.transfers(self, destination: List[types.Carrier], root: kernel.Root) 
     if input.carriers.any(fn(source) { opaque || type_properties.may_transfer(destination, source) }) {
       input.lend(mut transfers, requested, kernel.Extent.Whole)
       mut transfers.push(input.contents(input.access.address))
+    } else if requested is Shared && types.strip_wrappers(input.type) is Function(signature)
+      && signature.parameters.any(fn(parameter) { parameter.mode is Mut && properties.contains_views(parameter.type) })
+    {
+      mut transfers.push(kernel.Transfer.CapturedViews(copy input.access.address))
     }
   }
   own transfers
@@ -325,12 +331,12 @@ fn Properties.writes(
       }
       let address = kernel.Address(place: base.place.project(path), through: base.through)
       let operation = kernel.Operation(action: kernel.Action.Modify(elements_only: part.elements), own address)
-      mut writes.push(Modification(own operation, transfers: sources.transfers(self.carriers(target), base.place.root)))
+      mut writes.push(Modification(own operation, transfers: sources.transfers(self, self.carriers(target), base.place.root)))
     }
   }
   if writes.is_empty() {
     let operation = kernel.Operation(action: kernel.Action.Modify(false), address: copy base)
-    mut writes.push(Modification(own operation, transfers: sources.transfers(self.carriers(input), base.place.root)))
+    mut writes.push(Modification(own operation, transfers: sources.transfers(self, self.carriers(input), base.place.root)))
   }
   own writes
 }
@@ -1432,7 +1438,7 @@ fn OwnershipResult.statement(
   var changed: List[kernel.Root] = if statement.kind is Run(Bind(local, ..)) { [kernel.Root.Local(local)] } else { [] }
   execute(properties, body, mut flow, statement, prepared, fn(observation) modifies self, accesses, changed, placement {
     match observation {
-      Invoke(before, origin, invocation) => mut self.arguments(before, origin, invocation, loans, mut accesses)
+      Invoke(before, origin, invocation) => mut self.arguments(before, origin, invocation, loans, analysis, initialized, mut accesses)
       Store(target: Some(destination), value) => {
         mut changed.push(destination.root)
         mut self.stored(mut placement, body, captures, kind is Capability, destination, value, statement.origin)
@@ -1441,6 +1447,44 @@ fn OwnershipResult.statement(
     }
   })
   for holder in changed { mut holders.collect(flow, holder) }
+}
+
+type ProviderAccess(loan: UInt64, operation: kernel.Operation)
+
+fn shared_callbacks(
+  body: mir.Body[mir.Written], calls: Map[(UInt64, UInt64), Invocation],
+) -> Map[identity.DefinitionId.Capability, List[ProviderAccess]] can panic {
+  var providers: Map[identity.DefinitionId.Capability, List[ProviderAccess]] = [:]
+  for (block, basic) in body.blocks.enumerate() {
+    for (step, statement) in basic.statements.enumerate() {
+      let Run(ProvideStart(provided, loan)) = statement.kind else { continue }
+      let arguments = calls[(block, step)].arguments
+      var position: UInt64 = 0
+      for provider in provided {
+        if provider.value is Immediate(..) { continue }
+        let operation = arguments[position].access
+        position += 1
+        if !(operation.action is InvokeMut && provider.receiver is Shared) { continue }
+        for provision in provider.provides {
+          mut providers.get_or_insert(provision.capability, default: []).push(ProviderAccess(loan, operation: copy operation))
+        }
+      }
+    }
+  }
+  own providers
+}
+
+fn observe_providers(
+  events: mut List[Access], flow: kernel.Flow, call: mir.Call,
+  providers: Map[identity.DefinitionId.Capability, List[ProviderAccess]],
+) {
+  for (capability, bindings) in providers {
+    if !(call.callee.target is Capability(capability: target, ..) && target == capability)
+      && !call.callee.uses.members.any(fn(requirement) { requirement.capability is Named(target) && target == capability }) { continue }
+    for binding in bindings {
+      if flow.holds_scope(binding.loan) { record_effects(mut events, flow, binding.operation, call.origin) }
+    }
+  }
 }
 
 fn OwnershipResult.body(
@@ -1469,6 +1513,7 @@ fn OwnershipResult.body(
   verify_edges(states, [mir.entry_block], initial)
   let elements = partitions(body)
   let parallel = has_tasks(body)
+  let providers = if parallel { shared_callbacks(body, calls) } else { [:] }
   var borrowed_after: Map[moves.ProgramStep, Set[moves.PlacePath]] = [:]
   var events: List[List[Access]] = if parallel { List.filled([], body.blocks.length()) } else { [] }
   let initializations = analysis.entry_states()
@@ -1490,6 +1535,9 @@ fn OwnershipResult.body(
     {
       mut self.resolve(body, flow, analysis, initialized, mut cursor.live_at(block, step), block, step, is_value_consumed: true, mut point, mut resolved)
       let boundary = Boundary(after: mut cursor.live_at(block, step + 1), block, step)
+      if statement.kind is Run(Call(call, ..)) && mut accesses is Some(records) {
+        observe_providers(mut records, flow, call, providers)
+      }
       mut self.statement(mut placement, properties, body, analysis, captures, mut initialized, mut flow, boundary, statement, calls.get((block, step)), contract.kind, element, mut accesses, mut holders)
       if !drops.list_vacated_locals(analysis, analysis.effects_in(block).statement(step)).is_empty() {
         let needed = live.include_reads_beside(boundary.after, block)
