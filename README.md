@@ -30,11 +30,14 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 Run the script again to upgrade. `strat install` installs a program into the
 same `bin` directory, which `STRAT_HOME` also moves.
 
-The compiler generates and links machine code itself. It compiles the C of
-foreign functions with a C compiler, `clang` or `cc` on `PATH` or the one that
-`STRAT_CC` names. Native programs that use C bindings and the native test
-runner need a C compiler.
-A program that only computes does not. The compiler proves programs with Z3
+The compiler generates and links machine code itself. Each release includes
+the native code of the standard library for its target. You can check, build,
+run, test, and install Strat programs without a C compiler. Programs that use
+`standard.sqlite` need the SQLite shared library.
+
+Packages that supply C code or bind C headers need `clang` or `cc` on `PATH`,
+or the compiler named by `STRAT_CC`. Building Strat from source also needs a
+C compiler. The compiler proves programs with Z3
 5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
 
 ## Running WebAssembly
@@ -296,8 +299,10 @@ git push origin v0.0.98
 The Release workflow builds the `linux-x86_64` and `macos-arm64` archives on
 Linux and publishes the release. It builds both compilers with the latest
 release, and it compiles C for macOS with the headers of `tools/macos-sysroot`.
-Both archives hold the same prebuilt standard library. A job on macOS then runs
-the smoketest with the macOS compiler. Publication does not wait for this job,
+Each archive holds the prebuilt standard library database and a native archive
+for its target. The native archive contains machine code and imports resolved
+against the target libraries. A job on macOS runs the smoketest with the
+macOS compiler and `STRAT_CC=/nonexistent`. Publication does not wait for this job,
 because GitHub cannot always supply a macOS runner.
 
 If the code that the latest release generates is wrong, build with an earlier

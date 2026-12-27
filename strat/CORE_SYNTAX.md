@@ -178,7 +178,7 @@ Viewed(input: Input, path: FieldIndex*, carriedOnly: Bool)
 Contract(conditions: Condition*, requires: Expression*, ensures: Expression*,
          decreases: Expression*, costs: Cost*, returned_callback: CallbackContract?, narrowings: Narrowing*)
 Narrowing(input: Input, matched: VariantIndex*, excluded: VariantIndex*)
-Condition(capability: Capability, unless: Expression+)
+Condition(capability: Capability, unless: Expression)
 CallbackContract(parameters: Binding*, conditions: Condition*, requires: Expression*,
                  ensures: Expression*, costs: Cost*)
 Cost(origin: Origin, amortized: Bool, expected: Bool, resource: Resource, bound: CostBound)
