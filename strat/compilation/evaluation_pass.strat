@@ -214,86 +214,88 @@ internal fn pattern_space(
   match value {
     Unit => Some(exhaustiveness.PatternSpace.Constructed(constructor: constructors.Constructor.Record, arguments: []))
     Construct(variant, fields) => {
-      match unrefined {
-        Tuple(elements) => {
-          var values = List.filled(exhaustiveness.PatternSpace.Wild, count: elements.length())
-          for entry in fields {
-            if entry.field.index < values.length() {
-              values[entry.field.index] = pattern_space(core_definitions, elements[entry.field.index], entry.value)?
-            }
-          }
-          Some(exhaustiveness.PatternSpace.Constructed(constructor: constructors.Constructor.Tuple, arguments: own values))
-        }
+      let (constructor, field_types) = match unrefined {
+        Tuple(elements) => (constructors.Constructor.Tuple, copy elements)
         Named(applied) | Variants(applied, ..) => {
-          let field_types = type_properties.find_fields(find_type, applied, variant)?
-          var parts = List.filled(exhaustiveness.PatternSpace.Wild, count: field_types.length())
-          for entry in fields {
-            if entry.field.index < parts.length() {
-              parts[entry.field.index] = pattern_space(core_definitions, field_types[entry.field.index].type, entry.value)?
-            }
-          }
           let constructor = match variant {
             Some(index) => constructors.Constructor.Variant(index)
             None => constructors.Constructor.Record
           }
-          Some(exhaustiveness.PatternSpace.Constructed(own constructor, arguments: own parts))
+          let declared = type_properties.find_fields(find_type, applied, variant)?
+          (own constructor, declared.map(fn(field) { copy field.type }))
         }
-        _ => None
+        _ => return None
       }
+      var arguments = List.filled(exhaustiveness.PatternSpace.Wild, count: field_types.length())
+      for entry in fields {
+        if entry.field.index < arguments.length() {
+          arguments[entry.field.index] = pattern_space(core_definitions, field_types[entry.field.index], entry.value)?
+        }
+      }
+      Some(exhaustiveness.PatternSpace.Constructed(own constructor, own arguments))
     }
     Bool(_) | Integer(..) | Character(_) | Float32(_) | Float64(_) | Function(..) | Array(_) | Storage(..) => None
   }
 }
 
-internal fn list_pattern_constants(
+internal type CollectedEvaluations(
+  evaluations: List[prover.Evaluation],
+  pattern_dependencies: Map[identity.DefinitionId, Set[identity.DefinitionId]],
+  runtime_pattern_constants: Set[identity.DefinitionId.Constant],
+)
+
+internal fn collect_evaluations(
   core_definitions: core.Program,
-  definition_id: identity.DefinitionId,
-) -> Set[identity.DefinitionId.Constant]
+  definition_ids: List[identity.DefinitionId],
+) -> CollectedEvaluations
   can panic
 {
-  var referenced: Set[identity.DefinitionId.Constant] = []
-  walk.walk_definition(
-    walk.Reach.Everything,
-    fn(node) modifies referenced {
-      if node is Pattern(pattern) {
-        match pattern.kind {
-          Literal(Named(id)) | EqualTo(Named(id)) => mut referenced.insert(id)
+  var evaluations: List[prover.Evaluation] = []
+  var pattern_dependencies: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
+  var runtime_pattern_constants: Set[identity.DefinitionId.Constant] = []
+  for id in definition_ids {
+    let definition = core_definitions.find(id).expect("missing checked definition")
+    if definition is Constant(phase: Runtime, header, ..) {
+      mut evaluations.push(prover.Evaluation.ConstantValue(constant: header.id))
+    }
+    var targets: Set[identity.DefinitionId] = []
+    let record_constant = fn(constant: identity.DefinitionId.Constant) modifies targets, runtime_pattern_constants {
+      mut targets.insert(constant)
+      if core_definitions.constants[constant].phase is Runtime {
+        mut runtime_pattern_constants.insert(constant)
+      }
+    }
+    walk.walk_definition(walk.Reach.Everything, fn(node) modifies evaluations, record_constant {
+      match node {
+        Statement((kind: Assert(Evaluated(condition)), ..)) =>
+          mut evaluations.push(prover.Evaluation.Assertion(definition: id, condition: condition.origin.node()))
+        Pattern(pattern) => match pattern.kind {
+          Literal(Named(constant)) | EqualTo(Named(constant)) => record_constant(constant)
           Range(start, stop, ..) => {
-            if start is Named(id) { mut referenced.insert(id) }
-            if stop is Named(id) { mut referenced.insert(id) }
+            if start is Named(constant) { record_constant(constant) }
+            if stop is Named(constant) { record_constant(constant) }
           }
           _ => {}
         }
+        _ => {}
       }
-    },
-    core_definitions.find(definition_id).expect("missing checked definition"),
-  )
-  referenced
+    }, definition)
+    if !targets.is_empty() { mut pattern_dependencies.insert(id, own targets) }
+  }
+  CollectedEvaluations(own evaluations, own pattern_dependencies, own runtime_pattern_constants)
 }
 
 internal fn evaluate_and_check_patterns(
   core_definitions: core.Program,
   definition_ids: List[identity.DefinitionId],
+  collected: own CollectedEvaluations,
   results: mut compilation.Evaluations,
   failed: mut Set[identity.DefinitionId],
 ) -> (Map[identity.DefinitionId, Set[identity.DefinitionId]], List[compilation.Finding])
   can panic, run_forever
 {
   var reported: List[compilation.Finding] = []
-  var dependencies: Map[identity.DefinitionId, Set[identity.DefinitionId]] = [:]
-  var constants: Set[identity.DefinitionId.Constant] = []
-  for id in definition_ids {
-    let referenced = list_pattern_constants(core_definitions, id)
-    if !referenced.is_empty() {
-      var targets: Set[identity.DefinitionId] = []
-      for constant in referenced {
-        mut targets.insert(constant)
-        if core_definitions.constants[constant].phase is Runtime { mut constants.insert(constant) }
-      }
-      mut dependencies.insert(id, own targets)
-    }
-  }
-  var evaluations = definition_ids.flat_map(fn(id) { list_owned_evaluations(core_definitions, id) })
+  var (evaluations, pattern_dependencies: dependencies, runtime_pattern_constants: constants) = own collected
   if !failed.is_empty() {
     let empty_spaces: Map[identity.DefinitionId, exhaustiveness.PatternSpace] = [:]
     for evaluation in evaluations { mut failed.insert(locate_evaluation(evaluation)) }
@@ -353,12 +355,13 @@ internal fn evaluate_constants(
 )
   can panic, run_forever
 {
-  var constants: List[prover.Evaluation] = []
-  for definition in definitions {
+  let constants: List[prover.Evaluation] = definitions.filter_map(fn(definition) {
     if definition is Constant(_) && core_definitions.constants[definition].phase is Runtime {
-      mut constants.push(prover.Evaluation.ConstantValue(constant: definition))
+      Some(prover.Evaluation.ConstantValue(constant: definition))
+    } else {
+      None
     }
-  }
+  })
   var mir_table = mir.MirTable.default()
   let _ = evaluate_batch(core_definitions, mut mir_table, constants, mut evaluations, emit_progress: false)
 }
