@@ -229,6 +229,16 @@ int32_t bind_blob(sqlite3_stmt *statement, int32_t index, strat_uint8_list value
 }
 
 void read_column(sqlite3_stmt *statement, int32_t column, bool is_text, strat_callback_uint64_uint64_nothing receive) {
+  int column_type = sqlite3_column_type(statement, column);
+  if (column_type == SQLITE_NULL) return;
+  if ((is_text && column_type != SQLITE_TEXT) || (!is_text && column_type != SQLITE_BLOB)) {
+    sqlite3_value *duplicated = sqlite3_value_dup(sqlite3_column_value(statement, column));
+    if (duplicated == NULL) return;
+    const void *bytes = is_text ? (const void *)sqlite3_value_text(duplicated) : sqlite3_value_blob(duplicated);
+    if (bytes != NULL) receive.call(receive.context, (uintptr_t)bytes, (uint64_t)sqlite3_value_bytes(duplicated));
+    sqlite3_value_free(duplicated);
+    return;
+  }
   const void *bytes = is_text ? (const void *)sqlite3_column_text(statement, column) : sqlite3_column_blob(statement, column);
   if (bytes != NULL) receive.call(receive.context, (uintptr_t)bytes, (uint64_t)sqlite3_column_bytes(statement, column));
 }
