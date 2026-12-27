@@ -28,6 +28,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <dlfcn.h>
+#include <linux/fs.h>
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
 #else
