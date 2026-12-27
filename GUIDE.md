@@ -1672,8 +1672,8 @@ test "generics" {
 |---|---|---|
 | `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `ordering.compare`, `min`, `max`, `clamp`, `hashing.hash`, map keys and set elements | Structural equality, ordering, and hashing |
 | `Storable` | Stored in channels, cells, or shared across tasks | Contains no escaping views or borrows |
-| `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
-| `Constructible` | Initialize fields, elements, or a base with `construct` | Each field, each element, or the base is constructible and construction can check the invariants |
+| `Decomposable` | Traverse every runtime component with exhaustive `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
+| `Constructible` | Recursively construct a value from its runtime components | Each field, each element, or the base is constructible and construction can check the invariants |
 
 The compiler infers `Copyable`, `Plain`, `Storable`, `Comparable`,
 `Decomposable`, and `Constructible` from a type's runtime fields.
@@ -1755,7 +1755,7 @@ names a variant union is a refinement of that union without an invariant.
 type Percent: UInt8
   invariant self <= 100
 
-fn describe[T: Decomposable](value: T) -> String {
+fn describe[T](value: T) -> String {
   reflect T {
     UInt8 => "${value}"
     Refinement(base) => "${T.name} ${describe(base.get(value))}"
@@ -1807,12 +1807,26 @@ test "a tuple and an array are reflected" can panic {
 }
 ```
 
+A reflected constructor checks the target's own fields and invariants.
+An initializer can supply any value of the required type, including a
+function or an existing record with proof fields. The constructor cannot
+supply an erased proof field or check a specification-only invariant.
+For a sum, these restrictions apply to every variant in the reflected
+domain. Reflect a variant union to restrict that domain.
+
+A generic record, sum or refinement arm needs `Constructible` to guarantee
+that the target can be built. For a tuple or array arm, `Storable` also
+suffices because the target cannot be a view and these shapes have no
+proof fields or declared invariants. The initializer still needs to
+produce each element. A decoder that constructs the elements recursively
+can rely on `Constructible` for that stronger guarantee.
+
 `construct` initializes a tuple or an array in a loop over its elements. The
 initializer runs once for each element, in order. An array's `element.index` is
 its position.
 
 ```strat
-fn parse_all[Value: Constructible](words: List[String]) -> Option[Value]
+fn parse_all[Value: Storable](words: List[String]) -> Option[Value]
   views nothing
 {
   reflect Value {
@@ -1823,7 +1837,7 @@ fn parse_all[Value: Constructible](words: List[String]) -> Option[Value]
   }
 }
 
-fn parse_word[Value: Constructible](word: String) -> Option[Value]
+fn parse_word[Value](word: String) -> Option[Value]
   views nothing
 {
   reflect Value {
