@@ -1,4 +1,7 @@
 export const featureSource = `
+use standard.browser.usb
+use standard.browser.webgpu
+use standard.browser.webgl
 use standard.browser.canvas
 use standard.browser
 use standard.tasks
@@ -246,5 +249,170 @@ public fn timing_test() -> Bool can browser.UserTiming, browser.observe_performa
     entries.first() is Some(entry) && entry.name == "strat-span" && entry.duration_ms == duration &&
     browser.timing_entries(browser.EntryKind.Resource, 128) is Ok(resources) && !resources.is_empty()
 }
+
+public fn transport_test() -> Bool can browser.open_transport, browser.accept_stream, browser.accept_body,
+  browser.create_sender, browser.write_from, browser.finish, browser.read_into, browser.close_body,
+  browser.send_datagram, browser.receive_datagram, browser.end_transport, browser.transport_closed,
+  browser.close_transport, panic {
+  let session = browser.open_transport("https://example.org/session").expect("transport")
+  let Some(pair) = browser.accept_stream(session).expect("incoming pair") else { return false }
+  let Some(body) = browser.accept_body(session).expect("incoming bytes") else { return false }
+  let sink = browser.create_sender(session).expect("sender")
+  var bytes: List[UInt8] = []
+  if browser.read_into(body, mut bytes, 8) != Ok(1) || bytes != [7] { return false }
+  browser.close_body(body).expect("close reader")
+  if browser.write_from(sink, [8]) != Ok(1) { return false }
+  browser.finish(sink).expect("finish sender")
+  if !(browser.send_datagram(session, [1, 2, 3]) is Err(TooLarge)) { return false }
+  browser.send_datagram(session, [1, 2]).expect("datagram")
+  if browser.receive_datagram(session) != Ok(Some([])) || browser.receive_datagram(session) != Ok(Some([9])) { return false }
+  let reason = browser.TransportClose(code: 12, reason: "done")
+  browser.end_transport(session, reason).expect("end session")
+  browser.transport_closed(session) == Ok(reason) && browser.read_into(pair.body, mut bytes, 1) is Err(Closed) &&
+    browser.write_from(pair.destination, [0]) is Err(Closed) && browser.close_transport(session).is_ok()
+}
+
+public fn offline_samples() -> Bool can browser.offline_audio, browser.audio_command, browser.automate,
+  browser.render_audio, browser.audio_samples, browser.close_audio, panic {
+  let context = browser.offline_audio(1, 64, 8000.0).expect("offline context")
+  let node = browser.AudioNode(1)
+  browser.audio_command(context, browser.AudioCommand.Constant(node)).expect("constant")
+  let curve = browser.Automation.Curve(values: [0.0, 1.0], time: 0.0, duration: 0.004)
+  browser.automate(context, node, browser.AudioParameter.Offset, curve).expect("curve")
+  browser.audio_command(context, browser.AudioCommand.Connect(source: node, destination: browser.speakers)).expect("route")
+  browser.audio_command(context, browser.AudioCommand.Start(node, time: 0.0)).expect("start")
+  browser.render_audio(context, 1).expect("render")
+  let samples = browser.audio_samples(context, 1, 0, 0, 64).expect("read samples")
+  browser.close_audio(context).is_ok() && samples.length() == 64 && samples[0] == 0.0 &&
+    samples[16] > 0.49 && samples[16] < 0.51 && samples[48] == 1.0
+}
+
+public fn codec_test() -> Bool can browser.codec_supported, browser.open_codec, browser.offscreen, browser.draw_offscreen,
+  browser.snapshot, browser.video_frame, browser.submit_frame, browser.submit_packet, browser.flush_codec,
+  browser.next_codec, browser.close_codec, browser.reset_codec, browser.codec_info, browser.close_frame, browser.video_info,
+  browser.close_bitmap, browser.close_offscreen, panic {
+  let config = browser.CodecConfig.VideoEncoder(codec: "vp8", width: 16, height: 16, bitrate: 100000, frame_rate: 30.0)
+  if browser.codec_supported(config) != Ok(true) { return false }
+  let encoder = browser.open_codec(config, false).expect("encoder")
+  let decoder = browser.open_codec(browser.CodecConfig.VideoDecoder(codec: "vp8", description: []), false).expect("decoder")
+  let canvas_id = browser.offscreen(16, 16).expect("canvas")
+  browser.draw_offscreen(canvas_id, [canvas.Command.BeginPath]).expect("draw")
+  let image = browser.snapshot(canvas_id).expect("snapshot")
+  for timestamp in [0.0, 1000.0] {
+    let frame = browser.video_frame(image, timestamp, None).expect("frame")
+    browser.submit_frame(encoder, frame, true).expect("encode")
+    browser.close_frame(frame).expect("release")
+  }
+  browser.flush_codec(encoder).expect("flush encoder")
+  for _ in 0..2 {
+    let Ok(Encoded(packet)) = browser.next_codec(encoder) else { return false }
+    browser.submit_packet(decoder, packet).expect("decode")
+  }
+  browser.flush_codec(decoder).expect("flush decoder")
+  for timestamp in [0.0, 1000.0] {
+    let Ok(Decoded(frame)) = browser.next_codec(decoder) else { return false }
+    let info = browser.video_info(frame).expect("metadata")
+    if info.timestamp_us != timestamp || info.width != 16 { return false }
+    browser.close_frame(frame).expect("close frame")
+  }
+  browser.reset_codec(encoder).expect("reset")
+  let info = browser.codec_info(encoder).expect("encoder info")
+  browser.close_codec(encoder).is_ok() && browser.close_codec(decoder).is_ok() &&
+    browser.close_bitmap(image).is_ok() && browser.close_offscreen(canvas_id).is_ok() && info.state == "unconfigured"
+}
+
+public fn negotiate() -> Bool can browser.open_peer, browser.close_peer, browser.add_transceiver, browser.transceivers,
+  browser.peer_state, browser.peer_description, browser.begin_description, browser.remote_description,
+  browser.peer_stats, browser.poll_peer, browser.create_channel, browser.channel_info, panic {
+  let left = browser.open_peer([]).expect("left")
+  let right = browser.open_peer([]).expect("right")
+  let _ = browser.poll_peer(left)
+  let index = browser.add_transceiver(left, browser.TrackKind.Audio, browser.TrackDirection.ReceiveOnly).expect("audio")
+  let options = browser.ChannelOptions(protocol: "bytes", ordered: true, max_lifetime: None, max_retransmits: None)
+  let port = browser.create_channel(left, "local", options).expect("local channel")
+  let info = browser.channel_info(port).expect("channel info")
+  let offer = browser.begin_description(left, browser.DescriptionKind.Offer).expect("local offer")
+  browser.remote_description(right, browser.DescriptionKind.Offer, offer).expect("remote offer")
+  let answer = browser.begin_description(right, browser.DescriptionKind.Answer).expect("local answer")
+  browser.remote_description(left, browser.DescriptionKind.Answer, answer).expect("remote answer")
+  let state = browser.peer_state(left).expect("state")
+  let tracks = browser.transceivers(left).expect("transceivers")
+  let stats = browser.peer_stats(left).expect("stats")
+  let description = browser.peer_description(right, browser.DescriptionSlot.CurrentRemote).expect("sdp")
+  browser.close_peer(left).is_ok() && browser.close_peer(right).is_ok() && state.signaling == "stable" &&
+    info.label == "local" && tracks.first() is Some(track) && track.index == index &&
+    !stats.is_empty() && description is Some(value) && value.kind == "offer"
+}
+
+public fn buffers_test() -> Bool can browser.hydrate, browser.render_gl, browser.gl_query, browser.unmount, panic {
+  let id = browser.NodeId(1)
+  let version = webgl.Version.WebGL2
+  browser.hydrate([browser.Binding(id, path: [0], expected: "canvas")]).expect("canvas")
+  let buffer = webgl.Buffer(8)
+  let target: UInt32 = 34962
+  let batch = [
+    webgl.Command.Apply(webgl.Action.CreateBuffer(id: buffer)),
+    webgl.Command.Apply(webgl.Action.BindBuffer(target, value: Some(buffer))),
+    webgl.Command.Apply(webgl.Action.Allocate(target, size: 4, usage: 35044)),
+    webgl.Command.Apply(webgl.Action.BufferSubData(target, offset: 1, data: [42, 1])),
+  ]
+  if browser.render_gl(id, version, batch) != Ok(webgl.Status.Complete) { return false }
+  let read = browser.gl_query(id, version, webgl.Inspection.GetBufferSubData(target, offset: 0, size: 4))
+  if browser.render_gl(id, version, [webgl.Command.DeleteBuffer(buffer)]) != Ok(webgl.Status.Complete) { return false }
+  let exists = browser.gl_query(id, version, webgl.Inspection.IsBuffer(buffer))
+  browser.unmount().is_ok() && read == Ok(webgl.Value.Bytes([0, 42, 1, 0])) && exists == Ok(webgl.Value.Boolean(false))
+}
+
+public fn gpu_buffers(code: String) -> Bool can browser.request_gpu, browser.gpu_submit, browser.gpu_label,
+  browser.gpu_read, browser.gpu_sync, browser.close_gpu, panic {
+  let Ok(device) = browser.request_gpu() else { return false }
+  let id = webgpu.Buffer(1)
+  let shader = webgpu.Shader(1)
+  let pipeline = webgpu.Pipeline(1)
+  let group = webgpu.Group(1)
+  let resource = webgpu.Resource.Buffer(id)
+  let commands = [
+    webgpu.Command.Buffer(id, size: 4, usage: 140),
+    webgpu.Command.Label(resource, label: "counter"),
+    webgpu.Command.Write(buffer: id, offset: 0, bytes: [7, 0, 0, 0]),
+    webgpu.Command.Shader(id: shader, code: copy code),
+    webgpu.Command.Compute(id: pipeline, shader, entry: "main", layout: None),
+    webgpu.Command.Bind(id: group, pipeline, index: 0, entries: [webgpu.Binding.Buffer(binding: 0, buffer: id, offset: 0, size: 4)]),
+    webgpu.Command.Dispatch(pipeline, groups: [webgpu.Slot(index: 0, group)], x: 1, y: 1, z: 1),
+  ]
+  if browser.gpu_submit(device, commands) != Ok(webgpu.Status.Complete) { return false }
+  browser.gpu_sync(device).expect("work done")
+  let bytes = browser.gpu_read(device, id, 0, 4)
+  let label = browser.gpu_label(device, resource)
+  let released = browser.gpu_submit(device, [webgpu.Command.Release(resource)])
+  browser.close_gpu(device).is_ok() && bytes == Ok([14, 0, 0, 0]) && label == Ok("counter") && released == Ok(webgpu.Status.Complete)
+}
+
+public fn usb_test() -> Bool can browser.usb_devices, browser.usb_descriptor, browser.open_usb, browser.configure_usb,
+  browser.claim_usb, browser.alternate_usb, browser.control_in, browser.control_out, browser.transfer_in,
+  browser.transfer_out, browser.isochronous_in, browser.isochronous_out, browser.clear_usb_halt,
+  browser.release_usb, browser.close_usb, browser.close_device, panic {
+  let devices = browser.usb_devices().expect("devices")
+  let Some(device) = devices.first() else { return false }
+  browser.open_usb(device).expect("open")
+  browser.configure_usb(device, 1).expect("configure")
+  browser.claim_usb(device, 2).expect("claim")
+  browser.alternate_usb(device, 2, 3).expect("alternate")
+  let info = browser.usb_descriptor(device).expect("descriptor")
+  if info.vendor != 4660 || info.configuration != Some(1) || info.serial != None { return false }
+  let setup = usb.Setup(request_type: usb.RequestType.Vendor, recipient: usb.Recipient.Interface, request: 7, value: 1, index: 2)
+  let incoming = browser.control_in(device, setup, 2).expect("control input")
+  if incoming.data != Some([4, 5]) || incoming.status != usb.Status.Ok { return false }
+  if !(browser.control_out(device, setup, [42]) is Ok(sent) && sent.written == 1) { return false }
+  if !(browser.transfer_in(device, 3, 8) is Ok(stalled) && stalled.status == usb.Status.Stall && stalled.data == None) { return false }
+  browser.clear_usb_halt(device, usb.Direction.In, 3).expect("halt")
+  if !(browser.transfer_out(device, 3, [7]) is Ok(sent) && sent.written == 1) { return false }
+  let input = browser.isochronous_in(device, 1, [2, 1]).expect("packets")
+  let output = browser.isochronous_out(device, 1, [1, 2, 3], [2, 1]).expect("output")
+  if input.data != Some([4, 5]) || input.packets.length() != 2 || input.packets[1].status != usb.Status.Babble { return false }
+  if output.length() != 2 || output[0].written != 2 || output[1].status != usb.Status.Stall { return false }
+  if !(browser.isochronous_out(device, 1, [1], [2]) is Err(Invalid)) { return false }
+  browser.release_usb(device, 2).is_ok() && browser.close_usb(device).is_ok() && browser.close_device(device).is_ok()
+}
 `
-export const featureExports = ['timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']
+export const featureExports = ['usb_test', 'gpu_buffers', 'buffers_test', 'negotiate', 'codec_test', 'offline_samples', 'transport_test', 'timing_test', 'device_test', 'intl_test', 'source_test', 'upload_test', 'identity_test', 'animation_test', 'peer_test', 'offscreen_test', 'gpu_test', 'offline_test', 'form_test', 'watch', 'history_test', 'edit_test', 'detach', 'audio_test', 'transfer_bytes', 'worker_entry', 'worker_test', 'channel_test', 'locked']

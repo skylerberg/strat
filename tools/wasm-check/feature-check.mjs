@@ -85,6 +85,62 @@ export async function checkFeatures(check) {
       for (const key of Object.keys(replacements)) delete navigator[key]
     }
     check(await api.timing_test(), 'user measures and resource timing')
+    const nativeTransport = globalThis.WebTransport
+    const writes = []
+    const readable = (...items) => new ReadableStream({ start(controller) {
+      for (const item of items) controller.enqueue(item)
+      controller.close()
+    } })
+    const writable = () => new WritableStream({ write(chunk) { writes.push(String(chunk)) } })
+    try {
+      globalThis.WebTransport = class {
+        ready = Promise.resolve()
+        closed = new Promise(resolve => { this.close = resolve })
+        datagrams = { maxDatagramSize: 2, readable: readable(new Uint8Array(), Uint8Array.of(9)), writable: writable() }
+        incomingUnidirectionalStreams = readable(readable(Uint8Array.of(7)))
+        incomingBidirectionalStreams = readable({ readable: new ReadableStream(), writable: writable() })
+        async createUnidirectionalStream() { return writable() }
+      }
+      check(await api.transport_test() && writes.join('|') === '8|1,2', 'transport boundaries and teardown')
+    } finally { globalThis.WebTransport = nativeTransport }
+    check(await api.offline_samples(), 'offline automation curve samples')
+    if (globalThis.VideoEncoder && globalThis.VideoDecoder) check(await api.codec_test(), 'two VP8 frames and reset')
+    if (globalThis.RTCPeerConnection) check(await api.negotiate(), 'two local peers negotiate and report statistics')
+    root.append(document.createElement('canvas'))
+    check(await api.buffers_test(), 'WebGL 2 buffer update, readback and resource deletion')
+    if (navigator.gpu && await navigator.gpu.requestAdapter()) {
+      check(await api.gpu_buffers(`@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+        @compute @workgroup_size(1) fn main() { data[0] *= 2u; }`), 'WebGPU managed buffers')
+    }
+    const alt = { alternateSetting: 3, interfaceClass: 1, interfaceSubclass: 0, interfaceProtocol: 0,
+      endpoints: [{ endpointNumber: 1, direction: 'in', type: 'isochronous', packetSize: 64 }] }
+    const iface = { interfaceNumber: 2, claimed: false, alternate: alt, alternates: [alt] }
+    const config = { configurationValue: 1, interfaces: [iface] }
+    const data = new DataView(Uint8Array.of(0, 4, 5).buffer, 1, 2)
+    const usb = {
+      opened: false, configurations: [config], vendorId: 4660, productId: 1,
+      usbVersionMajor: 2, usbVersionMinor: 0, usbVersionSubminor: 0, deviceClass: 1, deviceSubclass: 0,
+      deviceProtocol: 0, deviceVersionMajor: 1, deviceVersionMinor: 0, deviceVersionSubminor: 0,
+      async open() { this.opened = true },
+      async close() { this.opened = false },
+      async selectConfiguration(value) { check(value === 1, 'configuration'); this.configuration = config },
+      async claimInterface(number) { check(number === 2, 'claim'); iface.claimed = true },
+      async selectAlternateInterface(number, setting) { check(number === 2 && setting === 3, 'alternate') },
+      async releaseInterface() { iface.claimed = false },
+      async controlTransferIn(setup, size) {
+        check(setup.requestType === 'vendor' && setup.recipient === 'interface' && setup.request === 7 && size === 2, 'setup packet')
+        return { status: 'ok', data }
+      },
+      async controlTransferOut(_, bytes) { return { status: 'ok', bytesWritten: bytes.length } },
+      async transferIn() { return { status: 'stall', data: null } },
+      async transferOut(_, bytes) { return { status: 'ok', bytesWritten: bytes.length } },
+      async clearHalt(direction, endpoint) { check(direction === 'in' && endpoint === 3, 'clear halt') },
+      async isochronousTransferIn() { return { data, packets: [{ data, status: 'ok' }, { status: 'babble', data: null }] } },
+      async isochronousTransferOut() { return { packets: [{ status: 'ok', bytesWritten: 2 }, { status: 'stall', bytesWritten: 0 }] } },
+    }
+    Object.defineProperty(navigator, 'usb', { configurable: true, value: { getDevices: async () => [usb] } })
+    try { check(await api.usb_test() && !usb.opened && !iface.claimed, 'USB transfer status and lifecycle') }
+    finally { delete navigator.usb }
   } finally {
     lifetime.abort()
     root.remove()

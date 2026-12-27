@@ -6,7 +6,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 |---|---|---|
 | DOM | Mounted trees, typed mutation batches, CSS, SVG, MathML, events, ARIA, observers, editing, hydration, templates and open shadow roots | Scroll-driven timelines |
 | Forms and lifecycle | FormData, validation, native submission, selection, page events and history state | Multipart streaming |
-| HTTP | Buffered and streaming Fetch, incremental SSE, streaming uploads, EventSource, WebSocket details and WebTransport streams | Transport datagrams |
+| HTTP | Buffered and streaming Fetch, incremental SSE, streaming uploads, EventSource, WebSocket details and WebTransport streams and datagrams | Transport send groups and advanced connection options |
 | Storage | IndexedDB transactions, OPFS, Web Storage, Blobs, file inputs and downloads and offline caches | Cache policy belongs to the application |
 | Graphics | Canvas 2D, Path2D, OffscreenCanvas, ImageBitmap, WebGL and WebGPU | General GPU pipelines and extension-specific APIs |
 | Media | Playback, capture, Web Audio, worklets and recording, WebRTC, screen capture and WebCodecs keyframes | Continuous codec pipelines and adaptation |
@@ -14,6 +14,47 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | Identity and devices | Clipboard, fullscreen, media preferences, passkeys, Web Crypto and permissions and device APIs | Device-specific protocols |
 | Internationalization | Formatting, collation, plural categories and segmentation | Locale-specific application policy |
 | Diagnostics | User, resource, navigation and paint timing, performance observations | Browser-specific entry details |
+
+## Standards audit
+
+Run the [local inventory tool](../tools/web-coverage/README.md) to search
+the reference declarations and compare them with the library. The
+reference snapshot uses `@webref/idl` 3.88.3 and `@webref/events`
+1.30.1. It contains 349 IDL sources, 2,854 named definitions and 13,996
+member groups and event targets.
+
+The first review covers 29 selected interfaces and mixins across seven
+families. It counts constructors, methods, attributes and target events.
+Overloads share one row. The remaining 13,418 inventory rows are
+unreviewed. These figures measure the scope of the manual audit.
+They are not a platform-wide conformance score.
+
+| Selected declarations | Bound | Partial | Missing |
+|---|---:|---:|---:|
+| WebGPU | 5 | 32 | 6 |
+| WebGL 1 and 2 | 47 | 203 | 0 |
+| WebRTC | 27 | 36 | 30 |
+| WebCodecs | 31 | 25 | 6 |
+| Web Audio | 10 | 49 | 11 |
+| WebTransport | 3 | 13 | 6 |
+| WebUSB | 26 | 10 | 2 |
+| **Total** | **149** | **368** | **61** |
+
+### Reading the results
+
+The [initial review](https://github.com/skylerberg/strat/pull/3910) found
+9 bound, 104 partial and 465 missing entries. The table tracks current
+public API coverage. A binding can expose a subset of the Web IDL
+overloads or use managed resources and remain partial. Event
+subscriptions do not automatically count as writable handler attributes.
+
+Use the [review ledger](../tools/web-coverage/reviews.mjs) for individual
+gaps. Remaining work includes WebGPU query sets and render bundles,
+WebRTC configuration and sender controls, video frame metadata, audio
+media source nodes, transport options and event handler attributes.
+Hardware and network interoperability require separate verification.
+Keep host code in the standard library, update the ledger alongside
+each change and check that unrelated applications omit the new code.
 
 ## Workers and communication
 
@@ -104,3 +145,42 @@ Bluetooth binds a selected GATT service and characteristic. USB and HID requests
 Use `mark` and `measure_between` for named intervals. Read timestamps and durations in milliseconds relative to the browser time origin. Clear marks and measures by name after use. These names share a document timeline.
 
 `timing_entries` snapshots marks, measures, resources, navigation or paint entries up to a limit of 1,024. `observe_performance` also handles long tasks, event timing, largest contentful paint and layout shifts when the browser supports them. Set buffered to request retained entries. Poll or await the subscription and unsubscribe on completion. Entry names can contain URLs. Remove sensitive fields before sharing diagnostics.
+
+
+## Transport lifecycle
+
+Use `accept_body` and `accept_stream` to pull incoming streams. An end to the incoming stream list returns `None`. Use `create_sender` for outbound bytes without a return stream. A concurrent wait on the same incoming stream list returns `Busy`. Datagrams preserve message boundaries, including empty messages. Each send waits for the writer and checks the negotiated size.
+
+`end_transport` requests closure with a code and reason and releases child streams. Read `transport_closed` for the outcome and call `close_transport` to release the session handle. A peer-closed session also retains its closure details until release. The local browser test substitutes a transport with real Web Streams. Live HTTP/3 interoperability requires a compatible endpoint.
+
+## Offline audio
+
+Create a graph with `offline_audio`. Schedule nodes and parameter curves against the context clock, then call `render_audio` once to store the result under a clip ID. Read at most 65,536 Float32 samples from one channel per call. A context accepts up to 16,777,216 samples across channels. Poll for audio notices before starting playback if you need notifications. Stop using a context after closing it.
+
+## Persistent codecs
+
+Check the configuration before opening a codec. Submit frames or encoded packets, and poll or await outputs. Timestamps use microseconds. A queue with 64 pending inputs returns `Busy`. Drain output during long jobs. Output is bounded by 256 items, 16 MiB of encoded data and the instance limit of 128 frames. Close each received frame independently. Reset discards unclaimed output and requires reconfiguration. Flush completes submitted work without releasing the codec. Packet descriptions can initialize a decoder. Pass the description when configuring it. The decoder does not automatically reconfigure on submission.
+
+## Peer negotiation
+
+Poll a peer once before negotiating to subscribe to events. `begin_description` returns local SDP without waiting for ICE gathering. Exchange candidate snapshots separately with `add_candidate`. An absent candidate signals the end of gathering. Choose `local_description` instead for complete SDP. Inspect the current and pending descriptions, state, transceiver directions and track IDs. Transceiver indexes belong to one peer and survive changes to the ordering of its transceivers.
+
+Use `create_channel` for in-band negotiation. The receiving peer must subscribe before the remote channel arrives. Set the low-water threshold to receive buffer notifications. The event queue is bounded, so close and rebuild a peer after overflow. Statistics expose individual report IDs, timestamps, types and JSON payloads. Treat SDP, candidates and diagnostics as sensitive.
+
+## WebGL inspection and state
+
+Use `webgl.Command.Apply` for lower-level state changes inside an existing command batch. `gl_query` accepts a typed inspection and returns a tagged value. `Constant` resolves a WebGL enum name to its numeric value. Resource IDs live in separate tables per kind and canvas. Explicit creation rejects duplicate IDs. Managed handles support buffers, shaders, programs, textures, framebuffers, renderbuffers, vertex arrays, transform feedback, samplers, queries and fences.
+
+Use independent shader creation and linking for pre-link attribute bindings and transform feedback. The original Link helper still manages its own shaders. Typed byte uploads do not cover all pixel source overloads. Querying an extension enables it and reports availability. Extension-specific methods need their own bindings.
+
+## Managed WebGPU resources
+
+Pass power preference, fallback selection, feature names and required limits to `gpu_device`. `gpu_info` reports adapter or device features and scalar limits. `gpu_submit` creates resources under IDs that are local to the device and resource type. Supply standard GPU usage masks. Resource commands cover buffers, 2D textures, bitmap copies, samplers, shaders, bind groups, automatic or explicit layouts, compute dispatch and vertex draws.
+
+Configure a canvas explicitly before selecting it as a draw target. Batch validation errors return `Failed`. Earlier commands may already have executed. Release affected resources before retrying. `gpu_sync` waits for queued work. Read up to 16 MiB from a COPY_SRC buffer with four-byte alignment. Start `gpu_lost` before a possible loss to obtain its reason. Close the device to release its resources.
+
+## WebUSB
+
+Use `usb_devices` to enumerate previously authorized devices. `choose_usb` asks the user to select a device and supports inclusion and exclusion filters. Inspect the descriptor before selecting a configuration, claiming an interface and switching its alternate setting. Grant control, bulk and isochronous transfers separately. A completed request can report a stall or babble. Check the returned status, including each packet status in an isochronous batch. The earlier `usb_read` and `usb_write` convenience operations still treat non-success statuses as errors.
+
+Release claimed interfaces and await `close_usb` to close the device. Use `close_device` to discard the handle. `forget_usb` has a separate grant because it revokes permission. The browser suite uses a substitute USB device and never requests hardware access.

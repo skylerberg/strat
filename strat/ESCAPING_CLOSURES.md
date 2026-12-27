@@ -116,12 +116,11 @@ the existing move paths, partial drops and callee evaluation order.
 A one-shot body can return a carried view whose referent survives the
 call. Reject a result borrowing storage that the call destroys.
 
-For the initial repeatable implementation, reject results borrowing
-private owned storage. Preserve existing result loans from borrowed
-captures and carried views. A later extension can lend private storage
-once indirect calls can tie the loan to the owner through every move,
-conversion and drop. This restriction also keeps a converted temporary
-from lending storage past its destruction.
+A read-only repeatable closure can lend its persistent fields under
+[`views self`](../GUIDE.md#lending-closures). The call borrows the
+owner and retains dependencies carried by its captures. An ordinary
+function type cannot erase this owner loan. A one-shot conversion
+would leave the caller without a lifetime guarantee and is rejected.
 
 ### Mutation and proof
 

@@ -146,6 +146,13 @@ storage and invocation analysis can distinguish loans from calls.
 An ordinary function type makes no storage guarantee. A borrowed
 `ToOnce` conversion cannot supply the guarantee.
 
+A function type can list `Callable` once in its explicit result sources.
+It permits shared loans of the callable's persistent storage and carried
+loans. The function must be repeatable and cannot modify captures.
+Omission permits carried loans and excludes private storage. Only
+`InputPath` names an argument. A method receiver still becomes argument
+zero when the method is used as a function value.
+
 Sort variant restrictions by declaration index and remove duplicates.
 An explicit full set remains a restriction. A substitution binds each
 required parameter once in binder order, outermost owner first. Bounds
@@ -174,7 +181,7 @@ Effects(capabilities: CapabilitySet, modifies: Modified*, views: Viewed*?,
         modifiesCaptures: Bool)
 Input = Receiver | Parameter(position: UInt64)
 Modified(input: Input, path: FieldIndex*, elements: Bool)
-Viewed(input: Input, path: FieldIndex*, carriedOnly: Bool)
+Viewed = InputPath(input: Input, path: FieldIndex*, carriedOnly: Bool) | Callable
 Contract(conditions: Condition*, requires: Expression*, ensures: Expression*,
          decreases: Expression*, costs: Cost*, returned_callback: CallbackContract?, narrowings: Narrowing*)
 Narrowing(input: Input, matched: VariantIndex*, excluded: VariantIndex*)
