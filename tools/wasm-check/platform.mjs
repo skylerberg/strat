@@ -19,6 +19,22 @@ public fn render() -> Bool can browser.Dom {
     browser.measure(id) is Ok(rect) && rect.width > 0.0 && browser.viewport() is Ok(size) && size.width > 0.0
 }
 
+public fn graphics() -> Bool can browser.apply {
+  var batch = browser.Batch.new()
+  let id = browser.NodeId(301)
+  mut batch.push(browser.Command.ElementNs(id, namespace: browser.Namespace.Svg, tag: "svg"))
+  mut batch.push(browser.Command.Attribute(id, name: "viewBox", value: "0 0 10 10"))
+  mut batch.push(browser.Command.SetStyle(id, property: browser.Style.Width, value: "10px"))
+  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  browser.apply(batch).is_ok()
+}
+
+public fn discard() -> Bool can browser.apply, browser.try_next_event {
+  var batch = browser.Batch.new()
+  mut batch.push(browser.Command.Remove(id: browser.NodeId(300)))
+  browser.apply(batch).is_ok() && browser.try_next_event() == Ok(None)
+}
+
 public fn poll() -> String can browser.try_next_event {
   if browser.try_next_event() is Ok(Some(event)) && event.listener.value == 900 &&
       event.detail is Key(key, modifiers, repeat: _, composing: _) && modifiers == 2 { return copy key }
@@ -61,6 +77,13 @@ public fn post(limit: UInt32) -> Bool can browser.fetch_request {
   if limit == 1 { return result is Err(TooLarge) }
   result is Ok(response) && response.status == 201 && response.body == [0, 255] &&
     response.headers.contains(http.Header(name: "x-echo", value: "yes"))
+}
+
+public fn timed_out() -> Bool can browser.fetch_request {
+  let request = browser.Request(method: http.Method.Get, url: "/stall",
+    headers: [], body: None, mode: browser.Mode.SameOrigin, credentials: browser.Credentials.Omit,
+    redirect: browser.Redirect.Error, limit: 2, timeout_ms: 10)
+  browser.fetch_request(request) is Err(TimedOut)
 }
 
 public fn navigate() -> Bool can browser.Navigation {
@@ -112,9 +135,9 @@ exports = ${JSON.stringify(exports)}
     execFileSync(compiler, ['build', '--skip-proofs', '--dev', '--target', 'wasm32-browser', '-C', directory,
       '-o', join(directory, name + '.wasm')], { stdio: ['ignore', 'pipe', 'inherit'] })
   }
-  build('sync', ['render', 'poll', 'rejected', 'storage', 'crash', 'stop'])
+  build('sync', ['render', 'graphics', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'])
   assert.doesNotMatch(readFileSync(join(directory, 'sync.mjs'), 'utf8'), /WebAssembly.Suspending|createScheduler|WebSocket/)
-  build('board', ['start', 'stop', 'frame', 'post', 'navigate', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
+  build('board', ['start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'])
 }
 
 export function servePlatform(server, directory) {
@@ -131,6 +154,9 @@ export function servePlatform(server, directory) {
     } else if (name === 'platform-check.mjs') {
       response.setHeader('Content-Type', 'text/javascript')
       response.end(readFileSync(new URL(name, import.meta.url)))
+    } else if (name === 'stall') {
+      response.writeHead(200)
+      response.flushHeaders()
     } else if (name === 'post' && request.method === 'POST') {
       response.writeHead(201, { 'X-Echo': request.headers['x-test'] })
       request.pipe(response)

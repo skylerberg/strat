@@ -449,10 +449,13 @@ without JSPI can drive a synchronous instance from JavaScript events.
 ## Reproducing the checks
 
 Build the [checkout compiler](../README.md#building-the-compiler).
-Put Node and `tsc` on `PATH`. Set `CHROME` to the Chrome or Chromium
+Install the browser check dependencies in the worktree. Set `CHROME` to the Chrome or Chromium
 executable if the system default is unavailable.
 
 ```sh
+npm install --prefix _build/browser-tools --ignore-scripts --no-audit --no-fund typescript@5.9.3 ws@8.23.4
+export NODE_PATH="$PWD/_build/browser-tools/node_modules"
+export PATH="$NODE_PATH/.bin:$PATH"
 node tools/wasm-check/browser.mjs _build/toolchain/bin/strat
 node tools/wasm-check/benchmark.mjs _build/toolchain/bin/strat
 ```

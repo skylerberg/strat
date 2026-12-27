@@ -178,6 +178,83 @@ for tests that suspend. Test browser-only APIs in a browser. The
 [design and verification notes](design/browser-wasm-plan.md) describe
 the ABI and the local browser checks.
 
+#### Web applications
+
+[The task manager](examples/browser-tasks/) renders and updates a form and
+a list in Strat while a second task fetches the heading. Build it with
+`strat build --target wasm32-browser -C examples/browser-tasks` and serve
+that directory over HTTP. The application uses JSPI. A page supplies an
+empty `main`, `section` or `div` outside a form and gives the instance
+exclusive use of its contents.
+
+```js
+import { instantiate } from './board.mjs'
+
+const lifetime = new AbortController()
+const board = await instantiate(await fetch('./board.wasm'), undefined, {
+  root: document.querySelector('main'),
+  signal: lifetime.signal
+})
+const completion = board.start()
+```
+
+The second argument holds application callbacks. The third argument
+configures retained Web APIs. The example mounts before its first
+suspension. Its Promise settles when the loop exits. Call `board.stop()`
+and await `completion` before starting again. Aborting the signal instead
+terminates the whole instance, rejects pending calls and frees browser
+resources. A fatal failure performs the same cleanup.
+
+The [browser module](standard/browser.strat) declares capabilities, command
+variants and event payloads. The default providers return `Unsupported` on
+native and WASI targets. Tests can use `provide` to substitute a provider.
+
+- `browser.Dom` groups synchronous operations. Mount once, push commands
+  into a `browser.Batch`, then call `browser.apply`. The application assigns
+  node and listener IDs. Zero identifies the root node. Attach new nodes
+  in the same batch. An append or insertion moves an existing node.
+  Removing a subtree releases its IDs, listeners and queued events.
+  `SetText` updates text nodes. `Value` preserves the caret when the
+  value is unchanged. Group layout reads before writes when possible.
+- The [DOM host](strat/backend/system/dom.strat) accepts a limited set of
+  HTML, SVG and MathML elements, attributes and style properties. Links
+  stay on the same origin. The host prevents native form submission.
+  A rejected batch leaves the DOM unchanged. An exception during mutation
+  unmounts the root. Rebuild the view after mounting again.
+- Listener flags take effect during dispatch. Passive listeners cannot
+  prevent the default action. `browser.next_event` suspends with JSPI.
+  A synchronous host can supply `onEvents` and call an export that drains
+  `browser.try_next_event` until it returns `Ok(None)`. Choose one consumer.
+  Each queue admits one waiter. Modifier bits represent Shift, Control,
+  Alt and Meta from low to high. The queue coalesces adjacent pointer
+  moves, scrolls and resizes for the same listener. It reports `Overflow`
+  after 256 entries or 1 MiB. Remount to resynchronize. Unmounting wakes
+  a pending event wait with `Closed`.
+- `browser.next_frame` suspends until the next animation frame and returns
+  the browser timestamp in milliseconds. Requests in one frame can share
+  a timestamp.
+- `browser.fetch_request` grants HTTP methods, custom headers, optional
+  bytes, CORS, credentials and redirects. Set these policies explicitly.
+  The browser controls header visibility. Request metadata and response
+  headers each have a 64 KiB limit. The caller limits the response body.
+- `browser.Navigation` reads the current URL and manages same-origin
+  history entries. `next_change` subscribes on its first call and queues
+  browser history and fragment changes. Read `current` after a push or
+  replacement.
+- `browser.Storage` needs a nonempty `storageNamespace` in the factory
+  options. Keys and clear operations apply only to this namespace in the
+  selected local or session area. The prefix separates applications that
+  share an origin. Scripts on the same origin can access both areas.
+- `browser.WebSocket` connects to same-origin endpoints. Socket IDs belong
+  to the instance. Copies share one connection. Send or close while a
+  receive waits. Explicitly close each connection when finished. Closing
+  invalidates every copy. A clean peer close yields `Ok(None)` after
+  queued messages. A connection permits messages up to the caller's
+  limit of at most 16 MiB. Incoming queues and outgoing buffered bytes
+  are bounded. An incoming overflow closes the connection. On outgoing
+  overflow the caller can retry later. Instance teardown closes remaining
+  connections.
+
 #### Persistent browser state
 
 List public handle types in `[browser].types`. Each type must be a
