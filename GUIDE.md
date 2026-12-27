@@ -2062,14 +2062,19 @@ test "cent amounts support addition and structural ordering" {
   records this effect with `modifies captures`. Calling an alias has the same
   effect. Concurrent calls must have compatible accesses to their captures.
   Invoking a callback can modify its environment while leaving the callback
-  binding unchanged. A lambda cannot
-  write a place while another capture holds a live view of it, including a
-  view carried by another function. A lambda parameter may be `mut`
-  when the expected function type allows it.
+  binding unchanged. A lambda that forwards such a callback through an
+  alias or a record needs the same permission as one that calls it directly.
+  Each enclosing lambda must also have permission to modify the capture.
+  A lambda cannot write a place while another capture holds a live view
+  of it, including a view carried by another function. A lambda parameter
+  may be `mut` when the expected function type allows it.
 - A read-only capture borrows only the fields that the lambda's body reads. The
   other fields of the variable can be moved or mutated while the lambda is in
   use, as `Readings.trim` does below. Reading an element borrows its whole
-  collection, and matching a value borrows the whole value.
+  collection, and matching a value borrows the whole value. A read-only
+  capture of a view variable keeps its binding borrowed through the last
+  use of the closure. To let a closure observe a reassignment, list the
+  variable in `modifies`.
 - A result can borrow the callback's captures. A live view prevents
   mutation of its source. A live mutable borrow excludes other accesses.
   Two callback parameters can refer to the same captures. After the last
