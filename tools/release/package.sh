@@ -94,14 +94,26 @@ find standard -type f \( -name '*.strat' -o -name '*.c' -o -name '*.h' -o -name 
   cp "$file" "$destination"
 done
 
+if [ "$target" = macos-arm64 ] && [ "$(uname -s)" = Linux ]; then
+  cp /usr/include/sqlite3.h "$work_dir/"
+  export STRAT_CFLAGS="-isysroot $PWD/tools/macos-sysroot -I$work_dir"
+fi
+
 STRAT_DATABASE="${work_dir}/code-database" \
-  "${stage_dir}/bin/strat" check -C "${stage_dir}/share/strat/standard" --skip-proofs \
+  "${stage_dir}/bin/strat" check -C "${stage_dir}/share/strat/standard" --skip-proofs --target "$target" \
   --export-package "${stage_dir}/share/strat/standard.db"
 
 smoketest_dir="${work_dir}/smoketest"
 cp -R smoketest "$smoketest_dir"
-"${stage_dir}/bin/strat" test -C "$smoketest_dir"
-"${stage_dir}/bin/strat" run -C "$smoketest_dir"
+export STRAT_CC=/nonexistent
+unset STRAT_CFLAGS
+if [ "$host_compiler" = "$compiler" ]; then
+  "${stage_dir}/bin/strat" test -C "$smoketest_dir"
+  "${stage_dir}/bin/strat" run -C "$smoketest_dir"
+else
+  "${stage_dir}/bin/strat" test -C "$smoketest_dir" --target "$target" -o "$work_dir/tests"
+  "${stage_dir}/bin/strat" build -C "$smoketest_dir" --target "$target" -o "$work_dir/smoketest-program"
+fi
 cp "$compiler" "${stage_dir}/bin/strat"
 
 mkdir -p "$(dirname "$output")"

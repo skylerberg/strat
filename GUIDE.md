@@ -52,10 +52,16 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 ### Setup and commands
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
-and ARM64) and macOS (ARM64). It requires Z3 5.3.3 (`z3`, override with
-`STRAT_Z3`) on `PATH`, and a C compiler (`clang` or `cc`, override with
-`STRAT_CC`) for `strat test`, foreign code, and programs that use I/O or tasks.
-Linux binaries require glibc 2.34 or later.
+and ARM64) and macOS (ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
+override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
+Systems with musl, such as Alpine, are unsupported.
+
+A release includes the native code of the standard library and test runner.
+Programs using these on the release target need no C compiler.
+`standard.sqlite` uses the system SQLite shared library. Packages that supply
+C code or bind C headers require `clang` or `cc` on `PATH` (override with
+`STRAT_CC`).
+
 `install.sh` installs the latest release into `~/.strat`:
 
 ```text
@@ -2541,9 +2547,10 @@ export STRAT_CFLAGS="-I/opt/homebrew/include -L/opt/homebrew/lib"
 - **Building for another system:** `--target` names `linux-x86_64`,
   `linux-arm64`, `macos-arm64`, `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
   or `wasm32-browser` (using `[browser]` `types`/`exports` in `strat.toml` and
-  `standard.browser.fetch`). For native foreign code, the C compiler must be
-  `clang`, and `STRAT_CFLAGS` must name the target's headers and libraries,
-  with `-isysroot` for macOS or `--sysroot` for Linux.
+  `standard.browser.fetch`). Cross-compiling C bindings requires `clang`,
+  including for the standard library when the target lacks a native archive.
+  Set `STRAT_CFLAGS` to name the target's headers and libraries with
+  `-isysroot` for macOS or `--sysroot` for Linux.
 - **Environment variables:** `STRAT_CC`, `STRAT_CFLAGS`, `STRAT_Z3`, and
   `STRAT_WASM_RUNNER` override the C compiler, foreign C flags, Z3 path, and
   WASI runner. Builds keep frame pointers and the names of functions; set the

@@ -1,14 +1,10 @@
 #include "tasks.strat.h"
 
-#include "descriptors.h"
-
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 
-void strat_runtime_enter_thread(void);
 void strat_runtime_install_hooks(const void *hooks);
 
 static uint64_t *pending_signals;
@@ -23,17 +19,6 @@ void install_hooks(strat_callback_nothing finish, strat_callback_nothing begin, 
   } hooks = { finish, begin, end, finish_root };
   strat_runtime_install_hooks(&hooks);
 }
-
-static strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 waiter;
-
-void install_waiter(strat_callback_int32_uint64_bool_uint64_bool_uint64_int32 descriptor_waiter) { waiter = descriptor_waiter; }
-
-int32_t call_descriptor_waiter(int32_t descriptor, uint64_t key, bool writing, uint64_t ticket, bool has_limit,
-                               uint64_t limit) {
-  return waiter.call(waiter.context, descriptor, key, writing, ticket, has_limit, limit);
-}
-
-void enter_thread(void) { strat_runtime_enter_thread(); }
 
 static strat_callback_nothing threads[3];
 
@@ -65,17 +50,10 @@ static void record_signal(int number) {
   errno = saved;
 }
 
-int32_t open_signal_pipe(void) {
-  int ends[2];
-  if (open_private_pipe(ends) != 0) return -1;
+void install_signal_pipe(int32_t reader, int32_t writer) {
   sigemptyset(&signal_set);
-  for (int index = 0; index < 2; index++) {
-    int flags = fcntl(ends[index], F_GETFL);
-    if (flags < 0 || fcntl(ends[index], F_SETFL, flags | O_NONBLOCK) != 0) return -1;
-  }
-  signal_reader = ends[0];
-  signal_writer = ends[1];
-  return signal_reader;
+  signal_reader = reader;
+  signal_writer = writer;
 }
 
 uint64_t handle_signals(uint64_t wanted, uint64_t pending) {
