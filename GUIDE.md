@@ -1565,7 +1565,7 @@ needs no capability, and emits output only when `main` provides `log.record`
   in a package may import cyclically.
 - **Prelude:** primitive types, `Option`, `Result`, `List`, `Map`, `Set`,
   `String`, `ExitCode`, core bounds (`Comparable`, `Copyable`, `Plain`,
-  `Storable`, `Decomposable`, `Constructible`), and `panic`/`run_forever` are
+  `Storable`), and `panic`/`run_forever` are
   always in scope and cannot be redefined. Other types and capabilities
   (`files.Path`, `binary.Encoder`, `time.now`) are imported through their
   module.
@@ -1673,11 +1673,9 @@ test "generics" {
 |---|---|---|
 | `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `ordering.compare`, `min`, `max`, `clamp`, `hashing.hash`, map keys and set elements | Structural equality, ordering, and hashing |
 | `Storable` | Stored in channels, cells, or shared across tasks | Contains no escaping views or borrows |
-| `Decomposable` | Traverse every runtime component with exhaustive `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
-| `Constructible` | Recursively construct a value from its runtime components | Each field, each element, or the base is constructible and construction can check the invariants |
 
-The compiler infers `Copyable`, `Plain`, `Storable`, `Comparable`,
-`Decomposable`, and `Constructible` from a type's runtime fields.
+The compiler infers `Copyable`, `Plain`, `Storable` and `Comparable` from
+a type's runtime fields.
 
 Arithmetic operators (`+`, `-`, `*`, `/`, `%`, compound assignments, and unary
 `-`) apply to numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`,
@@ -1777,10 +1775,12 @@ test "a refinement is reflected through its base" {
 }
 ```
 
-An exhaustive `reflect` over a `Decomposable` type parameter without `_` must
-include a `Refinement` arm (numeric bounds such as `SignedInteger` exclude
-refinements). An unbounded type parameter may instantiate to a non-decomposable
-type such as a function, so its `reflect` requires a `_` arm.
+An unconstrained type parameter may stand for a function or a foreign
+type. Include a `_` arm to handle these and any other remaining shapes.
+A numeric bound such as `SignedInteger` limits the possible arms to its
+four widths. A named refinement matches `Refinement` even when its base
+is numeric.
+
 `Tuple(elements)` iterates elements just as `Record(fields)` iterates fields;
 in `Array(elements)`, `elements.Type` is the element type, `elements.length()`
 is the length, and `elements.get(value)` views the array as a list.
@@ -1815,12 +1815,12 @@ supply an erased proof field or check a specification-only invariant.
 For a sum, these restrictions apply to every variant in the reflected
 domain. Reflect a variant union to restrict that domain.
 
-A generic record, sum or refinement arm needs `Constructible` to guarantee
-that the target can be built. For a tuple or array arm, `Storable` also
-suffices because the target cannot be a view and these shapes have no
-proof fields or declared invariants. The initializer still needs to
-produce each element. A decoder that constructs the elements recursively
-can rely on `Constructible` for that stronger guarantee.
+A generic constructor requires `Storable` so the target cannot be a
+borrow. When a substitution reveals a proof field or a specification-only
+invariant on the target, `construct` returns `None` before evaluating the
+initializer. A statically known ineligible target is a type error.
+An eligible target runs the initializer before checking its runtime
+invariants. A failed runtime check also yields `None`.
 
 `construct` initializes a tuple or an array in a loop over its elements. The
 initializer runs once for each element, in order. An array's `element.index` is
@@ -1855,10 +1855,40 @@ test "an array is constructed from its elements" {
 }
 ```
 
-Binary, JSON, and TOML codecs in the standard library are built on reflection:
-they encode records, sums, tuples, arrays, and refinements automatically, treat
-missing `Option` fields in JSON/TOML as `None`, and return a decoding error if
-a decoded value violates its runtime invariant.
+### Encoding and decoding
+
+Binary, JSON and TOML encoders visit runtime fields, present elements
+and the active variant. An unsupported value such as a callback produces
+an error when visited. An empty list of callbacks can be encoded.
+Encoding a record with proof fields skips those fields. The generic
+decoder cannot supply the erased fields, so decoding that record fails.
+JSON and TOML decode missing `Option` fields as `None`.
+
+`binary.encode` returns `Result[List[UInt8], binary.EncodeError]`.
+Handle the error before using the bytes. The generic writers
+`write_value`, `write_list`, `write_optional` and `write_map` return
+`Result[Unit, binary.EncodeError]`. A failed write leaves the bytes
+already in the encoder intact. A failed decode may consume input.
+
+```strat
+use standard.binary
+
+fn encode[T](value: T) -> Result[List[UInt8], binary.EncodeError] {
+  binary.encode(value)
+}
+
+fn decode[T: Storable](bytes: List[UInt8]) -> Result[T, binary.DecodeError] {
+  binary.decode(bytes)
+}
+
+test "encoded bytes can be decoded into an owned value" {
+  let result = encode("hello")
+  assert result is Ok(bytes) && {
+    let decoded: Result[String, binary.DecodeError] = decode(bytes)
+    decoded == Ok("hello")
+  }
+}
+```
 
 ```strat
 use standard.json
@@ -2282,7 +2312,7 @@ test "proof functions" {
   (`type Counter(value: Int64, proof steps: Integer)`) and erased parameters on
   functions (`proof witness: Integer`, `proof log: mut Sequence[Integer]`).
   They occupy no runtime memory, are ignored by `Plain`, `Copyable`,
-  `Comparable`, and `Decomposable`, and are omitted from compiled code.
+  and `Comparable`, and are omitted from compiled code.
 - **`assert cond by bit_vector`**: discharges bitwise integer and boolean
   assertions with Z3's bit-vector theory (using bounds established in enclosing
   `requires` or `if` guards).

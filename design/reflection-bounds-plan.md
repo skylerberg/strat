@@ -2,8 +2,8 @@
 
 A reflected initializer supplies a value of the declared component type.
 The compiler checks whether the enclosing value can be built from those
-components. It checks recursive eligibility only when a declaration asks
-for a recursive bound.
+components. Reflection on an unconstrained type covers the remaining
+shapes with a fallback arm.
 
 For example, a record initializer can supply a callback directly. A binary
 decoder cannot recover that callback from bytes. Likewise, a record with
@@ -14,16 +14,21 @@ that record from its runtime fields alone would omit the proof field.
 
 The [reflection checker](../strat/type_checker/reflection.strat) checks
 the target and its member domain before checking the initializer.
-The [constraint checker](../strat/type_checker/constraints.strat) shares
-the immediate declaration check with `Constructible`.
+The checker and specialization share the [immediate declaration
+check](../strat/type_properties/root.strat).
 
 | Target | Evidence required |
 |---|---|
 | Record or refinement | No proof fields or specification-only invariant on the target. A failed runtime invariant yields `None`. |
 | Sum | The same check covers every variant in the reflected domain. An explicit variant union restricts the domain. A runtime index guard leaves it unchanged. |
 | Concrete tuple or array | The initializer supplies each element with its declared type and ownership. |
-| Generic record, sum or refinement | `Constructible` guarantees that each instantiation admits runtime construction. |
-| Generic tuple or array | Either `Constructible` or `Storable` suffices. The arm establishes the outer shape and the bound rules out a borrowed target. |
+| Generic target | `Storable` rules out a borrowed target. An ineligible declaration produces `None` before any initializer runs. |
+
+The prover and ownership checker join the skipped and initialized paths
+when eligibility depends on substitution. A branch that constructs a
+candidate can return early. The skipped branch still reaches the expression
+that follows the construction. Only the eligible path can run a runtime
+invariant.
 
 A reflection arm can inspect the referent of a view. That fact alone
 cannot justify constructing the view. A field read can likewise reborrow
@@ -52,14 +57,24 @@ exercise the unrolling boundary and constant evaluation.
 
 ## Codec boundary
 
-`Decomposable` and `Constructible` still propagate to reflected components.
 The [binary codec](../standard/binary.strat) and
-[tree codecs](../standard/serialization.strat) can rely on these guarantees
-for recursive calls. Unsupported [database rows](../strat/database/tables.strat)
-still fail during checking.
+[tree codecs](../standard/serialization.strat) fail when traversal reaches
+an unsupported value. An inactive callback variant does not prevent
+encoding the selected variant. The binary encoder rolls back a failed
+public write to its initial byte count. The tree writer retains the
+first failure until the caller finishes the tree.
 
-Retiring either bound would require a decision about unsupported types.
-An empty list of callbacks and a sum with an inactive callback variant
-can traverse successfully even though their types fail recursive eligibility.
-A streaming encoder may also have emitted a prefix before reaching an
-unsupported value. Local construction changes neither policy nor wire format.
+[Database writes](../strat/database/tables.strat) encode a row before
+publishing it. An encoding failure aborts the transaction. Compiler
+identities use stable field and tag encodings. A failed encoding must
+never yield an identity for a partial byte sequence.
+
+## Termination
+
+A reflected function can manufacture a value of its type parameter.
+The prover checks how a generic callee and the helpers it instantiates
+use the parameter before deriving rank bounds from input positions.
+It withholds that inference when reflection can supply a fresh value.
+The proofs of recursive callers depend on the bodies used in this
+analysis. An edit to a forwarding helper can invalidate a proof even
+when the helper's signature stays the same.
