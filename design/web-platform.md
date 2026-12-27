@@ -11,7 +11,7 @@ The [public API](../standard/browser.strat) and its [host services](../standard/
 | Graphics | Canvas 2D, Path2D, OffscreenCanvas, ImageBitmap, WebGL and WebGPU | General GPU pipelines and extension-specific APIs |
 | Media | Playback, capture, Web Audio, worklets and recording, WebRTC, screen capture and WebCodecs keyframes | Continuous codec pipelines and adaptation |
 | Workers | Dedicated and shared workers, MessageChannel, BroadcastChannel, transferable buffers and Web Locks | Pools and worker deployment policy belong to the application |
-| Identity and devices | Clipboard, fullscreen and media preferences | Passkeys, credentials, device access, permissions, OS integration, internationalization and performance tools |
+| Identity and devices | Clipboard, fullscreen, media preferences, passkeys, Web Crypto and permissions | Device access, OS integration, internationalization and performance tools |
 
 ## Workers and communication
 
@@ -72,3 +72,9 @@ Open a peer with ICE server URLs. Publish existing tracks, attach a remote strea
 `animate` accepts ordered keyframes, CSS property names and timing on the document timeline. Use two frames for a transition. Values follow ordinary DOM styling restrictions. Control playback, update the rate, seek in milliseconds, wait for completion and optionally commit styles. Releasing the animation or removing its element cancels it. A cancelled wait leaves playback alone.
 
 Load a FontFace from font bytes with a family, weight and style. `font_available` checks whether the requested text can render without waiting for a font load. `fonts_ready` waits for the document font set. Release each font to remove it from the set.
+
+## Identity and permissions
+
+Query a `Permission` before prompting where a browser supports the descriptor. WebAuthn creation and assertion calls use Credential Management with the standard WebAuthn JSON format. Obtain fresh options from the relying party and return the resulting credential JSON to that server for verification. `prevent_silent_access` resets silent mediation. Browser support for conditional mediation and the JSON conversion methods varies.
+
+The Web Crypto bindings provide SHA-2 digests and instance-scoped, nonextractable AES-GCM keys. `seal` chooses a fresh random 96-bit IV and returns it alongside the ciphertext and authentication tag. Pass the same associated bytes to `unseal`. Release keys explicitly. Keys cannot be recovered after release or instance shutdown.
