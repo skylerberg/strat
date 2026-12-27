@@ -1536,7 +1536,7 @@ writes records only if `main` provides the sink:
   the function. Local variables shadow imports. Two imports in one file
   cannot introduce the same name. Modules in a package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
-  `String`, `ExitCode`, core bounds (`Comparable`, `Copyable`, `Plain`), and standard capabilities are always
+  `String`, `ExitCode`, core bounds (`Ordered`, `Comparable`, `Copyable`, `Plain`), and standard capabilities are always
   in scope and cannot be redefined. Other types and bounds (`core.Range`,
   `files.Path`, `binary.Encoder`, `text.FromTemplate`) are referenced through
   their module.
@@ -1794,7 +1794,7 @@ test "maps, sets, and deque" can panic {
   permits comparing `V`.
 
 ```strat
-fn largest[Element: Comparable + Copyable](items: List[Element]) -> Option[Element] {
+fn largest[Element: Ordered + Copyable](items: List[Element]) -> Option[Element] {
   var best: Option[Element] = None
   for item in items {
     if best is Some(current) && current >= item {
@@ -1807,7 +1807,7 @@ fn largest[Element: Comparable + Copyable](items: List[Element]) -> Option[Eleme
 
 type Pair[Value](first: Value, second: Value)
 
-fn Pair[Value: Comparable].larger(self) -> view Value {
+fn Pair[Value: Ordered].larger(self) -> view Value {
   if self.first >= self.second { self.first } else { self.second }
 }
 
@@ -1867,7 +1867,8 @@ format themselves through ordinary methods.
 
 | Bound | Operations | How a type satisfies the bound |
 |---|---|---|
-| `Comparable` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp`, `hash`, proof-only `encoding`, map keys and set elements | Structural equality, ordering, and hashing |
+| `Comparable` | `==`, `!=`, `hash`, proof-only `encoding`, map keys and set elements | Structural equality and hashing |
+| `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp`, sorting and binary search | Structural ordering. `Ordered` implies `Comparable`. |
 | `Decomposable` | Inspect a value with `reflect` | Each runtime field, each element of a tuple or an array, or the base of a refinement, is decomposable |
 | `Constructible` | Initialize fields, elements or a base with `construct` | Each field, each element, or the base, is constructible and construction can check the invariants |
 
