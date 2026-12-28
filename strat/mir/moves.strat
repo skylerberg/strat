@@ -232,68 +232,12 @@ public fn destination(statement: mir.Statement[mir.Written]) -> Option[mir.Place
   }
 }
 
-type ReadBindings(places: Map[UInt64, mir.Place], redefined: Set[UInt64])
-
-fn ReadBindings.define(mut self, local: UInt64, source: Option[mir.Place]) {
-  if self.redefined.contains(local) { return }
-  match source {
-    Some(place) if !self.places.contains(local) => mut self.places.insert(local, copy place)
-    _ => {
-      let _ = mut self.places.remove(local)
-      mut self.redefined.insert(local)
-    }
-  }
-}
-
-fn list_read_bindings(body: mir.Body[mir.Written]) -> ReadBindings {
-  var bindings = ReadBindings(places: [:], redefined: [])
-  for basic in body.blocks {
-    for statement in basic.statements {
-      match statement.kind {
-        Run(Bind(local, source, mode, ..)) => mut bindings.define(local, if mode is Read { Some(copy source) } else { None })
-        Run(Assign(target, value, ..)) => if target.whole_local() is Some(local) {
-          let source = if value is ToView(Use(place, ..) | Borrow(place, ..)) { Some(copy place) } else { None }
-          mut bindings.define(local, source)
-        }
-        Run(Call(destination: Some(target), ..)) => if target.whole_local() is Some(local) { mut bindings.define(local, None) }
-        _ => {}
-      }
-    }
-  }
-  own bindings
-}
-
-fn ReadBindings.resolve(self, locals: List[mir.LocalInfo], place: mir.Place) -> mir.Place {
-  var source = mir.resolve_named_place(locals, place)
-  for _ in 0..self.places.length() {
-    let Local(local) = source.root else { break }
-    let Some(bound) = self.places.get(local) else { break }
-    let is_entered = locals.get(local) is Some((local_type: View(_), ..)) && source.projections.first() is Some(DerefView)
-    source = mir.resolve_named_place(locals, bound.project(source.projections[if is_entered { 1 } else { 0 }..]))
-  }
-  source
-}
-
-fn find_copied_path(
-  body: mir.Body[mir.Written], resources: mir.Delegations, bindings: ReadBindings, statement: mir.Statement[mir.Written],
-) -> Option[PlacePath] {
-  let Run(Assign(target, value: Copy(Use(place, ..) | Borrow(place, ..)), ..)) = statement.kind else { return None }
-  let source = bindings.resolve(body.locals, place)
-  let Local(local) = source.root else { return None }
-  if !(body.locals.get(local) is Some(info) && info.owns_value()) { return None }
-  let is_fixed_part = source.projections.all(fn(projection) {
-    projection is Field(_) | TupleElement(_) | VariantField(..)
-  })
-  if !is_fixed_part || resources.resource(target).root == source.root { return None }
-  find_place_path(source)
-}
-
-internal fn resource_place(resources: mir.Delegations, place: mir.Place) -> mir.Place {
+fn resource_place(resources: mir.Delegations, place: mir.Place) -> mir.Place {
   let resource = resources.resource(place)
   if mir.is_in_sequence(resource) { copy place } else { resource }
 }
 
-internal fn resource_path(resources: mir.Delegations, place: mir.Place) -> Option[PlacePath] {
+fn resource_path(resources: mir.Delegations, place: mir.Place) -> Option[PlacePath] {
   find_place_path(resource_place(resources, place))
 }
 
@@ -370,7 +314,6 @@ fn propagate_moves(
   successors: mir.BlockSuccessors,
   path_count: UInt64,
   held_at_entry: List[PathRange],
-  vacated: Map[ProgramStep, List[PathRange]],
 ) -> EntryStates
   requires successors.block_count() == blocks.length()
   ensures result.roots.length() == blocks.length()
@@ -408,14 +351,11 @@ fn propagate_moves(
     if joined == entries[block] { continue }
     entries[block] = joined
     mut state.load(forest, joined)
-    for (step, statement) in effects.statements.enumerate()
+    for statement in effects.statements
       invariant state.paths.length() == path_count && state.root == joined
     {
       mut state.apply_moves(statement.operands)
       mut state.apply_writes(statement)
-      if !vacated.is_empty() && vacated.get(ProgramStep(block, step)) is Some(intervals) {
-        mut state.assign_ranges(intervals, PathState.Empty(loss: None))
-      }
     }
     mut state.apply_moves(effects.terminator)
     exits[block] = mut state.store(mut forest)
@@ -428,17 +368,23 @@ fn propagate_moves(
   EntryStates(own forest, roots: own entries, path_count)
 }
 
-public fn Analysis.propagate_vacated(
-  self,
-  successors: mir.BlockSuccessors,
-  vacated: Map[ProgramStep, List[PathRange]],
-) -> EntryStates
+internal fn Analysis.end_storage(mut self, point: ProgramStep, interval: PathRange)
+  ensures self.block_count() == old(self.block_count())
+  can panic
+{
+  mut self.effects[point.block].statements[point.step].ended.push(interval)
+}
+
+internal fn Analysis.propagate(mut self, successors: mir.BlockSuccessors)
   requires successors.block_count() == self.block_count()
-  ensures result.block_count() == self.block_count()
-  ensures result.path_count() == self.path_count()
+  ensures self.block_count() == old(self.block_count())
   can panic, run_forever
 {
-  propagate_moves(self.effects, successors, self.path_count(), self.held_at_entry, vacated)
+  self.entries = propagate_moves(self.effects, successors, self.path_count(), self.held_at_entry)
+}
+
+internal fn Analysis.resource_place(self, place: mir.Place) -> mir.Place {
+  resource_place(self.resources, place)
 }
 
 fn consider_path(
@@ -533,7 +479,6 @@ internal fn analyse_with[capability Granted](
 {
   let claims = body.locals.map(fn(info) { info.claim() })
   let resources = body.delegations()
-  let bindings = list_read_bindings(body)
   var type_moves: Map[types.Type, Bool] = [:]
   var candidates: Set[PlacePath] = []
   let entry_locals = mir.list_entry_locals(body, captures)
@@ -553,10 +498,7 @@ internal fn analyse_with[capability Granted](
     var statements: List[StatementEffects] = List.with_capacity(basic.statements.length())
     for statement in basic.statements {
       let place_uses = resolve_moves(resources, collect_statement_uses(body.locals, statement), mut type_moves, mut candidates, claims, is_moving)
-      mut statements.push(StatementEffects(operands: own place_uses, initialized: None, ended: [], copied: None))
-      if find_copied_path(body, resources, bindings, statement) is Some(path) && claims[path.local] is Owner {
-        consider_path(mut candidates, claims, own path)
-      }
+      mut statements.push(StatementEffects(operands: own place_uses, initialized: None, ended: []))
       if initialized_path(resources, statement) is Some(path) {
         consider_path(mut candidates, claims, own path)
       }
@@ -574,17 +516,12 @@ internal fn analyse_with[capability Granted](
     invariant effects.length() == body.blocks.length()
   {
     tree.resolve_block(resources, claims, mut effects[block], basic)
-    for (step, statement) in basic.statements.enumerate() {
-      if find_copied_path(body, resources, bindings, statement) is Some(path) && claims[path.local] is Owner {
-        effects[block].statements[step].copied = tree.subtree(path)
-      }
-    }
     if held_on_entry.get(block) is Some(locals) {
       effects[block].on_entry = tree.local_ranges(locals)
     }
   }
   let held_at_entry = tree.local_ranges(entry_locals)
-  let entries = propagate_moves(effects, successors, tree.paths.length(), held_at_entry, vacated: [:])
+  let entries = propagate_moves(effects, successors, tree.paths.length(), held_at_entry)
   Analysis(
     tree: own tree,
     own resources,
@@ -612,7 +549,6 @@ public type StatementEffects(
   operands: List[Use],
   initialized: Option[PathRange],
   ended: List[PathRange],
-  copied: Option[PathRange],
 )
 
 public type BlockEffects(
@@ -716,6 +652,7 @@ transparent proof fn after_moves(operands: List[Use], count: UInt64, index: UInt
 }
 
 public fn State.apply_move(mut self, operand: Use)
+  ensures self.path_count() == old(self.path_count())
   ensures !(operand.kind is Move) ==> self.paths == old(self.paths)
   ensures self.paths.length() == old(self.paths.length())
   ensures self.root == old(self.root)
@@ -1108,14 +1045,6 @@ fn list_reads_beside(body: mir.Body[mir.Written], instructions: List[List[Instru
   own beside
 }
 
-public fn Liveness.is_read_beside(self, block: UInt64, local: UInt64) -> Bool
-  can panic
-  cost allocations == 0
-{
-  let Some(positions) = self.beside.of_block.get(block) else { return false }
-  positions.any(fn(position) { self.beside.reads[position][local] })
-}
-
 public fn Liveness.include_reads_beside(self, live: view collections.BitSet, block: UInt64) -> collections.BitSet
   can panic
 {
@@ -1230,10 +1159,6 @@ internal fn PathRange.end_index(self) -> UInt64
   cost allocations == 0
 {
   self.stop
-}
-
-public fn PlacePath.contains(self, other: PlacePath) -> Bool {
-  self.local == other.local && other.projections.starts_with(self.projections)
 }
 
 type MovePath(path: PlacePath, parent: Option[UInt64])
@@ -1439,36 +1364,12 @@ public fn Analysis.assignment_conflict(self, state: State, effect: StatementEffe
   None
 }
 
-internal fn Analysis.visit_ancestors[capability Granted](self, interval: PathRange, visit: (fn(UInt64) modifies captures can Granted))
-  can panic, Granted
-{
-  var current = interval.start
-  while self.tree.paths[current].parent is Some(parent)
-    decreases current
-  {
-    visit(parent)
-    current = parent
-  }
-}
-
 public fn Analysis.path_count(self) -> UInt64
   ensures result == self.tree.paths.length()
   cost time O(1)
   cost allocations == 0
 {
   self.tree.paths.length()
-}
-
-public fn Analysis.find_path(self, interval: PathRange) -> view PlacePath
-  can panic
-{
-  self.tree.paths[interval.start].path
-}
-
-internal fn Analysis.is_held(self, state: State, interval: PathRange) -> Bool
-  can panic
-{
-  self.find_empty(state, interval) is None
 }
 
 internal fn Analysis.tracked_range(self, path: PlacePath) -> Option[PathRange]
@@ -1948,19 +1849,6 @@ theorem join_is_commutative(left: PathState, right: PathState)
 theorem join_is_associative(first: PathState, second: PathState, third: PathState)
   ensures first.join(second).join(third) == first.join(second.join(third))
 {
-}
-
-internal fn State.clear_range(mut self, interval: PathRange)
-  requires interval.stop <= self.paths.length()
-  ensures self.path_count() == old(self.path_count())
-  ensures self.paths.length() == old(self.paths.length())
-  ensures self.root == old(self.root)
-  ensures forall i in interval.start..interval.stop => self.paths[i] == PathState.Empty(loss: None)
-  ensures forall i in 0..interval.start => self.paths[i] == old(self.paths.model())[i]
-  ensures forall i in interval.stop..self.paths.length() => self.paths[i] == old(self.paths.model())[i]
-  can panic unless interval.stop <= self.paths.length()
-{
-  mut self.assign(interval, PathState.Empty(loss: None))
 }
 
 fn State.unreached(path_count: UInt64) -> State
