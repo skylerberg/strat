@@ -14,7 +14,7 @@ public fn file_slice(ticket: UInt32) -> List[UInt8] can browser.open_file, brows
   let Ok(part) = browser.slice_blob(blob, start: 1, end: blob.size()) else { return [] }
   let _ = browser.close_blob(blob)
   let Ok(body) = browser.open_blob(part) else { return [] }
-  var output: List[UInt8] = [0]
+  let output: List[UInt8] = [0]
   if browser.read_into(body, mut output, max_bytes: 1) != Ok(1) { return [] }
   if browser.read_into(body, mut output, max_bytes: 1) != Ok(1) { return [] }
   let _ = browser.close_blob(part)

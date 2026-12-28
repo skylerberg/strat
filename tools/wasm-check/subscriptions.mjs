@@ -5,7 +5,7 @@ let sibling: browser.NodeId = browser.NodeId(103)
 
 public fn mount_observers() -> Bool can browser.mount, browser.apply {
   if browser.mount() is Err(_) { return false }
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   element(mut batch, browser.root, container, "div")
   element(mut batch, container, observed, "div")
   element(mut batch, browser.root, sibling, "div")
@@ -17,7 +17,7 @@ public fn mount_observers() -> Bool can browser.mount, browser.apply {
 }
 
 public fn remove_container() -> Bool can browser.apply {
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   mut batch.push(browser.Command.Remove(id: container))
   browser.apply(batch).is_ok()
 }
@@ -60,7 +60,7 @@ fn describe(change: browser.Observation) -> String {
     Performance(_) => "timing"
     Usb(connected: _, descriptor: _) => "usb"
     Mutations(records) => {
-      var names = ""
+      let names = ""
       for record in records {
         if record is Attribute(target, name, ..) { mut names.push("\${target.value}/\${name} ") }
       }

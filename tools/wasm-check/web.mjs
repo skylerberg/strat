@@ -28,7 +28,7 @@ let gpu: browser.NodeId = browser.NodeId(403)
 
 public fn stage() -> Bool can browser.Dom, browser.matches_media {
   if browser.mount() is Err(_) { return false }
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   element(mut batch, browser.root, surface, "canvas")
   element(mut batch, browser.root, gpu, "canvas")
   element(mut batch, browser.root, video, "video")

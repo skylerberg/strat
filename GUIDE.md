@@ -132,7 +132,6 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 - `for item in mut cursor` advances an existing cursor. A second loop
   resumes after the last element yielded before a `break`. A loop over
   a temporary cursor can omit `mut`.
-- During migration, `var` still declares mutable storage even without a write.
 - Values, functions, fields, and modules use lowercase identifiers
   (`[a-z][a-z0-9_]*`), written in `lower_snake_case` by convention. Keywords
   may also name fields, methods, and packages (such as `item.view`).
@@ -167,7 +166,7 @@ let seconds_per_day: UInt64 = to_seconds(24)
 
 test "variables and constants" {
   let width = 5
-  var area = width * 3
+  let area = width * 3
   area += 1
   assert area == 16
   assert seconds_per_hour == 3600
@@ -181,7 +180,7 @@ Integer literals default to `Int64` unless given an expected type, as in
 `let small: UInt8 = 3`. When an integer literal appears where a float is
 expected (`let half_turn: Float64 = 180`), it must be exactly representable in
 that float type. An empty collection requires an expected type, as in
-`var names: List[String] = []`.
+`let names: List[String] = []`.
 
 | Type | Notes |
 |---|---|
@@ -256,12 +255,12 @@ test "functions and control flow" {
   assert greeting("Ada", "!") == "Hello, Ada!"
   assert greeting("Ada", punctuation: "?") == "Hello, Ada?"
   assert describe_count(5) == "a few"
-  var count = 0
+  let count = 0
   while count < 3 {
     count += 1
   }
   assert count == 3
-  var seen: List[UInt64] = []
+  let seen: List[UInt64] = []
   for value: UInt64 in 1..=5 {
     if value == 2 { continue }
     if value == 5 { break }
@@ -394,7 +393,7 @@ fn Rectangle.rotate(mut self) {
 }
 
 test "methods" {
-  var frame = Rectangle(width: 30, height: 50)
+  let frame = Rectangle(width: 30, height: 50)
   assert frame.area() == 1500
   mut frame.rotate()
   assert frame.width == 50 && Rectangle.square(10).area() == 100
@@ -465,7 +464,7 @@ test "sum types and Option" {
   on the right of `&&` and `==>`, and inside the `if` or `while` body.
 - `let pattern = value else { ... }` binds for the enclosing block; the `else`
   block must diverge (`return`, `break`, `continue`, or crash).
-- Plain `let`, `var`, `for`, and lambda parameters require irrefutable patterns.
+- Plain `let`, `for`, and lambda parameters require irrefutable patterns.
 
 ```strat
 use standard.numbers.integers
@@ -690,7 +689,7 @@ fn reset(numbers: mut List[Int64]) {
 }
 
 test "parameter modes" {
-  var numbers = [3, -4, 5]
+  let numbers = [3, -4, 5]
   assert has_negative(numbers) && !has_negative(numbers[2..])
   reset(mut numbers)
   assert numbers == [0, 0, 0]
@@ -713,7 +712,7 @@ can require `Plain` or `Copyable` when it needs to copy a value.
 The prefix in `copy item.name` copies the field; use `(copy item).name` to
 copy the record first.
 
-Storing a value in a `var`, an `own` parameter, a record field, a collection
+Storing a value in a mutable local, an `own` parameter, a record field, a collection
 element, or a return value requires ownership. A temporary such as a literal
 or call result already provides an owned value, and a field of a fresh owned
 record transfers directly. For a non-`Plain` place (a variable, field, or
@@ -721,15 +720,15 @@ element), write `own` to move the value or `copy` to copy it.
 
 ```strat
 fn collect_names(first: own String, second: own String) -> List[String] {
-  var names: List[String] = []
+  let names: List[String] = []
   mut names.push(own first)
   mut names.push(own second)
   names
 }
 
 test "copy and move" {
-  var first: List[Int64] = [1, 2]
-  var second = copy first
+  let first: List[Int64] = [1, 2]
+  let second = copy first
   mut second.push(3)
   assert first == [1, 2] && second == [1, 2, 3]
   assert collect_names("Ada", "Grace") == ["Ada", "Grace"]
@@ -741,7 +740,7 @@ test "copy and move" {
 Reading a `Plain` value copies it, so reading an integer out of a list leaves
 the list free to mutate. Reading an array, a heap-owning value, or a slice
 borrows its storage as a *view*. Write `view T` when returning
-a view from a function or storing one in a record field or `var`
+a view from a function or storing one in a record field or mutable local
 (`view List[Int64]`, `view String`).
 
 A composite value can hold both owned data and views; copying it clones the
@@ -754,7 +753,7 @@ Two rules prevent use-after-free and dangling views:
 2. **A view cannot outlive its owner.** A function can return a view only of
    values viewed by its parameters.
 
-A `let` or `var` viewing a temporary (`let middle = make_list()[1..4]`) extends
+A `let` viewing a temporary (`let middle = make_list()[1..4]`) extends
 the temporary's lifetime to the end of the block.
 
 ```strat
@@ -788,7 +787,7 @@ or a wrapper such as `Option[mut T]` (for example, `Map.get_mut` or
 - **Using a mutable borrow:** mutate the result directly or bind it with `let`
   (such as `let Some(entry) = mut map.get_mut(key) else { return }`). The
   borrowed owner cannot be read, mutated, or moved until the borrow's last use.
-- **Restrictions:** a mutable borrow cannot be stored in a `var`, collection,
+- **Restrictions:** a mutable borrow cannot be stored in a reassignable local, collection,
   or `mut` parameter, and cannot escape its owner. A mutable borrow of a slice
   permits element changes without changing its length. Disjoint record fields
   and non-overlapping slices (such as `mut items[0..mid]` and
@@ -811,7 +810,7 @@ fn Shelf.first_item(mut self) -> mut Item
 }
 
 test "returning a mutable borrow" {
-  var shelf = Shelf(items: [Item(name: "pen", count: 1)])
+  let shelf = Shelf(items: [Item(name: "pen", count: 1)])
   let item = mut shelf.first_item()
   item.count = 5
   assert shelf.items[0].count == 5
@@ -849,9 +848,9 @@ fn increment_count(entry: mut Entry)
 }
 
 test "moving out of places and scrutinees" can panic {
-  var slot = Some("draft")
+  let slot = Some("draft")
   assert mut slot.take() == Some("draft") && slot == None
-  var named = Entry.Named(name: "Ada", count: 1)
+  let named = Entry.Named(name: "Ada", count: 1)
   increment_count(mut named)
   assert named == Entry.Named(name: "Ada", count: 2)
   assert into_name(own named) == Some("Ada")
@@ -864,7 +863,7 @@ test "moving out of places and scrutinees" can panic {
 ### Lists
 
 `List[Element]` is a growable heap sequence. Empty literals require a type
-annotation (`var names: List[String] = []`). Indexing (`numbers[1]`) and slices
+annotation (`let names: List[String] = []`). Indexing (`numbers[1]`) and slices
 (`numbers[1..3]`, `numbers[..2]`, `numbers[1..]`) are proven in bounds, or
 panic out of bounds in code that declares `can panic`; `get` returns `Option`.
 
@@ -901,7 +900,7 @@ the input and copy only matching elements, use
 
 ```strat
 fn longest(names: own List[String]) -> Option[String] {
-  var best: Option[String] = None
+  let best: Option[String] = None
   for name in own names {
     match best {
       None => best = Some(own name)
@@ -916,7 +915,7 @@ fn longest(names: own List[String]) -> Option[String] {
 }
 
 test "lists" {
-  var numbers = [5, 3, 8]
+  let numbers = [5, 3, 8]
   mut numbers.push(1)
   mut numbers.insert_at(0, item: 9)
   assert mut numbers.remove_at(1) == 5 && mut numbers.pop() == 1
@@ -937,9 +936,9 @@ test "lists" {
 `view String` (comparable directly with `String`; `copy` allocates a new
 `String`).
 
-- **String literals are static constants:** `let name = "Ada"` binds a view
-  (zero allocation) and cannot be moved with `own`; pass `"Ada"` directly or
-  `copy name` where an owned `String` is needed, or bind with `var`.
+- An unmodified `let name = "Ada"` binds a static view without allocating.
+  Use `copy name` for an owned string. A mutable binding or an explicit
+  `String` annotation gives the literal owned storage.
 - **No `+` operator and no indexing:** build text with `"${...}"` interpolation
   or `mut text.push(...)` / `push_character`. `length()` is byte length; use
   `bytes()`, `characters()`, `graphemes()`, and `character_count()` for text
@@ -954,7 +953,7 @@ test "lists" {
 
 ```strat
 test "strings" {
-  var text = "apples: "
+  let text = "apples: "
   mut text.push("${3}")
   mut text.push_character(Character"!")
   assert text == "apples: 3!"
@@ -1024,7 +1023,7 @@ use standard.collections
 fn count_words(text: String) -> Map[String, UInt64]
   can panic
 {
-  var counts: Map[String, UInt64] = [:]
+  let counts: Map[String, UInt64] = [:]
   for word in text.split_whitespace() {
     mut counts.update(copy word, default: 0, change: fn(count) { count += 1 })
   }
@@ -1032,7 +1031,7 @@ fn count_words(text: String) -> Map[String, UInt64]
 }
 
 fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
-  var groups: Map[String, List[String]] = [:]
+  let groups: Map[String, List[String]] = [:]
   for word in words {
     let key = word.to_lowercase()
     mut groups.get_or_insert(own key, default: []).push(copy word)
@@ -1043,11 +1042,11 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
 test "maps, sets, and deque" can panic {
   assert count_words("the cat saw the dog").get("the") == Some(2)
   assert group_by_lowercase(["Ab", "ab"]).get("ab") == Some(["Ab", "ab"])
-  var seen: Set[Int64] = [1, 2]
+  let seen: Set[Int64] = [1, 2]
   mut seen.insert(3)
   mut seen.remove(1)
   assert seen.contains(3) && seen.length() == 2
-  var queue: collections.Deque[String] = []
+  let queue: collections.Deque[String] = []
   mut queue.push_back("b")
   mut queue.push_front("a")
   assert mut queue.pop_front() == Some("a")
@@ -1113,7 +1112,7 @@ fn add_two_to(tally: mut Tally)
 
 test "contracts and modifies" {
   assert quadruple(3) == 12
-  var tally = Tally(count: 1, limit: 5)
+  let tally = Tally(count: 1, limit: 5)
   add_two_to(mut tally)
   assert tally.count == 3
 }
@@ -1132,7 +1131,7 @@ fn sum_below(limit: UInt64) -> UInt64
   requires limit * limit <= UInt64.maximum
   ensures result <= limit * limit
 {
-  var total: UInt64 = 0
+  let total: UInt64 = 0
   for value in 0..limit
     invariant total <= value * limit
   {
@@ -1190,7 +1189,7 @@ fn gcd(first: UInt64, second: UInt64) -> UInt64
 fn first_power_of_two_above(limit: UInt64) -> UInt64
   requires limit <= UInt64.maximum / 2
 {
-  var power: UInt64 = 1
+  let power: UInt64 = 1
   while power <= limit
     invariant power >= 1
   {
@@ -1202,8 +1201,8 @@ fn first_power_of_two_above(limit: UInt64) -> UInt64
 fn count_popped(items: own List[UInt64]) -> UInt64
   ensures result == old(items.length())
 {
-  var remaining = own items
-  var count: UInt64 = 0
+  let remaining = own items
+  let count: UInt64 = 0
   while mut remaining.try_pop() is Some(_)
     invariant count + remaining.length() == old(items.length())
     decreases remaining.length()
@@ -1365,8 +1364,8 @@ fn stamp(message: String) -> String
 }
 
 test "providing fakes" {
-  var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
-  var screen = console.CapturedConsole.new(input: [])
+  let disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
+  let screen = console.CapturedConsole.new(input: [])
   let size = provide files.All from mut disk, console.All from mut screen {
     archive("notes.txt")
   }
@@ -1400,8 +1399,8 @@ use standard.streams
 fn count_lines(name: String) -> Result[UInt64, SystemError]
   can files.open_read, streams.Handles, panic, run_forever
 {
-  var reader = files.open_read(files.Path.new(name))?
-  var count: UInt64 = 0
+  let reader = files.open_read(files.Path.new(name))?
+  let count: UInt64 = 0
   while mut reader.read_line()? is Some(_) {
     count += 1
   }
@@ -1409,7 +1408,7 @@ fn count_lines(name: String) -> Result[UInt64, SystemError]
 }
 
 test "file handle" can panic, run_forever {
-  var disk = files.MemoryFiles.new().with_text(files.Path.new("a.txt"), contents: "one\ntwo\n")
+  let disk = files.MemoryFiles.new().with_text(files.Path.new("a.txt"), contents: "one\ntwo\n")
   let counted = provide (files.Read, streams.Handles) from mut disk {
     count_lines("a.txt")
   }
@@ -1468,7 +1467,7 @@ fn restock_report(item: String) -> String
 }
 
 test "custom and narrowing capability" {
-  var room = StockRoom(counts: ["apple": 2])
+  let room = StockRoom(counts: ["apple": 2])
   assert (provide Inventory from mut room { restock_report("apple") }) == "took apple"
   assert (provide Inventory from mut room { provide take from ReadOnly() { restock_report("apple") } }) == "left: 1"
 }
@@ -1494,7 +1493,7 @@ sink capability fn advance(activity: String, completed: UInt64, total: UInt64)
 fn sum(numbers: List[Int64]) -> Int64
   can panic
 {
-  var total: Int64 = 0
+  let total: Int64 = 0
   for index in 0..numbers.length() {
     advance("adding", completed: index, total: numbers.length())
     total += numbers[index]
@@ -1657,7 +1656,7 @@ fixtures = []
 
 ```strat
 fn largest[Element: Comparable + Copyable](items: List[Element]) -> Option[Element] {
-  var best: Option[Element] = None
+  let best: Option[Element] = None
   for item in items {
     if best is Some(current) && current >= item {
       continue
@@ -1805,7 +1804,7 @@ fn count_numbers[Value](value: Value) -> UInt64
     Int64 => 1
     Array(elements) => elements.get(value).length()
     Tuple(elements) => {
-      var count: UInt64 = 0
+      let count: UInt64 = 0
       for element in elements { count += count_numbers(element.get(value)) }
       count
     }
@@ -1924,7 +1923,7 @@ fn Readings.trim(mut self) {
 }
 
 test "a lambda reads one field while the call mutates another" {
-  var readings = Readings(values: [5, 1, 9, 2], limit: 5)
+  let readings = Readings(values: [5, 1, 9, 2], limit: 5)
   mut readings.trim()
   assert readings.values == [1, 2]
 }
@@ -1958,8 +1957,8 @@ exclusive access to the function until the call and any loans of its
 storage end.
 
 ```text
-var pending = true
-var take: fn mut() -> Bool = fn() own pending {
+let pending = true
+let take: fn mut() -> Bool = fn() own pending {
   let previous = pending
   pending = false
   previous
@@ -2022,7 +2021,7 @@ For example, given a variable `items: List[Int64]`, the following
 function lends its list.
 
 ```text
-var open: (fn mut() -> mut List[Int64] views self) = fn() own items { mut items }
+let open: (fn mut() -> mut List[Int64] views self) = fn() own items { mut items }
 mut (mut open()).push(5)
 ```
 
@@ -2123,7 +2122,7 @@ fn mapped[capability Granted](value: Option[Int64], transform: (fn(Int64) -> Int
 }
 
 test "lambdas, capability parameters, and callback contracts" {
-  var screen = console.CapturedConsole.new(input: [])
+  let screen = console.CapturedConsole.new(input: [])
   provide console.Write from mut screen {
     visit_all(["a", "b"], fn(name) { console.print_line(name) })
   }
@@ -2190,7 +2189,7 @@ fn produce_and_consume() -> List[Int64]
       channel.close()
     }
     let received = {
-      var numbers: List[Int64] = []
+      let numbers: List[Int64] = []
       while channel.receive() is Some(number) {
         mut numbers.push(number)
       }
@@ -2209,12 +2208,12 @@ fn double_all(numbers: mut List[Int64])
 }
 
 test "concurrent reads and channels" can panic, run_forever {
-  var disk = files.MemoryFiles.new()
+  let disk = files.MemoryFiles.new()
     .with_text(files.Path.new("a"), contents: "abc")
     .with_text(files.Path.new("b"), contents: "de")
   assert (provide files.Read from mut disk, tasks.Run from tasks.SeededTasks.new(1) { same_contents("a", "b") }) == Ok(false)
   assert (provide tasks.Run from tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
-  var numbers = [1, 2, 3]
+  let numbers = [1, 2, 3]
   provide tasks.Run from tasks.SeededTasks.new(3) { double_all(mut numbers) }
   assert numbers == [2, 4, 6]
 }
@@ -2235,7 +2234,7 @@ fn draw_until_closed(events: tasks.Channel[String]) -> List[String]
   can main_thread.Hold, tasks.Run, run_forever
 {
   main_thread.hold(fn() {
-    var drawn: List[String] = []
+    let drawn: List[String] = []
     while events.receive() is Some(event) {
       if event == "close" { break }
       mut drawn.push(own event)
@@ -2324,7 +2323,7 @@ fn BoundedCounter.increment(mut self)
 }
 
 test "proof functions" {
-  var counter = BoundedCounter(value: 0, limit: 3)
+  let counter = BoundedCounter(value: 0, limit: 3)
   mut counter.increment()
   assert counter.value == 1
 }
@@ -2340,10 +2339,10 @@ test "proof functions" {
   assertion, or `proof steps += 1` to update a proof variable. The prefix
   covers the entire statement, including every branch of an `if` or `match`.
   A proof statement cannot change runtime state or supply the function's result.
-- **`proof let` and `proof var`** bind names in the enclosing scope. Later
+- **`proof let`** binds names in the enclosing scope. Later
   proofs and specifications can read these bindings. Runtime code cannot.
   A **`proof { ... }`** block introduces a nested scope. Inside the block,
-  use ordinary `let` and `var` for local proof bindings.
+  use ordinary `let` for local proof bindings.
 - **`choose` / `proof choose`**: existential elimination (`choose x: T where P(x)`
   or `choose x in domain where P(x)`) that proves `exists ... => P(x)` and
   introduces an erased witness `x`.
@@ -2368,7 +2367,7 @@ fn advance_tracked(count: mut TrackedCount, limit: UInt64)
   ensures count.steps == limit
 {
   proof let start: Integer = count.steps
-  proof var added: Integer = 0
+  proof let added: Integer = 0
   while count.value < limit
     invariant count.value <= limit
     invariant count.steps == start + added
@@ -2380,7 +2379,7 @@ fn advance_tracked(count: mut TrackedCount, limit: UInt64)
 }
 
 test "proof fields and proof bindings erase at runtime" {
-  var count = TrackedCount(value: 1, steps: 1)
+  let count = TrackedCount(value: 1, steps: 1)
   advance_tracked(mut count, limit: 4)
   assert count == TrackedCount(value: 4, steps: 4)
 }
@@ -2462,8 +2461,8 @@ iteration (nested loops over `visited`).
 fn halvings(value: UInt64) -> UInt64
   cost time O(log(value))
 {
-  var remaining = value
-  var count: UInt64 = 0
+  let remaining = value
+  let count: UInt64 = 0
   while remaining > 0
     invariant count + remaining <= value
     decreases remaining
@@ -2493,7 +2492,7 @@ fn Reader.skip_digits(mut self)
 
 test "cost bounds" {
   assert halvings(0) == 0 && halvings(12) == 4
-  var reader = Reader(text: "12ab", position: 0)
+  let reader = Reader(text: "12ab", position: 0)
   mut reader.skip_digits()
   assert reader.position == 2
 }

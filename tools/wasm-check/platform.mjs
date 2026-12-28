@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url'
 const sync = `
 public fn render() -> Bool can browser.Dom {
   if browser.mount() is Err(_) { return false }
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   let id = browser.NodeId(300)
   mut batch.push(browser.Command.Element(id, tag: "input"))
   mut batch.push(browser.Command.Attribute(id, name: "type", value: "checkbox"))
@@ -27,7 +27,7 @@ public fn render() -> Bool can browser.Dom {
 }
 
 public fn graphics() -> Bool can browser.apply {
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   let id = browser.NodeId(301)
   mut batch.push(browser.Command.ElementNs(id, namespace: browser.Namespace.Svg, tag: "svg"))
   mut batch.push(browser.Command.Attribute(id, name: "viewBox", value: "0 0 10 10"))
@@ -37,7 +37,7 @@ public fn graphics() -> Bool can browser.apply {
 }
 
 public fn link(url: String) -> Bool can browser.apply {
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   let id = browser.NodeId(302)
   mut batch.push(browser.Command.Element(id, tag: "a"))
   mut batch.push(browser.Command.Attribute(id, name: "href", value: copy url))
@@ -50,7 +50,7 @@ public fn link(url: String) -> Bool can browser.apply {
 }
 
 public fn controls() -> Bool can browser.apply {
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   let id = browser.NodeId(303)
   let child = browser.NodeId(304)
   mut batch.push(browser.Command.Element(id, tag: "dialog"))
@@ -70,7 +70,7 @@ public fn painted() -> Bool can browser.try_next_event {
 }
 
 public fn picture() -> Bool can browser.apply, browser.Resources {
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   let id = browser.NodeId(305)
   mut batch.push(browser.Command.Element(id, tag: "img"))
   mut batch.push(browser.Command.Attribute(id, name: "alt", value: "Preview"))
@@ -80,7 +80,7 @@ public fn picture() -> Bool can browser.apply, browser.Resources {
 }
 
 public fn markup() -> Bool can browser.apply, browser.Resources, browser.UnsafeDom {
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   let id = browser.NodeId(306)
   mut batch.push(browser.Command.Element(id, tag: "article"))
   mut batch.push(browser.Command.AppendHtml(parent: id, markup: "<b>Trusted</b>"))
@@ -89,7 +89,7 @@ public fn markup() -> Bool can browser.apply, browser.Resources, browser.UnsafeD
 }
 
 public fn discard() -> Bool can browser.apply, browser.try_next_event {
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   mut batch.push(browser.Command.Remove(id: browser.NodeId(300)))
   browser.apply(batch).is_ok() && browser.try_next_event() == Ok(None)
 }
@@ -101,7 +101,7 @@ public fn poll() -> String can browser.try_next_event {
 }
 
 public fn rejected(tag: String, name: String, value: String) -> Bool can browser.apply {
-  var batch = browser.Batch.new()
+  let batch = browser.Batch.new()
   let id = browser.NodeId(2)
   mut batch.push(browser.Command.Element(id, tag: copy tag))
   mut batch.push(browser.Command.Append(parent: browser.root, child: id))

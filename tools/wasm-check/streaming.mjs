@@ -12,10 +12,10 @@ public fn events_stream() -> Bool can browser.Streaming, browser.apply, run_fore
   let result: Result[Bool, browser.Error] = browser.with_response(stream_request("/events"), limits(), fn(response) {
     if response.status != 200 || response.redirected || !response.url.ends_with("/events") ||
       !response.headers.contains(http.Header(name: "content-type", value: "text/event-stream")) { return Ok(false) }
-    var events = browser.EventStream.new(response.body, line_limit: 128, event_limit: 256)
+    let events = browser.EventStream.new(response.body, line_limit: 128, event_limit: 256)
     let Some(first) = mut events.next()? else { return Ok(false) }
     if first.data != "hé" || first.id != Some("7") { return Ok(false) }
-    var batch = browser.Batch.new()
+    let batch = browser.Batch.new()
     let output = browser.NodeId(700)
     element(mut batch, browser.root, output, "output")
     mut batch.push(browser.Command.Text(id: browser.NodeId(701), text: copy first.data))
@@ -53,7 +53,7 @@ public fn scoped_error() -> Bool can browser.Streaming {
 public opaque type Download(body: browser.ResponseBody)
 
 public fn download_stream(url: String, limit: UInt64, idle: UInt32) -> Download can browser.open_response, panic {
-  var policy = limits()
+  let policy = limits()
   policy.max_bytes = Some(limit)
   policy.idle_ms = idle
   let response = browser.open_response(stream_request(url), policy).expect("stream open failed")
@@ -61,7 +61,7 @@ public fn download_stream(url: String, limit: UInt64, idle: UInt32) -> Download 
 }
 
 public fn Download.read(self, count: UInt32) -> String can browser.read_into {
-  var buffer: List[UInt8] = [65]
+  let buffer: List[UInt8] = [65]
   match browser.read_into(self.body, mut buffer, max_bytes: count) {
     Ok(size) => if size + 1 == buffer.length() { String.from_utf8(own buffer).unwrap_or("invalid text") } else { "wrong count" }
     Err(error) => if buffer != [65] { "buffer changed" } else {
@@ -80,7 +80,7 @@ public fn Download.read(self, count: UInt32) -> String can browser.read_into {
 public fn Download.cancel(self) -> Bool can browser.read_into, tasks.Run, panic {
   concurrent {
     {
-      var bytes: List[UInt8] = [1]
+      let bytes: List[UInt8] = [1]
       if !(browser.read_into(self.body, mut bytes, max_bytes: 1) is Err(Cancelled)) || bytes != [1] {
         panic("expected read cancellation")
       }

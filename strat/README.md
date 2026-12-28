@@ -20,7 +20,7 @@ time. Update in place instead:
 |---|---|
 | `fn f(x: T, ...) -> T` that copies `x` to change it, called as `x = f(x, ...)` | `fn f(x: mut T, ...)`, or `fn f(x: own T, ...) -> T` that returns `own x with (...)` |
 | A map value copied out, changed, and inserted again | `mut map.get_or_insert(key, default: ...).push(...)` |
-| `var item = copy items[i]`, changed, then `items[i] = own item` | `mut items[i].push(...)` |
+| `let item = copy items[i]`, changed, then `items[i] = own item` | `mut items[i].push(...)` |
 | A list rebuilt to drop elements | `mut items.retain(...)` |
 | A list rebuilt to insert one element | `mut items.insert_at(i, item: ...)` |
 | `let saved = copy s.f`, then `s.f = []` | `let saved = own s.f`, then `s.f = []` |

@@ -7,15 +7,15 @@ In a function body, `proof` marks one statement as erased. The statement follows
 ```text
 proof choose witness in 0..items.length() where items[witness] == target
 proof assert items[witness] == target
-proof var steps: Integer = 0
+proof let steps: Integer = 0
 proof steps += 1
 ```
 
-An explicit proof block admits local mutable bindings. At the top level of a `proof fn`, declare a mutable binding with `proof var`. Permission to update proof state alone does not introduce a proof block. The following variable ends at the closing brace.
+An explicit proof block admits local mutable bindings. At the top level of a `proof fn`, declare a mutable binding with `proof let`. Permission to update proof state alone does not introduce a proof block. The following variable ends at the closing brace.
 
 ```text
 proof {
-  var steps: Integer = 0
+  let steps: Integer = 0
   steps += 1
   assert steps == 1
 }

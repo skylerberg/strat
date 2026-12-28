@@ -281,7 +281,7 @@ that storage. For example, invoking `run` below invalidates facts
 about `count`.
 
 ```text
-var count = 0
+let count = 0
 let increment = fn() modifies count { count += 1 }
 let run = fn() own increment { increment() }
 run()

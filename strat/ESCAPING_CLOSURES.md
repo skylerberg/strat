@@ -18,7 +18,7 @@ fn make_adder(delta: Int64) -> fn(Int64) -> Int64 {
 }
 
 fn make_counter(start: Int64) -> (fn() -> Int64 modifies captures) {
-  var current = start
+  let current = start
   fn() own current {
     current = integers.wrapping_add(current, 1)
     current

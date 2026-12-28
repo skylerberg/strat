@@ -77,7 +77,7 @@ public fn audio_test() -> Bool can browser.Audio, browser.record_audio, browser.
   browser.audio_command(context, browser.AudioCommand.Start(node: source, time)).expect("schedule")
   let recording = browser.record_audio(context, gain, mime: "audio/webm", interval_ms: 100).expect("record")
   browser.stop_recording(recording.body).expect("stop")
-  var bytes: List[UInt8] = []
+  let bytes: List[UInt8] = []
   while browser.read_into(recording.body, mut bytes, max_bytes: 1).expect("audio read") != 0 {}
   browser.close_audio(context).is_ok() && browser.audio_time(context) is Err(Closed) && bytes == [1, 2, 3]
 }
@@ -226,7 +226,7 @@ public fn upload_test() -> Bool can browser.Blobs, browser.upload, browser.read_
   let file = browser.blob_from_bytes([1, 2, 3], "application/octet-stream").expect("payload")
   let body = browser.open_blob(file).expect("open")
   let response = browser.upload(body, browser.UploadMethod.Post, "/upload", "application/octet-stream", 5000).expect("upload")
-  var bytes: List[UInt8] = []
+  let bytes: List[UInt8] = []
   let count = browser.read_into(response.body, mut bytes, 3)
   browser.close_body(response.body).is_ok() && browser.close_blob(file).is_ok() && count == Ok(3) && bytes == [1, 2, 3]
 }
@@ -273,7 +273,7 @@ public fn transport_test() -> Bool can browser.open_transport, browser.accept_st
   let Some(pair) = browser.accept_stream(session).expect("incoming pair") else { return false }
   let Some(body) = browser.accept_body(session).expect("incoming bytes") else { return false }
   let sink = browser.create_sender(session).expect("sender")
-  var bytes: List[UInt8] = []
+  let bytes: List[UInt8] = []
   if browser.read_into(body, mut bytes, 8) != Ok(1) || bytes != [7] { return false }
   browser.close_body(body).expect("close reader")
   if browser.write_from(sink, [8]) != Ok(1) { return false }

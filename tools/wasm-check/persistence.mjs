@@ -77,7 +77,7 @@ public fn load_private() -> List[UInt8]
 {
   let file = browser.open_private_file("data.bin").expect("open private file")
   let body = browser.open_blob(file).expect("stream private file")
-  var bytes: List[UInt8] = []
+  let bytes: List[UInt8] = []
   while browser.read_into(body, mut bytes, max_bytes: 65536).expect("read file") > 0 {}
   browser.close_blob(file).expect("release file")
   own bytes
