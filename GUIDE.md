@@ -121,7 +121,18 @@ Any error (including a failed proof) stops `run`, `test`, and `build`.
 
 ### Variables, constants, and naming
 
-- `let` binds an immutable variable; `var` binds a mutable variable.
+- `let` introduces a binding. An assignment, a `mut` use or a lambda's
+  `modifies` clause makes the corresponding local mutable throughout its
+  scope. A write through a mutable borrow changes the referent.
+- The compiler considers every use, including uses in nested lambdas and
+  unreachable branches. Each name in a pattern has its own mutability.
+  A later assignment can widen an inferred variant to its sum type.
+  Mutating a list bound by `let second = first` requires an explicit
+  choice between `let second = own first` and `let second = copy first`.
+- `for item in mut cursor` advances an existing cursor. A second loop
+  resumes after the last element yielded before a `break`. A loop over
+  a temporary cursor can omit `mut`.
+- During migration, `var` still declares mutable storage even without a write.
 - Values, functions, fields, and modules use lowercase identifiers
   (`[a-z][a-z0-9_]*`), written in `lower_snake_case` by convention. Keywords
   may also name fields, methods, and packages (such as `item.view`).
@@ -552,8 +563,8 @@ sum's name (`Message.at_origin(movement)`).
 
 - **Widening and narrowing:** a variant widens freely to its sum type (except
   for `mut` parameters, which require the exact type). An `is` test, `match`
-  arm, or assertion narrows an immutable place (`let`, read/`own` parameter, or
-  field path); bind a `var` with `let` or match it directly. When only a proof
+  arm, or assertion narrows an immutable place (unmodified local, read/`own` parameter, or
+  field path); bind a mutable variable to a fresh immutable local or match it directly. When only a proof
   establishes the variant, narrow it with `let Move(..) = message else { unreachable }`.
 - **Variant unions:** `Message.Move | Message.Stop` accepts any of the listed
   variants; a `match` on a union needs to cover only those variants.
