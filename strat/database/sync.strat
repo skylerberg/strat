@@ -11,12 +11,12 @@ fn differs_in_signature(stored: tables.DeclarationRow, file_id: identity.FileId,
     || stored.signature_text_hash != written.signature_text_hash
 }
 
-fn delete_declaration(row: tables.DeclarationRow) -> Result[Unit, kv.Error]
+fn delete_declaration(id: identity.StableKey) -> Result[Unit, kv.Error]
   can kv.Read, kv.Write
 {
-  let id = row.definition_id.stable_key()
+  let row = tables.require_declaration(id)?
   graph.remove_definition(id)?
-  tables.delete_listing(row)?
+  tables.delete_pending(row)?
   let key = tables.definition_key(id)
   for table in [tables.declarations, tables.positions, tables.core, tables.ownership_facts, tables.evaluations, tables.proofs] {
     let _ = kv.delete(table, key)?
@@ -48,6 +48,7 @@ fn write_file(package: UInt64, file: database.FileInput) -> Result[Unit, kv.Erro
   tables.write_row(tables.files, key: tables.package_file_key(package, file.file_id), row: tables.FileRow(
     module: copy file.module, path: copy file.path, source_hash: copy file.source_hash,
     revision: copy file.revision, imports: copy file.imports,
+    definitions: file.declarations.map(fn(declaration) { declaration.definition_id }),
   ))?
   tables.write_row(tables.sources, key: tables.file_key(file.file_id), row: tables.SourceRow(
     path: copy file.path, source: copy file.source, source_index: copy file.source_index,
@@ -66,12 +67,11 @@ fn read_stored(updates: List[database.PackageUpdate]) -> Result[Map[identity.Sta
     var files = copy update.removed_files
     for file in update.files { mut files.push(file.file_id) }
     for file in files {
-      for listing in tables.list_file(update.package_id, file)? {
-        let key = listing.definition_id.stable_key()
-        match tables.read_declaration(key)? {
-          Some(row) => mut stored.insert(key, value: own row)
-          None => return Err(tables.corrupt("no declaration for the listed ${key.to_string()}"))
-        }
+      let previous: Option[tables.FileRow] = tables.read_row(tables.files, key: tables.package_file_key(update.package_id, file))?
+      let Some(row) = previous else { continue }
+      for id in row.definitions {
+        let key = id.stable_key()
+        mut stored.insert(key, tables.require_declaration(key)?)
       }
     }
   }
@@ -79,14 +79,14 @@ fn read_stored(updates: List[database.PackageUpdate]) -> Result[Map[identity.Sta
 }
 
 type Changes(
-  removed: List[tables.DeclarationRow],
+  removed: Set[identity.StableKey],
   invalidated: Set[identity.StableKey],
   relocated: Set[identity.StableKey],
 )
 
 fn compare_declarations(
   updates: List[database.PackageUpdate],
-  stored: mut Map[identity.StableKey, tables.DeclarationRow],
+  stored: Map[identity.StableKey, tables.DeclarationRow],
 ) -> Result[Changes, kv.Error]
   can kv.Read
 {
@@ -107,14 +107,10 @@ fn compare_declarations(
       }
     }
   }
-  var keys: List[identity.StableKey] = []
   for key in stored.keys() {
-    if !written.contains(key) { mut keys.push(key) }
-  }
-  for key in keys {
-    if mut stored.take(key) is Some(row) {
+    if !written.contains(key) {
       mut changes.invalidated.insert(key)
-      mut changes.removed.push(own row)
+      mut changes.removed.insert(key)
     }
   }
   Ok(own changes)
@@ -140,12 +136,8 @@ fn write_declarations(
         {
           continue
         }
-        if previous is Some(row) { tables.delete_listing(row)? }
-        tables.write_declaration(tables.DeclarationRow(
-          definition_id: match previous {
-            Some(row) => row.definition_id
-            None => declaration.definition_id
-          },
+        tables.write_declaration(previous, tables.DeclarationRow(
+          definition_id: declaration.definition_id,
           package_id: update.package_id,
           file_id: file.file_id,
           syntax_kind: declaration.syntax_kind,
@@ -163,16 +155,14 @@ fn write_declarations(
 internal fn sync_files(updates: List[database.PackageUpdate]) -> Result[Unit, kv.Error]
   can kv.Read, kv.Write, run_forever
 {
-  var stored = read_stored(updates)?
-  let changes = compare_declarations(updates, mut stored)?
+  let stored = read_stored(updates)?
+  let changes = compare_declarations(updates, stored)?
   invalidation.clear_test_results(changes.relocated, filter: invalidation.TestFilter.UsesPositions)?
   if !changes.invalidated.is_empty() {
-    var removed: Set[identity.StableKey] = Set.with_capacity(changes.removed.length())
-    for row in changes.removed { mut removed.insert(row.definition_id.stable_key()) }
     invalidation.require_check(invalidation.list_signature_users(changes.invalidated)?)?
-    invalidation.discard_results(changed: removed, changed_interfaces: removed)?
+    invalidation.discard_results(changed: changes.removed, changed_interfaces: changes.removed)?
   }
-  for row in changes.removed { delete_declaration(row)? }
+  for key in changes.removed { delete_declaration(key)? }
   for update in updates {
     for file in update.removed_files { delete_file(update.package_id, file)? }
     for file in update.files { write_file(update.package_id, file)? }
@@ -279,8 +269,8 @@ fn find_users_of_packages(users: Set[UInt64], used: Set[UInt64]) -> Result[Set[i
 {
   var found: Set[identity.StableKey] = []
   for user in users {
-    for listing in tables.list_package(user)? {
-      let key = listing.definition_id.stable_key()
+    for id in list_definitions([user])? {
+      let key = id.stable_key()
       for dependency in graph.read_dependencies(key)? {
         if tables.read_declaration(dependency.target)? is Some(target) && used.contains(target.package_id) {
           mut found.insert(key)
@@ -373,4 +363,18 @@ internal fn list_files(package: UInt64) -> Result[List[(identity.FileId, tables.
     mut listed.push((identity.FileId(high, low), own row))
   }
   Ok(own listed)
+}
+
+internal fn list_definitions(packages: List[UInt64]) -> Result[List[identity.DefinitionId], kv.Error]
+  can kv.Read
+{
+  var definitions: List[identity.DefinitionId] = []
+  var visited: Set[UInt64] = []
+  for package in packages {
+    if !mut visited.insert_new(package) { continue }
+    tables.scan_rows(tables.files, tables.package_key(package), fn(_, file: own tables.FileRow) modifies definitions {
+      mut definitions.append(own file.definitions)
+    })?
+  }
+  Ok(own definitions)
 }

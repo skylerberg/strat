@@ -56,11 +56,12 @@ later build uses the code only if it lowers the function to the same digest.
 A routine of the runtime belongs to the standard function that initializes the
 hash seed or, in a test program, to the one that runs the tests.
 
-The C files of a package are part of its source hash. After the check, the
-foreign pass compiles the C of each module and records a digest of the
-preprocessed text for each foreign declaration, in each profile. A changed
-digest clears the stored results of the tests that reach the declaration
-through body references, evaluations, and interfaces.
+The package source hash includes the C files. The [C object cache](foreign/c_compiler.strat)
+uses preprocessed source and compiler inputs. The [foreign pass](compilation/foreign_pass.strat)
+records a separate digest for test invalidation. The [module compiler](foreign/units.strat)
+computes that digest from the compiled objects. The database stores a copy
+for each compiled definition, target system and profile. A change clears
+the test results for that build through the execution dependencies below.
 
 ## Core
 
@@ -158,3 +159,126 @@ The compiler lowers Core to MIR for ownership, evaluation, proofs and code
 generation. Proof preparation and executable body loading still expand
 frontiers with database access. Each pass publishes its results in one
 transaction.
+
+## Incremental compilation decisions
+
+### Implemented in [#3938](https://github.com/skylerberg/strat/pull/3938)
+
+File membership and pending work change independently. The [database](database/tables.strat)
+stores them separately in format 122.
+
+| Table | Key | Purpose |
+|---|---|---|
+| `files` | Package, file | `FileRow.definitions` lists the definition IDs in the file, including proved definitions. |
+| `declarations` | Stable key | `DeclarationRow` holds the declaration's syntax kind, visibility, hashes, owner and stage. |
+| `pending` | Package, stage, definition ID | An entry records unfinished work. Its value is unit. |
+
+[File synchronization](database/sync.strat) reads the previous file to find
+removed definitions. Package export collects IDs while enumerating files.
+The separate `listings` table and `Listing` type are gone.
+
+A declared definition needs checking. A checked definition needs analysis.
+An analyzed definition awaits proof. A proved definition has no pending
+entry. A stage transition updates the declaration and the index in one
+transaction. Rechecking identical Core restores the stage from retained
+analysis and proof results. Stage transitions leave file membership alone.
+
+The [test runner](program_build/tests.strat) reads cached results by selected
+test ID and build. A cache hit still requires the same build configuration,
+time limit and hash seed. Only tests without reusable results enter the
+test executable.
+
+### Agreed foreign code design, pending implementation
+
+Discovery follows Strat source files. Native compilation groups declarations
+by Strat module. The production file and its test companion can change
+independently. Both contribute to the same module when present.
+
+| Table | Proposed key | Value |
+|---|---|---|
+| `foreign_declarations` | Package, Strat file ID | Foreign definition IDs in that file. Omit empty entries. |
+| `foreign_digests` | Package, Strat module, target system, profile | One digest per compiled foreign unit. Replace the current per-definition copies. |
+
+Update the sparse index with the file in the same transaction. Include
+foreign functions, constants and resource types. Discovery should read
+only indexed declarations. Preserve validation of runtime bindings and
+manifest requirements even when a declaration emits no C. Preserve the
+index through package export and removal.
+
+Use [FileId.production()](core/identity.strat) for the module identity.
+The [foreign pass](compilation/foreign_pass.strat) resolves bindings and
+resource releases. A module can generate both header adapters and a C
+companion translation unit. Their objects form one `ForeignUnit`. Keep
+object reuse in the existing C object cache.
+
+Preserve the distinction between checking all foreign code in target
+packages and compiling reachable modules for a native executable.
+Keep the installed standard library archive and Wasm paths independent
+of local C compilation when they need no compiler.
+
+### Open problems
+
+1. **File revision checks.** [Source discovery](driver/sources.strat) reads
+   file revisions and hashes before parsing. Decoding a full `FileRow` now
+   visits every definition ID on an unchanged run. How can a revision
+   check read only file metadata? Measure decoded bytes and definition
+   counts on unchanged checks and single-file edits.
+
+2. **Test compilation and invalidation.** When only the standard library
+   needs C and no installed archive is available, [tests_need_compiler](driver/root.strat)
+   can walk dependencies of every selected test before cache lookup.
+   [Program preparation](program_build/preparation.strat) then walks from
+   the pending tests. The two root sets can differ. Can we decide which
+   compiler identity to validate without the first walk? Separately,
+   [invalidation](database/invalidation.strat) walks from changed inputs
+   to their users in the previous graph. Which invalidations can share
+   a traversal without mixing edge kinds or build filters? Count visited
+   edges on full hits, partial hits and misses.
+
+3. **Foreign membership changes.** A removed declaration can still have
+   cached dependents. Identify them before replacing its edges. Consider
+   adding the old and new module members to the existing invalidation
+   seeds in one batch. Decide when to retire digests across builds,
+   including when the last compiled member disappears. Test addition,
+   deletion, moves between modules and moves between the two files of
+   one module. An unchanged effective member set should preserve reuse.
+
+4. **Foreign code and cached tests.** A companion can change without a
+   Strat edit. Check the relevant build's digest before accepting a cached
+   result. The [native build](program_build/root.strat) combines objects from
+   multiple modules. Can a call from one companion to another affect a
+   test with no Strat edge to the changed module? Establish the supported
+   linkage with a two-module example. If so, compare tracking symbol
+   dependencies with conservatively invalidating tests that reach foreign
+   code. Include a test that reaches neither module.
+
+5. **Manifest changes.** Removing a required header must produce a
+   diagnostic even if a cached object exists. Changing a header's linked
+   libraries can change the executable while every object byte stays
+   identical. The current digest omits the library list. Decide which
+   effective header and link inputs belong in the digest and which
+   require revalidation. Cover headers included by companions as well as
+   direct bindings. Test a manifest-only library change, an undeclared
+   header and an unrelated manifest edit.
+
+6. **Deterministic ordering.** [Adapter generation](foreign/adapters.strat)
+   already sorts functions by definition ID and deduplicates sorted
+   headers. The module compiler sorts libraries and emits header adapters
+   before the companion. Verify that sparse discovery preserves this order
+   across file edits and clean builds. Compare generated C and module
+   digests for equivalent inputs encountered in different orders.
+
+7. **Dependency loading after proof.** [list_current_kinds](database/graph.strat)
+   follows `Reference` edges at `Analyzed` but skips them at `Proved`.
+   Before the stage split, proved definitions remained `Analyzed`.
+   Check whether a stored proof can now hide a required callee. Exercise
+   a reference reachable only through that edge with and without a stored
+   proof. Keep executable loading independent of proof-only dependencies.
+
+The [incremental foreign tests](../integration-tests/incremental/foreign.tests.strat)
+already cover companion and header edits, changes to signatures, missing
+companions and recovery after C compilation fails. Extend these cases.
+For each edit scenario, compare the incremental result with a clean run
+in both directions. Check which tests reran separately. A count of
+recomputed definitions or tests alone gives no bound on database reads
+or graph traversal.

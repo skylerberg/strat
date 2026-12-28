@@ -315,13 +315,11 @@ public fn Store.file_stamps(mut self, package_ids: List[UInt64]) -> Result[Map[U
   mut self.read(fn() {
     var stamps: Map[UInt64, List[FileStamp]] = [:]
     for package in package_ids {
-      var incomplete: Set[identity.FileId] = []
-      tables.scan_rows(tables.pending, tables.package_key(package), fn(_, pending: own PendingDefinition) modifies incomplete {
-        mut incomplete.insert(pending.file)
-      })?
+      let unchecked = Set.from_elements(tables.list_pending([package], [tables.Stage.Declared])?)
       var files: List[FileStamp] = []
       for (file_id, row) in own (sync.list_files(package)?) {
-        mut files.push(FileStamp(file_id, source_hash: own row.source_hash, complete: !incomplete.contains(file_id)))
+        let complete = unchecked.is_empty() || !row.definitions.any(fn(id) { unchecked.contains(id) })
+        mut files.push(FileStamp(file_id, source_hash: own row.source_hash, complete))
       }
       mut stamps.insert(package, value: own files)
     }
@@ -344,24 +342,6 @@ public fn Store.list_source_modules(mut self, package_ids: List[UInt64]) -> Resu
     }
     Ok(own modules)
   })
-}
-
-fn Store.select_ids(
-  mut self,
-  package_ids: List[UInt64],
-  selects: fn(tables.Listing) -> Bool,
-) -> Result[List[identity.DefinitionId], kv.Error]
-  can streams.Handles, panic, run_forever
-{
-  if package_ids.is_empty() { return Ok([]) }
-  var ids: List[identity.DefinitionId] = []
-  mut self.read(fn() modifies ids {
-    tables.scan_packages(tables.listings, package_ids, fn(listing: tables.Listing) modifies ids {
-      if selects(listing) { mut ids.push(listing.definition_id) }
-    })
-  })?
-  mut ids.sort()
-  Ok(own ids)
 }
 
 public fn Store.declared_ids(mut self, candidates: List[identity.DefinitionId]) -> Result[List[identity.DefinitionId], kv.Error]
@@ -398,16 +378,30 @@ public fn Store.entry_ids(
 ) -> Result[List[identity.DefinitionId], kv.Error]
   can streams.Handles, panic, run_forever
 {
-  mut self.select_ids(package_ids, selects: fn(listing) {
-    listing.syntax_kind is Test || (listing.syntax_kind is Function && mains.contains(listing.definition_id))
+  mut self.read(fn() {
+    var entries: List[identity.DefinitionId] = []
+    for id in sync.list_definitions(package_ids)? {
+      if id is Test(_) || (mains.contains(id) && tables.require_declaration(id.stable_key())?.syntax_kind is Function) {
+        mut entries.push(id)
+      }
+    }
+    mut entries.sort()
+    Ok(own entries)
   })
 }
 
 public fn Store.list_foreign_definitions(mut self, package_ids: List[UInt64]) -> Result[List[identity.DefinitionId], kv.Error]
   can streams.Handles, panic, run_forever
 {
-  mut self.select_ids(package_ids, selects: fn(listing) {
-    listing.syntax_kind is ForeignFunction | ForeignType | ForeignConstant
+  mut self.read(fn() {
+    var foreign: List[identity.DefinitionId] = []
+    for id in sync.list_definitions(package_ids)? {
+      if !(id is Function(_) | Type(_)) { continue }
+      let row = tables.require_declaration(id.stable_key())?
+      if row.syntax_kind is ForeignFunction | ForeignType | ForeignConstant { mut foreign.push(id) }
+    }
+    mut foreign.sort()
+    Ok(own foreign)
   })
 }
 
@@ -415,9 +409,12 @@ public fn Store.list_invalid_definitions(mut self, package_ids: List[UInt64]) ->
   can streams.Handles, panic, run_forever
 {
   mut self.read(fn() {
-    var pending: List[PendingDefinition] = []
-    tables.scan_packages(tables.pending, package_ids, fn(row: PendingDefinition) modifies pending { mut pending.push(row) })?
-    Ok(own pending)
+    var invalid: List[PendingDefinition] = []
+    for id in tables.list_pending(package_ids, [tables.Stage.Declared])? {
+      let row = tables.require_declaration(id.stable_key())?
+      mut invalid.push(PendingDefinition(key: id, file: row.file_id))
+    }
+    Ok(own invalid)
   })
 }
 
@@ -425,10 +422,8 @@ public fn Store.list_pending_proofs(mut self, package_ids: List[UInt64]) -> Resu
   can streams.Handles, panic, run_forever
 {
   mut self.read(fn() {
-    var ids: List[identity.DefinitionId] = []
-    for key in pending.list_unproved(package_ids)? {
-      if tables.read_declaration(key)? is Some(row) { mut ids.push(row.definition_id) }
-    }
+    pending.require_analysis(package_ids)?
+    var ids = tables.list_pending(package_ids, [tables.Stage.Analyzed])?
     mut ids.sort()
     Ok(own ids)
   })
@@ -440,12 +435,11 @@ public fn Store.proof_reports(
   can streams.Handles, panic, run_forever
 {
   mut self.read(fn() {
-    let unproved = pending.list_unproved(package_ids)?
+    pending.require_analysis(package_ids)?
     var reports: List[(identity.DefinitionId, Option[List[UInt8]])] = []
-    for listing in tables.list_packages(package_ids)? {
-      let key = listing.definition_id.stable_key()
-      let report: Option[List[UInt8]] = if unproved.contains(key) { None } else { kv.get(tables.proofs, key: tables.definition_key(key))? }
-      mut reports.push((listing.definition_id, own report))
+    for id in sync.list_definitions(package_ids)? {
+      let report = kv.get(tables.proofs, key: tables.definition_key(id.stable_key()))?
+      mut reports.push((id, own report))
     }
     mut reports.sort_by_key(fn((id, _)) { id })
     Ok(own reports)
@@ -487,7 +481,7 @@ fn Store.load(
 fn read_analysis(row: tables.DeclarationRow, table: kv.Table) -> Result[Option[List[UInt8]], kv.Error]
   can kv.Read
 {
-  if !(row.stage is Analyzed) { return Ok(None) }
+  if !(row.stage is Analyzed | Proved) { return Ok(None) }
   kv.get(table, key: tables.definition_key(row.definition_id.stable_key()))
 }
 
@@ -547,12 +541,12 @@ public fn Store.list_machine_code(
 }
 
 public fn Store.list_test_results(
-  mut self, package_ids: List[UInt64], build: Build,
+  mut self, tests: List[identity.DefinitionId.Test], build: Build,
 ) -> Result[List[StageBlob], kv.Error]
   can streams.Handles, panic, run_forever
 {
-  let tests = mut self.select_ids(package_ids, selects: fn(listing) { listing.syntax_kind is Test && listing.stage is Analyzed })?
-  mut self.load(tests, read: fn(row) {
+  mut self.load(tests.map(fn(id) { id }), read: fn(row) {
+    if !(row.stage is Analyzed | Proved) { return Ok(None) }
     let key = tables.build_key(row.definition_id.stable_key(), build)
     let test_result: Option[tables.TestResultRow] = tables.read_row(tables.test_results, key)?
     match own test_result {
