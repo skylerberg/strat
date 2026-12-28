@@ -1,16 +1,17 @@
 use backend.system
 use backend.target
-use compilation
 use compilation.foreign_pass
 use core.identity
 use database
 use driver as driver_module
+use driver.diagnostics as diagnostics_module
 use driver.shown_path
 use driver.status_line
 use driver.test_report
 use foreign.c_compiler
 use foreign.units
 use program_build
+use program_build.preparation
 use program_build.tests as test_program
 use specialization.entries
 use standard.console
@@ -22,56 +23,75 @@ use standard.tasks
 use standard.time
 use support.format
 use support.profile
+use support.progress
 use support.x86_64_level
 use test_runs
-
-fn create_directory(directory: files.Path) -> Result[Unit, String]
-  can files.Read, files.Write
-{
-  files.create_directories(directory)
-    .map_error(fn(error) { "cannot create ${format.path(directory)}: ${format.system_error(error)}" })
-}
+use workspace
 
 internal fn ensure_output_directory(output_path: files.Path) -> Result[Unit, String]
   can files.Read, files.Write
 {
-  if output_path.parent() is Some(directory) { create_directory(directory) } else { Ok(Unit) }
+  if output_path.parent() is Some(directory) {
+    files.create_directories(directory)
+      .map_error(fn(error) { "cannot create ${format.path(directory)}: ${format.system_error(error)}" })
+  } else {
+    Ok(Unit)
+  }
 }
 
 fn prepare_temporary_program_path(project_root: files.Path, prefix: String) -> Result[files.Path, String]
   can environment.Read, files.Read, files.Write
 {
   let programs_dir = project_root.join("_build").join("driver").join("programs")
-  create_directory(programs_dir)?
+  files.create_directories(programs_dir).map_error(fn(error) { "could not create programs directory: ${format.system_error(error)}" })?
   Ok(programs_dir.join("${prefix}-${environment.platform().process_identifier}"))
 }
 
 internal fn find_target(
   requested_system: Option[system.System], x86_64: x86_64_level.Level,
-) -> Result[target.Target, driver_module.CommandOutcome]
+) -> Result[target.Target, ExitCode]
   can console.All, environment.Read
 {
   let chosen: Result[system.System, String] = match requested_system {
     Some(requested) => Ok(requested)
     None => system.find_host(environment.platform())
   }
-  (own chosen).map(fn(s) { target.Target.of(s, x86_64) }).map_error(fn(message) { driver_module.report_cannot_run(message) })
+  match chosen {
+    Ok(system_of_target) => Ok(target.Target.of(system_of_target, x86_64))
+    Err(message) => {
+      status_line.end_table()
+      console.print_error("error: ${message}\n")
+      Err(driver_module.exit_cannot_run)
+    }
+  }
 }
 
 internal fn find_c_compiler(
   project_root: files.Path, target: target.Target,
-) -> Result[c_compiler.Compiler, String]
-  can time.Clock, environment.Read, files.Read, files.Write, processes.Run, run_forever
+) -> Result[c_compiler.Compiler, ExitCode]
+  can time.Clock, console.All, environment.Read, files.Read, files.Write, processes.Run, run_forever
 {
-  c_compiler.find(project_root, target.system, touch_time: Some(time.now()))
+  progress.report_stage(progress.Stage.FindCompiler)
+  match c_compiler.find(project_root, target.system, touch_time: Some(time.now())) {
+    Ok(resolved) => Ok(own resolved)
+    Err(message) => {
+      status_line.end_table()
+      console.print_error("error: ${message}\n")
+      Err(driver_module.exit_cannot_run)
+    }
+  }
 }
 
-fn report_failure(failure: own program_build.Failure, is_colored: Bool, is_json: Bool) -> driver_module.CommandOutcome
+fn report_failure(failure: own preparation.Failure, is_colored: Bool, is_json: Bool) -> driver_module.CommandOutcome
   can console.All, panic
 {
   match own failure {
     Store(error) => driver_module.CommandOutcome.StoreFailed(own error)
-    Rejected(errors) => driver_module.report_rejected(own errors, is_colored, is_json)
+    Rejected(errors) => {
+      status_line.end_table()
+      diagnostics_module.print_report(sources: errors.sources, reported: own errors.diagnostics, is_colored, is_json)
+      driver_module.CommandOutcome.Exit(ExitCode.failure)
+    }
     FailedBuild(message) => driver_module.CommandOutcome.Exit(report_build_error(message))
     Refused(reasons) => {
       status_line.end_table()
@@ -90,6 +110,18 @@ fn report_build_error(message: String) -> ExitCode
   ExitCode.failure
 }
 
+fn build_prepared[capability Finding](
+  store: mut database.Store, prepared: own preparation.Prepared,
+  find_compiler: (fn() -> Result[c_compiler.Compiler, String] can Finding), target: target.Target,
+  output: program_build.Output,
+) -> Result[Unit, preparation.Failure]
+  can console.All, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run, Finding
+{
+  program_build.build_executable(
+    mut store, own prepared, find_compiler, target, output,
+  )
+}
+
 internal fn build_program(
   project_root: files.Path,
   foreign_declarations: foreign_pass.Declarations,
@@ -97,8 +129,7 @@ internal fn build_program(
   is_json: Bool,
   requested_system: Option[system.System],
   x86_64: x86_64_level.Level,
-  paths: own Map[identity.FileId, String],
-  proof_graph: own compilation.ProofGraph,
+  checked: own preparation.Checked,
   store: mut database.Store,
   started: entries.Entries,
   build_profile: profile.Profile,
@@ -106,19 +137,35 @@ internal fn build_program(
 ) -> Result[files.Path, driver_module.CommandOutcome]
   can time.Clock, console.All, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
-  let target = find_target(requested_system, x86_64)?
-  let fail = fn(failure: own program_build.Failure) { report_failure(own failure, is_colored, is_json) }
-  let prepared = program_build.prepare(
-    mut store, own paths, own proof_graph, started, compiled_foreign: units.ForeignCode.Absent, remaining_foreign: foreign_declarations,
-  ).map_error(fail)?
-  let resolved_path = match output_path {
-    Some(requested) => ensure_output_directory(requested).map(fn(_) { copy requested })
-    None => prepare_temporary_program_path(project_root, prefix: "program")
+  let target = find_target(requested_system, x86_64).map_error(fn(code) { driver_module.CommandOutcome.Exit(code) })?
+  let find_compiler = fn() { c_compiler.find(project_root, target.system, touch_time: Some(time.now())) }
+  let prepared = match preparation.prepare(
+    mut store, own checked, started, compiled_foreign: units.ForeignCode.Absent, remaining_foreign: foreign_declarations,
+  ) {
+    Ok(loaded) => own loaded
+    Err(failure) => return Err(report_failure(own failure, is_colored, is_json))
   }
-  let program_path = (own resolved_path).map_error(fn(message) { driver_module.report_cannot_run(message) })?
+  let program_path = match output_path {
+    Some(requested) => {
+      if ensure_output_directory(requested) is Err(message) {
+        let _ = report_build_error(message)
+        return Err(driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run))
+      }
+      copy requested
+    }
+    None => match prepare_temporary_program_path(project_root, prefix: "program") {
+      Ok(temporary) => own temporary
+      Err(message) => {
+        let _ = report_build_error(message)
+        return Err(driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run))
+      }
+    }
+  }
   let output = program_build.Output(path: copy program_path, build_profile)
-  program_build.build_executable(mut store, own prepared, fn() { find_c_compiler(project_root, target) }, target, output).map_error(fail)?
-  Ok(own program_path)
+  match build_prepared(mut store, own prepared, find_compiler, target, output) {
+    Ok(_) => Ok(own program_path)
+    Err(failure) => Err(report_failure(own failure, is_colored, is_json))
+  }
 }
 
 internal fn read_nonempty_variable(name: String) -> Option[String]
@@ -130,7 +177,10 @@ internal fn read_nonempty_variable(name: String) -> Option[String]
 internal fn resolve_install_bin_directory(working_directory: files.Path, root: Option[String]) -> Result[files.Path, String]
   can environment.Read
 {
-  if (copy root).or_else(fn() { read_nonempty_variable("STRAT_HOME") }) is Some(directory) {
+  if root is Some(written) {
+    return Ok(shown_path.place_path(working_directory, written).normalized().join("bin"))
+  }
+  if read_nonempty_variable("STRAT_HOME") is Some(directory) {
     return Ok(shown_path.place_path(working_directory, directory).normalized().join("bin"))
   }
   if read_nonempty_variable("HOME") is Some(home) {
@@ -156,26 +206,14 @@ internal fn name_installed_program(program_name: String, binary_name: Option[Str
 
 fn is_directory_on_path(directory: files.Path) -> Bool
   can environment.Read, files.Read
-  cost calls(files.read) == 0
-  cost calls(files.read_text) == 0
-  cost calls(files.list) == 0
-  cost calls(files.metadata) == 0
 {
   let Some(search_path) = read_nonempty_variable("PATH") else {
     return false
   }
   let target = shown_path.resolve_real_path(directory)
-  for entry in search_path.split(":")
-    cost calls(files.read) == 0
-    cost calls(files.read_text) == 0
-    cost calls(files.list) == 0
-    cost calls(files.metadata) == 0
-  {
-    if !entry.is_empty() && shown_path.resolve_real_path(files.Path.new(entry)) == target {
-      return true
-    }
-  }
-  false
+  search_path.split(":").any(fn(entry) {
+    !entry.is_empty() && shown_path.resolve_real_path(files.Path.new(entry)) == target
+  })
 }
 
 internal fn run_install_command(
@@ -183,8 +221,7 @@ internal fn run_install_command(
   foreign_declarations: foreign_pass.Declarations,
   is_colored: Bool,
   x86_64: x86_64_level.Level,
-  paths: own Map[identity.FileId, String],
-  proof_graph: own compilation.ProofGraph,
+  checked: own preparation.Checked,
   store: mut database.Store,
   main: identity.DefinitionId,
   bin_directory: files.Path,
@@ -193,21 +230,26 @@ internal fn run_install_command(
 ) -> driver_module.CommandOutcome
   can time.Clock, console.All, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
+  if files.create_directories(bin_directory) is Err(error) {
+    status_line.end_table()
+    console.print_error("error: cannot create ${format.path(bin_directory)}: ${format.system_error(error)}\n")
+    return driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run)
+  }
   let destination = bin_directory.join(binary_name)
   let staging = bin_directory.join(".${binary_name}.${environment.platform().process_identifier}.partial")
-  let outcome: Result[Unit, driver_module.CommandOutcome] = build_program(
-    project_root, foreign_declarations, is_colored, is_json, requested_system: None, x86_64, own paths, own proof_graph, mut store, entries.Entries.Program(main),
+  let built = build_program(
+    project_root, foreign_declarations, is_colored, is_json, requested_system: None, x86_64, own checked, mut store, entries.Entries.Program(main),
     build_profile: profile.Profile.Release, output_path: Some(copy staging),
-  ).and_then(fn(_) {
-    files.rename(staging, to: destination).map_error(fn(error) {
-      driver_module.CommandOutcome.Exit(report_build_error(
-        "cannot move the program to ${format.path(destination)}: ${format.system_error(error)}",
-      ))
-    })
-  })
-  if own outcome is Err(failure) {
+  )
+  if own built is Err(outcome) {
     let _ = files.remove(staging)
-    return own failure
+    return own outcome
+  }
+  if files.rename(staging, to: destination) is Err(error) {
+    let _ = files.remove(staging)
+    status_line.end_table()
+    console.print_error("error: cannot move the program to ${format.path(destination)}: ${format.system_error(error)}\n")
+    return driver_module.CommandOutcome.Exit(ExitCode.failure)
   }
   if !is_json {
     status_line.end_table()
@@ -237,15 +279,14 @@ internal fn run_program(
   program_path: files.Path, target_system: Option[system.System], program_arguments: List[String],
 ) -> ExitCode
   can console.All, environment.Read, files.Write, processes.Run, run_forever
-  cost calls(files.remove) == 1
-  cost calls(files.write) == 0
-  cost calls(files.write_text) == 0
-  cost calls(files.create_directory) == 0
 {
-  let Some(executable) = program_path.text() else {
-    let _ = files.remove(program_path)
-    console.print_error("error: invalid executable path\n")
-    return driver_module.exit_cannot_run
+  let executable = match program_path.text() {
+    Some(text) => copy text
+    None => {
+      let _ = files.remove(program_path)
+      console.print_error("error: invalid executable path\n")
+      return driver_module.exit_cannot_run
+    }
   }
   let runner = match target_system {
     Some(Wasm(Wasi)) => match read_nonempty_variable("STRAT_WASM_RUNNER") {
@@ -282,15 +323,62 @@ internal fn run_prebuilt_tests_command(
 ) -> ExitCode
   can console.All, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
-  match test_runs.run_prebuilt_tests(
+  let results = match test_runs.run_prebuilt_tests(
     binary_path, target,
     share: share.map(fn(selected) { (selected.index, selected.count) }),
   ) {
     Ok(records) => {
       status_line.end_table()
-      test_report.report_test_records(records, report_format)
+      own records
     }
-    Err(message) => report_build_error(message)
+    Err(message) => {
+      status_line.abandon_stage()
+      status_line.end_table()
+      console.print_error("error: ${message}\n")
+      return ExitCode.failure
+    }
+  }
+  test_report.report_test_records(results, report_format)
+}
+
+internal fn build_tests_command(
+  project_root: files.Path,
+  foreign_declarations: foreign_pass.Declarations,
+  is_colored: Bool,
+  is_json: Bool,
+  requested_system: Option[system.System],
+  x86_64: x86_64_level.Level,
+  time_limit: UInt32,
+  checked: own preparation.Checked,
+  store: mut database.Store,
+  tests: List[identity.DefinitionId.Test],
+  output_path: files.Path,
+  build_profile: profile.Profile,
+) -> driver_module.CommandOutcome
+  can time.Clock, console.All, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
+{
+  let target = match find_target(requested_system, x86_64) {
+    Ok(host) => own host
+    Err(code) => return driver_module.CommandOutcome.Exit(code)
+  }
+  let find_compiler = fn() { c_compiler.find(project_root, target.system, touch_time: Some(time.now())) }
+  let started = entries.Entries.Tests(tests: copy tests, time_limit)
+  let prepared = match preparation.prepare(
+    mut store, own checked, started, compiled_foreign: units.ForeignCode.Absent, remaining_foreign: foreign_declarations,
+  ) {
+    Ok(loaded) => own loaded
+    Err(failure) => return report_failure(own failure, is_colored, is_json)
+  }
+  if ensure_output_directory(output_path) is Err(message) {
+    let _ = report_build_error(message)
+    return driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run)
+  }
+  match build_prepared(mut store, own prepared, find_compiler, target, program_build.Output(path: copy output_path, build_profile)) {
+    Ok(_) => {
+      status_line.end_table()
+      driver_module.CommandOutcome.Exit(ExitCode.success)
+    }
+    Err(failure) => report_failure(own failure, is_colored, is_json)
   }
 }
 
@@ -301,9 +389,9 @@ internal fn run_tests_command(
   foreign_units: List[units.ForeignUnit],
   remaining_foreign: foreign_pass.Declarations,
   time_limit: UInt32,
-  paths: own Map[identity.FileId, String],
-  proof_graph: own compilation.ProofGraph,
+  checked: own preparation.Checked,
   store: mut database.Store,
+  session: workspace.DatabaseSession,
   tests: List[identity.DefinitionId.Test],
   names: List[String],
   build_profile: profile.Profile,
@@ -311,16 +399,23 @@ internal fn run_tests_command(
 ) -> driver_module.CommandOutcome
   can time.Clock, console.All, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
+  if tests.is_empty() {
+    status_line.end_table()
+    return driver_module.CommandOutcome.Exit(test_report.report_test_records([], report_format))
+  }
   let program_path = match prepare_temporary_program_path(project_root, prefix: "tests") {
     Ok(temporary) => own temporary
-    Err(message) => return driver_module.report_cannot_run(message)
+    Err(message) => {
+      let _ = report_build_error(message)
+      return driver_module.CommandOutcome.Exit(driver_module.exit_cannot_run)
+    }
   }
   let request = test_program.Request(
-    tests: copy tests, time_limit,
+    tests: copy tests, checked_package_ids: copy session.checked_package_ids, time_limit,
     hash_seed: test_runs.resolve_test_seed(), build_profile, own program_path,
   )
   let records = match test_program.run(
-    mut store, own paths, own proof_graph, c_compiler, target, foreign_units, remaining_foreign, request,
+    mut store, own checked, c_compiler, target, foreign_units, remaining_foreign, request,
   ) {
     Ok(ended) => own ended
     Err(failure) => {

@@ -6,48 +6,34 @@ use database.tables
 use kv
 use standard.binary
 
-fn differs_in_signature(stored: tables.DeclarationRow, file_id: identity.FileId, written: database.DeclarationInput) -> Bool
-  cost time O(stored.signature_text_hash.length())
-  cost allocations == 0
-{
+fn differs_in_signature(stored: tables.DeclarationRow, file_id: identity.FileId, written: database.DeclarationInput) -> Bool {
   stored.file_id != file_id || stored.visibility != written.visibility || stored.syntax_kind != written.syntax_kind
     || stored.signature_text_hash != written.signature_text_hash
 }
 
-fn delete_declaration(row: tables.DeclarationRow) -> Result[Unit, kv.Error]
+fn delete_declaration(id: identity.StableKey) -> Result[Unit, kv.Error]
   can kv.Read, kv.Write
-  cost calls(kv.scan_range) <= 4
 {
-  let id = row.definition_id.stable_key()
+  let Some(row) = tables.read_declaration(id)? else { return Err(tables.corrupt("missing declaration ${id.to_string()}")) }
   graph.remove_definition(id)?
-  let current = tables.read_declaration(id)?.unwrap_or(copy row)
-  tables.delete_declaration_indexes(current)?
+  tables.delete_listing(row)?
   let key = tables.definition_key(id)
-  for table in [tables.declarations, tables.positions, tables.core, tables.analysis, tables.proofs]
-    cost calls(kv.scan_range) == 0
-  {
+  for table in [tables.declarations, tables.positions, tables.core, tables.ownership_facts, tables.evaluations, tables.proofs] {
     let _ = kv.delete(table, key)?
   }
-  tables.delete_prefix(tables.build_results, prefix: key)?
-  tables.delete_prefix(tables.indexes, prefix: tables.uses_positions_definition_prefix(id))?
+  tables.delete_prefix(tables.test_results, prefix: key)?
+  tables.delete_prefix(tables.foreign_digests, prefix: key)?
   tables.delete_prefix(tables.machine_code, prefix: key)
 }
 
 fn delete_file(package: UInt64, file: identity.FileId) -> Result[Unit, kv.Error]
   can kv.Read, kv.Write
-  cost calls(kv.read_value) == 1
-  cost calls(kv.scan_range) == 0
-  cost calls(kv.put) == 0
 {
   let key = tables.package_file_key(package, file)
   let file_row: Option[tables.FileRow] = tables.read_row(tables.files, key)?
   if file_row is Some(stored) {
-    for module in stored.imports
-      cost calls(kv.read_value) == 0
-      cost calls(kv.scan_range) == 0
-      cost calls(kv.put) == 0
-    {
-      let _ = kv.delete(tables.indexes, key: tables.importer_key(module, file))?
+    for module in stored.imports {
+      let _ = kv.delete(tables.importers, key: tables.importer_key(module, file))?
     }
   }
   let _ = kv.delete(tables.files, key)?
@@ -57,24 +43,17 @@ fn delete_file(package: UInt64, file: identity.FileId) -> Result[Unit, kv.Error]
 
 fn write_file(package: UInt64, file: database.FileInput) -> Result[Unit, kv.Error]
   can kv.Read, kv.Write
-  cost calls(kv.read_value) == 1
-  cost calls(kv.scan_range) == 0
-  cost calls(kv.put) <= 2 + file.imports.length()
 {
   delete_file(package, file.file_id)?
   tables.write_row(tables.files, key: tables.package_file_key(package, file.file_id), row: tables.FileRow(
-    module: copy file.module, source_hash: copy file.source_hash,
+    module: copy file.module, path: copy file.path, source_hash: copy file.source_hash,
     revision: copy file.revision, imports: copy file.imports,
   ))?
   tables.write_row(tables.sources, key: tables.file_key(file.file_id), row: tables.SourceRow(
-    source: copy file.source, source_index: copy file.source_index,
+    path: copy file.path, source: copy file.source, source_index: copy file.source_index,
   ))?
-  for module in file.imports
-    cost calls(kv.read_value) == 0
-    cost calls(kv.scan_range) == 0
-    cost calls(kv.put) <= visited.length()
-  {
-    tables.write_row(tables.indexes, key: tables.importer_key(module, file.file_id), row: package)?
+  for module in file.imports {
+    tables.write_row(tables.importers, key: tables.importer_key(module, file.file_id), row: package)?
   }
   Ok(Unit)
 }
@@ -87,8 +66,8 @@ fn read_stored(updates: List[database.PackageUpdate]) -> Result[Map[identity.Sta
     var files = copy update.removed_files
     for file in update.files { mut files.push(file.file_id) }
     for file in files {
-      for id in tables.list_file(update.package_id, file)? {
-        let key = id.stable_key()
+      for listing in tables.list_file(update.package_id, file)? {
+        let key = listing.definition_id.stable_key()
         match tables.read_declaration(key)? {
           Some(row) => mut stored.insert(key, value: own row)
           None => return Err(tables.corrupt("no declaration for the listed ${key.to_string()}"))
@@ -100,56 +79,38 @@ fn read_stored(updates: List[database.PackageUpdate]) -> Result[Map[identity.Sta
 }
 
 type Changes(
-  removed: List[tables.DeclarationRow],
+  removed: Set[identity.StableKey],
   invalidated: Set[identity.StableKey],
   relocated: Set[identity.StableKey],
-  changed_positions: Set[identity.StableKey],
 )
 
 fn compare_declarations(
   updates: List[database.PackageUpdate],
-  stored: mut Map[identity.StableKey, tables.DeclarationRow],
+  stored: Map[identity.StableKey, tables.DeclarationRow],
 ) -> Result[Changes, kv.Error]
   can kv.Read
-  cost calls(kv.scan_range) == 0
 {
-  var changes = Changes(removed: [], invalidated: [], relocated: [], changed_positions: [])
+  var changes = Changes(removed: [], invalidated: [], relocated: [])
   var written: Set[identity.StableKey] = []
-  for update in updates
-    cost calls(kv.scan_range) == 0
-  {
-    for file in update.files
-      cost calls(kv.scan_range) == 0
-    {
-      for declaration in file.declarations
-        cost calls(kv.scan_range) == 0
-      {
+  for update in updates {
+    for file in update.files {
+      for declaration in file.declarations {
         let key = declaration.definition_id.stable_key()
-        let stored_positions = kv.get(tables.positions, key: tables.definition_key(key))?
-        let positions_differ = !stored_positions.contains(declaration.positions)
-        if positions_differ { mut changes.changed_positions.insert(key) }
         let Some(row) = stored.get(key) else { continue }
         if row.definition_id != declaration.definition_id { continue }
         mut written.insert(key)
         if differs_in_signature(row, file.file_id, declaration) { mut changes.invalidated.insert(key) }
-        if positions_differ || row.text_hash != declaration.text_hash {
+        let stored_positions = kv.get(tables.positions, key: tables.definition_key(key))?
+        if !stored_positions.contains(declaration.positions) || row.text_hash != declaration.text_hash {
           mut changes.relocated.insert(key)
         }
       }
     }
   }
-  var keys: List[identity.StableKey] = []
-  for key in stored.keys()
-    cost calls(kv.scan_range) == 0
-  {
-    if !written.contains(key) { mut keys.push(key) }
-  }
-  for key in keys
-    cost calls(kv.scan_range) == 0
-  {
-    if mut stored.take(key) is Some(row) {
+  for key in stored.keys() {
+    if !written.contains(key) {
       mut changes.invalidated.insert(key)
-      mut changes.removed.push(own row)
+      mut changes.removed.insert(key)
     }
   }
   Ok(own changes)
@@ -158,45 +119,36 @@ fn compare_declarations(
 fn write_declarations(
   updates: List[database.PackageUpdate],
   stored: Map[identity.StableKey, tables.DeclarationRow],
-  changed_positions: Set[identity.StableKey],
 ) -> Result[Unit, kv.Error]
   can kv.Read, kv.Write
-  cost calls(kv.scan_range) == 0
 {
-  for update in updates
-    cost calls(kv.scan_range) == 0
-  {
-    for file in update.files
-      cost calls(kv.scan_range) == 0
-    {
-      for declaration in file.declarations
-        cost calls(kv.scan_range) == 0
-      {
+  for update in updates {
+    for file in update.files {
+      for declaration in file.declarations {
         let key = declaration.definition_id.stable_key()
-        if changed_positions.contains(key) {
-          kv.put(tables.positions, key: tables.definition_key(key), value: declaration.positions)?
+        let encoded = tables.definition_key(key)
+        if !kv.get(tables.positions, key: encoded)?.contains(declaration.positions) {
+          kv.put(tables.positions, key: encoded, value: declaration.positions)?
         }
-        let previous = stored.get(key)
+        let previous = if stored.contains(key) { tables.read_declaration(key)? } else { None }
         if previous is Some(row) && row.text_hash == declaration.text_hash
           && !differs_in_signature(row, file.file_id, declaration)
         {
           continue
         }
-        let current = if previous is Some(_) { tables.read_declaration(key)? } else { None }
-        tables.write_declaration(
-          previous: copy current,
-          row: tables.DeclarationRow(
-            definition_id: if current is Some(row) { row.definition_id } else { declaration.definition_id },
-            package_id: update.package_id,
-            file_id: file.file_id,
-            syntax_kind: declaration.syntax_kind,
-            visibility: declaration.visibility,
-            text_hash: copy declaration.text_hash,
-            signature_text_hash: copy declaration.signature_text_hash,
-            stage: tables.Stage.Declared(previous_proof: if current is Some(row) { row.stage.proof_facts() } else { None }),
-            sink_facts: if current is Some(row) { copy row.sink_facts } else { tables.SinkFacts.empty },
-          ),
-        )?
+        tables.write_declaration(previous, tables.DeclarationRow(
+          definition_id: match previous {
+            Some(row) => row.definition_id
+            None => declaration.definition_id
+          },
+          package_id: update.package_id,
+          file_id: file.file_id,
+          syntax_kind: declaration.syntax_kind,
+          visibility: declaration.visibility,
+          text_hash: copy declaration.text_hash,
+          signature_text_hash: copy declaration.signature_text_hash,
+          stage: tables.Stage.Declared,
+        ))?
       }
     }
   }
@@ -206,21 +158,19 @@ fn write_declarations(
 internal fn sync_files(updates: List[database.PackageUpdate]) -> Result[Unit, kv.Error]
   can kv.Read, kv.Write, run_forever
 {
-  var stored = read_stored(updates)?
-  let changes = compare_declarations(updates, mut stored)?
-  invalidation.clear_execution_results(changes.relocated, filter: invalidation.TestFilter.UsesPositions)?
+  let stored = read_stored(updates)?
+  let changes = compare_declarations(updates, stored)?
+  invalidation.clear_test_results(changes.relocated, filter: invalidation.TestFilter.UsesPositions)?
   if !changes.invalidated.is_empty() {
-    var removed: Set[identity.StableKey] = Set.with_capacity(changes.removed.length())
-    for row in changes.removed { mut removed.insert(row.definition_id.stable_key()) }
     invalidation.require_check(invalidation.list_signature_users(changes.invalidated)?)?
-    invalidation.discard_results(changed: removed, changed_interfaces: removed, changed_runtime: removed)?
+    invalidation.discard_results(changed: changes.removed, changed_interfaces: changes.removed)?
   }
-  for row in changes.removed { delete_declaration(row)? }
+  for key in changes.removed { delete_declaration(key)? }
   for update in updates {
     for file in update.removed_files { delete_file(update.package_id, file)? }
     for file in update.files { write_file(update.package_id, file)? }
   }
-  write_declarations(updates, stored, changes.changed_positions)?
+  write_declarations(updates, stored)?
   for update in updates {
     let key = tables.package_key(update.package_id)
     let package_row: Option[tables.PackageRow] = tables.read_row(tables.packages, key)?
@@ -237,14 +187,9 @@ internal fn sync_files(updates: List[database.PackageUpdate]) -> Result[Unit, kv
 
 internal fn read_packages(ids: List[UInt64]) -> Result[Map[UInt64, tables.PackageRow], kv.Error]
   can kv.Read
-  cost calls(kv.read_value) <= ids.length()
-  cost calls(kv.scan_range) == 0
 {
   var rows: Map[UInt64, tables.PackageRow] = Map.with_capacity(ids.length())
-  for id in ids
-    cost calls(kv.read_value) <= visited.length()
-    cost calls(kv.scan_range) == 0
-  {
+  for id in ids {
     let package_row: Option[tables.PackageRow] = tables.read_row(tables.packages, key: tables.package_key(id))?
     if own package_row is Some(row) { mut rows.insert(id, own row) }
   }
@@ -261,9 +206,7 @@ fn PackageSync.include(mut self, id: UInt64, row: own tables.PackageRow, source_
   mut self.accepted.insert(id, Accepted(own row, target_hash: if is_current { None } else { Some(copy source_hash) }))
 }
 
-fn Accepted.includes(self, row: tables.PackageRow) -> Bool
-  cost allocations == 0
-{
+fn Accepted.includes(self, row: tables.PackageRow) -> Bool {
   let unchanged = row.name == self.row.name && row.history_hash == self.row.history_hash && row.source_hash == self.row.source_hash
   let at_target = self.target_hash is Some(hash) && row.source_hash.contains(hash)
   (unchanged || at_target) && row.dependencies.has_equal_entries(self.row.dependencies)
@@ -271,13 +214,8 @@ fn Accepted.includes(self, row: tables.PackageRow) -> Bool
 
 internal fn is_synced(accepted: Map[UInt64, Accepted]) -> Result[Bool, kv.Error]
   can kv.Read
-  cost calls(kv.read_value) <= accepted.length()
-  cost calls(kv.scan_range) == 0
 {
-  for (id, expected) in accepted
-    cost calls(kv.read_value) <= visited.length()
-    cost calls(kv.scan_range) == 0
-  {
+  for (id, expected) in accepted {
     let package_row: Option[tables.PackageRow] = tables.read_row(tables.packages, key: tables.package_key(id))?
     if !(package_row is Some(stored) && expected.includes(stored)) {
       return Ok(false)
@@ -288,8 +226,6 @@ internal fn is_synced(accepted: Map[UInt64, Accepted]) -> Result[Bool, kv.Error]
 
 internal fn require_synced(accepted: Map[UInt64, Accepted]) -> Result[Unit, kv.Error]
   can kv.Read
-  cost calls(kv.read_value) <= accepted.length()
-  cost calls(kv.scan_range) == 0
 {
   if is_synced(accepted)? { return Ok(Unit) }
   Err(kv.Error(
@@ -299,8 +235,6 @@ internal fn require_synced(accepted: Map[UInt64, Accepted]) -> Result[Unit, kv.E
 
 fn list_stored_packages() -> Result[Map[UInt64, tables.PackageRow], kv.Error]
   can kv.Read
-  cost calls(kv.scan_range) == 1
-  cost calls(kv.read_value) == 0
 {
   var stored: Map[UInt64, tables.PackageRow] = [:]
   tables.scan_rows(tables.packages, prefix: [], visit: fn(_, row: own tables.PackageRow) modifies stored {
@@ -322,18 +256,12 @@ fn find_dependent_packages(stored: Map[UInt64, tables.PackageRow], package: UInt
   reached
 }
 
-fn list_changed_dependencies(previous: Map[UInt64, List[UInt8]], current: Map[UInt64, List[UInt8]]) -> Set[UInt64]
-  ensures result.length() <= previous.length() + current.length()
-{
+fn list_changed_dependencies(previous: Map[UInt64, List[UInt8]], current: Map[UInt64, List[UInt8]]) -> Set[UInt64] {
   var changed: Set[UInt64] = []
-  for (id, grants) in previous
-    invariant changed.length() <= visited.length()
-  {
+  for (id, grants) in previous {
     if !(current.get(id) is Some(others) && others == grants) { mut changed.insert(id) }
   }
-  for id in current.keys()
-    invariant changed.length() <= previous.length() + visited.length()
-  {
+  for id in current.keys() {
     if !previous.contains(id) { mut changed.insert(id) }
   }
   changed
@@ -341,36 +269,25 @@ fn list_changed_dependencies(previous: Map[UInt64, List[UInt8]], current: Map[UI
 
 fn find_users_of_packages(users: Set[UInt64], used: Set[UInt64]) -> Result[Set[identity.StableKey], kv.Error]
   can kv.Read
-  cost calls(kv.scan_range) <= users.length()
 {
-  var dependents: Set[identity.StableKey] = []
-  for user in users
-    cost calls(kv.scan_range) <= visited.length()
-  {
-    for id in tables.list_package(user)?
-      cost calls(kv.scan_range) == 0
-    {
-      let key = id.stable_key()
-      for dependency in graph.read_dependencies(key)?
-        cost calls(kv.scan_range) == 0
-      {
+  var found: Set[identity.StableKey] = []
+  for user in users {
+    for listing in tables.list_packages([user], tables.stages)? {
+      let key = listing.definition_id.stable_key()
+      for dependency in graph.read_dependencies(key)? {
         if tables.read_declaration(dependency.target)? is Some(target) && used.contains(target.package_id) {
-          mut dependents.insert(key)
+          mut found.insert(key)
           break
         }
       }
     }
   }
-  Ok(own dependents)
+  Ok(own found)
 }
 
-fn link_dependencies(dependencies: List[database.SourceDependency]) -> Map[UInt64, List[UInt8]]
-  ensures result.length() <= dependencies.length()
-{
+fn link_dependencies(dependencies: List[database.SourceDependency]) -> Map[UInt64, List[UInt8]] {
   var linked: Map[UInt64, List[UInt8]] = [:]
-  for dependency in dependencies
-    invariant linked.length() <= visited.length()
-  {
+  for dependency in dependencies {
     mut linked.insert(tables.package_id(dependency.name), value: copy dependency.grants)
   }
   linked
@@ -413,14 +330,9 @@ internal fn sync_packages(packages: List[database.PackageSource]) -> Result[Pack
 
 internal fn compare_packages(packages: List[database.PackageSource]) -> Result[Option[PackageSync], kv.Error]
   can kv.Read
-  cost calls(kv.read_value) <= packages.length()
-  cost calls(kv.scan_range) == 0
 {
   var synced = PackageSync(results: [], accepted: [:])
-  for package in packages
-    cost calls(kv.read_value) <= visited.length()
-    cost calls(kv.scan_range) == 0
-  {
+  for package in packages {
     let id = tables.package_id(package.name)
     let package_row: Option[tables.PackageRow] = tables.read_row(tables.packages, key: tables.package_key(id))?
     let Some(stored) = own package_row else {
@@ -446,8 +358,6 @@ internal fn retain_packages(names: List[String]) -> Result[Unit, kv.Error]
 
 internal fn list_files(package: UInt64) -> Result[List[(identity.FileId, tables.FileRow)], kv.Error]
   can kv.Read
-  cost calls(kv.scan_range) == 1
-  cost calls(kv.read_value) == 0
 {
   var listed: List[(identity.FileId, tables.FileRow)] = []
   let file_rows: List[(List[UInt8], tables.FileRow)] = tables.list_rows(tables.files, prefix: tables.package_key(package))?

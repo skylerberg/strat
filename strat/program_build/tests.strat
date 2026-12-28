@@ -1,11 +1,11 @@
 use backend.target
-use compilation
 use compilation.foreign_pass
 use core.identity
 use database
 use foreign.c_compiler
 use foreign.units
 use program_build
+use program_build.preparation
 use program_build.test_results
 use specialization.entries
 use standard.binary
@@ -20,6 +20,7 @@ use test_runs
 
 public type Request(
   tests: List[identity.DefinitionId.Test],
+  checked_package_ids: List[UInt64],
   time_limit: UInt32,
   hash_seed: String,
   build_profile: profile.Profile,
@@ -28,15 +29,12 @@ public type Request(
 
 fn list_known_records(
   store: mut database.Store, request: Request, build_configuration: test_results.BuildConfiguration,
-) -> Result[Map[identity.DefinitionId, test_runs.TestRecord], program_build.Failure]
+) -> Result[Map[identity.DefinitionId, test_runs.TestRecord], preparation.Failure]
   can streams.Handles, panic, run_forever
 {
   var records: Map[identity.DefinitionId, test_runs.TestRecord] = Map.with_capacity(request.tests.length())
-  let rows = mut store.list_test_results(
-    request.tests.map(fn(id) { id }),
-    build: database.Build(profile: request.build_profile, system: build_configuration.system),
-  )
-    .map_error(fn(error) { program_build.Failure.Store(own error) })?
+  let rows = mut store.list_test_results(request.checked_package_ids, build: database.Build(profile: request.build_profile, system: build_configuration.system))
+    .map_error(fn(error) { preparation.Failure.Store(own error) })?
   for row in own rows {
     let decoded: Result[test_results.StoredTestResult, binary.DecodeError] = binary.decode(row.blob)
     if own decoded is Ok(stored) && stored.build_configuration == build_configuration
@@ -50,30 +48,30 @@ fn list_known_records(
 
 public fn run_pending(
   store: mut database.Store,
-  prepared: own program_build.Prepared,
+  prepared: own preparation.Prepared,
   c_compiler: Option[c_compiler.Compiler],
   target: target.Target,
   request: Request,
   stored_count: UInt64,
-) -> Result[List[test_runs.TestRecord], program_build.Failure]
+) -> Result[List[test_runs.TestRecord], preparation.Failure]
   can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
-  let total = prepared.entries.list_definitions().length()
+  let output = program_build.Output(
+    path: copy request.program_path, build_profile: request.build_profile,
+  )
+  let total = prepared.program.entries.list_definitions().length()
   let find_compiler: fn() -> Result[c_compiler.Compiler, String] = fn() {
     match c_compiler {
       Some(resolved) => Ok(copy resolved)
       None => Err("a C compiler is unavailable for ${target.system.name()}")
     }
   }
-  program_build.build_executable(
-    mut store, own prepared, find_compiler, target,
-    program_build.Output(path: copy request.program_path, build_profile: request.build_profile),
-  )?
-  let command = test_runs.test_command(request.program_path.text().unwrap_or(""), target: Some(target.system))
-    .variable(test_runs.seed_variable, value: request.hash_seed)
+  program_build.build_executable(mut store, own prepared, find_compiler, target, output)?
+  let program = request.program_path.text().unwrap_or("")
+  let command = test_runs.test_command(program, target: Some(target.system)).variable(test_runs.seed_variable, value: request.hash_seed)
   let outcome = test_runs.run_test_program(own command, total, stored: Some(stored_count))
   let _ = files.remove(request.program_path)
-  (own outcome).map_error(fn(message) { program_build.Failure.FailedBuild(own message) })
+  (own outcome).map_error(fn(message) { preparation.Failure.FailedBuild(own message) })
 }
 
 fn store_records(
@@ -81,14 +79,17 @@ fn store_records(
   deterministic: Set[identity.DefinitionId],
   request: Request,
   build_configuration: test_results.BuildConfiguration,
-  ordered: List[identity.DefinitionId.Test],
-  results: List[test_runs.TestRecord],
-) -> Result[Unit, program_build.Failure]
+  fresh: Map[identity.DefinitionId, test_runs.TestRecord],
+) -> Result[Unit, preparation.Failure]
   can streams.Handles, panic, run_forever
 {
   var writes: List[database.TestResultWrite] = []
-  for (test, record) in ordered.zip(results) {
-    if !(record.outcome is Passed | Failed | Panicked) || !deterministic.contains(test) { continue }
+  for (test, record) in fresh {
+    if !test_results.is_storable_test_outcome(record.outcome)
+      || !deterministic.contains(test)
+    {
+      continue
+    }
     let stored = test_results.StoredTestResult(
       build_configuration: copy build_configuration, time_limit_ms: request.time_limit, hash_seed: copy request.hash_seed,
       record: copy record,
@@ -99,40 +100,51 @@ fn store_records(
     ))
   }
   if writes.is_empty() { return Ok(Unit) }
-  mut store.write_test_result(writes).map_error(fn(error) { program_build.Failure.Store(own error) })
+  mut store.write_test_result(writes).map_error(fn(error) { preparation.Failure.Store(own error) })
 }
 
 public fn run(
   store: mut database.Store,
-  paths: own Map[identity.FileId, String],
-  proof_graph: own compilation.ProofGraph,
+  checked: own preparation.Checked,
   c_compiler: Option[c_compiler.Compiler],
   target: target.Target,
   compiled_foreign: List[units.ForeignUnit],
   remaining_foreign: foreign_pass.Declarations,
   request: Request,
-) -> Result[List[test_runs.TestRecord], program_build.Failure]
+) -> Result[List[test_runs.TestRecord], preparation.Failure]
   can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
+  progress.report_stage(progress.Stage.LoadTests)
   let build_configuration = test_results.make_build_configuration(c_compiler, target, request.build_profile)
   var records = list_known_records(mut store, request, build_configuration)?
-  let pending = (copy request.tests).filter(fn(test) { !records.contains(test) })
+  var pending: List[identity.DefinitionId.Test] = []
+  for test in request.tests {
+    if !records.contains(test) { mut pending.push(test) }
+  }
   if pending.is_empty() {
     progress.report_step(progress.Stage.RunTests, completed: 0, total: 0, stored: Some(records.length()))
   } else {
-    let started = entries.Entries.Tests(tests: own pending, time_limit: request.time_limit)
+    let started = entries.Entries.Tests(tests: copy pending, time_limit: request.time_limit)
     let foreign_code = match c_compiler {
       Some(resolved) => units.ForeignCode.Compiled(c_compiler: copy resolved, units: copy compiled_foreign)
       None => units.ForeignCode.Absent
     }
-    let prepared = program_build.prepare(mut store, own paths, own proof_graph, started, compiled_foreign: own foreign_code, remaining_foreign)?
-    let Tests(tests: ordered, ..) = copy prepared.entries else { panic("a test build has no tests") }
-    let deterministic = Set.from_elements(ordered.filter_map(fn(test) {
-      if test_results.is_deterministic_test(prepared.inputs.definitions, test) { Some(test) } else { None }
-    }))
+    let prepared = preparation.prepare(
+      mut store, own checked, started,
+      compiled_foreign: own foreign_code,
+      remaining_foreign,
+    )?
+    let Tests(tests: ordered, ..) = copy prepared.program.entries else { panic("a test build has no tests") }
+    var deterministic: Set[identity.DefinitionId] = []
+    for test in ordered {
+      if test_results.is_deterministic_test(prepared.program.inputs.definitions, test) { mut deterministic.insert(test) }
+    }
     let results = run_pending(mut store, own prepared, c_compiler, target, request, records.length())?
-    store_records(mut store, deterministic, request, build_configuration, ordered, results)?
-    for (test, record) in ordered.zip(results) { mut records.insert(test, copy record) }
+    progress.report_stage(progress.Stage.StoreTests)
+    var fresh: Map[identity.DefinitionId, test_runs.TestRecord] = Map.with_capacity(results.length())
+    for (test, record) in ordered.zip(results) { mut fresh.insert(test, copy record) }
+    store_records(mut store, deterministic, request, build_configuration, fresh)?
+    for (test, record) in own fresh { mut records.insert(test, own record) }
   }
   Ok(request.tests.map(fn(test) { copy records[test] }))
 }

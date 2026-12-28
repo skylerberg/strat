@@ -1,13 +1,10 @@
 use core
 use core.identity
-use core.types
-use core.walk
 use database
 use declarations.names
 use kv
 use packages.project
 use pipeline
-use pipeline.definition_hash
 use pipeline.frontend_database
 use standard.binary
 use standard.streams
@@ -61,15 +58,19 @@ fn check_errors(
   let sources = prepared.file_table.sources
   var reports: List[workspace.Reported] = []
   for failure in failures {
+    let id = failure.id
     match failure.reason {
-      InvalidDeclaration(item) => mut reports.push(workspace.render_report(
-        sources, failure.id, interface.describe_interface(prepared.declaration_table, item), workspace.Pass.Interfaces,
-      ))
-      Rejected(items) => for description in inference.describe_unique(prepared.declaration_table, items) {
-        mut reports.push(workspace.render_report(sources, failure.id, description, workspace.Pass.Inference))
+      InvalidDeclaration(item) => {
+        let description = interface.describe_interface(prepared.declaration_table, item)
+        mut reports.push(workspace.render_report(sources, id, description, workspace.Pass.Interfaces))
+      }
+      Rejected(items) => {
+        for description in inference.describe_unique(prepared.declaration_table, items) {
+          mut reports.push(workspace.render_report(sources, id, description, workspace.Pass.Inference))
+        }
       }
       Blocked(_) => continue
-      MissingInput => return pipeline.Failure.Store(database.corrupt("Incomplete inputs for ${prepared.declaration_table.show(failure.id)}"))
+      MissingInput => return pipeline.Failure.Store(database.corrupt("Incomplete inputs for ${prepared.declaration_table.show(id)}"))
     }
   }
   pipeline.Failure.Rejected(
@@ -80,55 +81,53 @@ fn check_errors(
 
 type Selection(failure: mut Option[kv.Error])
 
-fn Selection.record_error[Output](mut self, error: own kv.Error) -> Result[Output, Unit] {
-  self.failure = Some(own error)
-  Err(Unit)
-}
-
 capability fn Selection.read(mut self, key: identity.StableKey) -> Result[Option[core.Definition], Unit]
   implements type_checker.read
   can kv.Read
-  cost calls(kv.read_value) <= if old(self.failure) is Some(_) { 0 } else { 2 }
-  cost calls(kv.scan_range) == 0
-  ensures old(self.failure) is Some(_) ==> result is Err(_)
 {
   if self.failure is Some(_) { return Err(Unit) }
   match database.read_input(key) {
     Ok(Some(row)) => match workspace.decode_definition(row.definition_id, row.blob) {
-      Ok(definition) => Ok(Some(own definition))
-      Err(error) => mut self.record_error(own error)
+      Ok(definition) => return Ok(Some(own definition))
+      Err(error) => self.failure = Some(own error)
     }
-    Ok(None) => Ok(None)
-    Err(error) => mut self.record_error(own error)
+    Ok(None) => return Ok(None)
+    Err(error) => self.failure = Some(own error)
   }
+  Err(Unit)
 }
 
 capability fn Selection.list_capability_methods(mut self, owner: identity.DefinitionId.Type) -> Result[List[identity.DefinitionId.Function], Unit]
   implements type_checker.list_capability_methods
   can kv.Read
-  cost calls(kv.read_value) <= if old(self.failure) is Some(_) { 0 } else { 1 }
-  cost calls(kv.scan_range) == 0
-  ensures old(self.failure) is Some(_) ==> result is Err(_)
 {
   if self.failure is Some(_) { return Err(Unit) }
   match database.read_capability_methods(owner) {
     Ok(methods) => Ok(own methods)
-    Err(error) => mut self.record_error(own error)
+    Err(error) => {
+      self.failure = Some(own error)
+      Err(Unit)
+    }
   }
 }
 
-fn infer_with_inputs(
+fn infer(
   prepared: mut frontend_database.Prepared,
   resolutions: mut resolve.ResolutionTable,
 ) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], kv.Error]
-  can type_checker.CoreInput, panic, run_forever
+  can kv.Read, panic, run_forever
 {
+  progress.report_stage(progress.Stage.LoadCore)
   var inputs = type_checker.Inputs.empty()
   let pending = Set.from_elements(prepared.pending.map(fn(id) { id.stable_key() }))
-  for key in resolutions.input_keys() {
-    if pending.contains(key) || workspace.is_intrinsic(key) { continue }
-    if mut inputs.load(key) is Err(_) { return Ok(Err([])) }
+  var failure: Option[kv.Error] = None
+  provide type_checker.CoreInput from Selection(failure: mut failure) {
+    for key in resolutions.input_keys() {
+      if pending.contains(key) || workspace.is_intrinsic(key) { continue }
+      if mut inputs.load(key) is Err(_) { break }
+    }
   }
+  if failure is Some(error) { return Err(copy error) }
   match mut resolutions.bind_inputs(
     prepared.pending, prepared.declaration_table, prepared.package_graph, inputs.program, inputs.selected,
   ) {
@@ -141,131 +140,57 @@ fn infer_with_inputs(
   }
   let total = prepared.pending.length()
   progress.report_step(progress.Stage.Typecheck, completed: 0, total, stored: None)
-  let checked = type_checker.check_batch(
-    prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs,
-  )
+  let checked = provide type_checker.CoreInput from Selection(failure: mut failure) {
+    type_checker.check_batch(
+      prepared.pending, prepared.declaration_table, prepared.file_table, resolutions, mut inputs,
+    )
+  }
   progress.report_step(progress.Stage.Typecheck, completed: total, total, stored: None)
+  if failure is Some(error) { return Err(copy error) }
   var selections = own checked.selections
   let program: Result[core.Program, List[type_checker.CheckFailure]] = match own checked.program {
-    Ok(program) => match grants.check(program, mut inputs, prepared.package_grants, prepared.pending, mut selections) {
-      Ok(_) => Ok(own program)
-      Err(errors) => Err(own errors)
+    Ok(program) => {
+      progress.report_stage(progress.Stage.CheckGrants)
+      let granted = provide type_checker.CoreInput from Selection(failure: mut failure) {
+        grants.check(program, mut inputs, prepared.package_grants, prepared.pending, mut selections)
+      }
+      match own granted {
+        Ok(_) => Ok(own program)
+        Err(errors) => Err(own errors)
+      }
     }
     Err(errors) => Err(own errors)
   }
+  if own failure is Some(error) { return Err(own error) }
   if program is Err(_) { mut prepared.declaration_table.name_inputs(inputs.program) }
   Ok(Ok(type_checker.CheckedBatch(own program, own selections)))
 }
 
-fn infer(
-  prepared: mut frontend_database.Prepared,
-  resolutions: mut resolve.ResolutionTable,
-) -> Result[Result[type_checker.CheckedBatch, List[resolve.ResolveFailure]], kv.Error]
-  can kv.Read, panic, run_forever
-{
-  var failure: Option[kv.Error] = None
-  let outcome = provide type_checker.CoreInput from Selection(failure: mut failure) {
-    infer_with_inputs(mut prepared, mut resolutions)
+fn encode_function_interface(definition: core.Definition) -> Option[List[UInt8]] {
+  let Function(header, kind, generics, parameters, result, effects, contract, body: Written(phase, ..)) = definition else {
+    return None
   }
-  if own failure is Some(error) { return Err(own error) }
-  own outcome
-}
-
-fn encode_interface(definition: core.Definition) -> Option[List[UInt8]] {
   var encoder = binary.Encoder.new()
-  match definition {
-    Function(header, kind, generics, parameters, result, effects, contract, body: Written(phase, ..)) => {
-      binary.write_value((header.id, header.visibility, header.test_only, kind, generics), mut encoder)
-      binary.write_value((parameters, result, effects, contract, phase), mut encoder)
-    }
-    Theorem(header, generics, parameters, contract, ..) => {
-      binary.write_value((header.id, header.visibility, header.test_only, generics, parameters, contract), mut encoder)
-    }
-    _ => return None
-  }
+  binary.write_value(header.id, mut encoder)
+  binary.write_value(header.visibility, mut encoder)
+  binary.write_value(header.test_only, mut encoder)
+  binary.write_value(kind, mut encoder)
+  binary.write_value(generics, mut encoder)
+  binary.write_value(parameters, mut encoder)
+  binary.write_value(result, mut encoder)
+  binary.write_value(effects, mut encoder)
+  binary.write_value(contract, mut encoder)
+  binary.write_value(phase, mut encoder)
   Some(own encoder.finish())
 }
 
-fn is_proof_only(definition: core.Definition) -> Bool {
-  match definition {
-    Theorem(..) | Function(body: Written(phase: Proof, ..) | TransparentProof(..), ..)
-    | Constant(phase: Proof, ..) | Capability(body: Callable(phase: Proof, ..), ..) => true
-    _ => false
+fn has_same_interface(written: core.Definition, stored: List[UInt8]) -> Result[Bool, kv.Error] {
+  let Some(interface) = encode_function_interface(written) else { return Ok(false) }
+  let decoded: Result[core.Definition, binary.DecodeError] = binary.decode(stored)
+  let Ok(previous) = decoded else {
+    return Err(database.corrupt("Invalid stored Core for ${written.id().stable_key().to_string()}"))
   }
-}
-
-fn is_generic(
-  definitions: core.Program,
-  declarations: names.DeclarationTable,
-  definition: core.Definition,
-) -> Bool {
-  let owner_generic = match definition {
-    Function(kind: Static(owner) | Method(owner, ..) | CapabilityMethod(owner, ..), ..) =>
-      (definitions.types.get(owner) is Some((generics, ..)) && !generics.parameters.is_empty())
-        || (declarations.find_declaration(owner) is Some(declaration) && !declaration.generic_parameters.is_empty())
-    _ => false
-  }
-  owner_generic || match definition {
-    Type(generics, ..) | Function(generics, ..) | Theorem(generics, ..)
-    | Capability(body: Callable(generics, ..) | Sink(generics, ..), ..) => !generics.parameters.is_empty()
-    _ => false
-  }
-}
-
-fn encode_runtime(definition: core.Definition) -> Option[List[UInt8]] {
-  if is_proof_only(definition) { return Some([]) }
-  match definition {
-    Function(header, kind, generics, parameters, result, effects, body, ..) => Some(definition_hash.encode_runtime(
-      ((header.id, header.visibility, header.test_only, kind, generics), (parameters, result, effects, body)),
-    ))
-    Capability(header, body: Callable(generics, parameters, result, effects, phase, default_provider, ..)) => Some(definition_hash.encode_runtime(
-      ((header.id, header.visibility, header.test_only, generics, parameters, result), (effects, phase, default_provider)),
-    ))
-    Capability(header, body: Sink(generics, parameters, default_provider, ..)) => Some(definition_hash.encode_runtime(
-      (header.id, header.visibility, header.test_only, generics, parameters, default_provider),
-    ))
-    _ => None
-  }
-}
-
-fn compare_core(written: core.Definition, stored: List[UInt8]) -> Result[database.CoreChanges, kv.Error] {
-  let interface = encode_interface(written)
-  let runtime = encode_runtime(written)
-  if interface is None && runtime is None {
-    return Ok(database.CoreChanges(same_interface: false, same_runtime: false))
-  }
-  let previous = workspace.decode_definition(written.id(), stored)?
-  Ok(database.CoreChanges(
-    same_interface: interface is Some(encoded) && encode_interface(previous) == Some(encoded),
-    same_runtime: runtime is Some(encoded) && encode_runtime(previous) == Some(encoded),
-  ))
-}
-
-fn type_has_parameter(type_value: types.Type) -> Bool {
-  var has_parameter = false
-  types.walk_type(type_value, fn(part) modifies has_parameter { if part is Parameter(_) { has_parameter = true } })
-  has_parameter
-}
-
-fn collect_type_forwards(definition: core.Definition) -> List[identity.DefinitionId] {
-  var forwards: Set[identity.DefinitionId] = []
-  let has_parameter = fn(arguments: List[types.Argument]) {
-    arguments.any(fn(argument) { argument is Type(value, ..) && type_has_parameter(value) })
-  }
-  walk.walk_definition(walk.Reach.Everything, fn(part) modifies forwards {
-    match part {
-      Callee(callee: Direct(target, substitution), ..) if has_parameter(substitution) => mut forwards.insert(target)
-      Expression((kind: FunctionValue(target, substitution), ..)) if has_parameter(substitution) => mut forwards.insert(target)
-      Method(method, ..) if has_parameter(method.substitution) => mut forwards.insert(method.target)
-      Expression((kind: CheckedConstruct(target: Named(applied) | Variants(applied, ..), ..), ..)) =>
-        mut forwards.insert(applied.definition)
-      Expression((kind: Hash(subject, ..), ..)) => types.walk_type(subject, fn(inner) modifies forwards {
-        if inner is Named(applied) | Variants(applied, ..) { mut forwards.insert(applied.definition) }
-      })
-      _ => {}
-    }
-  }, definition)
-  forwards.map(fn(id) { id }).sorted()
+  Ok(encode_function_interface(previous) == Some(own interface))
 }
 
 internal fn publish(
@@ -273,30 +198,23 @@ internal fn publish(
 ) -> Result[Unit, kv.Error]
   can streams.Handles, panic, run_forever
 {
-  if prepared.pending.is_empty() { return Ok(Unit) }
   var writes: List[database.CoreWrite] = List.with_capacity(prepared.pending.length())
   for id in prepared.pending {
     let Some(definition) = checked.program.find(id) else {
       return Err(database.corrupt("No checked definition for ${id.stable_key().to_string()}"))
     }
     let selected = checked.selections[id]
-    let generic = is_generic(checked.program, prepared.declaration_table, definition)
-    let type_forwards = if generic { collect_type_forwards(definition) } else { [] }
     mut writes.push(database.CoreWrite(
       definition_id: id,
       definition: binary.encode(definition),
       implementing: if definition is Function(kind: CapabilityMethod(owner, ..), ..) { Some(owner) } else { None },
-      signature: copy selected.signature, body: copy selected.body, own type_forwards,
+      signature: copy selected.signature, body: copy selected.body,
       exposes_body: definition is Constant(..) | Function(body: TransparentProof(_), ..),
-      is_proof_only: is_proof_only(definition),
-      is_generic: generic,
     ))
   }
-  mut store.write_core(writes, compare: fn(write, stored) {
-    let Some(written) = checked.program.find(write.definition_id) else {
-      return Ok(database.CoreChanges(same_interface: false, same_runtime: false))
-    }
-    compare_core(written, stored)
+  mut store.write_core(writes, has_same_interface: fn(write, stored) {
+    let Some(written) = checked.program.find(write.definition_id) else { return Ok(false) }
+    has_same_interface(written, stored)
   })
 }
 
@@ -323,7 +241,7 @@ internal fn check_pending(
     mut resolutions, prepared.symbol_table, prepared.package_graph, prepared.file_table, prepared.declaration_table,
     prepared.pending,
   ) is Err(errors) { return Err(resolution_errors(prepared, errors)) }
-  let checked = mut store.read(fn() modifies resolutions, prepared { infer(mut prepared, mut resolutions) })
+  let checked = mut store.infer(fn() modifies resolutions, prepared { infer(mut prepared, mut resolutions) })
   let (program, selections) = match own checked {
     Err(error) => return Err(pipeline.Failure.Store(own error))
     Ok(Err(errors)) => return Err(resolution_errors(prepared, errors))
@@ -361,6 +279,7 @@ internal fn analyze_selected(
   var definitions = core.Program.empty()
   if !prepared.pending.is_empty() {
     let checked = check_pending(mut store, mut prepared, mut resolutions)?
+    progress.report_stage(progress.Stage.StoreCore)
     publish(mut store, prepared, checked).map_error(fn(error) { pipeline.Failure.Store(own error) })?
     definitions = own checked.program
   }

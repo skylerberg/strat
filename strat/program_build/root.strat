@@ -2,6 +2,7 @@ use backend.build
 use backend.c_objects.contents
 use backend.c_objects.resolution
 use backend.generation
+use backend.generation.stored_code
 use backend.linker
 use backend.object
 use backend.object.definitions as definitions_module
@@ -15,7 +16,6 @@ use backend.symbol
 use backend.system
 use backend.target
 use compilation
-use compilation.foreign_pass
 use core
 use core.identity
 use database
@@ -29,8 +29,8 @@ use packages.manifest
 use mir.signature as callable
 use program_build.browser
 use program_build.installed
+use program_build.preparation
 use program_closure
-use program_closure.compiled_unit
 use program_closure.implementations as implementations_module
 use program_closure.instance_facts
 use program_closure.refusals
@@ -53,114 +53,6 @@ use support.source
 use workspace
 
 public type Output(path: files.Path, build_profile: profile.Profile)
-
-public type Failure =
-  | Store(error: kv.Error)
-  | Rejected(errors: workspace.Errors)
-  | FailedBuild(message: String)
-  | Refused(reasons: List[String])
-
-public type Prepared(
-  inputs: compilation.RunInputs,
-  entries: entries.Entries,
-  compiled_foreign: units.ForeignCode,
-  remaining_foreign: foreign_pass.Declarations,
-  files: locations.SourceMap,
-  proof_graph: compilation.ProofGraph,
-)
-
-fn describe_foreign_failure(files: locations.SourceMap, failure: own foreign_pass.Failure) -> Failure
-  can panic
-{
-  match own failure {
-    Store(error) => Failure.Store(own error)
-    Rejected(reported) => Failure.Rejected(workspace.render_errors(files, own reported))
-  }
-}
-
-fn find_first_reached(
-  declarations: foreign_pass.Declarations, reached: Set[identity.DefinitionId],
-) -> Option[identity.DefinitionId] {
-  for package in declarations.packages {
-    for function in package.functions { if reached.contains(function.definition) { return Some(function.definition) } }
-  }
-  None
-}
-
-fn compile_foreign[capability Finding](
-  store: mut database.Store,
-  files: mut locations.SourceMap,
-  find_compiler: (fn() -> Result[c_compiler.Compiler, String] can Finding),
-  target: target.Target,
-  build_profile: profile.Profile,
-  declarations: foreign_pass.Declarations,
-  reached: List[identity.DefinitionId],
-  earlier: own units.ForeignCode,
-) -> Result[units.ForeignCode, Failure]
-  can streams.Handles, environment.Read, files.Read, files.Write, panic, processes.Run, run_forever, tasks.Run, Finding
-  cost calls(find_compiler) <= if target.system is Wasm(_) { 0 } else { 1 }
-{
-  if target.system is Wasm(_) { return Ok(own earlier) }
-  var ids: Set[identity.DefinitionId] = []
-  for definition in reached { mut ids.insert(definition) }
-  let Some(first) = find_first_reached(declarations, ids) else { return Ok(own earlier) }
-  let (c_compiler, linked): (c_compiler.Compiler, List[units.ForeignUnit]) = match own earlier {
-    Compiled(c_compiler, units: compiled) => (own c_compiler, own compiled)
-    Installed(file) => return Ok(units.ForeignCode.Installed(own file))
-    Absent => {
-      if installed.locate(declarations.packages, target.system) is Some(file) {
-        return Ok(units.ForeignCode.Installed(own file))
-      }
-      progress.report_stage(progress.Stage.CompileForeign)
-      let sought = foreign_pass.find_compiler(
-        mut store, mut files, declarations.definitions, needed_by: first, find: find_compiler,
-      ).map_error(fn(failure: own foreign_pass.Failure) { describe_foreign_failure(files, own failure) })?
-      (own sought, [])
-    }
-  }
-  progress.report_stage(progress.Stage.CompileForeign)
-  let compiled = foreign_pass.compile(
-    mut store, mut files, c_compiler, target, build_profile, declarations.definitions, declarations.packages, reached: Some(own ids), earlier: linked,
-  ).map_error(fn(failure: own foreign_pass.Failure) { describe_foreign_failure(files, own failure) })?
-  var all_units = own linked
-  mut all_units.append(own compiled)
-  Ok(units.ForeignCode.Compiled(own c_compiler, units: own all_units))
-}
-
-public fn prepare(
-  store: mut database.Store,
-  paths: own Map[identity.FileId, String],
-  proof_graph: own compilation.ProofGraph,
-  started: entries.Entries,
-  compiled_foreign: own units.ForeignCode,
-  remaining_foreign: foreign_pass.Declarations,
-) -> Result[Prepared, Failure]
-  can streams.Handles, environment.Read, panic, run_forever, tasks.Run
-{
-  var files = locations.SourceMap.default() with (own paths)
-  let worker_count = environment.platform().processor_count
-  progress.report_stage(progress.Stage.LoadProgram)
-  let inputs = compilation.load_run_inputs(mut store, mut files, started, worker_count)
-    .map_error(fn(error) { Failure.Store(own error) })?
-  if started is Reactor(library) {
-    for entry in library.exports {
-      let uses = callable.signature(inputs.definitions, entry.function).uses
-      for requirement in uses.members {
-        if requirement.capability is Named(capability) && callable.find_default_method(inputs.definitions, capability) is None {
-          return Err(Failure.FailedBuild("browser export `${entry.name}` has no provider for `${inputs.definitions.show(capability)}`"))
-        }
-      }
-    }
-  }
-  Ok(Prepared(
-    entries: compilation.order_entries(inputs.definitions, started),
-    own inputs,
-    own compiled_foreign,
-    remaining_foreign: copy remaining_foreign,
-    own files,
-    own proof_graph,
-  ))
-}
 
 fn describe_duplicate_symbol(duplicate: definitions_module.Duplicate) -> String {
   "compiler bug: two different definitions have the symbol ${printing.print_symbol(duplicate.symbol)}"
@@ -257,24 +149,15 @@ fn link_foreign(
   let system = c_compiler.system
   let working_directory = environment.current_directory()
     .map_error(fn(error) { "cannot find the working directory: ${format.system_error(error)}" })?
+  var (shared, archives) = own (shared_libraries.find(c_compiler, system, libraries, working_directory)?)
   var defined: Set[symbol.Symbol] = []
   for (function, origin) in origins { if origin.provenance is Runtime(..) { mut defined.insert(function) } }
-  let wanted = Some(Set.from_elements(resolution.list_missing_names(objects, defined)))
-  var (shared, archives) = own (shared_libraries.find(c_compiler, system, libraries, working_directory, wanted)?)
   var undefined = resolution.list_undefined(objects, defined, shared)
   if !undefined.is_empty() {
     mut archives.append(shared_libraries.find_archives(c_compiler, system)?)
     let refusals = resolution.add_archive_members(
       mut objects, defined, shared, archives, fn(member, bytes) { units.parse_object(system, unit_identity: member, bytes) },
     )
-    let after_missing = resolution.list_missing_names(objects, defined)
-    if wanted is Some(initial) && after_missing.any(fn(name) { !initial.contains(name) }) {
-      let refreshed_wanted = Some(Set.from_elements(own after_missing))
-      let (shared: refreshed_shared, ..) = own (shared_libraries.find(
-        c_compiler, system, libraries, working_directory, wanted: refreshed_wanted,
-      )?)
-      shared = own refreshed_shared
-    }
     undefined = resolution.list_undefined(objects, defined, shared)
     for entry in mut undefined { entry.refusal = copy refusals.get(entry.name) }
   }
@@ -291,10 +174,6 @@ fn link_foreign(
 
 public fn export_native(directory: files.Path, compiler: c_compiler.Compiler, compiled: own List[units.ForeignUnit]) -> Result[Unit, String]
   can environment.Read, files.Read, files.Write, processes.Run, run_forever
-  cost calls(files.write) <= 1
-  cost calls(files.write_text) == 0
-  cost calls(files.remove) == 0
-  cost calls(files.create_directory) == 0
 {
   let code = units.ForeignCode.Compiled(c_compiler: copy compiler, units: own compiled)
   let linked = link_foreign(own code, origins: [:])?
@@ -322,111 +201,56 @@ fn collect_sites(files: locations.SourceMap, origins: Map[symbol.Symbol, program
   var names: List[String] = []
   var file_indices: Map[path.FilePath, UInt64] = [:]
   var tables: Map[symbol.Symbol, SiteTable] = Map.with_capacity(origins.length())
-  for (_, origin) in origins {
-    let Written(definition, sites: table_symbol, nodes) = origin.provenance else { continue }
-    if nodes.is_empty() { continue }
+  for (function, origin) in origins {
+    let Written(definition, nodes) = origin.provenance else { continue }
     let (file_path, file_source, ..) = files.read_file_of(definition)
     if !file_indices.contains_key(file_path) {
       mut file_indices.insert(copy file_path, names.length())
       mut names.push(files.show_file(file_path))
     }
+    let positions = files.read_positions(definition)
     mut tables.insert(
-      table_symbol,
-      SiteTable(nodes, positions: files.read_positions(definition), file_source, file: file_indices[file_path]),
+      sites.sites_symbol(function),
+      SiteTable(nodes, positions, file_source, file: file_indices[file_path]),
     )
   }
   SiteTables(files: own names, own tables)
 }
 
-fn SiteTables.trace_lines(self, lines: List[object.LineEntry]) -> List[sites.Frame]
-  ensures result.length() <= lines.length()
+fn SiteTables.locate(self, line: object.LineEntry) -> Option[sites.Position]
   can panic
 {
-  var frames: List[sites.Frame] = List.with_capacity(lines.length())
-  var cached_sites: Option[symbol.Symbol] = None
-  var cached_table: Option[SiteTable] = None
-  var cached_site_index: UInt64 = 0
-  var cached_position: Option[sites.Position] = None
-  for line in lines
-    invariant frames.length() <= visited.length()
-  {
-    if cached_sites != Some(line.sites) {
-      cached_sites = Some(line.sites)
-      cached_table = self.tables.get(line.sites)
-      cached_position = None
-    }
-    let Some(table) = cached_table else { continue }
-    let position = if cached_position is Some(position) && cached_site_index == line.site_index {
-      position
-    } else {
-      let place = table.file_source.compute_line_column(table.positions.locate(table.nodes[line.site_index]).start)
-      let position = sites.Position(file: table.file, line: place.line, column: place.column)
-      cached_site_index = line.site_index
-      cached_position = Some(position)
-      position
-    }
-    mut frames.push(sites.Frame(return_offset: line.offset, position))
-  }
-  own frames
+  let (nodes, positions, file_source, file) = self.tables.get(line.sites)?
+  let place = file_source.compute_line_column(positions.locate(nodes[line.site_index]).start)
+  Some(sites.Position(file, line: place.line, column: place.column))
 }
 
 fn SiteTables.trace(
-  self, code: List[object.Fragment], origins: Map[symbol.Symbol, program_closure.Origin], worker_count: UInt64,
+  self, code: List[object.Fragment], origins: Map[symbol.Symbol, program_closure.Origin],
 ) -> Map[symbol.Symbol, List[sites.Frame]]
-  can panic, run_forever, tasks.Run
+  can panic
 {
-  var indices: List[UInt64] = List.with_capacity(code.length())
-  for (index, fragment) in code.enumerate() {
+  var frames: Map[symbol.Symbol, List[sites.Frame]] = Map.with_capacity(code.length())
+  for fragment in code {
     let Some(lines) = fragment.lines else { continue }
     if lines.is_empty() && origins.get(fragment.symbol) is Some((provenance: Runtime(..), ..)) { continue }
-    mut indices.push(index)
+    mut frames.insert(fragment.symbol, lines.filter_map(fn(line) {
+      self.locate(line).map(fn(position) { sites.Frame(return_offset: line.offset, position) })
+    }))
   }
-  let traced = schedule.run_each(
-    own indices,
-    worker_count,
-    weigh: fn(index) {
-      match code[index].lines {
-        Some(lines) => lines.length() + 1
-        None => 1
-      }
-    },
-    work: fn(index) {
-      let fragment = code[index]
-      let Some(lines) = fragment.lines else { panic("traced fragments have line entries") }
-      (fragment.symbol, self.trace_lines(lines))
-    },
-  )
-  var frames: Map[symbol.Symbol, List[sites.Frame]] = Map.with_capacity(traced.length())
-  for (symbol, fragment_frames) in own traced { mut frames.insert(symbol, own fragment_frames) }
   own frames
 }
 
-fn list_distinct(origins: Map[symbol.Symbol, program_closure.Origin], linked: List[object.Fragment]) -> Set[symbol.Symbol]
-  ensures result.length() <= linked.length() + origins.length()
-{
+fn list_distinct(origins: Map[symbol.Symbol, program_closure.Origin], linked: List[object.Fragment]) -> Set[symbol.Symbol] {
   var distinct: Set[symbol.Symbol] = []
-  for fragment in linked
-    invariant distinct.length() <= visited.length()
-  {
-    mut distinct.insert(fragment.symbol)
-  }
-  for (function, origin) in origins
-    invariant distinct.length() <= linked.length() + visited.length()
-  {
-    if origin.provenance is Wrapper(..) { mut distinct.insert(function) }
-  }
+  for fragment in linked { mut distinct.insert(fragment.symbol) }
+  for (function, origin) in origins { if origin.provenance is Wrapper(..) { mut distinct.insert(function) } }
   own distinct
-}
-
-fn describe_invalid_body[Defect: Decomposable](function: String, defect: Defect) -> String
-  can panic
-{
-  "compiler bug: the body of `${function}` is invalid: ${json.encode(defect).expect("a defect holds only identifiers")}"
 }
 
 fn check_lowering(
   definitions: core.Program, failures: List[program_closure.Failure],
-) -> Result[Set[identity.DefinitionId], Failure]
+) -> Result[Set[identity.DefinitionId], preparation.Failure]
   can panic
 {
   var messages: List[String] = []
@@ -436,28 +260,21 @@ fn check_lowering(
       Unevaluated(constant, reason) =>
         mut messages.push("failed to evaluate constant `${definitions.show(constant)}`: ${reason}")
       Unrecorded(definition) =>
-        return Err(Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
+        return Err(preparation.Failure.Store(database.corrupt("No ownership facts match the body of ${definitions.show(definition)}")))
       Unavailable(function, system: Wasm(_)) => mut unavailable.insert(function)
       Unavailable(function, system) => mut messages.push("`${definitions.show(function)}` requires a library unavailable on ${system.name()}")
-      Refused(function, error) => mut messages.push(describe_invalid_body(function, error))
-      Corrupt(_) => return Err(Failure.Store(database.corrupt("Invalid fragment of machine code")))
+      Refused(function, error) => mut messages.push("compiler bug: the body of `${function}` is invalid: ${json.encode(error).expect("a defect holds only identifiers")}")
     }
   }
   if messages.is_empty() { return Ok(own unavailable) }
   mut messages.sort_unique()
-  Err(Failure.FailedBuild(format.join(messages, separator: "\n")))
+  Err(preparation.Failure.FailedBuild(format.join(messages, separator: "\n")))
 }
 
-type LoweredProgram[Code: Storable](
+type LoweredBuild[Code: Storable](
   functions: Map[symbol.Symbol, Code],
-  origins: Map[symbol.Symbol, program_closure.Origin],
-  static_data: Map[symbol.Symbol, object.Fragment],
-  c_functions: List[identity.DefinitionId],
-  unit_writes: List[compiled_unit.UnitWrite],
-)
-
-type PreparedLink(
   linking: linker.Input,
+  origins: Map[symbol.Symbol, program_closure.Origin],
   directories: Map[String, object.SearchDirectory],
   unresolved: Unresolved,
 )
@@ -472,7 +289,7 @@ fn refuse_unshippable(
   started: entries.Entries,
   system: system.System,
   build_profile: profile.Profile,
-) -> Result[Unit, Failure]
+) -> Result[Unit, preparation.Failure]
   can streams.Handles, panic, run_forever
 {
   if started is Tests(..) && !(system is Wasm(Browser)) { return Ok(Unit) }
@@ -484,76 +301,47 @@ fn refuse_unshippable(
   if refused.is_empty() { return Ok(Unit) }
   var named = core.Program.empty()
   let ways = refused.flat_map(fn(refusal) { refusal.way.map(fn(definition) { definition.stable_key() }) })
-  workspace.load_required(mut store, mut named, ways).map_error(fn(error) { Failure.Store(own error) })?
-  Err(Failure.Refused(refused.map(fn(refusal) { refusal.describe(named) })))
+  workspace.load_required(mut store, mut named, ways).map_error(fn(error) { preparation.Failure.Store(own error) })?
+  Err(preparation.Failure.Refused(refused.map(fn(refusal) { refusal.describe(named) })))
 }
 
-fn count_allocations(started: entries.Entries, build_profile: profile.Profile) -> Bool
-  cost time O(1)
-  cost allocations == 0
-{
+fn count_allocations(started: entries.Entries, build_profile: profile.Profile) -> Bool {
   build_profile is Development && started is Reactor(library) && !library.handles.is_empty()
 }
 
-fn lower_program[Code: Storable](
+fn lower_loaded[Code: Storable, capability Finding](
   store: mut database.Store,
-  inputs: compilation.RunInputs,
-  started: entries.Entries,
-  files: locations.SourceMap,
+  loaded: own preparation.LoadedProgram,
+  files: mut locations.SourceMap,
+  find_compiler: (fn() -> Result[c_compiler.Compiler, String] can Finding),
   proof_graph: compilation.ProofGraph,
   target: target.Target,
   build_profile: profile.Profile,
-  worker_count: UInt64,
   generate: (fn(own program_closure.LoweredFunction) -> Code can panic, run_forever),
-  cache: Option[compiled_unit.UnitCache[Code]],
-) -> Result[LoweredProgram[Code], Failure]
-  can streams.Handles, panic, run_forever, tasks.Run
+) -> Result[LoweredBuild[Code], preparation.Failure]
+  can streams.Handles, environment.Read, files.Read, files.Write, panic, processes.Run, run_forever, tasks.Run, Finding
 {
+  let (inputs, entries: started, compiled_foreign, remaining_foreign) = own loaded
   let definitions = inputs.definitions
-  let start = program_closure.Start(
-    entries: copy started, code_unit_bytes: target.facts.code_unit_bytes, count_allocations: count_allocations(started, build_profile),
-  )
+  let count_allocations = count_allocations(started, build_profile)
+  let start = program_closure.Start(entries: own started, code_unit_bytes: target.facts.code_unit_bytes, count_allocations)
   let dispatch = match build_profile, start.entries {
     Release, Program(_) | Reactor(_) => implementations_module.find_dispatch(definitions, inputs.reached, start.entries.list_definitions())
     _, _ => callable.Dispatch.empty()
   }
-  let collect_facts = target.system is Wasm(_) || (build_profile is Release && !(start.entries is Tests(..)))
-  let (functions, origins, fragments: static_data, facts, c_functions, failures, unit_writes) = match cache {
-    Some(unit_cache) => own program_closure.lower_cached(
-      inputs, Some(own start), target.system, dispatch, collect_facts, verify_declared: true, worker_count, unit_cache, generate,
-    )
-    None => own program_closure.lower(
-      inputs, Some(own start), target.system, dispatch, collect_facts, verify_declared: true, worker_count, generate,
-    )
-  }
+  let (functions, origins, fragments: static_data, facts, c_functions, failures) = own program_closure.lower(
+    inputs, Some(copy start), target.system, dispatch, worker_count: environment.platform().processor_count, generate,
+  )
   var unavailable = check_lowering(definitions, failures)?
   if target.system is Wasm(_) {
     for function in c_functions { mut unavailable.insert(function) }
   }
-  refuse_unshippable(mut store, definitions, files, proof_graph, facts, unavailable, started, target.system, build_profile)?
-  Ok(LoweredProgram(own functions, own origins, own static_data, own c_functions, own unit_writes))
-}
-
-fn prepare_linking[capability Finding](
-  store: mut database.Store,
-  files: mut locations.SourceMap,
-  find_compiler: (fn() -> Result[c_compiler.Compiler, String] can Finding),
-  target: target.Target,
-  build_profile: profile.Profile,
-  started: entries.Entries,
-  compiled_foreign: own units.ForeignCode,
-  remaining_foreign: foreign_pass.Declarations,
-  c_functions: List[identity.DefinitionId],
-  static_data: own Map[symbol.Symbol, object.Fragment],
-  origins: Map[symbol.Symbol, program_closure.Origin],
-) -> Result[PreparedLink, Failure]
-  can streams.Handles, environment.Read, files.Read, files.Write, panic, processes.Run, run_forever, tasks.Run, Finding
-  cost calls(find_compiler) <= if target.system is Wasm(_) { 0 } else { 1 }
-{
-  let foreign_code = compile_foreign(
+  refuse_unshippable(mut store, definitions, files, proof_graph, facts, unavailable, start.entries, target.system, build_profile)?
+  let foreign_code = preparation.compile_foreign(
     mut store, mut files, find_compiler, target, build_profile, remaining_foreign, c_functions, own compiled_foreign,
   )?
-  let fail = fn(message: own String) { Failure.FailedBuild(own message) }
+  progress.report_stage(progress.Stage.ResolveForeign)
+  let fail = fn(message: own String) { preparation.Failure.FailedBuild(own message) }
   let (linkage, unresolved) = own (link_foreign(own foreign_code, origins).map_error(fail)?)
   let (definitions: linked, directories) = own linkage
   let distinct = list_distinct(origins, linked.list_fragments())
@@ -561,78 +349,80 @@ fn prepare_linking[capability Finding](
   let contradict = fn(duplicate: own definitions_module.Duplicate) { fail(describe_duplicate_symbol(duplicate)) }
   mut defined.define_all(generation.render_runtime(target)).map_error(contradict)?
   for (_, fragment) in own static_data { mut defined.define(own fragment).map_error(contradict)? }
-  let entry = runtime_routines.find_start(started, target.system)
+  let entry = runtime_routines.find_start(start.entries, target.system)
   let linking = linker.Input(definitions: own defined, entry, own distinct, system: target.system, files: [], frames: [:])
-  Ok(PreparedLink(own linking, own directories, own unresolved))
+  Ok(LoweredBuild(own functions, own linking, own origins, own directories, own unresolved))
 }
 
-fn list_code_owners(inputs: compilation.RunInputs) -> List[identity.StableKey]
-  ensures result.length() <= inputs.reached.length()
-{
-  var owners: List[identity.StableKey] = []
-  for id in inputs.reached
-    invariant owners.length() <= visited.length()
-  {
-    match id {
-      Type(_) | Function(_) | Test(_) | TestGroup(_) | Capability(_) => mut owners.push(id.stable_key())
-      Constant(_) => if inputs.evaluations.find_constant(id) is Some(Unfinished(TodoReached(..))) {
-        mut owners.push(id.stable_key())
-      }
-      Theorem(_) | CapabilitySet(_) => {}
-    }
-  }
-  own owners
-}
+type StoredKey(owner: identity.StableKey, function: symbol.Symbol)
 
-fn load_stored_units(
-  store: mut database.Store, owners: List[identity.StableKey], system: system.System,
-) -> Result[Map[compiled_unit.StoredKey, compiled_unit.StoredUnit], kv.Error]
+fn load_stored_code(
+  store: mut database.Store, owners: List[identity.StableKey],
+) -> Result[Map[StoredKey, stored_code.StoredCode], kv.Error]
   can streams.Handles, panic, run_forever
 {
-  let rows = mut store.list_machine_code(owners, system)?
-  var stored: Map[compiled_unit.StoredKey, compiled_unit.StoredUnit] = Map.with_capacity(rows.length())
+  let rows = mut store.list_machine_code(owners)?
+  var stored: Map[StoredKey, stored_code.StoredCode] = Map.with_capacity(rows.length())
   for row in own rows {
     let (owner, symbol: encoded, input_digest, fragment) = own row
     let decoded: Result[symbol.Symbol, binary.DecodeError] = binary.decode(encoded)
     let Ok(function) = own decoded else { return Err(database.corrupt("Invalid symbol of machine code")) }
-    mut stored.insert(compiled_unit.StoredKey(owner, function), compiled_unit.StoredUnit(digest: own input_digest, unit: own fragment))
+    mut stored.insert(StoredKey(owner, function), stored_code.StoredCode(own input_digest, own fragment))
   }
   Ok(own stored)
 }
 
-type DevCode =
-  | Fragment(fragment: object.Fragment, encoded: Option[List[UInt8]])
-  | Refused(refusal: scheduling.Refusal)
+fn decode_fragments(encoded: own List[List[UInt8]], worker_count: UInt64) -> Option[List[object.Fragment]]
+  can panic, run_forever, tasks.Run
+{
+  let decoded = schedule.run_each(
+    own encoded, worker_count, weigh: fn(bytes) { bytes.length() }, work: fn(bytes) { object.Fragment.decode(bytes) },
+  )
+  var fragments: List[object.Fragment] = List.with_capacity(decoded.length())
+  for fragment in own decoded { mut fragments.push(own fragment?) }
+  Some(own fragments)
+}
+
+type OwnedCode(owner: identity.StableKey, compiled: stored_code.Compiled)
 
 fn store_compiled(
   store: mut database.Store,
-  files: locations.SourceMap,
-  origins: Map[symbol.Symbol, program_closure.Origin],
-  functions: own Map[symbol.Symbol, DevCode],
-  unit_writes: own List[compiled_unit.UnitWrite],
-  system: system.System,
-) -> Result[List[object.Fragment], Failure]
-  can streams.Handles, panic, run_forever
+  functions: own Map[symbol.Symbol, OwnedCode],
+  stored: own Map[StoredKey, stored_code.StoredCode],
+  worker_count: UInt64,
+) -> Result[Result[List[object.Fragment], List[scheduling.Refusal]], kv.Error]
+  can streams.Handles, panic, run_forever, tasks.Run
 {
   var refused: List[scheduling.Refusal] = []
+  var remaining = own stored
   var fragments: List[object.Fragment] = List.with_capacity(functions.length())
-  for (_, compiled) in own functions {
+  var writes: List[database.MachineCode] = []
+  var unchanged: List[List[UInt8]] = []
+  for (symbol, (owner, compiled)) in own functions {
     match own compiled {
-      Fragment(fragment, ..) => mut fragments.push(own fragment)
+      Unchanged => {
+        let code = mut remaining.take(StoredKey(owner, function: symbol))
+        mut unchanged.push(own code.expect("an unchanged function has stored code").fragment)
+      }
+      Generated(fragment, code) => {
+        let (input_digest, fragment: encoded) = own code
+        mut fragments.push(own fragment)
+        mut writes.push(database.MachineCode(
+          owner, symbol: binary.encode(symbol), own input_digest, fragment: own encoded,
+        ))
+      }
       Refused(refusal) => mut refused.push(own refusal)
     }
   }
-  if !unit_writes.is_empty() {
-    var writes: List[database.MachineCode] = List.with_capacity(unit_writes.length())
-    for (owner, symbol, digest, unit) in own unit_writes {
-      mut writes.push(database.MachineCode(
-        owner, symbol: binary.encode(symbol), input_digest: own digest, fragment: own unit,
-      ))
-    }
-    mut store.write_machine_code(system, writes).map_error(fn(error) { Failure.Store(own error) })?
-  }
-  if !refused.is_empty() { return Err(refuse_functions(files, origins, refused)) }
-  Ok(own fragments)
+  mut store.write_machine_code(writes)?
+  if !refused.is_empty() { return Ok(Err(own refused)) }
+  let decoded = decode_fragments(own unchanged, worker_count).ok_or(database.corrupt("Invalid fragment of machine code"))?
+  mut fragments.append(own decoded)
+  Ok(Ok(own fragments))
+}
+
+fn describe_oversized(name: String, bytes: UInt64) -> String {
+  "`${name}` needs a stack frame of at least ${bytes} bytes; a frame has at most ${frame_size.greatest_stack_bytes} bytes"
 }
 
 fn describe_step(step: malformed.Step) -> String
@@ -648,9 +438,32 @@ fn describe_step(step: malformed.Step) -> String
   }
 }
 
+fn describe_malformed(name: String, failure: malformed.Failure) -> String
+  can panic
+{
+  let defect = json.encode(failure.defect).expect("a defect holds only identifiers")
+  "compiler bug: ${describe_step(failure.step)} makes an invalid body of `${name}`: ${defect}"
+}
+
+fn find_origin_file(files: locations.SourceMap, origin: program_closure.Origin) -> Option[path.FilePath]
+  can panic
+{
+  let definition = origin.provenance.definition()
+  if files.definition_locations.contains_key(definition.stable_key()) {
+    Some(copy files.read_file_of(definition).file_path)
+  } else {
+    None
+  }
+}
+
+fn define_function(lowered: own program_closure.LoweredFunction) -> program_optimization.Definition {
+  let (symbol, origin, function) = own lowered
+  program_optimization.Definition.of(program_optimization.Source(symbol, name: own origin.name), own function)
+}
+
 fn refuse_functions(
   files: locations.SourceMap, origins: Map[symbol.Symbol, program_closure.Origin], refused: List[scheduling.Refusal],
-) -> Failure
+) -> preparation.Failure
   can panic
 {
   var defects: List[String] = []
@@ -658,141 +471,103 @@ fn refuse_functions(
   var reported: List[workspace.Reported] = []
   for refusal in refused {
     match refusal {
-      Malformed((source, failure)) => {
-        let defect = json.encode(failure.defect).expect("a defect holds only identifiers")
-        mut defects.push("compiler bug: ${describe_step(failure.step)} makes an invalid body of `${source.name}`: ${defect}")
-      }
+      Malformed((source, failure)) => mut defects.push(describe_malformed(source.name, failure))
       Unsupported(source, reason) => mut unlocated.push("error: `${source.name}` cannot be compiled for this target: ${reason}")
       OversizedFrame(source, bytes) => {
-        let message = "`${source.name}` needs a stack frame of at least ${bytes} bytes; a frame has at most ${frame_size.greatest_stack_bytes} bytes"
+        let message = describe_oversized(source.name, bytes)
         mut unlocated.push("error: ${message}")
-        if origins.get(source.symbol) is Some(origin) {
-          let definition = origin.provenance.definition()
-          if files.definition_locations.contains_key(definition.stable_key()) {
-            mut reported.push(workspace.Reported(
-              pass: workspace.Pass.CodeGeneration,
-              file: copy files.read_file_of(definition).file_path,
-              diagnostic: diagnostic.Diagnostic(
-                code: diagnostic.Code.Build(diagnostic.BuildCode.FrameTooLarge),
-                own message,
-                span: files.locate_definition(definition),
-                notes: [],
-              ),
-            ))
-          }
+        if origins.get(source.symbol) is Some(origin) && find_origin_file(files, origin) is Some(file) {
+          mut reported.push(workspace.Reported(
+            pass: workspace.Pass.CodeGeneration,
+            own file,
+            diagnostic: diagnostic.Diagnostic(
+              code: diagnostic.Code.Build(diagnostic.BuildCode.FrameTooLarge),
+              own message,
+              span: files.locate_definition(origin.provenance.definition()),
+              notes: [],
+            ),
+          ))
         }
       }
     }
   }
-  if !defects.is_empty() { return Failure.FailedBuild(format.join(defects, separator: "\n")) }
-  if reported.length() < refused.length() { return Failure.Refused(own unlocated) }
-  Failure.Rejected(workspace.render_errors(files, own reported))
+  if !defects.is_empty() { return preparation.Failure.FailedBuild(format.join(defects, separator: "\n")) }
+  if reported.length() < refused.length() { return preparation.Failure.Refused(own unlocated) }
+  preparation.Failure.Rejected(workspace.render_errors(files, own reported))
 }
-
-type LoweredCode =
-  | ToOptimize(functions: Map[symbol.Symbol, program_optimization.Definition])
-  | Compiled(code: List[object.Fragment])
 
 public fn build_executable[capability Finding](
   store: mut database.Store,
-  prepared: own Prepared,
+  prepared: own preparation.Prepared,
   find_compiler: (fn() -> Result[c_compiler.Compiler, String] can Finding),
   target: target.Target,
   output: Output,
-) -> Result[Unit, Failure]
+) -> Result[Unit, preparation.Failure]
   can environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run, Finding
-  cost calls(find_compiler) <= if target.system is Wasm(_) { 0 } else { 1 }
 {
   let worker_count = environment.platform().processor_count
   let (path, build_profile) = output
-  let (inputs, entries: started, compiled_foreign, remaining_foreign, files: known_files, proof_graph) = own prepared
-  let exports = runtime_routines.list_exports(started, target.system, count_allocations(started, build_profile))
-  let reactor: Option[entries.Library] = if started is Reactor(library) { Some(copy library) } else { None }
+  let (program: loaded, files: known_files, proof_graph) = own prepared
+  let exports = runtime_routines.list_exports(loaded.entries, target.system, count_allocations(loaded.entries, build_profile))
+  let reactor: Option[entries.Library] = if loaded.entries is Reactor(library) { Some(copy library) } else { None }
   if reactor is Some(_) && path.extension() != Some("wasm") {
-    return Err(Failure.FailedBuild("browser output requires a .wasm extension"))
+    return Err(preparation.Failure.FailedBuild("browser output requires a .wasm extension"))
   }
   var files = own known_files
-  let (lowered_code, origins, static_data, c_functions) = match build_profile {
+  let (code, linking, origins, directories, unresolved) = match build_profile {
     Release => {
       progress.report_stage(progress.Stage.LowerSsa)
-      let no_cache: Option[compiled_unit.UnitCache[program_optimization.Definition]] = None
-      let (functions, origins, static_data, c_functions, ..) = own lower_program(
-        mut store, inputs, started, files, proof_graph, target, build_profile, worker_count,
-        generate: fn(lowered) {
-          program_optimization.Definition.of(program_optimization.Source(symbol: lowered.symbol, name: own lowered.origin.name), own lowered.function)
-        },
-        cache: no_cache,
+      let (functions, linking, origins, directories, unresolved) = own lower_loaded(
+        mut store, own loaded, mut files, find_compiler, proof_graph, target, build_profile, generate: define_function,
       )?
-      (LoweredCode.ToOptimize(own functions), own origins, own static_data, own c_functions)
-    }
-    Development => {
-      let stored = load_stored_units(mut store, list_code_owners(inputs), target.system)
-        .map_error(fn(error) { Failure.Store(own error) })?
-      let unit_cache = compiled_unit.UnitCache[DevCode](
-        own stored,
-        target_digest: generation.target_digest(target),
-        from_fragment: fn(fragment) { DevCode.Fragment(own fragment, encoded: None) },
-        to_fragment: fn(code) {
-          match code {
-            Fragment(encoded: Some(bytes), ..) => Some(copy bytes)
-            Fragment(encoded: None, ..) | Refused(_) => None
-          }
-        },
-      )
-      progress.report_stage(progress.Stage.CompileFunctions)
-      let (functions, origins, static_data, c_functions, unit_writes) = own lower_program(
-        mut store, inputs, started, files, proof_graph, target, build_profile, worker_count,
-        generate: fn(lowered) {
-          let source = program_optimization.Source(symbol: lowered.symbol, name: copy lowered.origin.name)
-          match own generation.generate_alone(target, source, own lowered.function) {
-            Ok(fragment) => {
-              let encoded = fragment.encode()
-              DevCode.Fragment(own fragment, encoded: Some(own encoded))
-            }
-            Err(refusal) => DevCode.Refused(own refusal)
-          }
-        },
-        cache: Some(own unit_cache),
-      )?
-      let generated = store_compiled(mut store, files, origins, own functions, own unit_writes, target.system)?
-      (LoweredCode.Compiled(own generated), own origins, own static_data, own c_functions)
-    }
-  }
-  let prepared_link = prepare_linking(
-    mut store, mut files, find_compiler, target, build_profile, started, own compiled_foreign, remaining_foreign,
-    c_functions, own static_data, origins,
-  )?
-  let code = match own lowered_code {
-    Compiled(generated) => own generated
-    ToOptimize(functions) => {
-      var roots = [prepared_link.linking.entry]
+      var roots = [linking.entry]
       for exported in exports.values() { mut roots.push(exported) }
-      let program = program_optimization.LiveProgram.of(own functions, prepared_link.linking.definitions, roots)
-      let known = program.index_statics(prepared_link.linking.definitions)
+      let program = program_optimization.LiveProgram.of(own functions, linking.definitions, roots)
+      let known = program.index_statics(linking.definitions)
       progress.report_stage(progress.Stage.Optimize)
       let optimized = generation.optimize_program(own program, known, target.facts, worker_count)
         .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
       progress.report_stage(progress.Stage.EmitCode)
-      generation.emit_program(target, own optimized, known, worker_count)
+      let generated = generation.emit_program(target, own optimized, known, worker_count)
         .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
+      (own generated, own linking, own origins, own directories, own unresolved)
+    }
+    Development => {
+      progress.report_stage(progress.Stage.LoadObjects)
+      let stored = load_stored_code(mut store, loaded.inputs.reached.map(fn(id) { id.stable_key() }))
+        .map_error(fn(error) { preparation.Failure.Store(own error) })?
+      progress.report_stage(progress.Stage.CompileFunctions)
+      let (functions, linking, origins, directories, unresolved) = own lower_loaded(
+        mut store, own loaded, mut files, find_compiler, proof_graph, target, build_profile,
+        generate: fn(lowered) {
+          let (symbol, owner) = (lowered.symbol, lowered.origin.provenance.definition().stable_key())
+          let known = stored.get(StoredKey(owner, function: symbol))
+          let source = program_optimization.Source(symbol, name: copy lowered.origin.name)
+          OwnedCode(owner, compiled: stored_code.compile_alone(target, source, own lowered.function, known))
+        },
+      )?
+      progress.report_stage(progress.Stage.StoreObjects)
+      let generated = store_compiled(mut store, own functions, own stored, worker_count)
+        .map_error(fn(error) { preparation.Failure.Store(own error) })?
+        .map_error(fn(refused) { refuse_functions(files, origins, refused) })?
+      (own generated, own linking, own origins, own directories, own unresolved)
     }
   }
-  let (linking, directories, unresolved) = own prepared_link
+  progress.report_stage(progress.Stage.BuildTraces)
   let site_tables = collect_sites(files, origins)
   var unlinked = own linking
   unlinked.files = copy site_tables.files
-  unlinked.frames = site_tables.trace(code, origins, worker_count)
+  unlinked.frames = site_tables.trace(code, origins)
   mut unlinked.definitions.define_all(own code)
-    .map_error(fn(duplicate) { Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
+    .map_error(fn(duplicate) { preparation.Failure.FailedBuild(describe_duplicate_symbol(duplicate)) })?
   progress.report_stage(progress.Stage.Link)
   let imports = build.link_executable(
     path, target.container, target.facts.code_unit_bytes, own unlinked, directories, own exports,
     include_names: !(target.system is Wasm(Browser) && build_profile is Release),
-    fold: build_profile is Release,
   )
-    .map_error(fn(error) { Failure.FailedBuild(describe_build_error(error, unresolved)) })?
+    .map_error(fn(error) { preparation.Failure.FailedBuild(describe_build_error(error, unresolved)) })?
   if reactor is Some(library) {
-    browser.write(path, library, imports).map_error(fn(message) { Failure.FailedBuild(own message) })?
+    browser.write(path, library, imports).map_error(fn(message) { preparation.Failure.FailedBuild(own message) })?
   }
   Ok(Unit)
 }
