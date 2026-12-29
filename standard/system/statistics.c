@@ -18,10 +18,9 @@
 #include <mach/vm_statistics.h>
 #include <mach/processor_info.h>
 #include <mach/host_info.h>
-#include <net/if_dl.h>
+#include <net/route.h>
 #else
 #include <sched.h>
-#include <linux/if_link.h>
 #include <netpacket/packet.h>
 #endif
 
@@ -66,42 +65,71 @@ int32_t change_affinity(int32_t pid, strat_uint32_list cpus) {
 
 typedef strat_callback_uint64_uint32_uint64_uint64_uint64_nothing interface_visitor;
 
+static uint32_t link_flags(unsigned flags) {
+  return !!(flags & IFF_UP) | (!!(flags & IFF_RUNNING) << 1) | (!!(flags & IFF_LOOPBACK) << 2);
+}
+
+#ifdef __APPLE__
+static int visit_traffic(interface_visitor visit) {
+  int key[] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
+  size_t length = 0;
+  if (sysctl(key, 6, NULL, &length, NULL, 0) < 0) return errno;
+  unsigned char *data = malloc(length);
+  if (!data) return ENOMEM;
+  if (sysctl(key, 6, data, &length, NULL, 0) < 0) {
+    int error = errno;
+    free(data);
+    return error;
+  }
+  size_t offset = 0;
+  while (length - offset >= 4) {
+    struct if_msghdr2 message;
+    unsigned short size;
+    memcpy(&size, data + offset, sizeof size);
+    if (size < 4 || size > length - offset) break;
+    if (size >= sizeof message) {
+      memcpy(&message, data + offset, sizeof message);
+      char name[IF_NAMESIZE];
+      if (message.ifm_type == RTM_IFINFO2 && if_indextoname(message.ifm_index, name)) {
+        visit.call(visit.context, (uintptr_t)name, link_flags(message.ifm_flags), 0,
+                   message.ifm_data.ifi_ibytes, message.ifm_data.ifi_obytes);
+      }
+    }
+    offset += size;
+  }
+  free(data);
+  return offset == length ? 0 : EIO;
+}
+#endif
+
 int32_t visit_interfaces(interface_visitor visit) {
   struct ifaddrs *addresses;
   if (getifaddrs(&addresses) < 0) return errno;
   for (struct ifaddrs *entry = addresses; entry; entry = entry->ifa_next) {
     if (!entry->ifa_addr) continue;
-    uint64_t received = 0, sent = 0;
     char text[INET6_ADDRSTRLEN] = {0};
     void *address = NULL;
     int family = entry->ifa_addr->sa_family;
     if (family == AF_INET) address = &((struct sockaddr_in *)entry->ifa_addr)->sin_addr;
     else if (family == AF_INET6) address = &((struct sockaddr_in6 *)entry->ifa_addr)->sin6_addr;
 #ifdef __APPLE__
-    else if (family == AF_LINK && entry->ifa_data) {
-      struct if_data *stats = entry->ifa_data;
-      received = stats->ifi_ibytes;
-      sent = stats->ifi_obytes;
-    }
+    else if (family != AF_LINK) continue;
 #else
-    else if (family == AF_PACKET && entry->ifa_data) {
-      struct rtnl_link_stats *stats = entry->ifa_data;
-      received = stats->rx_bytes;
-      sent = stats->tx_bytes;
-    }
+    else if (family != AF_PACKET) continue;
 #endif
-    else continue;
     if (address && !inet_ntop(family, address, text, sizeof text)) {
       int error = errno;
       freeifaddrs(addresses);
       return error;
     }
-    uint32_t flags = !!(entry->ifa_flags & IFF_UP) | (!!(entry->ifa_flags & IFF_RUNNING) << 1)
-                   | (!!(entry->ifa_flags & IFF_LOOPBACK) << 2);
-    visit.call(visit.context, (uintptr_t)entry->ifa_name, flags, (uintptr_t)text, received, sent);
+    visit.call(visit.context, (uintptr_t)entry->ifa_name, link_flags(entry->ifa_flags), (uintptr_t)text, 0, 0);
   }
   freeifaddrs(addresses);
+#ifdef __APPLE__
+  return visit_traffic(visit);
+#else
   return 0;
+#endif
 }
 
 int32_t read_quota(const char *volume, int32_t identifier, bool group, strat_uint64_buffer *values) {
@@ -164,7 +192,7 @@ int32_t mac_processor_times(strat_uint64_buffer *values) {
 #endif
 }
 
-int32_t mac_vm_pages(uint64_t *cached, uint64_t *wired, uint64_t *compressed, uint64_t *reclaimable) {
+int32_t mac_vm_pages(uint64_t *available, uint64_t *cached, uint64_t *wired, uint64_t *compressed, uint64_t *reclaimable) {
 #ifdef __APPLE__
   mach_port_t host = mach_host_self();
   vm_statistics64_data_t stats = {0};
@@ -172,6 +200,7 @@ int32_t mac_vm_pages(uint64_t *cached, uint64_t *wired, uint64_t *compressed, ui
   int status = host_statistics64(host, HOST_VM_INFO64, (int *)&stats, &words);
   mach_port_deallocate(mach_task_self_, host);
   if (status) return EIO;
+  *available = stats.free_count;
   *cached = stats.external_page_count;
   *wired = stats.wire_count;
   *compressed = stats.compressor_page_count;
@@ -187,6 +216,7 @@ int32_t mac_process_ids(strat_uint32_buffer *ids) {
   if (ids->capacity > INT_MAX / sizeof(int)) return EOVERFLOW;
   int count = proc_listallpids(ids->data, ids->capacity * sizeof(int));
   if (count < 0) return errno;
+  if ((size_t)count > ids->capacity) return EOVERFLOW;
   ids->length = count;
   return 0;
 #else
@@ -220,13 +250,32 @@ int32_t mac_process_info(int32_t pid, uint32_t *parent, uint32_t *state, uint64_
 #endif
 }
 
+int32_t mac_argument_size(int32_t pid, uint64_t *size) {
+#ifdef __APPLE__
+  int key[] = { CTL_KERN, KERN_PROCARGS2, pid };
+  size_t length = 0;
+  if (sysctl(key, 3, NULL, &length, NULL, 0) < 0) return errno;
+  if (length < sizeof(int) || length > ARG_MAX + sizeof(int)) return EOVERFLOW;
+  *size = length;
+  return 0;
+#else
+  return ENOTSUP;
+#endif
+}
+
 int32_t mac_arguments(int32_t pid, strat_uint8_buffer *arguments) {
 #ifdef __APPLE__
   int key[] = { CTL_KERN, KERN_PROCARGS2, pid };
-  size_t length = arguments->capacity;
+  size_t length = arguments->length;
   unsigned char *data = arguments->data;
   if (sysctl(key, 3, data, &length, NULL, 0) < 0) return errno;
-  if (length < sizeof(int)) return EIO;
+  if (length < sizeof(int) || length > arguments->length) return EIO;
+  if (length == arguments->length) {
+    uint64_t required;
+    int error = mac_argument_size(pid, &required);
+    if (error) return error;
+    if (required > length) return EAGAIN;
+  }
   int count;
   memcpy(&count, data, sizeof count);
   if (count < 0) return EIO;

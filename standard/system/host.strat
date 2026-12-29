@@ -1,3 +1,4 @@
+import standard.system.files as native_files
 import standard.system.statistics
 import standard.numbers.integers
 import standard.system.clock
@@ -137,18 +138,18 @@ capability fun SystemHost.memory(self) -> Result[system.Memory, SystemError]
       linux_memory(String.from_bytes(move bytes), page_size)
     }
     Macos => {
+      var free: UInt64 = 0
       var cached: UInt64 = 0
       var wired: UInt64 = 0
       var compressed: UInt64 = 0
       var reclaimable: UInt64 = 0
-      statistics.check(statistics.mac_vm_pages(ref cached, ref wired, ref compressed, ref reclaimable))?
+      statistics.check(statistics.mac_vm_pages(ref free, ref cached, ref wired, ref compressed, ref reclaimable))?
       val swap = sysctl("vm.swapusage")?
       val total = sysctl("hw.memsize")?
-      val free = sysctl("vm.page_free_count")?
       Ok(system.Memory(
         page_size: page_size,
         total_bytes: total[0],
-        free_bytes: integers.checked_multiply(free[0], page_size).ok_or(SystemError.InvalidData)?,
+        free_bytes: integers.checked_multiply(free, page_size).ok_or(SystemError.InvalidData)?,
         available_bytes: None,
         swap_bytes: swap[0],
         free_swap_bytes: swap[1],
@@ -218,27 +219,16 @@ fun counter(path: String) -> Option[UInt64]
   UInt64.parse(contents.trim()).ok()
 }
 
-fun linux_processors(contents: String) -> Result[system.Processors, SystemError]
-  can system.foreign_io, run_forever
+fun linux_processors(contents: String) -> Result[List[system.Processor], SystemError]
 {
   var logical: List[system.Processor] = []
-  var cores: Map[(UInt64, UInt64), Bool] = [:]
-  var known = true
   for line in contents.lines() {
     val fields = line.split_whitespace()
     if fields.length() < 6 { continue }
     val Some(suffix) = fields[0].strip_prefix("cpu") else { continue }
     val Ok(index) = UInt64.parse(suffix) else { continue }
-    val root = "/sys/devices/system/cpu/cpu${index}/topology"
-    val package_id = counter("${root}/physical_package_id")
-    val core_id = counter("${root}/core_id")
-    if package_id is Some(package_number) && core_id is Some(core) {
-      cores.insert((package_number, core), value: true)
-    } else {
-      known = false
-    }
     logical.push(system.Processor(
-      index, package_id, core_id,
+      index,
       user_ticks: UInt64.parse(fields[1]).ok().ok_or(SystemError.InvalidData)?,
       nice_ticks: UInt64.parse(fields[2]).ok().ok_or(SystemError.InvalidData)?,
       system_ticks: UInt64.parse(fields[3]).ok().ok_or(SystemError.InvalidData)?,
@@ -247,10 +237,45 @@ fun linux_processors(contents: String) -> Result[system.Processors, SystemError]
     ))
   }
   if logical.is_empty() { return Err(SystemError.InvalidData) }
-  Ok(system.Processors(physical_cores: if known { Some(cores.length()) } else { None }, move logical))
+  Ok(move logical)
 }
 
-capability fun SystemHost.processors(self) -> Result[system.Processors, SystemError]
+capability fun SystemHost.topology(self) -> Result[system.Topology, SystemError]
+  implements system.topology
+  can system.foreign_io, run_forever
+{
+  var logical: List[system.Core] = []
+  match intrinsic.target() {
+    Wasi | Browser => Err(SystemError.Unsupported)
+    Macos => {
+      val physical = sysctl("hw.physicalcpu")?
+      val count = sysctl("hw.logicalcpu")?
+      for index in 0..count[0] {
+        logical.push(system.Core(index, package_id: None, core_id: None))
+      }
+      Ok(system.Topology(physical_cores: Some(physical[0]), move logical))
+    }
+    LinuxX8664 | LinuxArm64 => {
+      var cores: Map[(UInt64, UInt64), Bool] = [:]
+      var known = true
+      for processor in linux_processors(statistics.text("/proc/stat")?)? {
+        val index = processor.index
+        val root = "/sys/devices/system/cpu/cpu${index}/topology"
+        val package_id = counter("${root}/physical_package_id")
+        val core_id = counter("${root}/core_id")
+        if package_id is Some(package_number) && core_id is Some(core) {
+          cores.insert((package_number, core), value: true)
+        } else {
+          known = false
+        }
+        logical.push(system.Core(index, package_id, core_id))
+      }
+      Ok(system.Topology(physical_cores: if known { Some(cores.length()) } else { None }, move logical))
+    }
+  }
+}
+
+capability fun SystemHost.processors(self) -> Result[List[system.Processor], SystemError]
   implements system.processors
   can system.foreign_io, run_forever
 {
@@ -258,7 +283,6 @@ capability fun SystemHost.processors(self) -> Result[system.Processors, SystemEr
     Wasi | Browser => Err(SystemError.Unsupported)
     LinuxX8664 | LinuxArm64 => linux_processors(statistics.text("/proc/stat")?)
     Macos => {
-      val physical = sysctl("hw.physicalcpu")?
       val count = sysctl("hw.logicalcpu_max")?
       val capacity = integers.checked_multiply(count[0], 4).ok_or(SystemError.InvalidData)?
       var ticks: List[UInt64] = List.with_capacity(capacity)
@@ -267,38 +291,53 @@ capability fun SystemHost.processors(self) -> Result[system.Processors, SystemEr
       for index in 0..ticks.length() / 4 {
         val offset = index * 4
         logical.push(system.Processor(
-          index, package_id: None, core_id: None, user_ticks: ticks[offset], nice_ticks: ticks[offset + 1],
+          index, user_ticks: ticks[offset], nice_ticks: ticks[offset + 1],
           system_ticks: ticks[offset + 2], idle_ticks: ticks[offset + 3], io_wait_ticks: None,
         ))
       }
-      Ok(system.Processors(physical_cores: Some(physical[0]), move logical))
+      Ok(move logical)
     }
   }
 }
 
-fun stall_time(contents: String, category: String) -> Option[UInt64] {
+fun microseconds(value: String) -> Option[Duration] {
+  val count = UInt64.parse(value).ok()?
+  if count > 9223372036854775 { return None }
+  Some(Duration.microseconds(intrinsic.convert(count)))
+}
+
+fun stall_time(contents: String, category: String) -> Option[Duration] {
   for line in contents.lines() {
     if !line.starts_with(category) { continue }
     for field in line.split_whitespace() {
-      if field.strip_prefix("total=") is Some(total) { return UInt64.parse(total).ok() }
+      if field.strip_prefix("total=") is Some(total) { return microseconds(total) }
     }
   }
   None
 }
 
-capability fun SystemHost.pressure(self) -> Result[system.Pressure, SystemError]
-  implements system.pressure
+capability fun SystemHost.memory_stalls(self) -> Result[system.Stalls, SystemError]
+  implements system.memory_stalls
   can system.foreign_io, run_forever
 {
   match intrinsic.target() {
-    Wasi | Browser => Err(SystemError.Unsupported)
+    Wasi | Browser | Macos => Err(SystemError.Unsupported)
     LinuxX8664 | LinuxArm64 => {
       val contents = statistics.text("/proc/pressure/memory")?
-      Ok(system.Pressure.Stalls(
-        partial_microseconds: stall_time(contents, "some ").ok_or(SystemError.InvalidData)?,
-        full_microseconds: stall_time(contents, "full ").ok_or(SystemError.InvalidData)?,
+      Ok(system.Stalls(
+        partial: stall_time(contents, "some ").ok_or(SystemError.InvalidData)?,
+        full: stall_time(contents, "full ").ok_or(SystemError.InvalidData)?,
       ))
     }
+  }
+}
+
+capability fun SystemHost.pressure(self) -> Result[system.Pressure, SystemError]
+  implements system.pressure
+  can system.foreign_io
+{
+  match intrinsic.target() {
+    Wasi | Browser | LinuxX8664 | LinuxArm64 => Err(SystemError.Unsupported)
     Macos => {
       val level = sysctl("kern.memorystatus_vm_pressure_level")?
       match level[0] {
@@ -311,16 +350,86 @@ capability fun SystemHost.pressure(self) -> Result[system.Pressure, SystemError]
   }
 }
 
-fun parse_limit(value: String) -> Result[Option[UInt64], SystemError] {
-  if value == "max" { return Ok(None) }
-  Ok(Some(UInt64.parse(value).ok().ok_or(SystemError.InvalidData)?))
+fun cpu_limit(text: String) -> Option[system.CpuLimit] {
+  val fields = text.split_whitespace()
+  if fields.length() != 2 { return None }
+  val period = microseconds(fields[1])?
+  if period.is_zero() { return None }
+  val quota: Option[Duration] = if fields[0] == "max" { None } else { Some(microseconds(fields[0])?) }
+  Some(system.CpuLimit(quota, period))
 }
 
-fun cpu_usage(contents: String) -> Option[UInt64] {
+fun cpu_usage(contents: String) -> Option[Duration] {
   for line in contents.lines() {
-    if line.strip_prefix("usage_usec ") is Some(value) { return UInt64.parse(value).ok() }
+    if line.strip_prefix("usage_usec ") is Some(value) { return microseconds(value) }
   }
   None
+}
+
+fun processor_ranges(value: String) -> Option[List[system.ProcessorRange]] {
+  var ranges: List[system.ProcessorRange] = []
+  if value.is_empty() { return Some(move ranges) }
+  for interval in value.split(",") {
+    val (first, last) = match interval.split_once("-") {
+      Some((start, end)) => (UInt32.parse(start).ok()?, UInt32.parse(end).ok()?)
+      None => {
+        val index = UInt32.parse(interval).ok()?
+        (index, index)
+      }
+    }
+    if first > last { return None }
+    ranges.push(system.ProcessorRange(first, last))
+  }
+  Some(move ranges)
+}
+
+fun group_directory(path: String, mounts: String) -> Result[files.Path, SystemError] {
+  val group = files.Path.new(path)
+  if !group.is_absolute() || path.split("/").contains("..") { return Err(SystemError.Unsupported) }
+  for line in mounts.lines() {
+    val Some((mount, kind)) = line.split_once(" - ") else { continue }
+    if !kind.starts_with("cgroup2 ") { continue }
+    val fields = mount.split_whitespace()
+    if fields.length() < 5 { return Err(SystemError.InvalidData) }
+    val root = files.Path.new(native_files.mount_field(fields[3]))
+    val directory = files.Path.new(native_files.mount_field(fields[4]))
+    if group.relative_to(root) is Some(relative) { return Ok(directory.join_path(relative)) }
+    if path == "/" { return Ok(move directory) }
+  }
+  Err(SystemError.Unsupported)
+}
+
+fun read_group[capability Granted](
+  path: String, read: (fun(String) -> Result[String, SystemError] can Granted),
+) -> Result[system.ControlGroup, SystemError]
+  can Granted
+{
+  var group = system.ControlGroup(
+    path: copy(path), memory_bytes: None, memory_limit: None, cpu_usage: None, cpu_limit: None, processors: None,
+  )
+  for file in ["memory.current", "memory.max", "cpu.stat", "cpu.max", "cpuset.cpus.effective"] {
+    val contents = match read(file) {
+      Err(NotFound) => continue
+      Err(error) => return Err(error)
+      Ok(text) => move text
+    }
+    val value = contents.trim()
+    match file {
+      "memory.current" => group.memory_bytes = Some(UInt64.parse(value).ok().ok_or(SystemError.InvalidData)?)
+      "memory.max" => {
+        group.memory_limit = if value == "max" {
+          Some(system.MemoryLimit.Unlimited)
+        } else {
+          Some(system.MemoryLimit.Bytes(count: UInt64.parse(value).ok().ok_or(SystemError.InvalidData)?))
+        }
+      }
+      "cpu.stat" => group.cpu_usage = Some(cpu_usage(value).ok_or(SystemError.InvalidData)?)
+      "cpu.max" => group.cpu_limit = Some(cpu_limit(value).ok_or(SystemError.InvalidData)?)
+      "cpuset.cpus.effective" => group.processors = Some(processor_ranges(value).ok_or(SystemError.InvalidData)?)
+      _ => return Err(SystemError.InvalidInput)
+    }
+  }
+  Ok(move group)
 }
 
 capability fun SystemHost.control_group(self) -> Result[system.ControlGroup, SystemError]
@@ -333,23 +442,9 @@ capability fun SystemHost.control_group(self) -> Result[system.ControlGroup, Sys
   }
   val groups = statistics.text("/proc/self/cgroup")?
   for line in groups.lines() {
-    val Some(path) = line.strip_prefix("0::/") else { continue }
-    if path.split("/").contains("..") { return Err(SystemError.Unsupported) }
-    val root = "/sys/fs/cgroup/${path}"
-    val cpu = statistics.text("${root}/cpu.max")?
-    val fields = cpu.split_whitespace()
-    if fields.length() != 2 { return Err(SystemError.InvalidData) }
-    val usage = statistics.text("${root}/cpu.stat")?
-    val memory = statistics.text("${root}/memory.current")?
-    val limit = statistics.text("${root}/memory.max")?
-    val processors = statistics.text("${root}/cpuset.cpus.effective")?
-    return Ok(system.ControlGroup(
-      path: "/${path}", memory_bytes: UInt64.parse(memory.trim()).ok().ok_or(SystemError.InvalidData)?,
-      memory_limit: parse_limit(limit.trim())?, cpu_microseconds: cpu_usage(usage).ok_or(SystemError.InvalidData)?,
-      cpu_quota_microseconds: parse_limit(fields[0])?,
-      cpu_period_microseconds: UInt64.parse(fields[1]).ok().ok_or(SystemError.InvalidData)?,
-      processors: copy(processors.trim()),
-    ))
+    val Some(path) = line.strip_prefix("0::") else { continue }
+    val directory = group_directory(path, statistics.text("/proc/self/mountinfo")?)?
+    return read_group(path, fun(file) { statistics.text(directory.join(file).text) })
   }
   Err(SystemError.Unsupported)
 }
