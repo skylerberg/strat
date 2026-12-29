@@ -913,7 +913,7 @@ test "lists" {
   numbers.insert_at(0, item: 9)
   assert numbers.remove_at(1) == 5 && numbers.pop() == 1
   assert copy(numbers).sorted() == [3, 8, 9] && numbers[1..] == [3, 8]
-  assert (move numbers).filter(fun(n) { n % 2 == 0 }) == [8]
+  assert numbers.filter(fun(n) { n % 2 == 0 }) == [8]
   assert ["1", "x", "3"].filter_map(fun(t) { Int64.parse(t).ok() }) == [1, 3]
   val longest_word: UInt64 = ["ab", "cde"].fold(0, fun(acc, w) {
     if w.length() > acc { w.length() } else { acc }
