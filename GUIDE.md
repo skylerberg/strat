@@ -1323,11 +1323,13 @@ always in scope; import the module of any other capability as for a function.
 | `time.Read`, `time.sleep` | Wall/monotonic time, sleeping | `time.FixedClock`, `time.ManualClock` |
 | `random.next` | OS randomness | `random.SeededRandom` |
 | `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
-| `environment.Telemetry` | Host and process resources | None |
-| `files.Volumes` | Mounts and volume capacity | None |
-| `processes.inspect`, `processes.send_signal` | Process membership and signaling by ID | None |
-| `processes.spawn_terminal` | Interactive processes | None |
-| `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
+| `system.Telemetry` | Host counters and OS information | `system.Snapshot` |
+| `files.Volumes` | Mounts, volume capacity, quotas and devices | `files.MemoryFiles` with a `files.VolumeTable` |
+| `network.interfaces` | Interface addresses, flags and byte counters | `network.FixedInterfaces` or `simulation.World` |
+| `processes.Run`, `processes.pipeline`, `processes.spawn_with` | Subprocesses and child settings | `simulation.World` |
+| `processes.Inspect`, `processes.send_signal`, `processes.wait_signal` | Process inspection and signals | `simulation.World` |
+| `processes.limit`, `processes.set_limit` | Current process resource limits | `simulation.World` |
+| `terminals.open`, `terminals.spawn` | Terminal pairs and interactive processes | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks | `tasks.SeededTasks` |
 | `main_thread.Hold` | Pinning a task to the main thread | `tasks.SeededTasks` |
 | `panic` | Crashing the process | None (uncatchable) |
@@ -1413,61 +1415,128 @@ test "file handle" can panic, run_forever {
 }
 ```
 
-### Processes and terminals
+### Processes
 
-`processes.Command.new(program)` passes each argument literally. The parent’s
-search path selects the executable. Use an absolute path to select a specific
-binary. The child inherits the environment by default. The last `variable`
-or `without_variable` for a name wins.
+`processes.Command.new(program)` passes each argument literally. Use an
+absolute path to select a particular executable. `find_executable` searches
+the parent’s `PATH` for a bare name. The child inherits the environment by
+default. The last `variable` or `without_variable` for a name wins.
+`without_inherited_variables` keeps only explicit assignments.
 
-`processes.run` waits for exit and returns an `Output`. Use `Redirect.Bytes`
-for stdin and `Redirect.Capture` for stdout or stderr. The runtime writes
-stdin while draining both output pipes. It closes stdin after the last byte
-and accepts an early close by the child. Capture buffers the entire stream.
-`Redirect.StandardOutput` sends stderr to the final stdout destination.
-`Redirect.File` reads stdin or truncates an output file. `Redirect.Append`
-appends output. Relative paths resolve in the child’s working directory.
+`processes.run` waits for exit and returns an `Output`. Set `output` or
+`error_output` to `Redirect.Capture` to keep that stream. `run_with_input`
+supplies binary stdin while draining both output pipes. Leave stdin at
+`Inherit` when using this operation. The runtime closes stdin after the
+last byte and accepts an early close by the child. `Command.capture_up_to`
+bounds the combined bytes retained by a run. Exceeding the bound ends the
+child and returns `OutOfStorage`. Without a bound, capture uses memory
+proportional to the output.
 
-Use `processes.spawn` with `Redirect.Pipe` for streaming. Take each pipe
-once and drain stdout and stderr concurrently. Close the input after writing.
-`Child.wait` closes any input still held by the child handle. `try_wait`
-and `wait_for` leave the pipes open and return `Ok(None)` while the child
-runs. A timeout leaves the child running. Always reap a spawned child.
-Repeated waits return the same status. Signaling a reaped child returns
-`Closed`. Use `Group.New` or `Group.NewSession` to direct `signal_group`
-to a process group created for the child. For other processes,
-`processes.inspect` returns the process group and session IDs.
-`processes.send_signal` accepts an explicit process or group ID. The OS can
-reuse IDs after exit. Prefer the child handle when one is available.
+`read_from` opens stdin from a file. `write_to` and `write_errors_to` take
+a file and a `processes.WriteMode` of `Replace` or `Append`. Relative paths
+resolve in the child’s directory. `merge_errors` sends stderr to the final
+stdout destination. `pipeline` connects successive commands with native
+pipes and returns the children in order. Leave connected streams at
+`Inherit`. If a stage fails to start, the runtime ends and reaps the
+stages already running.
 
-`processes.spawn_terminal` creates a session with a controlling terminal.
-Leave all three redirects at `Inherit`. The terminal carries stdin and the
-combined output. Choose `TerminalMode.Cooked` for line editing, `NoEcho`
-for line editing without echo, or `Raw` for binary protocols. Supply positive
-columns and rows in `console.Size`. The controller supports concurrent reads
-and writes, echo and raw mode changes, size queries, and resizing. A read
-appends up to its limit and returns zero at EOF. For a positive limit,
-`try_read` on a terminal or child pipe returns `Ok(None)` when no bytes are
-ready and `Ok(Some(0))` at EOF. Close the controller to
-hang up and wait on the session’s child to collect its exit status.
+Use `spawn` with `Redirect.Pipe` for streaming. Take each pipe once.
+Drain stdout and stderr concurrently and close stdin after writing.
+`Child.wait` closes any stdin still held by the child handle. A full output
+pipe can prevent the child from exiting. `try_wait` and `wait_for` keep the
+pipes open and return `Ok(None)` while the child runs. Repeated waits return
+the same status. After reaping, `Child.usage` returns the exit accounting
+when available. `next_event` also reports stop and continue transitions.
+`suspend` and `resume` send the corresponding platform signals.
+
+Every successful spawn needs a wait or cleanup. `with_child` runs a callback
+and calls `finish` when it returns, including when the callback returns an
+error. `finish` kills and reaps an uncollected child. `terminate` sends
+SIGTERM, waits for a grace period and escalates to SIGKILL. A `wait_for`
+timeout leaves the child running. A `run_for` timeout cancels the run and
+returns `TimedOut`. Use `Group.New` or `Group.NewSession` for group cleanup
+and `signal_group`. By default, cancellation targets only the direct child.
+
+`processes.identifiers` enumerates PIDs. Query `info`, `executable`,
+`arguments`, `inspect`, `priority` and `affinity` separately. Permissions
+and process lifetimes can change between calls. `send_signal` accepts an
+explicit process or group ID. Prefer a child handle for a process you own.
+The OS can reuse IDs, and the handle rejects signals after reaping.
+
+`processes.identity` reports real and effective IDs. `processes.usage`
+reports cumulative CPU time, peak resident bytes, faults, block operations
+and context switches. `limit(resource)` reports soft and hard limits for
+the caller. `None` denotes infinity. `set_limit` changes the calling process
+and requires a separate grant. Lowering a hard limit can be irreversible
+for an unprivileged process.
+
+To configure only the child, pass a `processes.Settings` to `spawn_with`.
+Its builders select limits, nice value, Linux CPU affinity, file creation
+mask, credentials with supplementary groups, and open files to inherit at
+descriptors 3 and above. The parent receives setup and execution errors.
+`processes.replace` replaces the calling process and returns only on error.
+It accepts arguments and environment changes and requires inherited
+streams, group and working directory.
+
+### Terminals
+
+`terminals.open` returns a controller and slave. `terminals.spawn` starts
+a session with a controlling terminal and returns its controller and child.
+Leave all three streams at `Inherit`. The terminal carries stdin and combined
+output. Choose `terminals.Mode.Cooked` for line editing, `NoEcho` to suppress
+echo, or `Raw` for binary protocols. Supply positive columns and rows in
+`terminals.Size`.
+
+The controller, slave and `console.terminal()` share `terminals.Terminal`.
+Use `attributes` and `restore` to preserve the original settings across
+changes to raw mode, echo or control characters. `set_raw_mode(false)`
+selects cooked defaults. `resize` changes the window size. A controlling
+terminal also supports foreground process groups and line disciplines.
+Use `drain` to wait for output transmission, `flush` to discard queued
+bytes and `send_break` for a terminal break.
+
+A read appends up to its limit. With a positive limit, `try_read` on a
+terminal or child pipe returns `Ok(None)` when no bytes are ready and
+`Ok(Some(0))` at EOF. Use `ready` for readiness and `queued` for queue
+lengths. `try_write`, `read_for` and `write_for` can transfer fewer bytes
+than requested. Close the controller to hang up and wait on the child.
 
 ### Host and filesystem telemetry
 
-On Linux and macOS, `files.mounts()` lists the source, mount point,
-filesystem type and read-only flag of each mount. Query `files.volume(path)`
-for the filesystem containing an existing path. Free space includes reserved
-blocks. Available space excludes blocks reserved for privileged callers.
-Both counts are bytes. File counts refer to filesystem nodes.
+`system.kernel()` and `system.release()` identify the kernel and OS.
+`system.uptime()` includes suspend time. `boot_time()` subtracts uptime
+from the wall clock. `load_average()` returns one, five and fifteen minute
+averages. `processors()` reports physical core count when available and
+cumulative ticks per logical processor. Compare successive samples to
+measure utilization. Topology IDs are optional.
 
-`environment.kernel()` and `identity()` report kernel and process identity.
-`memory()` reports physical memory, swap and page size in bytes. Linux also
-reports its estimate of available memory when present in procfs.
-`uptime()` includes suspend time. `load_average()` reports one, five and
-fifteen minute averages. `usage()` reports cumulative CPU time, peak resident
-bytes, faults, block operations and context switches for the calling process.
-`limit(resource)` reports soft and hard limits. `None` denotes infinity.
-The resource types live in `standard.system`. These capabilities return
-`Unsupported` on WebAssembly.
+`system.memory()` reports physical memory, swap and page size in bytes.
+Optional fields distinguish counters the OS publishes. Linux exposes its
+estimate of available memory, locked pages and reclaimable slab. macOS
+reports wired, compressed and purgeable pages. `pressure()` returns Linux
+stall counters or the macOS pressure level. `control_group()` reads the
+calling process’s cgroup v2 counters and limits from the unified hierarchy
+at `/sys/fs/cgroup`. A missing controller or a nonstandard mount can make
+this query unavailable. CPU affinity and cgroup queries are Linux-specific.
+
+`files.mounts()` lists mount sources, directories, filesystem types and
+options. Linux supplies its mount option list. macOS supplies the common
+read-only, execution, set-ID, device and synchronous flags.
+`files.volume(path)` reports the filesystem ID, allocation size, capacity
+and file counts for an existing path. Free bytes include reserved blocks.
+Available bytes exclude blocks reserved for privileged callers.
+`files.quota` takes a device path on Linux or a filesystem path on macOS
+and a user or group. `files.devices()` reports Linux block device counters
+from procfs. `network.interfaces()` returns addresses, link flags and
+traffic counters. Counters can wrap or reset when a device restarts.
+
+`system.snapshot()` records each host result, including errors, for replay
+with `provide system.Telemetry`. `simulation.World` runs scripted programs
+and records commands and inputs. A simulated pipeline passes the scripted
+output to the next stage. Simulated terminal pairs model byte queues, echo,
+attributes, resizing and hangup. They do not emulate the kernel’s line
+editor. Simulated process replacement, credential changes, descriptor
+inheritance, umask and terminal breaks return `Unsupported`.
 
 ### Custom and narrowing capabilities
 

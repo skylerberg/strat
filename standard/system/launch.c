@@ -57,9 +57,10 @@ static int await_exec(int channel, pid_t pid) {
 int32_t launch_program(const char *path, const char *directory, strat_uint64_list arguments, strat_uint64_list variables,
                        const char *input, const char *output, const char *errors,
                        bool append_output, bool append_errors, bool merge_errors, strat_int32_list descriptors,
-                       bool new_group, bool session, int32_t mask, int32_t priority, strat_uint64_list limits,
+                       bool new_group, bool session, int32_t mask, bool set_nice, int32_t priority, strat_uint64_list limits,
                        bool change_identity, uint32_t user, uint32_t group, strat_uint32_list supplementary,
                        strat_uint32_list processors, int32_t *identifier) {
+  if (change_identity && (user == UINT32_MAX || group == UINT32_MAX)) return EINVAL;
   if (descriptors.length % 2 || limits.length % 3 || supplementary.length > INT_MAX) return EINVAL;
   int minimum = 3;
   for (size_t i = 1; i < descriptors.length; i += 2) {
@@ -121,7 +122,7 @@ int32_t launch_program(const char *path, const char *directory, strat_uint64_lis
     if (session && setsid() < 0) fail_child(report);
     if (new_group && setpgid(0, 0) < 0) fail_child(report);
     if (mask >= 0) umask(mask);
-    if (priority != 20 && setpriority(PRIO_PROCESS, 0, priority) < 0) fail_child(report);
+    if (set_nice && setpriority(PRIO_PROCESS, 0, priority) < 0) fail_child(report);
 #ifdef __linux__
     if (processors.length && sched_setaffinity(0, sizeof affinity, &affinity) < 0) fail_child(report);
 #endif
