@@ -125,6 +125,7 @@ type Socket(local: network.SocketAddress, packets: collections.Deque[Packet], ti
 type Endpoint =
   | Closed
   | Console(errors: Bool)
+  | Terminal(key: UInt64, controller: Bool)
   | Listening(listener: UInt64)
   | Connected(stream: UInt64)
   | Datagrams(socket: UInt64)
@@ -135,7 +136,7 @@ type Endpoint =
 type Blocking =
   | Locking(handle: UInt64, mode: files.LockMode, timeout: Duration)
   | Arriving(listener: UInt64)
-  | Reading(endpoint: UInt64, limit: UInt64)
+  | Reading(endpoint: UInt64, limit: UInt64, blocking: Bool)
   | Receiving(endpoint: UInt64, limit: UInt64)
   | Catching(signals: List[processes.Signal])
 
@@ -166,7 +167,7 @@ transparent proof fun endpoint_in_bounds(
     Connected(stream) => stream < streams
     Datagrams(socket) => socket < sockets
     ChildOutput(pipe) => pipe < pipes
-    Closed | Console(_) | ChildInput | Child(_) => true
+    Closed | Console(_) | Terminal(key: _, controller: _) | ChildInput | Child(_) => true
   }
 }
 
@@ -186,7 +187,7 @@ type State(
   sockets: List[Socket],
   pipes: List[streams.ByteQueue],
   unread_input: streams.ByteQueue,
-  raw_mode: Bool,
+  terminals: Map[UInt64, VirtualTerminal],
   ports_made: UInt16,
   processes_made: UInt32,
 )
@@ -478,7 +479,8 @@ internal fun State.timeout_of(self, blocking: Blocking) -> Option[Duration] {
       Listening(listener) => self.listeners[listener].timeout
       _ => None
     }
-    Reading(endpoint, limit: _) => match self.endpoint(endpoint) {
+    Reading(endpoint: _, limit: _, blocking: false) => Some(Duration.nanoseconds(0))
+    Reading(endpoint, limit: _, blocking: true) => match self.endpoint(endpoint) {
       Connected(stream) => self.streams[stream].timeout
       _ => None
     }
@@ -495,6 +497,11 @@ internal fun State.close(ref self, endpoint: UInt64) -> Result[Unit, SystemError
   can run_forever
 {
   match self.endpoint(endpoint) {
+    Terminal(key, controller) => {
+      if self.terminals.get_mut(key) is Some(tty) {
+        if controller { tty.controller_open = false } else { tty.slave_open = false }
+      }
+    }
     Closed => return Err(SystemError.Closed)
     Connected(stream) => {
       self.end_receiving(stream)
@@ -542,6 +549,18 @@ internal fun State.send(ref self, endpoint: UInt64, bytes: List[UInt8]) -> Resul
         self.console.errors.push(text)
       } else {
         self.console.output.push(text)
+      }
+      Ok(bytes.length())
+    }
+    Terminal(key, controller) => {
+      val Some(tty) = self.terminals.get_mut(key) else { return Err(SystemError.Closed) }
+      if controller {
+        if !tty.slave_open { return Err(SystemError.BrokenPipe) }
+        if tty.echo { tty.output.append(bytes) }
+        tty.input.append(bytes)
+      } else {
+        if !tty.controller_open { return Err(SystemError.BrokenPipe) }
+        tty.output.append(bytes)
       }
       Ok(bytes.length())
     }
@@ -632,7 +651,7 @@ internal fun State.attempt(ref self, blocking: Blocking, cancelled: Bool) -> Att
       Closed => return Attempt.Finished(Err(SystemError.Closed))
       _ => return Attempt.Finished(Err(SystemError.InvalidInput))
     }
-    Reading(endpoint, limit) => match self.endpoint(endpoint) {
+    Reading(endpoint, limit, blocking: _) => match self.endpoint(endpoint) {
       Connected(stream) => {
         match self.next_fault(Operation.Read) {
           Some(error) => return Attempt.Finished(Err(error))
@@ -651,6 +670,16 @@ internal fun State.attempt(ref self, blocking: Blocking, cancelled: Bool) -> Att
           return Attempt.Finished(Ok(Completion.Bytes([])))
         }
         return Attempt.Finished(Ok(Completion.Bytes(take_first_bytes(ref self.unread_input, limit: limit))))
+      }
+      Terminal(key, controller) => {
+        val Some(tty) = self.terminals.get_mut(key) else { return Attempt.Finished(Err(SystemError.Closed)) }
+        if controller {
+          if limit == 0 || tty.output.length() > 0 || !tty.slave_open {
+            return Attempt.Finished(Ok(Completion.Bytes(take_first_bytes(ref tty.output, limit))))
+          }
+        } else if limit == 0 || tty.input.length() > 0 || !tty.controller_open {
+          return Attempt.Finished(Ok(Completion.Bytes(take_first_bytes(ref tty.input, limit))))
+        }
       }
       ChildOutput(pipe) => {
         return Attempt.Finished(Ok(Completion.Bytes(take_first_bytes(ref self.pipes[pipe], limit: limit))))
@@ -856,7 +885,7 @@ public fun World.from(setup: move Setup) -> World {
         sockets: [],
         pipes: [],
         unread_input: [],
-        raw_mode: false,
+        terminals: [0: virtual_terminal(terminals.Size(columns: 80, rows: 24), terminals.Mode.Cooked)],
         ports_made: 0,
         processes_made: 1,
       ),
@@ -961,7 +990,7 @@ public fun World.is_raw_mode(self) -> Bool
   can tasks.Run
 {
   intrinsic.shared_update(self.state, input: 0, change: fun(state, _) {
-    state.raw_mode
+    state.terminals.get(0) is Some(terminal) && terminal.raw
   })
 }
 
@@ -1479,18 +1508,23 @@ capability fun World.read_handle(self, handle: streams.Handle, buffer: ref List[
   implements streams.read_bytes
   can panic, run_forever
 {
+  val read = self.receive_bytes(handle, limit, blocking)?
+  val count = if read.length() < limit { read.length() } else { limit }
+  buffer.append_items(read[..count])
+  Ok(count)
+}
+
+fun World.receive_bytes(self, handle: streams.Handle, limit: UInt64, blocking: Bool) -> Result[List[UInt8], SystemError]
+  can panic, run_forever
+{
   match endpoint_of(handle) {
     Some(endpoint) => {
       val completion = self.perform(
-        Blocking.Reading(endpoint: endpoint, limit: limit),
+        Blocking.Reading(endpoint, limit, blocking),
         reason: "reading from a connection that has sent nothing",
       )?
-      match completion {
-        Bytes(bytes) => {
-          val count = if bytes.length() < limit { bytes.length() } else { limit }
-          buffer.append_items(bytes[..count])
-          return Ok(count)
-        }
+      match move completion {
+        Bytes(bytes) => return Ok(move bytes)
         _ => return Err(SystemError.InvalidData)
       }
     }
@@ -1498,23 +1532,20 @@ capability fun World.read_handle(self, handle: streams.Handle, buffer: ref List[
   }
   self.preemption_point()
   val now = self.clock_time()
-  val read: List[UInt8] = self.update(0, change: fun(state, _) {
+  self.update(0, change: fun(state, _) {
     match state.begin_file_operation(now, operations: [Operation.Read]) {
       Some(error) => Err(error)
       None => {
         var bytes: List[UInt8] = []
-        provide (files.Read, files.Write, streams.Handles) from ref state.files {
-          match streams.read(handle, buffer: ref bytes, limit: limit) {
+        provide streams.read_bytes from ref state.files {
+          match streams.read_bytes(handle, buffer: ref bytes, limit: limit, blocking: blocking) {
             Ok(_) => Ok(move bytes)
             Err(error) => Err(error)
           }
         }
       }
     }
-  })?
-  val count = if read.length() < limit { read.length() } else { limit }
-  buffer.append_items(read[..count])
-  Ok(count)
+  })
 }
 
 capability fun World.write_handle(self, handle: streams.Handle, bytes: List[UInt8]) -> Result[UInt64, SystemError]
@@ -1867,41 +1898,6 @@ capability fun World.signal(self, process: streams.Handle, delivery: processes.D
   }
 }
 
-capability fun World.terminal_size(self, terminal: streams.Handle) -> Result[terminals.Size, SystemError]
-  implements streams.terminal_size
-  can panic, run_forever
-{
-  self.preemption_point()
-  match endpoint_of(terminal) {
-    Some(endpoint) => self.update(0, change: fun(state, _) {
-      match state.endpoint(endpoint) {
-        Console(_) => Ok(terminals.Size(columns: 80, rows: 24))
-        _ => Err(SystemError.Unsupported)
-      }
-    })
-    None => Err(SystemError.Unsupported)
-  }
-}
-
-capability fun World.set_raw_mode(self, terminal: streams.Handle, enabled: Bool) -> Result[Unit, SystemError]
-  implements streams.set_raw_mode
-  can panic, run_forever
-{
-  self.preemption_point()
-  match endpoint_of(terminal) {
-    Some(endpoint) => self.update(0, change: fun(state, _) {
-      match state.endpoint(endpoint) {
-        Console(_) => {
-          state.raw_mode = enabled
-          Ok(Unit)
-        }
-        _ => Err(SystemError.Unsupported)
-      }
-    })
-    None => Err(SystemError.Unsupported)
-  }
-}
-
 capability fun World.now_clock(self) -> Instant
   implements time.now
   can panic, run_forever
@@ -2185,12 +2181,6 @@ capability fun World.leave_main_thread(self)
   }
 }
 
-capability fun World.configure_terminal(self, terminal: streams.Handle, option: streams.TerminalOption) -> Result[Unit, SystemError]
-  implements streams.configure_terminal
-{
-  Err(SystemError.Unsupported)
-}
-
 capability fun World.finish_child(self, process: streams.Handle, group: Bool) -> Result[Unit, SystemError]
   implements streams.finish_child
   can panic, run_forever
@@ -2209,4 +2199,184 @@ fun write_redirect(disk: ref files.MemoryFiles, path: files.Path, bytes: List[UI
   }
   contents.append_items(bytes)
   disk.write_bytes(path, move contents)
+}
+
+type VirtualTerminal(
+  size: terminals.Size,
+  raw: Bool,
+  echo: Bool,
+  characters: Map[terminals.Control, UInt8],
+  foreground: Int32,
+  discipline: Int32,
+  input: streams.ByteQueue,
+  output: streams.ByteQueue,
+  controller_open: Bool,
+  slave_open: Bool,
+)
+
+fun virtual_terminal(size: terminals.Size, mode: terminals.Mode) -> VirtualTerminal {
+  VirtualTerminal(
+    size, raw: mode is Raw, echo: mode is Cooked,
+    characters: [
+      terminals.Control.Interrupt: 3, terminals.Control.Quit: 28, terminals.Control.Erase: 127,
+      terminals.Control.EndOfFile: 4, terminals.Control.EndOfLine: 0, terminals.Control.Suspend: 26,
+      terminals.Control.Minimum: 1, terminals.Control.Timeout: 0,
+    ],
+    foreground: 1, discipline: 0, input: [], output: [], controller_open: true, slave_open: true,
+  )
+}
+
+fun State.terminal_key(self, terminal: streams.Handle) -> Result[UInt64, SystemError] {
+  match self.endpoint(endpoint_of(terminal).ok_or(SystemError.Unsupported)?) {
+    Terminal(key, controller: _) => Ok(key)
+    Console(_) => Ok(0)
+    _ => Err(SystemError.Unsupported)
+  }
+}
+
+fun State.open_terminal(ref self, size: terminals.Size, mode: terminals.Mode) -> terminals.Pair {
+  val key = self.endpoints.length()
+  self.terminals.insert(key, value: virtual_terminal(size, mode))
+  val controller = self.add_endpoint(Endpoint.Terminal(key, controller: true))
+  val slave = self.add_endpoint(Endpoint.Terminal(key, controller: false))
+  terminals.Pair(
+    controller: terminals.Terminal.from_handle(handle_of(controller)),
+    slave: terminals.Terminal.from_handle(handle_of(slave)),
+  )
+}
+
+capability fun World.open_terminal(self, size: terminals.Size, mode: terminals.Mode) -> Result[terminals.Pair, SystemError]
+  implements terminals.open
+  can panic, run_forever
+{
+  if size.columns == 0 || size.rows == 0 { return Err(SystemError.InvalidInput) }
+  Ok(self.update(0, change: fun(state, _) { state.open_terminal(size, mode) }))
+}
+
+capability fun World.spawn_terminal(
+  self, command: processes.Command, size: terminals.Size, mode: terminals.Mode,
+) -> Result[terminals.Session, SystemError]
+  implements terminals.spawn
+  can panic, run_forever
+{
+  if size.columns == 0 || size.rows == 0 || command.group is New
+    || !(command.input is Inherit && command.output is Inherit && command.error_output is Inherit) {
+    return Err(SystemError.InvalidInput)
+  }
+  var program = copy(command).group(processes.Group.NewSession).output(processes.Redirect.Pipe).merge_errors()
+  self.update(0, change: fun(state, _) {
+    var child = state.spawn(program)?
+    val pair = state.open_terminal(size, mode)
+    val key = state.terminal_key(pair.controller.handle)?
+    val Some(output) = child.take_output() else { return Err(SystemError.InvalidData) }
+    val ChildOutput(pipe) = state.endpoint(endpoint_of(output.handle).ok_or(SystemError.Closed)?) else {
+      return Err(SystemError.InvalidData)
+    }
+    val Some(tty) = state.terminals.get_mut(key) else { return Err(SystemError.Closed) }
+    tty.output = map.exchange(ref state.pipes[pipe], value: [])
+    tty.slave_open = false
+    tty.foreground = child.identifier().to_signed_bits()
+    Ok(terminals.Session(move child, terminal: move pair.controller))
+  })
+}
+
+capability fun World.terminal_size(self, terminal: streams.Handle) -> Result[terminals.Size, SystemError]
+  implements streams.terminal_size
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val key = state.terminal_key(terminal)?
+    val tty = state.terminals.get(key).ok_or(SystemError.Closed)?
+    Ok(tty.size)
+  })
+}
+
+capability fun World.terminal_attributes(self, terminal: streams.Handle) -> Result[terminals.Attributes, SystemError]
+  implements streams.terminal_attributes
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val key = state.terminal_key(terminal)?
+    val tty = state.terminals.get(key).ok_or(SystemError.Closed)?
+    Ok(terminals.Attributes.Simulated(raw: tty.raw, echo: tty.echo, characters: copy(tty.characters)))
+  })
+}
+
+capability fun World.set_raw_mode(self, terminal: streams.Handle, enabled: Bool) -> Result[Unit, SystemError]
+  implements streams.set_raw_mode
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val key = state.terminal_key(terminal)?
+    val Some(tty) = state.terminals.get_mut(key) else { return Err(SystemError.Closed) }
+    tty.raw = enabled
+    tty.echo = !enabled
+    Ok(Unit)
+  })
+}
+
+capability fun World.configure_terminal(self, terminal: streams.Handle, option: streams.TerminalOption) -> Result[Unit, SystemError]
+  implements streams.configure_terminal
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val key = state.terminal_key(terminal)?
+    val Some(tty) = state.terminals.get_mut(key) else { return Err(SystemError.Closed) }
+    match option {
+      Size(size) => {
+        if size.columns == 0 || size.rows == 0 { return Err(SystemError.InvalidInput) }
+        tty.size = size
+      }
+      Echo(enabled) => tty.echo = enabled
+      Restore(Simulated(raw, echo, characters)) => {
+        tty.raw = raw
+        tty.echo = echo
+        tty.characters = copy(characters)
+      }
+      Restore(Native(_)) => return Err(SystemError.InvalidInput)
+      Character(control, byte) => tty.characters.insert(control, value: byte)
+      Foreground(group) => tty.foreground = group
+      Discipline(discipline) => tty.discipline = discipline
+      Drain => {}
+      Break => return Err(SystemError.Unsupported)
+      Flush(queue) => {
+        if !(queue is Output) { tty.input.clear() }
+        if !(queue is Input) { tty.output.clear() }
+      }
+    }
+    Ok(Unit)
+  })
+}
+
+capability fun World.terminal_query(self, terminal: streams.Handle, query: streams.TerminalQuery) -> Result[Int32, SystemError]
+  implements streams.terminal_query
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val key = state.terminal_key(terminal)?
+    val controller = state.endpoint(key) is Terminal(key: _, controller: true) && endpoint_of(terminal) == Some(key)
+    val tty = state.terminals.get(key).ok_or(SystemError.Closed)?
+    val count = if controller { tty.output.length() } else { tty.input.length() }
+    match query {
+      Character(control) => Ok(intrinsic.convert(tty.characters.get(control).ok_or(SystemError.InvalidInput)?))
+      Foreground => Ok(tty.foreground)
+      Discipline => Ok(tty.discipline)
+      Queued(direction) => {
+        val length = if direction is Read { count } else { 0 }
+        if length > 2147483647 { return Err(SystemError.InvalidData) }
+        Ok(intrinsic.convert(length))
+      }
+      Ready(direction, milliseconds: _) => {
+        val ended = if controller { !tty.slave_open } else { !tty.controller_open }
+        Ok(if ended || count > 0 || direction is Write { 1 } else { 0 })
+      }
+    }
+  })
+}
+
+capability fun World.try_write(self, handle: streams.Handle, bytes: List[UInt8]) -> Result[Option[UInt64], SystemError]
+  implements streams.try_write
+  can panic, run_forever
+{
+  Ok(Some(self.write_handle(handle, bytes)?))
 }
