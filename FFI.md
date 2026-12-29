@@ -10,23 +10,23 @@ cannot work without it.
 C identifier when it differs from the Strat name:
 
 ```text
-foreign fn cbrt(x: Float64) -> Float64 from "math.h"
+foreign fun cbrt(x: Float64) -> Float64 from "math.h"
   cost time O(1)
 
-foreign fn absolute(value: Int32) -> Int32 = "abs" from "stdlib.h"
+foreign fun absolute(value: Int32) -> Int32 = "abs" from "stdlib.h"
 
-foreign let row: Int32 = "SQLITE_ROW" from "sqlite3.h"
+foreign val row: Int32 = "SQLITE_ROW" from "sqlite3.h"
 ```
 
 The scheduler lets other tasks run while a foreign function blocks; write
-`foreign nonblocking fn` for short functions that never wait.
+`foreign nonblocking fun` for short functions that never wait.
 
 A foreign function without `from` is defined in the module's *companion* C file
 beside it (such as `sound/device.c` for `sound/device.strat`), which includes
 the generated `device.strat.h` header so the C compiler checks signatures:
 
 ```text
-foreign fn count_byte(bytes: List[UInt8], byte: UInt8) -> UInt64
+foreign fun count_byte(bytes: List[UInt8], byte: UInt8) -> UInt64
   ensures result <= bytes.length()
 ```
 
@@ -52,9 +52,9 @@ file-private helpers `static`.
 | Strat | In a companion | From a header |
 |---|---|---|
 | A number or `Bool` | The C type of the same width, `bool` | The same |
-| `mut` number | A pointer | The same |
+| `ref` number | A pointer | The same |
 | `List` of numbers | `strat_uint8_list`, with `data` and `length` | A pointer to the elements |
-| `mut List` of numbers | A pointer to a `strat_uint8_buffer`, whose elements C may change and whose `length` C may set up to `capacity` | A pointer to the elements |
+| `ref List` of numbers | A pointer to a `strat_uint8_buffer`, whose elements C may change and whose `length` C may set up to `capacity` | A pointer to the elements |
 | `c_string.CString` | `const char *` | The same |
 | A function of numbers | A struct such as `strat_callback_int32_int32`, called as `f.call(f.context, x)` | |
 | Foreign type | Its C type | The same |
@@ -71,14 +71,14 @@ functions expecting a null-terminated string take `c_string.CString`, which
 guarantees a single trailing NUL byte:
 
 ```text
-use standard.c_string
+import standard.c_string
 
-foreign fn measure(text: c_string.CString) -> UInt64 = "strlen" from "string.h"
+foreign fun measure(text: c_string.CString) -> UInt64 = "strlen" from "string.h"
 ```
 
 `CString.from_text(text)` allocates a null-terminated copy, returning `None` if
 `text` contains an interior NUL byte. To return text from C, fill a
-`mut List[UInt8]` buffer and decode it with `String.from_utf8`.
+`ref List[UInt8]` buffer and decode it with `String.from_utf8`.
 
 ## Foreign types
 
@@ -93,14 +93,14 @@ foreign type Statement: "sqlite3_stmt" from "sqlite3.h"
 foreign type Descriptor: Int32 from "unistd.h"
   released by "close"
 
-foreign fn sqlite3_step(statement: mut Statement) -> Int32 from "sqlite3.h"
+foreign fun sqlite3_step(statement: ref Statement) -> Int32 from "sqlite3.h"
 ```
 
 Foreign values are created only by C and are never `Copyable`. Pass one as
-`mut` when C may mutate the underlying resource, or as `own` to transfer
+`ref` when C may mutate the underlying resource, or as `move` to transfer
 ownership to C without running its destructor. A read-only foreign parameter
 asserts that the C function is side-effect-free, thread-safe for concurrent
-readers, and pure until the next `mut` call on that value—a guarantee the
+readers, and pure until the next `ref` call on that value—a guarantee the
 prover relies on. Because Strat drops record fields in declaration order, wrap
 dependent C resources in a single opaque record with the dependent resource
 declared first.
@@ -115,10 +115,10 @@ the C compiler resolves field layout from the system headers:
 foreign type FileStatus: "struct stat"
   released by "free_status"
 
-foreign fn read_status(descriptor: Int32, error: mut Int32) -> Option[FileStatus]
+foreign fun read_status(descriptor: Int32, error: ref Int32) -> Option[FileStatus]
   can system.foreign_io
 
-foreign nonblocking fn read_size(status: FileStatus) -> Int64
+foreign nonblocking fun read_size(status: FileStatus) -> Int64
 ```
 
 ```c
@@ -141,13 +141,13 @@ int64_t read_size(struct stat *status) { return status->st_size; }
 void free_status(struct stat *status) { free(status); }
 ```
 
-When returning only a few scalar values, pass `mut` parameters instead of
+When returning only a few scalar values, pass `ref` parameters instead of
 allocating an opaque struct.
 
 ## Effects, manifests, and tests
 
 A foreign function with external side effects declares `can system.foreign_io`
-(`use standard.system`). Because `system.foreign_io` cannot be faked, wrap it
+(`import standard.system`). Because `system.foreign_io` cannot be faked, wrap it
 in a custom capability that tests can `provide`, and implement that capability
 in `main`. A foreign function may declare only `system.foreign_io`, `panic`,
 and `run_forever`.

@@ -19,128 +19,128 @@ const directory = mkdtempSync(join(tmpdir(), 'strat-browser-'))
 const file = name => join(directory, name)
 const build = ['build', '--skip-proofs', '--target', 'wasm32-browser', '-C', directory]
 const source = `
-use standard.browser
-use standard.system
-use standard.console
-use standard.environment
-use standard.random
-use standard.time
-use standard.tasks
-use standard.network
+import standard.browser
+import standard.system
+import standard.console
+import standard.environment
+import standard.random
+import standard.time
+import standard.tasks
+import standard.network
 
-public fn choose(left: String, class: Int16, right: String) -> String {
-  if class == -1 { copy left } else { copy right }
+public fun choose(left: String, class: Int16, right: String) -> String {
+  if class == -1 { copy(left) } else { copy(right) }
 }
-public fn before_panic() can console.print, panic {
+public fun before_panic() can console.print, panic {
   console.print("incomplete line")
   panic("original panic")
 }
-public fn mutable(value: mut UInt32) { value = 1 }
-public fn generic[T](value: T) {}
-public fn single(x: Float32) -> Float32 { x }
-public fn double(x: Float64) -> Float64 { x }
+public fun mutable(value: ref UInt32) { value = 1 }
+public fun generic[T](value: T) {}
+public fun single(x: Float32) -> Float32 { x }
+public fun double(x: Float64) -> Float64 { x }
 
-foreign nonblocking fn sample_float(x: Float32) -> Float32 from "strat_application"
+foreign nonblocking fun sample_float(x: Float32) -> Float32 from "strat_application"
   can system.foreign_io
-foreign nonblocking fn sample_double(x: Float64) -> Float64 from "strat_application"
+foreign nonblocking fun sample_double(x: Float64) -> Float64 from "strat_application"
   can system.foreign_io
-foreign nonblocking fn sample_flag(x: Bool) -> Bool from "strat_application"
+foreign nonblocking fun sample_flag(x: Bool) -> Bool from "strat_application"
   can system.foreign_io
-foreign nonblocking fn small(x: Int8, y: UInt8, z: Int16, w: UInt16) -> Int8 from "strat_application"
+foreign nonblocking fun small(x: Int8, y: UInt8, z: Int16, w: UInt16) -> Int8 from "strat_application"
   can system.foreign_io
 
-public fn round_single(x: Float32) -> Float32 can system.foreign_io { sample_float(x) }
-public fn round_double(x: Float64) -> Float64 can system.foreign_io { sample_double(x) }
-public fn flag(x: Bool) -> Bool can system.foreign_io { sample_flag(x) }
-public fn narrow() -> Bool can system.foreign_io { small(-128, 255, -32768, 65535) == -1 }
+public fun round_single(x: Float32) -> Float32 can system.foreign_io { sample_float(x) }
+public fun round_double(x: Float64) -> Float64 can system.foreign_io { sample_double(x) }
+public fun flag(x: Bool) -> Bool can system.foreign_io { sample_flag(x) }
+public fun narrow() -> Bool can system.foreign_io { small(-128, 255, -32768, 65535) == -1 }
 
-public fn identity(x: UInt32) -> UInt32 { x }
-public fn negative(x: Int8) -> Bool { x == -1 }
-public fn wide(x: UInt64) -> UInt64 { x }
-public fn echo(text: String) -> String { copy text }
-public fn invert(bytes: List[UInt8]) -> List[UInt8] { bytes.map(fn(byte) { 255 - byte }) }
-public fn print(text: String) can console.print { console.print(text) }
-public fn fail() can panic { panic("browser failure") }
-public fn now() -> Int64 can time.now { time.now().unix_nanoseconds() }
-public fn monotonic() -> Int64 can time.monotonic { time.monotonic().total_nanoseconds() }
-public fn random_word() -> UInt64 can random.next { random.next() }
-public fn zone() -> String can environment.local_zone { environment.local_zone().unwrap_or("") }
-public fn browser() -> Bool can environment.platform { environment.platform().architecture is WebAssembly32 }
-public fn guarded(x: UInt32) -> UInt32 requires x > 0 { x }
-public fn pause() can time.sleep { time.sleep(time.Duration.milliseconds(1)) }
-public fn download(url: String, limit: UInt32) -> List[UInt8] can browser.fetch {
+public fun identity(x: UInt32) -> UInt32 { x }
+public fun negative(x: Int8) -> Bool { x == -1 }
+public fun wide(x: UInt64) -> UInt64 { x }
+public fun echo(text: String) -> String { copy(text) }
+public fun invert(bytes: List[UInt8]) -> List[UInt8] { bytes.map(fun(byte) { 255 - byte }) }
+public fun print(text: String) can console.print { console.print(text) }
+public fun fail() can panic { panic("browser failure") }
+public fun now() -> Int64 can time.now { time.now().unix_nanoseconds() }
+public fun monotonic() -> Int64 can time.monotonic { time.monotonic().total_nanoseconds() }
+public fun random_word() -> UInt64 can random.next { random.next() }
+public fun zone() -> String can environment.local_zone { environment.local_zone().unwrap_or("") }
+public fun browser() -> Bool can environment.platform { environment.platform().architecture is WebAssembly32 }
+public fun guarded(x: UInt32) -> UInt32 requires x > 0 { x }
+public fun pause() can time.sleep { time.sleep(time.Duration.milliseconds(1)) }
+public fun download(url: String, limit: UInt32) -> List[UInt8] can browser.fetch {
   match browser.fetch(url, limit, timeout_ms: 5000) {
-    Ok(response) => copy response.body
+    Ok(response) => copy(response.body)
     Err(_) => []
   }
 }
 
-foreign nonblocking fn draw(bytes: List[UInt8]) -> UInt32 from "strat_application"
+foreign nonblocking fun draw(bytes: List[UInt8]) -> UInt32 from "strat_application"
   can system.foreign_io
 
-public capability fn submit(bytes: List[UInt8]) -> UInt32
+public capability fun submit(bytes: List[UInt8]) -> UInt32
 
 type Canvas()
 
-capability fn Canvas.submit(self, bytes: List[UInt8]) -> UInt32
+capability fun Canvas.submit(self, bytes: List[UInt8]) -> UInt32
   implements submit
   can system.foreign_io
 {
   draw(bytes)
 }
 
-public fn paint(bytes: List[UInt8]) -> UInt32 can system.foreign_io {
+public fun paint(bytes: List[UInt8]) -> UInt32 can system.foreign_io {
   provide submit from Canvas() { submit(bytes) }
 }
 
-foreign nonblocking fn sample() -> UInt32 from "strat_application"
+foreign nonblocking fun sample() -> UInt32 from "strat_application"
   can system.foreign_io
 
-public fn probe(x: UInt32) -> UInt32 can system.foreign_io, panic {
-  let value = sample()
+public fun probe(x: UInt32) -> UInt32 can system.foreign_io, panic {
+  val value = sample()
   if x == 0 { panic("empty") }
   value
 }
 
-public fn yield_task() can tasks.Run { tasks.suspend() }
+public fun yield_task() can tasks.Run { tasks.suspend() }
 
-public fn unbound(bytes: List[UInt8]) -> UInt32 can submit { submit(bytes) }
-public fn unsupported() -> Bool can network.resolve {
+public fun unbound(bytes: List[UInt8]) -> UInt32 can submit { submit(bytes) }
+public fun unsupported() -> Bool can network.resolve {
   network.resolve("localhost") is Ok(_)
 }
 
-public fn parallel() -> Bool can tasks.Run, browser.fetch {
+public fun parallel() -> Bool can tasks.Run, browser.fetch {
   concurrent {
-    let left = download("/data", 3)
-    let right = download("/other", 3)
+    val left = download("/data", 3)
+    val right = download("/other", 3)
   }
   left == [1, 2, 3] && right == [4, 5]
 }
 
-public fn rendezvous(x: UInt32) -> UInt32 can tasks.Run, run_forever {
-  let queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
+public fun rendezvous(x: UInt32) -> UInt32 can tasks.Run, run_forever {
+  val queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
   concurrent {
-    { let _ = queue.send(x) }
-    let received = queue.receive()
+    { val _ = queue.send(x) }
+    val received = queue.receive()
   }
   received.unwrap_or(0)
 }
 
-public fn nested() -> Bool can tasks.Run, time.Clock, run_forever {
+public fun nested() -> Bool can tasks.Run, time.Clock, run_forever {
   concurrent {
-    let value = rendezvous(13)
-    let result = tasks.with_timeout(time.Duration.seconds(60), fn() { 7 })
+    val value = rendezvous(13)
+    val result = tasks.with_timeout(time.Duration.seconds(60), fun() { 7 })
   }
   value == 13 && result == Some(7)
 }
 
-public fn cancel_first() -> Bool can tasks.Run, browser.fetch, panic {
+public fun cancel_first() -> Bool can tasks.Run, browser.fetch, panic {
   concurrent {
     return true
     {
       concurrent {
-        let values = invert([1, 2])
-        let other = invert([3])
+        val values = invert([1, 2])
+        val other = invert([3])
       }
       if values != [254, 253] || other != [252] { panic("missing nested results") }
       if !(browser.fetch("/cancelled", limit: 1, timeout_ms: 5000) is Err(Cancelled)) { panic("expected cancellation") }
@@ -149,19 +149,19 @@ public fn cancel_first() -> Bool can tasks.Run, browser.fetch, panic {
   false
 }
 
-public fn blocked() can tasks.Run, run_forever {
-  let queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
-  let _ = queue.receive()
+public fun blocked() can tasks.Run, run_forever {
+  val queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
+  val _ = queue.receive()
 }
 
-public fn crash() can tasks.Run, panic, time.sleep {
+public fun crash() can tasks.Run, panic, time.sleep {
   concurrent {
     { pause() }
     { fail() }
   }
 }
 
-fn hidden() {}
+fun hidden() {}
 `
 
 function select(names) {
@@ -479,7 +479,7 @@ try {
   await chromium()
   checkStack()
   writeFileSync(file('root.tests.strat'), `
-use standard.core
+import standard.core
 
 test "seed" can panic { if core.Hasher.new().finish() != 5 { panic("unexpected seed") } }
 test "failure" can panic { fail() }

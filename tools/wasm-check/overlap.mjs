@@ -6,51 +6,51 @@ import { pathToFileURL } from 'node:url'
 import { checkInterleaving } from './interleaving.mjs'
 
 const source = `
-use standard.system
-use standard.console
-use standard.time
-use standard.tasks
+import standard.system
+import standard.console
+import standard.time
+import standard.tasks
 
-foreign fn pause(id: UInt32) -> UInt32 from "strat_application"
+foreign fun pause(id: UInt32) -> UInt32 from "strat_application"
   can system.foreign_io
 
 public opaque type Box(value: UInt32)
-public fn Box.new(value: UInt32) -> Box { Box(value) }
-public fn Box.read(self) -> UInt32 { self.value }
-public fn Box.set(mut self, value: UInt32) { self.value = value }
-public fn Box.update(mut self, id: UInt32) can system.foreign_io { self.value = pause(id) }
-public fn Box.consume(own self, id: UInt32) -> Box can system.foreign_io {
-  let _ = pause(id)
-  own self
+public fun Box.new(value: UInt32) -> Box { Box(value) }
+public fun Box.read(self) -> UInt32 { self.value }
+public fun Box.set(ref self, value: UInt32) { self.value = value }
+public fun Box.update(ref self, id: UInt32) can system.foreign_io { self.value = pause(id) }
+public fun Box.consume(move self, id: UInt32) -> Box can system.foreign_io {
+  val _ = pause(id)
+  move self
 }
-public fn inspect(first: Box, second: Box, id: UInt32) -> Bool can system.foreign_io {
-  let _ = pause(id)
+public fun inspect(first: Box, second: Box, id: UInt32) -> Bool can system.foreign_io {
+  val _ = pause(id)
   first.value == second.value
 }
-public fn transfer(first: own Box, second: mut Box, third: Box) { second.value = third.value }
-public fn text(value: String, id: UInt32) -> String can console.print, system.foreign_io {
+public fun transfer(first: move Box, second: ref Box, third: Box) { second.value = third.value }
+public fun text(value: String, id: UInt32) -> String can console.print, system.foreign_io {
   console.print(value)
-  let _ = pause(id)
-  copy value
+  val _ = pause(id)
+  copy(value)
 }
-public fn bytes(value: List[UInt8], id: UInt32) -> List[UInt8] can system.foreign_io {
-  let _ = pause(id)
-  copy value
+public fun bytes(value: List[UInt8], id: UInt32) -> List[UInt8] can system.foreign_io {
+  val _ = pause(id)
+  copy(value)
 }
-public fn crash() can panic { panic("broken") }
-public fn repeat(count: UInt32) can system.foreign_io {
-  for i in 0..count { let _ = pause(i) }
+public fun crash() can panic { panic("broken") }
+public fun repeat(count: UInt32) can system.foreign_io {
+  for i in 0..count { val _ = pause(i) }
 }
-public fn group(id: UInt32) -> UInt32 can tasks.Run, system.foreign_io, run_forever {
-  let queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
+public fun group(id: UInt32) -> UInt32 can tasks.Run, system.foreign_io, run_forever {
+  val queue: tasks.Channel[UInt32] = tasks.Channel.new(capacity: 0)
   concurrent {
-    { let _ = queue.send(pause(id)) }
-    let received = queue.receive()
+    { val _ = queue.send(pause(id)) }
+    val received = queue.receive()
   }
   received.unwrap_or(0)
 }
-public fn timer() can time.sleep { time.sleep(time.Duration.seconds(60)) }
-public fn cancelled() -> Bool can tasks.Run { tasks.is_cancelled() }
+public fun timer() can time.sleep { time.sleep(time.Duration.seconds(60)) }
+public fun cancelled() -> Bool can tasks.Run { tasks.is_cancelled() }
 `
 
 export const exportsList = ['Box.new', 'Box.read', 'Box.set', 'Box.update', 'Box.consume',

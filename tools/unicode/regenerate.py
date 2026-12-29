@@ -231,7 +231,7 @@ def list_grapheme_ranges(breaks, core, emoji):
 
 
 def render_table(name, numbers):
-    lines = [f"internal let {name}: Array[UInt32, {len(numbers)}] = ["]
+    lines = [f"internal val {name}: Array[UInt32, {len(numbers)}] = ["]
     for start in range(0, len(numbers), table_row_length):
         lines.append("  " + ", ".join(str(number) for number in numbers[start : start + table_row_length]) + ",")
     lines.append("]")
@@ -341,7 +341,7 @@ def list_forbidden_names(database, forbidden):
 def render_forbidden_characters(database):
     forbidden = list_forbidden_ranges(database)
     lines = [
-        "internal fn find_forbidden_name(code: UInt32) -> Option[view String]",
+        "internal fun find_forbidden_name(code: UInt32) -> Option[view String]",
         "  ensures result is Some(name) ==> name.length() <= 40",
         "  cost time O(1)",
         "  cost allocations == 0",

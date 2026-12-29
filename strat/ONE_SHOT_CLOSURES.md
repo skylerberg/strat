@@ -8,10 +8,10 @@ The motivating call in [the advisor](../tools/strat-advisor/jev.strat)
 can transfer the response directly into a slot.
 
 ```text
-let outcome = send(mut client, ...)
-results_cell.update(fn(slots) own outcome {
+val outcome = send(ref client, ...)
+results_cell.update(fun(slots) move outcome {
   if index < slots.length() {
-    slots[index] = Some(own outcome)
+    slots[index] = Some(move outcome)
   }
 })
 ```
@@ -30,19 +30,19 @@ escape restrictions and adds no heap promotion or reference counting.
 ### Invocation and ownership
 
 ```text
-fn apply[Item, Output, capability Granted](
-  item: own Item,
-  transform: own (fn once(own Item) -> Output can Granted),
+fun apply[Item, Output, capability Granted](
+  item: move Item,
+  transform: move (fun once(move Item) -> Output can Granted),
 ) -> Output can Granted {
-  transform(own item)
+  transform(move item)
 }
 ```
 
-`once` is contextual immediately after `fn` in a function type.
+`once` is contextual immediately after `fun` in a function type.
 Existing identifiers such as [once](../standard/regex.strat) remain valid.
 Declarations and lambdas without owned captures produce repeatable values.
 
-| Property | `fn` | `fn once` |
+| Property | `fun` | `fun once` |
 |---|---|---|
 | Invocation | Reads the function | Consumes the function |
 | `Plain` | Yes | No |
@@ -58,8 +58,8 @@ invariant in multiplicity. A write through an alias must never install
 a one-shot value in a repeatable slot.
 
 A call expression supplies the consuming use of its callee. Write
-`transform(own item)`. Passing an existing one-shot binding on to another
-owner uses the ordinary spelling `own transform`. A temporary already
+`transform(move item)`. Passing an existing one-shot binding on to another
+owner uses the ordinary spelling `move transform`. A temporary already
 provides ownership. A borrowed function can be inspected or forwarded
 by reference. Invocation requires an owned value. Do not add a special
 parameter-mode rule.
@@ -78,15 +78,15 @@ compatibility still governs their effects.
 
 ### Capture clauses
 
-Use the canonical order `fn(parameters) own x, y modifies counter { ... }`.
+Use the canonical order `fun(parameters) move x, y modifies counter { ... }`.
 Each clause is optional. Resolve each name in the enclosing lexical
 scope. Reject unknown names, duplicate binding IDs across either clause,
 and a parameter that shadows an explicit capture. Require an available
-owned binding for each `own` entry. Reject capture through a shared or
+owned binding for each `move` entry. Reject capture through a shared or
 exclusive loan and movement across the proof/runtime boundary.
 
 An explicit entry takes the entire binding at creation, even when the
-body never reads it. Apply the same demand as an `own` argument.
+body never reads it. Apply the same demand as an `move` argument.
 [Move classification](mir/moves.strat) copies a plain value and moves
 a non-plain value. Preserve the binding's assignability. Mutation of
 private owned storage needs no outer
@@ -128,8 +128,8 @@ Obtain lead approval before editing Core, its invariants or its syntax
 document. Submit the following witnesses and consumer obligations.
 
 ```text
-fn invoke(work: own (fn once())) { work() }
-fn discard(work: own (fn once())) {}
+fun invoke(work: move (fun once())) { work() }
+fun discard(work: move (fun once())) {}
 ```
 
 Both declarations accept the same function value. Neither body can
@@ -282,8 +282,8 @@ about `count`.
 
 ```text
 var count = 0
-let increment = fn() modifies count { count += 1 }
-let run = fn() own increment { increment() }
+val increment = fun() modifies count { count += 1 }
+val run = fun() move increment { increment() }
 run()
 ```
 
@@ -353,7 +353,7 @@ built directly by the release until the toolchain supports it.
 Migrate [Option](../standard/option.strat) and
 [Result](../standard/result.strat) first. Audit `unwrap_or_else`,
 `map`, `map_error`, `and_then` and other conditional callbacks at
-their definitions. Change a parameter to `own (fn once(...))` only
+their definitions. Change a parameter to `move (fun once(...))` only
 when all paths consume it at most once. Preserve callback contracts,
 capability inference, result dependencies and cost bounds. Verify
 existing callers, including wrappers and callers that take a function
@@ -368,8 +368,8 @@ an owned input to its repeatable callback. Use that input for the
 one-shot value. The wrapper receives a fresh owned parameter each time.
 
 ```text
-intrinsic.shared_update(self.state, input: own change, change: fn(value, callback) {
-  callback(mut value)
+intrinsic.shared_update(self.state, input: move change, change: fun(value, callback) {
+  callback(ref value)
 })
 ```
 

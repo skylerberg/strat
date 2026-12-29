@@ -233,7 +233,7 @@ A lambda can use the surrounding call's constraints for its parameters.
 Its exits can constrain its result together. For example,
 [the tail expression after `?`](../integration-tests/inference/lambdas/the_lambda_tail_supplies_the_result_type_for_try.strat)
 could establish the result type needed to check propagation. An isolated
-`fn(x) { x }` still has no concrete parameter type. A method name alone
+`fun(x) { x }` still has no concrete parameter type. A method name alone
 should never trigger a search across unrelated receiver types.
 
 Keep the type of a local fixed after its initializer. Otherwise a later
@@ -279,7 +279,7 @@ place unchanged.
   in `Circle`. The signature `(T) -> T` alone does not promise to return
   the same value.
 - A [mutable argument](../integration-tests/inference/types.mismatch-a_mutable_argument_cannot_widen_a_named_refinement.strat)
-  of declared type `Positive` fixes `T` in `mut T` to `Positive`.
+  of declared type `Positive` fixes `T` in `ref T` to `Positive`.
   Instantiating `T` as `Int64` would allow the callee to write zero.
 - Matching an existing `List[Shape.Circle]` against `List[T]` can bind
   `T` exactly. Widening a value supplies no rule for converting a list.
@@ -290,7 +290,7 @@ place unchanged.
 An exact binding fixes the expected type of every corresponding value
 argument. Conflicting exact bindings produce a type error. Infer a common
 type from values only when no exact binding exists. For example, suppose
-`insert` takes `mut List[T]` and `T`. A `List[Positive]` fixes `T` to
+`insert` takes `ref List[T]` and `T`. A `List[Positive]` fixes `T` to
 `Positive`. An `Int64` argument requires proof that it is positive,
 whichever argument appears first.
 
@@ -315,8 +315,8 @@ leave it unknown, as in [decoding a record](../integration-tests/inference/a_dec
 
 Match arity and parameter modes. Check non-mutable parameters
 contravariantly and results covariantly. Mutable parameters require
-equality. A supplied `fn(Int64) -> Positive` can serve as
-`fn(Positive) -> Int64`. Every input the caller can pass satisfies
+equality. A supplied `fun(Int64) -> Positive` can serve as
+`fun(Positive) -> Int64`. Every input the caller can pass satisfies
 the supplied function's parameter type. Every result satisfies the
 caller's expected type.
 
@@ -418,11 +418,11 @@ an indexed read. Inference still checks the call, bounds and visibility.
 | Direct substitution | `identity(x).baz()` where `x: Widget` and `identity[T](x: T) -> T` | Structural | Follow the result parameter to the argument. |
 | Nested type argument | `first(xs).baz()` where `xs: List[Widget]` and `first[T](xs: List[T]) -> T` | Structural | Project the element type from the argument. |
 | Generic receiver | `box.get().baz()` where `box: Box[Widget]` and `get` returns the element type | Structural | Substitute the receiver's type argument into the method result. |
-| Known callback result | `apply(f).baz()` where `f: fn() -> Widget` and `apply` returns the callback result | Structural | Project the callback's declared return type. |
+| Known callback result | `apply(f).baz()` where `f: fun() -> Widget` and `apply` returns the callback result | Structural | Project the callback's declared return type. |
 | Repeated parameter | `choose(x, y).baz()` where `choose[T](x: T, y: T) -> T` | Structural | For equal concrete inputs use their common type. Otherwise solve both constraints before selecting the receiver. |
 | Concrete expected type | `consume(make())` where `consume` takes `Widget` and `make[T]() -> T` | Trivial | The parameter supplies `Widget`. |
 | Generic expected type | `pair(x, make())` where both parameters have type `T` and `x: Widget` | Structural | Use the shared constraint on both arguments. |
-| Contextual lambda with a direct call | `map(xs, fn(x) { x.convert() }).first().baz()` | Structural | Follow the element type into the lambda and the result of `convert` back out. |
+| Contextual lambda with a direct call | `map(xs, fun(x) { x.convert() }).first().baz()` | Structural | Follow the element type into the lambda and the result of `convert` back out. |
 | Branches | `(if p { f() } else { g() }).baz()` | Trivial for a shared method owner | Check both branches. A branch of type `Never` contributes no receiver. Other joins need separate analysis. |
 | Refinements and conversions | `x.baz()` inside a pattern branch | Hard in general | Determine whether the branch changes the receiver used for lookup. |
 
@@ -441,7 +441,7 @@ the expected type applies to the result of `baz`. The compiler checks
 `T`, the compiler reports an inference error. The loader has no reason
 to search for methods whose result would fit `consume`.
 
-Suppose `map` takes `List[A]` and `fn(A) -> B` and returns `List[B]`.
+Suppose `map` takes `List[A]` and `fun(A) -> B` and returns `List[B]`.
 For the direct call above, assume `xs: List[Widget]` and no expected
 result type. The traversal is acyclic.
 

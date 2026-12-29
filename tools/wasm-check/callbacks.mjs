@@ -5,37 +5,37 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const source = `
-use standard.system
-use standard.tasks
+import standard.system
+import standard.tasks
 
-foreign fn lookup(value: Float32) -> Float32 from "strat_application"
+foreign fun lookup(value: Float32) -> Float32 from "strat_application"
   can system.foreign_io
-foreign fn inspect(bytes: List[UInt8]) -> UInt32 from "strat_application"
+foreign fun inspect(bytes: List[UInt8]) -> UInt32 from "strat_application"
   can system.foreign_io
 
-fn indirect(action: (fn(Float32) -> Float32 can system.foreign_io), value: Float32) -> Float32
+fun indirect(action: (fun(Float32) -> Float32 can system.foreign_io), value: Float32) -> Float32
   can system.foreign_io
 {
   action(value)
 }
 
-public fn query(value: Float32) -> Float32 can system.foreign_io { indirect(fn(x) { lookup(x) }, value) }
-public fn read(bytes: List[UInt8]) -> UInt32 can system.foreign_io { inspect(bytes) }
-public fn race() -> Float32 can system.foreign_io, tasks.Run {
+public fun query(value: Float32) -> Float32 can system.foreign_io { indirect(fun(x) { lookup(x) }, value) }
+public fun read(bytes: List[UInt8]) -> UInt32 can system.foreign_io { inspect(bytes) }
+public fun race() -> Float32 can system.foreign_io, tasks.Run {
   concurrent {
-    { let _ = lookup(1) }
+    { val _ = lookup(1) }
     return 3
   }
   0
 }
-public fn cancelled() -> Float32 can system.foreign_io, tasks.Run {
+public fun cancelled() -> Float32 can system.foreign_io, tasks.Run {
   concurrent {
     return 3
-    { let _ = lookup(1) }
+    { val _ = lookup(1) }
   }
   0
 }
-public fn identity(value: UInt32) -> UInt32 { value }
+public fun identity(value: UInt32) -> UInt32 { value }
 `
 
 export async function checkCallbacks(compiler, directory) {
@@ -56,7 +56,7 @@ exports = ${JSON.stringify(exports)}
   const scalar = build('callback', source, ['query', 'identity'])
   assert(WebAssembly.Module.exports(scalar).some(entry => entry.name === 'query:Float32:Float32:async'))
   const { instantiate } = await import(pathToFileURL(file('callback.mjs')))
-  const sync = build('sync', source.replace('foreign fn lookup', 'foreign nonblocking fn lookup'), ['query', 'identity'])
+  const sync = build('sync', source.replace('foreign fun lookup', 'foreign nonblocking fun lookup'), ['query', 'identity'])
   const synchronous = await import(pathToFileURL(file('sync.mjs')))
   const callbacks = { lookup: value => value }
   assert.equal((await synchronous.instantiate(sync, { application: callbacks })).query(42), 42)

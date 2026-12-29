@@ -10,7 +10,7 @@ The [guide](../GUIDE.md) describes the source layout and visibility rules.
 - A reader can account for every unqualified name from the file's lexical
   bindings, its own declarations and the prelude. Sibling files introduce
   no names. The prelude retains its reserved names.
-- Each file declares its own imports. A `use` names a module and introduces
+- Each file declares its own imports. A `import` names a module and introduces
   one qualifier, optionally through `as`. Access imported declarations
   through that qualifier. Keep receiver syntax for methods. Imports do
   not introduce bare declarations or propagate to other files. There are

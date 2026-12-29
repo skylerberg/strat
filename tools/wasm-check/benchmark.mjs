@@ -10,15 +10,15 @@ const compiler = resolve(process.argv[2])
 const directory = mkdtempSync(join(tmpdir(), 'strat-browser-benchmark-'))
 const file = name => join(directory, name)
 const source = `
-use standard.console
-use standard.random
-use standard.time
-public fn identity(value: UInt32) -> UInt32 { value }
-public fn invert(bytes: List[UInt8]) -> List[UInt8] { bytes.map(fn(byte) { 255 - byte }) }
-public fn fail() can panic { panic("failure") }
-public fn print(text: String) can console.print { console.print(text) }
-public fn now() -> Int64 can time.now { time.now().unix_nanoseconds() }
-public fn draw() -> UInt64 can random.next { random.next() }
+import standard.console
+import standard.random
+import standard.time
+public fun identity(value: UInt32) -> UInt32 { value }
+public fun invert(bytes: List[UInt8]) -> List[UInt8] { bytes.map(fun(byte) { 255 - byte }) }
+public fun fail() can panic { panic("failure") }
+public fun print(text: String) can console.print { console.print(text) }
+public fun now() -> Int64 can time.now { time.now().unix_nanoseconds() }
+public fun draw() -> UInt64 can random.next { random.next() }
 `
 
 function sizes(path) {

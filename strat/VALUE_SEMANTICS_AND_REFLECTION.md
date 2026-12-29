@@ -81,26 +81,26 @@ proposed binding rules. A complete encoder must handle every admitted shape.
 
 ```text
 reflect T {
-  Bool => mut sink.bool(value)
-  Int64 => mut sink.int64(value)
-  String => mut sink.string(value)
+  Bool => sink.bool(value)
+  Int64 => sink.int64(value)
+  String => sink.string(value)
   List[Element] => {
-    mut sink.length(value.length())
+    sink.length(value.length())
     for element in value {
-      encode(element, mut sink)
+      encode(element, ref sink)
     }
   }
   Record(fields) => {
     for field in fields {
-      encode(field.get(value), mut sink)
+      encode(field.get(value), ref sink)
     }
   }
   Sum(variants) => {
     for variant in variants {
       if variant.matches(value) {
-        mut sink.tag(variant.index)
+        sink.tag(variant.index)
         for field in variant.fields {
-          encode(field.get(value), mut sink)
+          encode(field.get(value), ref sink)
         }
       }
     }
@@ -151,7 +151,7 @@ fallible exit.
 Record(fields) => {
   construct T {
     for field in fields {
-      field = decode[field.Type](mut source)?
+      field = decode[field.Type](ref source)?
     }
   }
 }
