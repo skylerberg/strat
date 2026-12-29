@@ -1,21 +1,49 @@
-import standard.console
 import standard.files
 import standard.intrinsic
 import standard.map
 import standard.streams
 import standard.text
 import standard.time
+import standard.tasks
 
+public type Identity(
+  parent_process: UInt32,
+  user: UInt32,
+  effective_user: UInt32,
+  group: UInt32,
+  effective_group: UInt32,
+)
+
+public type Resource = CpuSeconds | FileBytes | StackBytes | CoreBytes | Processes | OpenFiles
+
+public type Limit(soft: Option[UInt64], hard: Option[UInt64])
+
+public type Usage(
+  user_time: Duration,
+  system_time: Duration,
+  peak_resident_bytes: UInt64,
+  minor_faults: UInt64,
+  major_faults: UInt64,
+  block_inputs: UInt64,
+  block_outputs: UInt64,
+  voluntary_switches: UInt64,
+  involuntary_switches: UInt64,
+)
+
+public capability fun identity() -> Result[Identity, SystemError]
+public capability fun limit(resource: Resource) -> Result[Limit, SystemError]
+public capability fun usage() -> Result[Usage, SystemError]
+public capability fun set_limit(resource: Resource, limit: Limit) -> Result[Unit, SystemError]
 public capability fun run(command: Command) -> Result[Output, SystemError]
+public capability fun pipeline(commands: List[Command]) -> Result[List[Child], SystemError]
 public capability fun spawn(command: Command) -> Result[Child, SystemError]
-public capability fun spawn_terminal(command: Command, size: console.Size, mode: TerminalMode) -> Result[Session, SystemError]
 public capability fun inspect(identifier: UInt32) -> Result[Membership, SystemError]
 public capability fun send_signal(target: SignalTarget, signal: Signal) -> Result[Unit, SystemError]
 public capability fun wait_signal(signals: List[Signal]) -> Option[Signal]
 
 public capability Run = run, spawn
 
-public capability All = Run, spawn_terminal, inspect, send_signal, wait_signal
+public capability All = Run, pipeline, identity, limit, set_limit, usage, inspect, send_signal, wait_signal
 
 public opaque type Command(
   program: String,
@@ -24,9 +52,10 @@ public opaque type Command(
   inherits_variables: Bool,
   group: Group,
   directory: Option[files.Path],
-  input: Redirect,
-  output: Redirect,
-  error_output: Redirect,
+  input: Route,
+  output: Route,
+  error_output: Route,
+  capture_limit: Option[UInt64],
 )
 
 public type Variable(name: String, value: String)
@@ -35,9 +64,11 @@ internal type VariableChange(name: String, value: Option[String])
 
 public type Group = Inherit | New | NewSession
 
-public type Redirect =
+public type Redirect = Inherit | Capture | Discard | Pipe
+
+internal type Route =
   | Inherit
-  | Capture
+  | Descriptor(number: Int32)
   | Discard
   | Pipe
   | Bytes(bytes: List[UInt8])
@@ -160,9 +191,10 @@ public fun Command.new(program: String) -> Command {
     inherits_variables: true,
     group: Group.Inherit,
     directory: None,
-    input: Redirect.Inherit,
-    output: Redirect.Inherit,
-    error_output: Redirect.Inherit,
+    input: Route.Inherit,
+    output: Route.Inherit,
+    error_output: Route.Inherit,
+    capture_limit: None,
   )
 }
 
@@ -210,21 +242,89 @@ public fun Command.group(move self, group: Group) -> Command {
   command
 }
 
+fun route(redirect: Redirect) -> Route {
+  match redirect {
+    Inherit => Route.Inherit
+    Capture | Pipe => Route.Pipe
+    Discard => Route.Discard
+  }
+}
+
+public fun Command.read_from(move self, file: move files.Path) -> Command {
+  var command = move self
+  command.input = Route.File(path: move file)
+  command
+}
+
+public type WriteMode = Replace | Append
+
+fun write_route(file: move files.Path, mode: WriteMode) -> Route {
+  match mode {
+    Replace => Route.File(path: move file)
+    Append => Route.Append(path: move file)
+  }
+}
+
+public fun Command.write_to(move self, file: move files.Path, mode: WriteMode) -> Command {
+  var command = move self
+  command.output = write_route(move file, mode)
+  command
+}
+
+public fun Command.write_errors_to(move self, file: move files.Path, mode: WriteMode) -> Command {
+  var command = move self
+  command.error_output = write_route(move file, mode)
+  command
+}
+
+public fun Command.merge_errors(move self) -> Command {
+  var command = move self
+  command.error_output = Route.StandardOutput
+  command
+}
+
+public fun Command.capture_up_to(move self, bytes: UInt64) -> Command {
+  var command = move self
+  command.capture_limit = Some(bytes)
+  command
+}
+
+public fun run_with_input(command: Command, input: List[UInt8]) -> Result[Output, SystemError]
+  can run
+{
+  var program = copy(command)
+  program.input = Route.Bytes(bytes: copy(input))
+  run(program)
+}
+
+public fun run_for(command: Command, timeout: Duration) -> Result[Output, SystemError]
+  can run, tasks.Run, time.Clock
+{
+  if timeout.is_negative() { return Err(SystemError.InvalidInput) }
+  concurrent {
+    return run(command)
+    {
+      time.sleep(timeout)
+      return Err(SystemError.TimedOut)
+    }
+  }
+}
+
 public fun Command.input(move self, input: Redirect) -> Command {
   var command = move self
-  command.input = copy(input)
+  command.input = route(input)
   command
 }
 
 public fun Command.output(move self, output: Redirect) -> Command {
   var command = move self
-  command.output = copy(output)
+  command.output = route(output)
   command
 }
 
 public fun Command.error_output(move self, error_output: Redirect) -> Command {
   var command = move self
-  command.error_output = copy(error_output)
+  command.error_output = route(error_output)
   command
 }
 
@@ -374,6 +474,35 @@ public fun Child.signal_group(ref self, signal: Signal) -> Result[Unit, SystemEr
   streams.signal(self.handle, signal: signal, group: true)
 }
 
+public fun Child.terminate(ref self, grace: Duration) -> Result[ExitStatus, SystemError]
+  can streams.Handles, time.Clock, run_forever
+{
+  if grace.is_negative() { return Err(SystemError.InvalidInput) }
+  if self.try_wait()? is Some(status) { return Ok(status) }
+  self.signal(Signal.Terminate)?
+  if self.wait_for(grace)? is Some(status) { return Ok(status) }
+  self.signal(Signal.Kill)?
+  self.wait()
+}
+
+public fun Child.finish(move self) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  if self.status is Some(_) { return Ok(Unit) }
+  streams.finish_child(self.handle, group: self.owns_group)
+}
+
+public fun with_child[Value: Storable, capability Granted](
+  command: Command, body: (fun(ref Child) -> Value can Granted),
+) -> Result[Value, SystemError]
+  can spawn, streams.Handles, Granted
+{
+  var child = spawn(command)?
+  val value = body(ref child)
+  child.finish()?
+  Ok(move value)
+}
+
 public opaque type ChildInput(handle: streams.Handle)
 
 public fun ChildInput.write(ref self, bytes: List[UInt8]) -> Result[UInt64, SystemError]
@@ -428,79 +557,6 @@ public fun ChildOutput.read_to_end(ref self, buffer: ref List[UInt8]) -> Result[
 }
 
 public fun ChildOutput.close(move self) -> Result[Unit, SystemError]
-  can streams.Handles
-{
-  streams.close(move self.handle)
-}
-
-public type TerminalMode = Cooked | NoEcho | Raw
-
-public type Session(child: Child, terminal: PseudoTerminal)
-
-public opaque type PseudoTerminal(handle: streams.Handle)
-
-public fun PseudoTerminal.read(self, buffer: ref List[UInt8], limit: UInt64) -> Result[UInt64, SystemError]
-  can streams.Handles
-{
-  streams.read(self.handle, buffer: ref buffer, limit: limit)
-}
-
-public fun PseudoTerminal.try_read(self, buffer: ref List[UInt8], limit: UInt64) -> Result[Option[UInt64], SystemError]
-  can streams.Handles
-{
-  streams.try_read(self.handle, ref buffer, limit)
-}
-
-public fun PseudoTerminal.read_to_end(self, buffer: ref List[UInt8]) -> Result[UInt64, SystemError]
-  can streams.Handles, run_forever
-{
-  var reader = streams.Reader.new(fun(bytes, limit) { self.read(ref bytes, limit) })
-  reader.read_to_end(ref buffer)
-}
-
-public fun PseudoTerminal.write(self, bytes: List[UInt8]) -> Result[UInt64, SystemError]
-  can streams.Handles
-{
-  streams.write(self.handle, bytes: bytes)
-}
-
-public fun PseudoTerminal.write_all(self, bytes: List[UInt8]) -> Result[Unit, SystemError]
-  can streams.Handles
-{
-  streams.write_fully(bytes, fun(part) { self.write(part) }, SystemError.InvalidData, SystemError.NothingWritten)
-}
-
-public fun PseudoTerminal.write_text(self, text: String) -> Result[Unit, SystemError]
-  can streams.Handles
-{
-  self.write_all(text.bytes())
-}
-
-public fun PseudoTerminal.size(self) -> Result[console.Size, SystemError]
-  can streams.Handles
-{
-  streams.terminal_size(self.handle)
-}
-
-public fun PseudoTerminal.resize(self, size: console.Size) -> Result[Unit, SystemError]
-  can streams.Handles
-{
-  streams.configure_terminal(self.handle, option: streams.TerminalOption.Size(size))
-}
-
-public fun PseudoTerminal.set_echo(self, enabled: Bool) -> Result[Unit, SystemError]
-  can streams.Handles
-{
-  streams.configure_terminal(self.handle, option: streams.TerminalOption.Echo(enabled))
-}
-
-public fun PseudoTerminal.set_raw_mode(self, enabled: Bool) -> Result[Unit, SystemError]
-  can streams.Handles
-{
-  streams.set_raw_mode(self.handle, enabled: enabled)
-}
-
-public fun PseudoTerminal.close(move self) -> Result[Unit, SystemError]
   can streams.Handles
 {
   streams.close(move self.handle)

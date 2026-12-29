@@ -1,0 +1,150 @@
+import standard.numbers.integers
+import standard.system.clock
+import standard.c_string
+import standard.system.environment
+import standard.files
+import standard.intrinsic
+import standard.system
+import standard.system.calls
+import standard.system.handles
+import standard.system.memory
+
+internal type SystemHost()
+
+foreign nonblocking fun uname(data: ref intrinsic.Storage[UInt8]) -> Result[Int32, Int32] from "libc"
+  requires intrinsic.storage_length(data) >= 1280
+  ensures intrinsic.storage_length(data) == old(intrinsic.storage_length(data))
+  can system.foreign_io
+
+val load_count: Int32 = 3
+
+foreign nonblocking fun getloadavg(load: ref Array[UInt64, 3], count: Int32) -> Int32 from "libc"
+  requires count == 3
+  can system.foreign_io
+
+foreign nonblocking fun sysctlbyname(
+  name: c_string.CString, data: ref Array[UInt64, 4], size: ref UInt64, replacement: system.Address, length: UInt64,
+) -> Result[Int32, Int32] from "libSystem"
+  requires size <= 32 && length == 0
+  can system.foreign_io
+
+capability fun SystemHost.kernel(self) -> Result[system.Kernel, SystemError]
+  implements system.kernel
+  can system.foreign_io
+{
+  val width: UInt64 = match intrinsic.target() {
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 => 65
+    Macos => 256
+  }
+  var data: intrinsic.Storage[UInt8] = intrinsic.storage_with_capacity(1280)
+  intrinsic.storage_push_copies(ref data, count: 1280, value: 0)
+  val _ = handles.with_file_error(uname(ref data))?
+  Ok(system.Kernel(
+    name: memory.field(data, 0, width)?,
+    release: memory.field(data, 2 * width, width)?,
+    version: memory.field(data, 3 * width, width)?,
+    machine: memory.field(data, 4 * width, width)?,
+  ))
+}
+
+capability fun SystemHost.load_average(self) -> Result[system.LoadAverage, SystemError]
+  implements system.load_average
+  can system.foreign_io
+{
+  match intrinsic.target() {
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 | Macos => {
+      var load: Array[UInt64, 3] = [0, 0, 0]
+      if getloadavg(ref load, count: load_count) != load_count { return Err(SystemError.InvalidData) }
+      Ok(system.LoadAverage(
+        one_minute: Float64.from_bits(load[0]),
+        five_minutes: Float64.from_bits(load[1]),
+        fifteen_minutes: Float64.from_bits(load[2]),
+      ))
+    }
+  }
+}
+
+type BootClock(clock_boottime: Int32)
+
+val boot_clock: system.OnLinux[BootClock] = system.OnLinux(
+  linux_x86_64: BootClock(clock_boottime: 7), linux_arm64: BootClock(clock_boottime: 7),
+)
+
+capability fun SystemHost.uptime(self) -> Result[Duration, SystemError]
+  implements system.uptime
+  can system.foreign_io
+{
+  val clock_id: Int32 = match intrinsic.target() {
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 => boot_clock.linux_x86_64.clock_boottime
+    LinuxArm64 => boot_clock.linux_arm64.clock_boottime
+    Macos => clock.clock_names.macos.clock_monotonic
+  }
+  val reading = clock.read_clock(clock_id).ok_or(SystemError.InvalidData)?
+  val seconds = integers.checked_multiply(reading.seconds, 1000000000).ok_or(SystemError.InvalidData)?
+  Ok(Duration.nanoseconds(integers.checked_add(seconds, reading.nanoseconds).ok_or(SystemError.InvalidData)?))
+}
+
+fun sysctl(name: String) -> Result[Array[UInt64, 4], SystemError]
+  can system.foreign_io
+{
+  var data: Array[UInt64, 4] = intrinsic.array_filled(0)
+  var size: UInt64 = 32
+  val key = handles.with_file_error(calls.name_path(name))?
+  val _ = handles.with_file_error(sysctlbyname(key, ref data, ref size, replacement: system.Address(0), length: 0))?
+  Ok(move data)
+}
+
+fun linux_memory(text: String, page_size: UInt64) -> Result[system.Memory, SystemError] {
+  var amounts: Map[String, UInt64] = [:]
+  for line in text.lines() {
+    val fields = line.split_whitespace()
+    if fields.length() == 3 && fields[2] == "kB" {
+      val amount = UInt64.parse(fields[1]).ok().ok_or(SystemError.InvalidData)?
+      amounts.insert(copy(fields[0]), value: integers.checked_multiply(amount, 1024).ok_or(SystemError.InvalidData)?)
+    }
+  }
+  Ok(system.Memory(
+    page_size: page_size,
+    total_bytes: amounts.get("MemTotal:").ok_or(SystemError.InvalidData)?,
+    free_bytes: amounts.get("MemFree:").ok_or(SystemError.InvalidData)?,
+    available_bytes: amounts.get("MemAvailable:"),
+    swap_bytes: amounts.get("SwapTotal:").ok_or(SystemError.InvalidData)?,
+    free_swap_bytes: amounts.get("SwapFree:").ok_or(SystemError.InvalidData)?,
+  ))
+}
+
+capability fun SystemHost.memory(self) -> Result[system.Memory, SystemError]
+  implements system.memory
+  can system.foreign_io, run_forever
+{
+  match intrinsic.target() {
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 | Macos => {}
+  }
+  val page = environment.sysconf(environment.configuration_names.here().sc_pagesize)
+  if page <= 0 { return Err(SystemError.InvalidData) }
+  val page_size: UInt64 = intrinsic.convert(page)
+  match intrinsic.target() {
+    Wasi | Browser => Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 => {
+      val bytes = handles.read_file(files.Path.new("/proc/meminfo"))?
+      linux_memory(String.from_bytes(move bytes), page_size)
+    }
+    Macos => {
+      val swap = sysctl("vm.swapusage")?
+      val total = sysctl("hw.memsize")?
+      val free = sysctl("vm.page_free_count")?
+      Ok(system.Memory(
+        page_size: page_size,
+        total_bytes: total[0],
+        free_bytes: integers.checked_multiply(free[0], page_size).ok_or(SystemError.InvalidData)?,
+        available_bytes: None,
+        swap_bytes: swap[0],
+        free_swap_bytes: swap[1],
+      ))
+    }
+  }
+}

@@ -1,4 +1,4 @@
-import standard.console
+import standard.numbers.integers
 import standard.c_string
 import standard.growth
 import standard.intrinsic
@@ -11,7 +11,6 @@ import standard.system.errors
 import standard.system.handles
 import standard.system.signals as signals_module
 import standard.system.tasks
-import standard.system.terminals
 
 val action_words: UInt64 = 10
 
@@ -140,7 +139,7 @@ fun discard(actions: ref Array[UInt64, action_words], descriptor: Int32) -> Resu
 type Ends(ours: Option[calls.Descriptor], theirs: Option[calls.Descriptor])
 
 fun redirect(
-  actions: ref Array[UInt64, action_words], descriptor: Int32, target: processes.Redirect,
+  actions: ref Array[UInt64, action_words], descriptor: Int32, target: processes.Route,
 ) -> Result[Ends, Int32]
   can system.foreign_io
 {
@@ -149,20 +148,19 @@ fun redirect(
     Discard => discard(ref actions, descriptor)?
     StandardOutput => {
       val standard = calls.standard_descriptors.here()
-      if descriptor != standard.stderr_fileno { return Err(errors.numbers().einval) }
       calls.done(posix_spawn_file_actions_adddup2(ref actions, descriptor: standard.stdout_fileno, target: descriptor))?
     }
     File(path) | Append(path) => {
       val numbers = calls.open_numbers.here()
       val flags = if descriptor == 0 {
-        if target is Append(_) { return Err(errors.numbers().einval) }
         numbers.o_rdonly
       } else {
         numbers.o_wronly | numbers.o_creat | (if target is Append(_) { numbers.o_append } else { numbers.o_trunc })
       }
       calls.done(posix_spawn_file_actions_addopen(ref actions, descriptor, calls.name_path(path.text)?, flags, mode: 0o666))?
     }
-    Capture | Pipe | Bytes(_) => {
+    Descriptor(number) => calls.done(posix_spawn_file_actions_adddup2(ref actions, descriptor: number, target: descriptor))?
+    Pipe | Bytes(_) => {
       val (reading, writing) = move (open_pipe()?)
       val (ours, theirs) = if descriptor == 0 { (move writing, move reading) } else { (move reading, move writing) }
       calls.without_blocking(calls.number_of(ours))?
@@ -287,7 +285,7 @@ fun adopt_end(end: move Option[calls.Descriptor]) -> Option[streams.Handle] {
 
 internal type SystemProcesses()
 
-type Started(
+internal type Started(
   process: Int32,
   input: Option[calls.Descriptor],
   output: Option[calls.Descriptor],
@@ -307,7 +305,7 @@ capability fun SystemProcesses.run(self, command: processes.Command) -> Result[p
   var output: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
   var error_output: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
   val collected = collect(
-    move started.input, command.input,
+    move started.input, command.input, command.capture_limit,
     move started.output,
     into: ref output,
     error_output: move started.error_output,
@@ -317,7 +315,7 @@ capability fun SystemProcesses.run(self, command: processes.Command) -> Result[p
     Ok(_) => calls.wait_for(process)
     Err(error) => Err(error)
   }
-  if ended is Err(_) { calls.end_process(process, group: !(command.group is Inherit)) }
+  if ended is Err(_) { val _ = calls.end_process(process, group: !(command.group is Inherit)) }
   val end = handles.with_file_error(ended)?
   Ok(processes.Output(
     status: handles.exit_status_from(end),
@@ -334,12 +332,11 @@ capability fun SystemProcesses.spawn(self, command: processes.Command) -> Result
     Wasi | Browser => return Err(SystemError.Unsupported)
     LinuxX8664 | LinuxArm64 | Macos => {}
   }
-  if command.input is Bytes(_) { return Err(SystemError.InvalidInput) }
   val started = begin(command, terminal: None)?
   Ok(child_from(move started, owns_group: !(command.group is Inherit)))
 }
 
-fun child_from(started: move Started, owns_group: Bool) -> processes.Child {
+internal fun child_from(started: move Started, owns_group: Bool) -> processes.Child {
   processes.Child(
     status: None,
     owns_group: owns_group,
@@ -351,10 +348,9 @@ fun child_from(started: move Started, owns_group: Bool) -> processes.Child {
   )
 }
 
-fun begin(command: processes.Command, terminal: Option[String]) -> Result[Started, SystemError]
+internal fun begin(command: processes.Command, terminal: Option[String]) -> Result[Started, SystemError]
   can run_forever, system.foreign_io
 {
-  if command.output is Bytes(_) || command.error_output is Bytes(_) { return Err(SystemError.InvalidInput) }
   calls.keep_ended_children()
   var arguments: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
   handles.with_file_error(add_ended_with_zero_byte(command.program.storage, texts: ref arguments))?
@@ -443,7 +439,7 @@ fun pipe_number(pipe: Option[calls.Descriptor]) -> Int32 {
 }
 
 fun collect(
-  input: move Option[calls.Descriptor], source: processes.Redirect,
+  input: move Option[calls.Descriptor], source: processes.Route, limit: Option[UInt64],
   output: move Option[calls.Descriptor],
   into: ref intrinsic.Storage[UInt8],
   error_output: move Option[calls.Descriptor],
@@ -472,8 +468,8 @@ fun collect(
       }
       if !(source is Bytes(bytes) && written < bytes.length()) { writer = None }
     }
-    if stdout >= 0 { stdout = drain(stdout, into: ref into)? }
-    if stderr >= 0 { stderr = drain(stderr, into: ref error_into)? }
+    if stdout >= 0 { stdout = drain(stdout, into: ref into, other: intrinsic.storage_length(error_into), limit)? }
+    if stderr >= 0 { stderr = drain(stderr, into: ref error_into, other: intrinsic.storage_length(into), limit)? }
     val stdin = pipe_number(writer)
     if stdin >= 0 || stdout >= 0 || stderr >= 0 {
       if (stdin < 0 || tasks.register_descriptor(stdin, key, writing: true))
@@ -489,12 +485,23 @@ fun collect(
   Ok(Unit)
 }
 
-fun drain(pipe: Int32, into: ref intrinsic.Storage[UInt8]) -> Result[Int32, Int32]
+fun drain(pipe: Int32, into: ref intrinsic.Storage[UInt8], other: UInt64, limit: Option[UInt64]) -> Result[Int32, Int32]
   can run_forever, system.foreign_io
 {
-  match calls.read_onto_end(pipe, buffer: ref into, count: 65536, mode: calls.ReadMode.Available) {
+  var count: UInt64 = 65536
+  if limit is Some(maximum) {
+    val used = intrinsic.storage_length(into)
+    if used > maximum || other > maximum - used { return Err(errors.numbers().enospc) }
+    val remaining = maximum - used - other
+    if remaining < count { count = remaining + 1 }
+  }
+  match calls.read_onto_end(pipe, buffer: ref into, count: count, mode: calls.ReadMode.Available) {
     Ok(0) => Ok(-1)
-    Ok(_) => Ok(pipe)
+    Ok(_) => {
+      val used = intrinsic.storage_length(into)
+      if limit is Some(maximum) && (used > maximum || other > maximum - used) { return Err(errors.numbers().enospc) }
+      Ok(pipe)
+    }
     Err(error) => if error == errors.numbers().eagain { Ok(pipe) } else { Err(error) }
   }
 }
@@ -535,37 +542,6 @@ capability fun SystemProcesses.wait_signal(self, signals: List[processes.Signal]
   }
 }
 
-capability fun SystemProcesses.spawn_terminal(
-  self, command: processes.Command, size: console.Size, mode: processes.TerminalMode,
-) -> Result[processes.Session, SystemError]
-  implements processes.spawn_terminal
-  can run_forever, system.foreign_io
-{
-  match intrinsic.target() {
-    Wasi | Browser => return Err(SystemError.Unsupported)
-    LinuxX8664 | LinuxArm64 | Macos => {}
-  }
-  if command.group is New || !(command.input is Inherit && command.output is Inherit && command.error_output is Inherit) {
-    return Err(SystemError.InvalidInput)
-  }
-  val controller = handles.with_file_error(terminals.open_controller())?
-  val number = calls.number_of(controller)
-  val path = handles.with_file_error(terminals.terminal_name(number))?
-  val slave = handles.with_file_error(calls.open_file(path, access: calls.Access.ReadWrite, creation: calls.Creation.Never, appends: false))?
-  val descriptor = calls.number_of(slave)
-  handles.with_file_error(terminals.resize(descriptor, size))?
-  match mode {
-    Cooked => {}
-    Raw => handles.with_file_error(terminals.set_raw_mode(descriptor, enabled: true))?
-    NoEcho => handles.with_file_error(terminals.set_echo(descriptor, enabled: false))?
-  }
-  val started = begin(command, terminal: Some(move path))?
-  Ok(processes.Session(
-    child: child_from(move started, owns_group: true),
-    terminal: processes.PseudoTerminal(handle: streams.Handle.Controller(move controller)),
-  ))
-}
-
 foreign nonblocking fun getpgid(process: Int32) -> Result[Int32, Int32] from "libc"
   can system.foreign_io
 
@@ -602,4 +578,193 @@ capability fun SystemProcesses.send_signal(
       }
     }
   }
+}
+
+foreign nonblocking fun getppid() -> Int32 from "libc"
+  can system.foreign_io
+
+foreign nonblocking fun getuid() -> UInt32 from "libc"
+  can system.foreign_io
+
+foreign nonblocking fun geteuid() -> UInt32 from "libc"
+  can system.foreign_io
+
+foreign nonblocking fun getgid() -> UInt32 from "libc"
+  can system.foreign_io
+
+foreign nonblocking fun getegid() -> UInt32 from "libc"
+  can system.foreign_io
+
+foreign nonblocking fun getrlimit(resource: Int32, limits: ref Array[UInt64, 2]) -> Result[Int32, Int32] from "libc"
+  can system.foreign_io
+
+foreign nonblocking fun getrusage(who: Int32, usage: ref Array[UInt64, 18]) -> Result[Int32, Int32] from "libc"
+  can system.foreign_io
+
+capability fun SystemProcesses.identity(self) -> Result[processes.Identity, SystemError]
+  implements processes.identity
+  can system.foreign_io
+{
+  match intrinsic.target() {
+    Wasi | Browser => Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 | Macos => Ok(processes.Identity(
+      parent_process: getppid().to_unsigned_bits(),
+      user: getuid(),
+      effective_user: geteuid(),
+      group: getgid(),
+      effective_group: getegid(),
+    ))
+  }
+}
+
+type LimitNumbers(
+  rlimit_cpu: Int32, rlimit_fsize: Int32, rlimit_stack: Int32, rlimit_core: Int32, rlimit_nproc: Int32, rlimit_nofile: Int32,
+)
+
+val limit_numbers: system.BySystem[LimitNumbers] = system.BySystem.by_kernel(
+  linux: LimitNumbers(rlimit_cpu: 0, rlimit_fsize: 1, rlimit_stack: 3, rlimit_core: 4, rlimit_nproc: 6, rlimit_nofile: 7),
+  macos: LimitNumbers(rlimit_cpu: 0, rlimit_fsize: 1, rlimit_stack: 3, rlimit_core: 4, rlimit_nproc: 7, rlimit_nofile: 8),
+)
+
+fun finite_limit(value: UInt64, infinity: UInt64) -> Option[UInt64] {
+  if value == infinity { None } else { Some(value) }
+}
+
+capability fun SystemProcesses.limit(self, resource: processes.Resource) -> Result[processes.Limit, SystemError]
+  implements processes.limit
+  can system.foreign_io
+{
+  val infinity = limit_infinity()?
+  val number = resource_number(resource)
+  var limits: Array[UInt64, 2] = [0, 0]
+  val _ = handles.with_file_error(getrlimit(number, ref limits))?
+  Ok(processes.Limit(soft: finite_limit(limits[0], infinity), hard: finite_limit(limits[1], infinity)))
+}
+
+fun cpu_time(seconds: UInt64, microseconds: UInt64) -> Result[Duration, SystemError] {
+  if seconds > 9223372035 || microseconds > 999999 { return Err(SystemError.InvalidData) }
+  Ok(Duration.nanoseconds(intrinsic.convert(seconds * 1000000000 + microseconds * 1000)))
+}
+
+capability fun SystemProcesses.usage(self) -> Result[processes.Usage, SystemError]
+  implements processes.usage
+  can system.foreign_io
+{
+  val unit: UInt64 = match intrinsic.target() {
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 => 1024
+    Macos => 1
+  }
+  var usage: Array[UInt64, 18] = intrinsic.array_filled(0)
+  val _ = handles.with_file_error(getrusage(who: 0, ref usage))?
+  Ok(processes.Usage(
+    user_time: cpu_time(usage[0], usage[1] & 4294967295)?,
+    system_time: cpu_time(usage[2], usage[3] & 4294967295)?,
+    peak_resident_bytes: integers.checked_multiply(usage[4], unit).ok_or(SystemError.InvalidData)?,
+    minor_faults: usage[8],
+    major_faults: usage[9],
+    block_inputs: usage[11],
+    block_outputs: usage[12],
+    voluntary_switches: usage[16],
+    involuntary_switches: usage[17],
+  ))
+}
+
+
+internal fun resource_number(resource: processes.Resource) -> Int32
+  can system.foreign_io
+{
+  val numbers = limit_numbers.here()
+  match resource {
+    CpuSeconds => numbers.rlimit_cpu
+    FileBytes => numbers.rlimit_fsize
+    StackBytes => numbers.rlimit_stack
+    CoreBytes => numbers.rlimit_core
+    Processes => numbers.rlimit_nproc
+    OpenFiles => numbers.rlimit_nofile
+  }
+}
+
+internal fun limit_infinity() -> Result[UInt64, SystemError]
+  can system.foreign_io
+{
+  match intrinsic.target() {
+    Wasi | Browser => Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 => Ok(UInt64.maximum)
+    Macos => Ok(9223372036854775807)
+  }
+}
+
+internal fun encode_limit(limit: processes.Limit, infinity: UInt64) -> Result[Array[UInt64, 2], SystemError] {
+  if (limit.soft is Some(soft) && soft >= infinity) || (limit.hard is Some(hard) && hard >= infinity) {
+    return Err(SystemError.InvalidInput)
+  }
+  val soft = limit.soft.unwrap_or(infinity)
+  val hard = limit.hard.unwrap_or(infinity)
+  if soft > hard { return Err(SystemError.InvalidInput) }
+  Ok([soft, hard])
+}
+
+foreign nonblocking fun setrlimit(resource: Int32, limits: Array[UInt64, 2]) -> Result[Int32, Int32] from "libc"
+  can system.foreign_io
+
+capability fun SystemProcesses.set_limit(self, resource: processes.Resource, limit: processes.Limit) -> Result[Unit, SystemError]
+  implements processes.set_limit
+  can system.foreign_io
+{
+  val limits = encode_limit(limit, limit_infinity()?)?
+  val _ = handles.with_file_error(setrlimit(resource_number(resource), limits))?
+  Ok(Unit)
+}
+
+fun pipeline_stage(
+  command: processes.Command, previous: ref Option[calls.Descriptor], last: Bool,
+) -> Result[processes.Child, SystemError]
+  can run_forever, system.foreign_io
+{
+  var stage = copy(command)
+  if previous is Some(input) {
+    if !(stage.input is Inherit) { return Err(SystemError.InvalidInput) }
+    stage.input = processes.Route.Descriptor(number: calls.number_of(input))
+  }
+  var next: Option[Pipe] = None
+  if !last {
+    if !(stage.output is Inherit) { return Err(SystemError.InvalidInput) }
+    val pipe = handles.with_file_error(open_pipe())?
+    stage.output = processes.Route.Descriptor(number: calls.number_of(pipe.writing))
+    next = Some(move pipe)
+  }
+  val started = begin(stage, terminal: None)?
+  previous = match move next {
+    Some(pipe) => Some(move pipe.reading)
+    None => None
+  }
+  Ok(child_from(move started, owns_group: !(stage.group is Inherit)))
+}
+
+capability fun SystemProcesses.pipeline(self, commands: List[processes.Command]) -> Result[List[processes.Child], SystemError]
+  implements processes.pipeline
+  can run_forever, system.foreign_io
+{
+  match intrinsic.target() {
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 | Macos => {}
+  }
+  if commands.is_empty() { return Err(SystemError.InvalidInput) }
+  var previous: Option[calls.Descriptor] = None
+  var children: List[processes.Child] = []
+  for index in 0..commands.length() {
+    match pipeline_stage(commands[index], ref previous, last: index + 1 == commands.length()) {
+      Ok(child) => children.push(move child)
+      Err(error) => {
+        for child in children {
+          if child.identifier > 0 && child.identifier <= 2147483647 {
+            val _ = calls.end_process(intrinsic.convert(child.identifier), group: child.owns_group)
+          }
+        }
+        return Err(error)
+      }
+    }
+  }
+  Ok(move children)
 }
