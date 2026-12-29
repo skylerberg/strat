@@ -18,10 +18,12 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -30,6 +32,7 @@
 #include <dlfcn.h>
 #include <linux/fs.h>
 #include <sys/epoll.h>
+#include <sys/statvfs.h>
 #include <sys/timerfd.h>
 #else
 #include <crt_externs.h>
@@ -37,6 +40,8 @@
 #include <os/lock.h>
 #include <sys/clonefile.h>
 #include <sys/event.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
 #define st_atim st_atimespec
 #define st_ctim st_ctimespec
 #define st_mtim st_mtimespec
