@@ -37,7 +37,7 @@ public fn consume(left: own App, right: App) -> App { own left }
 
 public type Marker()
 public fn Marker.new() -> Marker { Marker() }
-public fn Marker.move(own self) -> Marker { own self }
+public fn Marker.consume(own self) -> Marker { own self }
 public fn markers(first: mut Marker, second: Marker) {}
 
 public type Token()
@@ -57,7 +57,7 @@ public fn accepts_reader(reader: Reader) {}
 
 const names = ['App.new', 'App.increment', 'App.render', 'App.close', 'App.merge', 'App.announce',
   'App.crash', 'replace', 'pair', 'compare', 'assign', 'swap', 'consume',
-  'Marker.new', 'Marker.move', 'markers', 'Token.new', 'token', 'promise']
+  'Marker.new', 'Marker.consume', 'markers', 'Token.new', 'token', 'promise']
 const types = ['App', 'Marker', 'Token', 'Promise']
 
 export async function checkHandles(compiler, directory) {
@@ -156,8 +156,8 @@ exports = ${JSON.stringify(exports)}
   renewed.dispose()
   assert.equal(count(), baseline)
   const marker = api.Marker.new()
-  const next = marker.move()
-  assert.throws(() => marker.move(), /Disposed/)
+  const next = marker.consume()
+  assert.throws(() => marker.consume(), /Disposed/)
   const independent = api.Marker.new()
   api.markers(next, independent)
   assert.throws(() => api.markers(next, next), /Aliased/)
@@ -197,7 +197,7 @@ exports = ${JSON.stringify(exports)}
   failed.dispose()
   select(['App'], ['App.new', 'App.delay', 'App.move_later', 'App.render'])
   compile('delayed', '--release')
-  select(['Marker'], ['Marker.new', 'Marker.move'])
+  select(['Marker'], ['Marker.new', 'Marker.consume'])
   const small = compile('marker', '--release')
   const exported = WebAssembly.Module.exports(small).map(entry => entry.name)
   assert(!exported.includes('strat_alloc') && !exported.includes('strat_free') && !exported.includes('strat_live_blocks'))
