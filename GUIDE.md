@@ -1325,6 +1325,7 @@ always in scope; import the module of any other capability as for a function.
 | `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
 | `environment.Telemetry` | Host and process resources | None |
 | `files.Volumes` | Mounts and volume capacity | None |
+| `processes.inspect`, `processes.send_signal` | Process membership and signaling by ID | None |
 | `processes.spawn_terminal` | Interactive processes | None |
 | `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks | `tasks.SeededTasks` |
@@ -1434,7 +1435,10 @@ and `wait_for` leave the pipes open and return `Ok(None)` while the child
 runs. A timeout leaves the child running. Always reap a spawned child.
 Repeated waits return the same status. Signaling a reaped child returns
 `Closed`. Use `Group.New` or `Group.NewSession` to direct `signal_group`
-to a process group created for the child.
+to a process group created for the child. For other processes,
+`processes.inspect` returns the process group and session IDs.
+`processes.send_signal` accepts an explicit process or group ID. The OS can
+reuse IDs after exit. Prefer the child handle when one is available.
 
 `processes.spawn_terminal` creates a session with a controlling terminal.
 Leave all three redirects at `Inherit`. The terminal carries stdin and the
@@ -1442,7 +1446,9 @@ combined output. Choose `TerminalMode.Cooked` for line editing, `NoEcho`
 for line editing without echo, or `Raw` for binary protocols. Supply positive
 columns and rows in `console.Size`. The controller supports concurrent reads
 and writes, echo and raw mode changes, size queries, and resizing. A read
-appends up to its limit and returns zero at EOF. Close the controller to
+appends up to its limit and returns zero at EOF. For a positive limit,
+`try_read` on a terminal or child pipe returns `Ok(None)` when no bytes are
+ready and `Ok(Some(0))` at EOF. Close the controller to
 hang up and wait on the session’s child to collect its exit status.
 
 ### Host and filesystem telemetry
