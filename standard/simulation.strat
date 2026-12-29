@@ -802,8 +802,9 @@ internal fun State.start(ref self, command: processes.Command) -> Result[Started
 }
 
 internal fun State.spawn(ref self, command: processes.Command) -> Result[processes.Child, SystemError] {
+  val limits = self.processes.child_limits(command)?
   val started = self.start(command)?
-  val identifier = self.processes.register(command, started.status)?
+  val identifier = self.processes.register(command, started.status, move limits)?
   val process = self.add_endpoint(Endpoint.Child(identifier))
   var input: Option[processes.ChildInput] = None
   if command.input is Pipe {
@@ -1886,7 +1887,7 @@ capability fun World.wait(self, process: streams.Handle, blocking: Bool, transit
   }
 }
 
-capability fun World.signal(self, process: streams.Handle, delivery: processes.Delivery, group: Bool) -> Result[Unit, SystemError]
+capability fun World.signal(self, process: streams.Handle, signal: processes.Signal, group: Bool) -> Result[Unit, SystemError]
   implements streams.signal
   can panic, run_forever
 {
@@ -1894,7 +1895,7 @@ capability fun World.signal(self, process: streams.Handle, delivery: processes.D
   match endpoint_of(process) {
     Some(endpoint) => self.update(0, change: fun(state, _) {
       match state.endpoint(endpoint) {
-        Child(identifier) => state.processes.deliver(identifier, delivery)
+        Child(identifier) => state.processes.deliver(identifier, signal)
         Closed => Err(SystemError.Closed)
         _ => Err(SystemError.InvalidInput)
       }
@@ -2032,6 +2033,7 @@ capability fun World.run(self, command: processes.Command) -> Result[processes.O
 {
   self.preemption_point()
   val started = self.update(0, change: fun(state, _) {
+    val _ = state.processes.child_limits(command)?
     state.start(command)
   })?
   if command.capture_limit is Some(limit) && (started.output.length() > limit
@@ -2419,7 +2421,7 @@ fun ProcessTable.new() -> ProcessTable {
   ProcessTable(last: 1, limits: [:], children: [:], inputs: [])
 }
 
-fun ProcessTable.register(ref self, command: processes.Command, status: processes.ExitStatus) -> Result[UInt32, SystemError] {
+fun ProcessTable.register(ref self, command: processes.Command, status: processes.ExitStatus, limits: move Map[processes.Resource, processes.Limit]) -> Result[UInt32, SystemError] {
   if self.last >= 2147483647 { return Err(SystemError.OutOfStorage) }
   self.last += 1
   val identifier = self.last
@@ -2427,9 +2429,16 @@ fun ProcessTable.register(ref self, command: processes.Command, status: processe
     group: if command.group is Inherit { 1 } else { identifier },
     session: if command.group is NewSession { identifier } else { 1 },
   )
+  var priority: Int32 = 0
+  var affinity: List[UInt32] = [0]
+  if command.settings is Some(shared) {
+    val settings = shared.value()
+    if settings.priority is Some(nice) { priority = nice }
+    if !settings.processors.is_empty() { affinity = copy(settings.processors) }
+  }
   self.children.insert(identifier, value: SimulatedChild(
-    command: copy(command), status, membership, priority: 0, affinity: [0],
-    limits: copy(self.limits), transition: None, stopped: false,
+    command: copy(command), status, membership, priority, affinity: move affinity,
+    limits: move limits, transition: None, stopped: false,
   ))
   Ok(identifier)
 }
@@ -2443,22 +2452,22 @@ fun ProcessTable.wait(ref self, identifier: UInt32, transitions: Bool) -> Result
   Ok(Some(processes.Event.Completed(status, usage: None)))
 }
 
-fun ProcessTable.deliver(ref self, identifier: UInt32, delivery: processes.Delivery) -> Result[Unit, SystemError] {
+fun ProcessTable.deliver(ref self, identifier: UInt32, signal: processes.Signal) -> Result[Unit, SystemError] {
   val Some(child) = self.children.get_mut(identifier) else { return Err(SystemError.NotFound) }
-  match delivery {
-    Stop => {
+  match signal {
+    Stop | TerminalStop => {
       child.stopped = true
-      child.transition = Some(processes.Event.Stopped(signal: processes.Signal.Other(number: 19)))
+      child.transition = Some(processes.Event.Stopped(signal: signal))
     }
     Continue => {
       child.stopped = false
       child.transition = Some(processes.Event.Continued)
     }
-    Signal(Kill) => {
+    Kill => {
       child.stopped = false
       child.status = processes.ExitStatus.Signaled(signal: processes.Signal.Kill)
     }
-    Signal(_) => {}
+    _ => {}
   }
   Ok(Unit)
 }
@@ -2495,9 +2504,8 @@ capability fun World.send_signal(self, target: processes.SignalTarget, signal: p
 {
   if signal is Other(number) && number <= 0 { return Err(SystemError.InvalidInput) }
   self.update(0, change: fun(state, _) {
-    val delivery = processes.Delivery.Signal(signal)
     match target {
-      Process(identifier) => state.processes.deliver(identifier, delivery)
+      Process(identifier) => state.processes.deliver(identifier, signal)
       ProcessGroup(identifier) => {
         if identifier <= 1 { return Err(SystemError.InvalidInput) }
         var recipients: List[UInt32] = []
@@ -2505,7 +2513,7 @@ capability fun World.send_signal(self, target: processes.SignalTarget, signal: p
           if child.membership.group == identifier { recipients.push(pid) }
         }
         if recipients.is_empty() { return Err(SystemError.NotFound) }
-        for pid in recipients { state.processes.deliver(pid, delivery)? }
+        for pid in recipients { state.processes.deliver(pid, signal)? }
         Ok(Unit)
       }
     }
@@ -2536,23 +2544,17 @@ capability fun World.set_limit(self, resource: processes.Resource, limit: proces
   self.update(0, change: fun(state, _) { change_limit(ref state.processes.limits, resource, limit) })
 }
 
-capability fun World.spawn_with(self, command: processes.Command, settings: processes.Settings) -> Result[processes.Child, SystemError]
-  implements processes.spawn_with
-  can panic, run_forever
-{
-  if settings.credentials is Some(_) || !settings.inherited.is_empty() || settings.mask is Some(_) {
-    return Err(SystemError.Unsupported)
-  }
-  self.update(0, change: fun(state, _) {
-    var limits = copy(state.processes.limits)
+fun ProcessTable.child_limits(self, command: processes.Command) -> Result[Map[processes.Resource, processes.Limit], SystemError] {
+  var limits = copy(self.limits)
+  if command.settings is Some(shared) {
+    val settings = shared.value()
+    if settings.credentials is Some(_) || !settings.inherited.is_empty() || settings.mask is Some(_) {
+      return Err(SystemError.Unsupported)
+    }
+    if settings.priority is Some(nice) && (nice < -20 || nice > 19) { return Err(SystemError.InvalidInput) }
     for (resource, limit) in settings.limits { change_limit(ref limits, resource, limit)? }
-    val child = state.spawn(command)?
-    val Some(entry) = state.processes.children.get_mut(child.identifier()) else { return Err(SystemError.NotFound) }
-    entry.limits = move limits
-    if settings.priority is Some(nice) { entry.priority = nice }
-    if !settings.processors.is_empty() { entry.affinity = copy(settings.processors) }
-    Ok(move child)
-  })
+  }
+  Ok(move limits)
 }
 
 capability fun World.pipeline(self, commands: List[processes.Command]) -> Result[List[processes.Child], SystemError]
@@ -2713,4 +2715,10 @@ capability fun World.set_affinity(self, identifier: UInt32, processors: List[UIn
     child.affinity = copy(processors)
     Ok(Unit)
   })
+}
+
+capability fun World.configure_child(self, command: move processes.Command, settings: move processes.Settings) -> processes.Command
+  implements processes.configure_child
+{
+  command.settings(move settings)
 }

@@ -55,7 +55,7 @@ static int await_exec(int channel, pid_t pid) {
 }
 
 int32_t launch_program(const char *path, const char *directory, strat_uint64_list arguments, strat_uint64_list variables,
-                       const char *input, const char *output, const char *errors,
+                       const char *terminal, const char *input, const char *output, const char *errors,
                        bool append_output, bool append_errors, bool merge_errors, strat_int32_list descriptors,
                        bool new_group, bool session, int32_t mask, bool set_nice, int32_t priority, strat_uint64_list limits,
                        bool change_identity, uint32_t user, uint32_t group, strat_uint32_list supplementary,
@@ -84,6 +84,12 @@ int32_t launch_program(const char *path, const char *directory, strat_uint64_lis
   if (pipe2(channel, O_CLOEXEC) < 0) return errno;
 #else
   if (pipe(channel) < 0) return errno;
+  if (fcntl(channel[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(channel[1], F_SETFD, FD_CLOEXEC) < 0) {
+    int error = errno;
+    close(channel[0]);
+    close(channel[1]);
+    return error;
+  }
 #endif
   int report = fcntl(channel[1], F_DUPFD_CLOEXEC, minimum);
   int error = errno;
@@ -126,10 +132,6 @@ int32_t launch_program(const char *path, const char *directory, strat_uint64_lis
 #ifdef __linux__
     if (processors.length && sched_setaffinity(0, sizeof affinity, &affinity) < 0) fail_child(report);
 #endif
-    for (size_t i = 0; i < limits.length; i += 3) {
-      struct rlimit limit = { limits.data[i+1], limits.data[i+2] };
-      if (setrlimit(limits.data[i], &limit) < 0) fail_child(report);
-    }
     if (change_identity) {
       if (setgroups(supplementary.length, supplementary.data) < 0) fail_child(report);
       if (setgid(group) < 0 || setuid(user) < 0) fail_child(report);
@@ -139,12 +141,23 @@ int32_t launch_program(const char *path, const char *directory, strat_uint64_lis
       if (dup2(sources[i], descriptors.data[i*2+1]) < 0) fail_child(report);
       close(sources[i]);
     }
-    redirect_file(report, 0, input, O_RDONLY);
-    redirect_file(report, 1, output, O_WRONLY | O_CREAT | (append_output ? O_APPEND : O_TRUNC));
-    if (merge_errors) {
-      if (dup2(1, 2) < 0) fail_child(report);
+    if (*terminal) {
+      int slave = open(terminal, O_RDWR);
+      if (slave < 0) fail_child(report);
+      for (int target = 0; target < 3; target++) if (dup2(slave, target) < 0) fail_child(report);
+      if (slave > 2) close(slave);
     } else {
-      redirect_file(report, 2, errors, O_WRONLY | O_CREAT | (append_errors ? O_APPEND : O_TRUNC));
+      redirect_file(report, 0, input, O_RDONLY);
+      redirect_file(report, 1, output, O_WRONLY | O_CREAT | (append_output ? O_APPEND : O_TRUNC));
+      if (merge_errors) {
+        if (dup2(1, 2) < 0) fail_child(report);
+      } else {
+        redirect_file(report, 2, errors, O_WRONLY | O_CREAT | (append_errors ? O_APPEND : O_TRUNC));
+      }
+    }
+    for (size_t i = 0; i < limits.length; i += 3) {
+      struct rlimit limit = { limits.data[i+1], limits.data[i+2] };
+      if (setrlimit(limits.data[i], &limit) < 0) fail_child(report);
     }
     if (sigprocmask(SIG_SETMASK, &empty, NULL) < 0) fail_child(report);
     execve(path, (char *const *)arguments.data, (char *const *)variables.data);

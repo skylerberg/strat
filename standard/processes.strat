@@ -57,7 +57,7 @@ public capability fun set_limit(resource: Resource, limit: Limit) -> Result[Unit
 public capability fun run(command: Command) -> Result[Output, SystemError]
 public capability fun find_executable(program: String) -> Result[files.Path, SystemError]
 public capability fun replace(command: Command) -> Result[Never, SystemError]
-public capability fun spawn_with(command: Command, settings: Settings) -> Result[Child, SystemError]
+public capability fun configure_child(command: move Command, settings: move Settings) -> Command
 public capability fun pipeline(commands: List[Command]) -> Result[List[Child], SystemError]
 public capability fun spawn(command: Command) -> Result[Child, SystemError]
 public capability fun inspect(identifier: UInt32) -> Result[Membership, SystemError]
@@ -68,9 +68,7 @@ public capability Run = run, spawn
 
 public capability Inspect = identifiers, info, arguments, executable, inspect, priority, affinity
 
-public capability All =
-  Run, Inspect, set_priority, set_affinity, find_executable, replace, spawn_with,
-  pipeline, identity, limit, set_limit, usage, send_signal, wait_signal
+public capability All = Run, wait_signal
 
 public type Credentials(user: UInt32, group: UInt32, supplementary: List[UInt32])
 
@@ -136,6 +134,7 @@ public opaque type Command(
   output: Route,
   error_output: Route,
   capture_limit: Option[UInt64],
+  settings: Option[tasks.Shared[Settings]],
 )
 
 internal fun validate_pipeline(commands: List[Command]) -> Result[Unit, SystemError] {
@@ -280,6 +279,7 @@ public fun Command.new(program: String) -> Command {
     output: Route.Inherit,
     error_output: Route.Inherit,
     capture_limit: None,
+    settings: None,
   )
 }
 
@@ -318,6 +318,13 @@ public fun Command.without_inherited_variables(move self) -> Command {
 public fun Command.directory(move self, directory: move files.Path) -> Command {
   var command = move self
   command.directory = Some(move directory)
+  command
+}
+
+internal fun Command.settings(move self, settings: move Settings) -> Command
+{
+  var command = move self
+  command.settings = Some(tasks.Shared.new(move settings))
   command
 }
 
@@ -450,6 +457,9 @@ public type Signal =
   | Quit
   | User1
   | User2
+  | Stop
+  | TerminalStop
+  | Continue
   | Other(number: Int32)
 
 public fun Signal.from_number(number: Int32) -> Signal
@@ -486,8 +496,6 @@ public type Event =
   | Stopped(signal: Signal)
   | Continued
   | Completed(status: ExitStatus, usage: Option[Usage])
-
-internal type Delivery = Signal(signal: Signal) | Stop | Continue
 
 public opaque type Child(
   usage: Option[Usage],
@@ -561,30 +569,20 @@ public fun Child.try_wait(ref self) -> Result[Option[ExitStatus], SystemError]
   Ok(self.status)
 }
 
-public fun Child.suspend(ref self) -> Result[Unit, SystemError]
-  can streams.Handles
-{
-  if self.status is Some(_) { return Err(SystemError.Closed) }
-  streams.signal(self.handle, delivery: Delivery.Stop, group: false)
-}
-
-public fun Child.resume(ref self) -> Result[Unit, SystemError]
-  can streams.Handles
-{
-  if self.status is Some(_) { return Err(SystemError.Closed) }
-  streams.signal(self.handle, delivery: Delivery.Continue, group: false)
-}
-
 public fun Child.wait_for(ref self, timeout: Duration) -> Result[Option[ExitStatus], SystemError]
-  can streams.Handles, time.Clock, run_forever
+  can streams.Handles, time.sleep, tasks.Run
 {
   if timeout.is_negative() { return Err(SystemError.InvalidInput) }
-  val deadline = time.monotonic().checked_add(timeout).ok_or(SystemError.InvalidInput)?
-  while true {
-    if self.try_wait()? is Some(status) { return Ok(Some(status)) }
-    val remaining = deadline.checked_subtract(time.monotonic()).ok_or(SystemError.InvalidData)?
-    if remaining.total_nanoseconds() <= 0 { return Ok(None) }
-    time.sleep(if remaining.total_nanoseconds() < 5000000 { remaining } else { Duration.milliseconds(5) })
+  if timeout.is_zero() || self.status is Some(_) { return self.try_wait() }
+  concurrent {
+    {
+      val _ = self.observe(blocking: true, transitions: false)?
+      return Ok(self.status)
+    }
+    {
+      time.sleep(timeout)
+      return Ok(None)
+    }
   }
 }
 
@@ -592,7 +590,7 @@ public fun Child.signal(ref self, signal: Signal) -> Result[Unit, SystemError]
   can streams.Handles
 {
   if self.status is Some(_) { return Err(SystemError.Closed) }
-  streams.signal(self.handle, delivery: Delivery.Signal(signal), group: false)
+  streams.signal(self.handle, signal: signal, group: false)
 }
 
 public fun Child.signal_group(ref self, signal: Signal) -> Result[Unit, SystemError]
@@ -600,11 +598,11 @@ public fun Child.signal_group(ref self, signal: Signal) -> Result[Unit, SystemEr
 {
   if self.status is Some(_) { return Err(SystemError.Closed) }
   if !self.owns_group { return Err(SystemError.InvalidInput) }
-  streams.signal(self.handle, delivery: Delivery.Signal(signal), group: true)
+  streams.signal(self.handle, signal: signal, group: true)
 }
 
 public fun Child.terminate(ref self, grace: Duration) -> Result[ExitStatus, SystemError]
-  can streams.Handles, time.Clock, run_forever
+  can streams.Handles, time.sleep, tasks.Run
 {
   if grace.is_negative() { return Err(SystemError.InvalidInput) }
   if self.try_wait()? is Some(status) { return Ok(status) }
@@ -634,25 +632,25 @@ public fun with_child[Value: Storable, capability Granted](
 
 public opaque type ChildInput(handle: streams.Handle)
 
-public fun ChildInput.write(ref self, bytes: List[UInt8]) -> Result[UInt64, SystemError]
+public fun ChildInput.write(self, bytes: List[UInt8]) -> Result[UInt64, SystemError]
   can streams.Handles
 {
   streams.write(self.handle, bytes: bytes)
 }
 
-public fun ChildInput.flush(ref self) -> Result[Unit, SystemError]
+public fun ChildInput.flush(self) -> Result[Unit, SystemError]
   can streams.Handles
 {
   Ok(Unit)
 }
 
-public fun ChildInput.write_all(ref self, bytes: List[UInt8]) -> Result[Unit, SystemError]
+public fun ChildInput.write_all(self, bytes: List[UInt8]) -> Result[Unit, SystemError]
   can streams.Handles
 {
-  streams.write_fully(bytes, fun(part) modifies self { self.write(part) }, SystemError.InvalidData, SystemError.NothingWritten)
+  streams.write_fully(bytes, fun(part) { self.write(part) }, SystemError.InvalidData, SystemError.NothingWritten)
 }
 
-public fun ChildInput.write_text(ref self, text: String) -> Result[Unit, SystemError]
+public fun ChildInput.write_text(self, text: String) -> Result[Unit, SystemError]
   can streams.Handles
 {
   self.write_all(text.bytes())
@@ -666,22 +664,22 @@ public fun ChildInput.close(move self) -> Result[Unit, SystemError]
 
 public opaque type ChildOutput(handle: streams.Handle)
 
-public fun ChildOutput.read(ref self, buffer: ref List[UInt8], limit: UInt64) -> Result[UInt64, SystemError]
+public fun ChildOutput.read(self, buffer: ref List[UInt8], limit: UInt64) -> Result[UInt64, SystemError]
   can streams.Handles
 {
   streams.read(self.handle, buffer: ref buffer, limit: limit)
 }
 
-public fun ChildOutput.try_read(ref self, buffer: ref List[UInt8], limit: UInt64) -> Result[Option[UInt64], SystemError]
+public fun ChildOutput.try_read(self, buffer: ref List[UInt8], limit: UInt64) -> Result[Option[UInt64], SystemError]
   can streams.Handles
 {
   streams.try_read(self.handle, ref buffer, limit)
 }
 
-public fun ChildOutput.read_to_end(ref self, buffer: ref List[UInt8]) -> Result[UInt64, SystemError]
+public fun ChildOutput.read_to_end(self, buffer: ref List[UInt8]) -> Result[UInt64, SystemError]
   can streams.Handles, run_forever
 {
-  var reader = streams.Reader.new(fun(buf, limit) modifies self { self.read(ref buf, limit) })
+  var reader = streams.Reader.new(fun(buf, limit) { self.read(ref buf, limit) })
   reader.read_to_end(ref buffer)
 }
 
