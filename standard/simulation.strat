@@ -131,7 +131,7 @@ type Endpoint =
   | Datagrams(socket: UInt64)
   | ChildOutput(pipe: UInt64)
   | ChildInput
-  | Child(status: processes.ExitStatus)
+  | Child(identifier: UInt32)
 
 type Blocking =
   | Locking(handle: UInt64, mode: files.LockMode, timeout: Duration)
@@ -189,7 +189,7 @@ type State(
   unread_input: streams.ByteQueue,
   terminals: Map[UInt64, VirtualTerminal],
   ports_made: UInt16,
-  processes_made: UInt32,
+  processes: ProcessTable,
 )
   invariant forall i in 0..endpoints.length() =>
     endpoint_in_bounds(endpoints[i], listeners.length(), streams.length(), sockets.length(), pipes.length())
@@ -744,7 +744,11 @@ internal fun State.program_for(self, command: processes.Command) -> Option[UInt6
 }
 
 internal fun State.start(ref self, command: processes.Command) -> Result[Started, SystemError] {
-  if command.input is File(path) { val _ = self.files.read_bytes(path)? }
+  val input = match command.input {
+    File(path) => self.files.read_bytes(redirect_path(command, path))?
+    Bytes(bytes) => copy(bytes)
+    _ => []
+  }
   match self.next_fault(Operation.Spawn) {
     Some(error) => return Err(error)
     None => {}
@@ -754,6 +758,7 @@ internal fun State.start(ref self, command: processes.Command) -> Result[Started
     words.push(copy(argument))
   }
   self.commands.push(move words)
+  self.processes.inputs.push(move input)
   match self.program_for(command) {
     Some(index) => {
       if index >= self.programs.length() {
@@ -764,10 +769,10 @@ internal fun State.start(ref self, command: processes.Command) -> Result[Started
       val error_output = copy(self.programs[index].output.error_output)
       if command.error_output is StandardOutput { output.append_items(error_output) }
       if command.output is File(path) | Append(path) {
-        write_redirect(ref self.files, path, output, append: command.output is Append(_))?
+        write_redirect(ref self.files, redirect_path(command, path), output, append: command.output is Append(_))?
       }
       if command.error_output is File(path) | Append(path) {
-        write_redirect(ref self.files, path, error_output, append: command.error_output is Append(_))?
+        write_redirect(ref self.files, redirect_path(command, path), error_output, append: command.error_output is Append(_))?
       }
       match command.output {
         Inherit => {
@@ -798,8 +803,8 @@ internal fun State.start(ref self, command: processes.Command) -> Result[Started
 
 internal fun State.spawn(ref self, command: processes.Command) -> Result[processes.Child, SystemError] {
   val started = self.start(command)?
-  self.processes_made = integers.saturating_add(self.processes_made, 1)
-  val process = self.add_endpoint(Endpoint.Child(status: started.status))
+  val identifier = self.processes.register(command, started.status)?
+  val process = self.add_endpoint(Endpoint.Child(identifier))
   var input: Option[processes.ChildInput] = None
   if command.input is Pipe {
     input = Some(processes.ChildInput(handle: handle_of(self.add_endpoint(Endpoint.ChildInput))))
@@ -823,7 +828,7 @@ internal fun State.spawn(ref self, command: processes.Command) -> Result[process
     status: None,
     owns_group: !(command.group is Inherit),
     handle: handle_of(process),
-    identifier: self.processes_made,
+    identifier,
     input: move input,
     output: move output,
     error_output: move error_output,
@@ -887,7 +892,7 @@ public fun World.from(setup: move Setup) -> World {
         unread_input: [],
         terminals: [0: virtual_terminal(terminals.Size(columns: 80, rows: 24), terminals.Mode.Cooked)],
         ports_made: 0,
-        processes_made: 1,
+        processes: ProcessTable.new(),
       ),
     ),
     start: setup.start,
@@ -1872,7 +1877,7 @@ capability fun World.wait(self, process: streams.Handle, blocking: Bool, transit
   match endpoint_of(process) {
     Some(endpoint) => self.update(0, change: fun(state, _) {
       match state.endpoint(endpoint) {
-        Child(status) => Ok(Some(processes.Event.Completed(status, usage: None)))
+        Child(identifier) => state.processes.wait(identifier, transitions)
         Closed => Err(SystemError.Closed)
         _ => Err(SystemError.InvalidInput)
       }
@@ -1889,7 +1894,7 @@ capability fun World.signal(self, process: streams.Handle, delivery: processes.D
   match endpoint_of(process) {
     Some(endpoint) => self.update(0, change: fun(state, _) {
       match state.endpoint(endpoint) {
-        Child(_) => Ok(Unit)
+        Child(identifier) => state.processes.deliver(identifier, delivery)
         Closed => Err(SystemError.Closed)
         _ => Err(SystemError.InvalidInput)
       }
@@ -2029,6 +2034,8 @@ capability fun World.run(self, command: processes.Command) -> Result[processes.O
   val started = self.update(0, change: fun(state, _) {
     state.start(command)
   })?
+  if command.capture_limit is Some(limit) && (started.output.length() > limit
+    || started.error_output.length() > limit - started.output.length()) { return Err(SystemError.OutOfStorage) }
   Ok(processes.Output(status: started.status, output: move started.output, error_output: move started.error_output))
 }
 
@@ -2185,7 +2192,12 @@ capability fun World.finish_child(self, process: streams.Handle, group: Bool) ->
   implements streams.finish_child
   can panic, run_forever
 {
-  self.signal(process, delivery: processes.Delivery.Signal(signal: processes.Signal.Kill), group: group)
+  val endpoint = endpoint_of(process).ok_or(SystemError.InvalidInput)?
+  self.update(0, change: fun(state, _) {
+    val Child(identifier) = state.endpoint(endpoint) else { return Err(SystemError.Closed) }
+    state.processes.children.remove(identifier)
+    Ok(Unit)
+  })
 }
 
 fun write_redirect(disk: ref files.MemoryFiles, path: files.Path, bytes: List[UInt8], append: Bool) -> Result[Unit, SystemError] {
@@ -2379,4 +2391,326 @@ capability fun World.try_write(self, handle: streams.Handle, bytes: List[UInt8])
   can panic, run_forever
 {
   Ok(Some(self.write_handle(handle, bytes)?))
+}
+
+fun redirect_path(command: processes.Command, path: files.Path) -> files.Path {
+  if command.directory is Some(directory) && !path.is_absolute() { directory.join_path(path) } else { copy(path) }
+}
+
+type SimulatedChild(
+  command: processes.Command,
+  status: processes.ExitStatus,
+  membership: processes.Membership,
+  priority: Int32,
+  affinity: List[UInt32],
+  limits: Map[processes.Resource, processes.Limit],
+  transition: Option[processes.Event],
+  stopped: Bool,
+)
+
+type ProcessTable(
+  last: UInt32,
+  limits: Map[processes.Resource, processes.Limit],
+  children: Map[UInt32, SimulatedChild],
+  inputs: List[List[UInt8]],
+)
+
+fun ProcessTable.new() -> ProcessTable {
+  ProcessTable(last: 1, limits: [:], children: [:], inputs: [])
+}
+
+fun ProcessTable.register(ref self, command: processes.Command, status: processes.ExitStatus) -> Result[UInt32, SystemError] {
+  if self.last >= 2147483647 { return Err(SystemError.OutOfStorage) }
+  self.last += 1
+  val identifier = self.last
+  val membership = processes.Membership(
+    group: if command.group is Inherit { 1 } else { identifier },
+    session: if command.group is NewSession { identifier } else { 1 },
+  )
+  self.children.insert(identifier, value: SimulatedChild(
+    command: copy(command), status, membership, priority: 0, affinity: [0],
+    limits: copy(self.limits), transition: None, stopped: false,
+  ))
+  Ok(identifier)
+}
+
+fun ProcessTable.wait(ref self, identifier: UInt32, transitions: Bool) -> Result[Option[processes.Event], SystemError] {
+  val Some(child) = self.children.get_mut(identifier) else { return Err(SystemError.Closed) }
+  if transitions && child.transition is Some(_) { return Ok(child.transition.take()) }
+  if child.stopped { return Ok(None) }
+  val status = child.status
+  self.children.remove(identifier)
+  Ok(Some(processes.Event.Completed(status, usage: None)))
+}
+
+fun ProcessTable.deliver(ref self, identifier: UInt32, delivery: processes.Delivery) -> Result[Unit, SystemError] {
+  val Some(child) = self.children.get_mut(identifier) else { return Err(SystemError.NotFound) }
+  match delivery {
+    Stop => {
+      child.stopped = true
+      child.transition = Some(processes.Event.Stopped(signal: processes.Signal.Other(number: 19)))
+    }
+    Continue => {
+      child.stopped = false
+      child.transition = Some(processes.Event.Continued)
+    }
+    Signal(Kill) => {
+      child.stopped = false
+      child.status = processes.ExitStatus.Signaled(signal: processes.Signal.Kill)
+    }
+    Signal(_) => {}
+  }
+  Ok(Unit)
+}
+
+public fun World.inputs(self) -> List[List[UInt8]]
+  can tasks.Run
+{
+  intrinsic.shared_update(self.state, input: 0, change: fun(state, _) { copy(state.processes.inputs) })
+}
+
+public fun World.child_limit(self, identifier: UInt32, resource: processes.Resource) -> Option[processes.Limit]
+  can tasks.Run
+{
+  intrinsic.shared_update(self.state, input: 0, change: fun(state, _) {
+    val child = state.processes.children.get(identifier)?
+    Some(child.limits.get(resource).unwrap_or(processes.Limit(soft: None, hard: None)))
+  })
+}
+
+capability fun World.identifiers(self) -> Result[List[UInt32], SystemError]
+  implements processes.identifiers
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    var identifiers: List[UInt32] = []
+    for identifier in state.processes.children.keys() { identifiers.push(identifier) }
+    Ok(identifiers.sorted())
+  })
+}
+
+capability fun World.send_signal(self, target: processes.SignalTarget, signal: processes.Signal) -> Result[Unit, SystemError]
+  implements processes.send_signal
+  can panic, run_forever
+{
+  if signal is Other(number) && number <= 0 { return Err(SystemError.InvalidInput) }
+  self.update(0, change: fun(state, _) {
+    val delivery = processes.Delivery.Signal(signal)
+    match target {
+      Process(identifier) => state.processes.deliver(identifier, delivery)
+      ProcessGroup(identifier) => {
+        if identifier <= 1 { return Err(SystemError.InvalidInput) }
+        var recipients: List[UInt32] = []
+        for (pid, child) in state.processes.children {
+          if child.membership.group == identifier { recipients.push(pid) }
+        }
+        if recipients.is_empty() { return Err(SystemError.NotFound) }
+        for pid in recipients { state.processes.deliver(pid, delivery)? }
+        Ok(Unit)
+      }
+    }
+  })
+}
+
+capability fun World.limit(self, resource: processes.Resource) -> Result[processes.Limit, SystemError]
+  implements processes.limit
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    Ok(state.processes.limits.get(resource).unwrap_or(processes.Limit(soft: None, hard: None)))
+  })
+}
+
+fun change_limit(limits: ref Map[processes.Resource, processes.Limit], resource: processes.Resource, limit: processes.Limit) -> Result[Unit, SystemError] {
+  if limit.soft.unwrap_or(UInt64.maximum) > limit.hard.unwrap_or(UInt64.maximum) { return Err(SystemError.InvalidInput) }
+  if limits.get(resource) is Some(old_limit)
+    && old_limit.hard.unwrap_or(UInt64.maximum) < limit.hard.unwrap_or(UInt64.maximum) { return Err(SystemError.PermissionDenied) }
+  limits.insert(resource, value: limit)
+  Ok(Unit)
+}
+
+capability fun World.set_limit(self, resource: processes.Resource, limit: processes.Limit) -> Result[Unit, SystemError]
+  implements processes.set_limit
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) { change_limit(ref state.processes.limits, resource, limit) })
+}
+
+capability fun World.spawn_with(self, command: processes.Command, settings: processes.Settings) -> Result[processes.Child, SystemError]
+  implements processes.spawn_with
+  can panic, run_forever
+{
+  if settings.credentials is Some(_) || !settings.inherited.is_empty() || settings.mask is Some(_) {
+    return Err(SystemError.Unsupported)
+  }
+  self.update(0, change: fun(state, _) {
+    var limits = copy(state.processes.limits)
+    for (resource, limit) in settings.limits { change_limit(ref limits, resource, limit)? }
+    val child = state.spawn(command)?
+    val Some(entry) = state.processes.children.get_mut(child.identifier()) else { return Err(SystemError.NotFound) }
+    entry.limits = move limits
+    if settings.priority is Some(nice) { entry.priority = nice }
+    if !settings.processors.is_empty() { entry.affinity = copy(settings.processors) }
+    Ok(move child)
+  })
+}
+
+capability fun World.pipeline(self, commands: List[processes.Command]) -> Result[List[processes.Child], SystemError]
+  implements processes.pipeline
+  can panic, run_forever
+{
+  if commands.is_empty() { return Err(SystemError.InvalidInput) }
+  self.update(0, change: fun(state, _) {
+    var children: List[processes.Child] = []
+    var bytes: List[UInt8] = []
+    for index in 0..commands.length() {
+      var stage = copy(commands[index])
+      if index > 0 { stage.input = processes.Route.Bytes(bytes: move bytes) }
+      bytes = []
+      if index + 1 < commands.length() { stage.output = processes.Route.Pipe }
+      var child = match state.spawn(stage) {
+        Ok(child) => move child
+        Err(error) => {
+          for running in children { state.processes.children.remove(running.identifier()) }
+          return Err(error)
+        }
+      }
+      if index + 1 < commands.length() {
+        val output = child.take_output().ok_or(SystemError.InvalidData)?
+        val ChildOutput(pipe) = state.endpoint(endpoint_of(output.handle).ok_or(SystemError.InvalidData)?) else {
+          return Err(SystemError.InvalidData)
+        }
+        bytes = state.pipes[pipe].take_all()
+      }
+      children.push(move child)
+    }
+    Ok(move children)
+  })
+}
+
+capability fun World.find_executable(self, program: String) -> Result[files.Path, SystemError]
+  implements processes.find_executable
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    if state.programs.any(fun(entry) { entry.name == program }) { Ok(files.Path.new(program)) } else { Err(SystemError.NotFound) }
+  })
+}
+
+capability fun World.replace(self, command: processes.Command) -> Result[Never, SystemError]
+  implements processes.replace
+{
+  Err(SystemError.Unsupported)
+}
+
+capability fun World.identity(self) -> Result[processes.Identity, SystemError]
+  implements processes.identity
+{
+  Ok(processes.Identity(parent_process: 0, user: 1000, effective_user: 1000, group: 1000, effective_group: 1000))
+}
+
+capability fun World.usage(self) -> Result[processes.Usage, SystemError]
+  implements processes.usage
+{
+  Ok(processes.Usage(
+    user_time: Duration.nanoseconds(0), system_time: Duration.nanoseconds(0), peak_resident_bytes: 0,
+    minor_faults: 0, major_faults: 0, block_inputs: 0, block_outputs: 0, voluntary_switches: 0, involuntary_switches: 0,
+  ))
+}
+
+capability fun World.interfaces(self) -> Result[List[network.Interface], SystemError]
+  implements network.interfaces
+{
+  Ok([network.Interface(
+    name: "lo", addresses: [copy(network.IpAddress.loopback)], up: true, running: true, loopback: true, traffic: None,
+  )])
+}
+
+capability fun World.inspect(self, identifier: UInt32) -> Result[processes.Membership, SystemError]
+  implements processes.inspect
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val Some(child) = state.processes.children.get(identifier) else { return Err(SystemError.NotFound) }
+    Ok(child.membership)
+  })
+}
+
+capability fun World.executable(self, identifier: UInt32) -> Result[files.Path, SystemError]
+  implements processes.executable
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val Some(child) = state.processes.children.get(identifier) else { return Err(SystemError.NotFound) }
+    Ok(files.Path.new(child.command.program()))
+  })
+}
+
+capability fun World.arguments(self, identifier: UInt32) -> Result[List[String], SystemError]
+  implements processes.arguments
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val Some(child) = state.processes.children.get(identifier) else { return Err(SystemError.NotFound) }
+    var arguments = [copy(child.command.program())]
+    arguments.append_items(child.command.argument_list())
+    Ok(move arguments)
+  })
+}
+
+capability fun World.info(self, identifier: UInt32) -> Result[processes.Info, SystemError]
+  implements processes.info
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val Some(child) = state.processes.children.get(identifier) else { return Err(SystemError.NotFound) }
+    Ok(processes.Info(
+      name: copy(child.command.program()), parent: 1, state: if child.stopped { processes.State.Stopped } else { processes.State.Running },
+      resident_bytes: 0, virtual_bytes: 0, user_nanoseconds: 0, system_nanoseconds: 0,
+    ))
+  })
+}
+
+capability fun World.priority(self, identifier: UInt32) -> Result[Int32, SystemError]
+  implements processes.priority
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val Some(child) = state.processes.children.get(identifier) else { return Err(SystemError.NotFound) }
+    Ok(child.priority)
+  })
+}
+
+capability fun World.affinity(self, identifier: UInt32) -> Result[List[UInt32], SystemError]
+  implements processes.affinity
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val Some(child) = state.processes.children.get(identifier) else { return Err(SystemError.NotFound) }
+    Ok(copy(child.affinity))
+  })
+}
+
+capability fun World.set_priority(self, identifier: UInt32, nice: Int32) -> Result[Unit, SystemError]
+  implements processes.set_priority
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val Some(child) = state.processes.children.get_mut(identifier) else { return Err(SystemError.NotFound) }
+    if nice < -20 || nice > 19 { return Err(SystemError.InvalidInput) }
+    child.priority = nice
+    Ok(Unit)
+  })
+}
+
+capability fun World.set_affinity(self, identifier: UInt32, processors: List[UInt32]) -> Result[Unit, SystemError]
+  implements processes.set_affinity
+  can panic, run_forever
+{
+  self.update(0, change: fun(state, _) {
+    val Some(child) = state.processes.children.get_mut(identifier) else { return Err(SystemError.NotFound) }
+    if processors.is_empty() { return Err(SystemError.InvalidInput) }
+    child.affinity = copy(processors)
+    Ok(Unit)
+  })
 }
