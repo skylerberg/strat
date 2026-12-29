@@ -9,17 +9,17 @@ The [guide](../GUIDE.md) describes the shipped language. The examples
 below show the proposed behavior.
 
 ```text
-fn deliver(message: own String) -> fn once() -> String {
-  fn() own message { own message }
+fun deliver(message: move String) -> fun once() -> String {
+  fun() move message { move message }
 }
 
-fn make_adder(delta: Int64) -> fn(Int64) -> Int64 {
-  fn(x) own delta { integers.wrapping_add(x, delta) }
+fun make_adder(delta: Int64) -> fun(Int64) -> Int64 {
+  fun(x) move delta { integers.wrapping_add(x, delta) }
 }
 
-fn make_counter(start: Int64) -> (fn() -> Int64 modifies captures) {
+fun make_counter(start: Int64) -> (fun() -> Int64 modifies captures) {
   var current = start
-  fn() own current {
+  fun() move current {
     current = integers.wrapping_add(current, 1)
     current
   }
@@ -59,7 +59,7 @@ illustrates the outstanding storage obligation.
 
 ## Decisions
 
-1. Keep `fn`, `fn once`, `own` and `modifies`. A function signature
+1. Keep `fun`, `fun once`, `move` and `modifies`. A function signature
    specifies invocation. The capture clause specifies acquisition.
    Neither specifies an allocation strategy.
 2. Give each environment with owned fields one owner. Moving a function
@@ -69,7 +69,7 @@ illustrates the outstanding storage obligation.
    capture is owned and every dependency carried by those values
    remains valid at the destination. A named function or a lambda with
    no runtime captures needs no environment.
-4. Preserve the current one-shot interpretation of an explicit `own`
+4. Preserve the current one-shot interpretation of an explicit `move`
    clause when the context supplies no multiplicity. A repeatable
    requirement permits owned captures under the stricter body rules
    below. This keeps an inferred binding affine across edits to its body.
@@ -94,9 +94,9 @@ the generic body's choice through specialization. Do not retry a failed
 repeatable body as a one-shot body.
 
 ```text
-let read: fn() -> UInt64 = fn() own items { items.length() }
-let first = read()
-let second = read()
+val read: fun() -> UInt64 = fun() move items { items.length() }
+val first = read()
+val second = read()
 ```
 
 Creation uses the same demand as an owned argument. A `Plain` binding
@@ -161,9 +161,9 @@ invalidate facts about external places changed by a captured callback.
 
 | Type after repeatable ownership ships | Plain | Copyable | Invocation |
 |---|---|---|---|
-| `fn(...)` | No | No | Borrow |
-| `(fn(...) modifies captures)` | No | No | Borrow and activate mutation effects |
-| `fn once(...)` | No | No | Consume |
+| `fun(...)` | No | No | Borrow |
+| `(fun(...) modifies captures)` | No | No | Borrow and activate mutation effects |
+| `fun once(...)` | No | No | Consume |
 
 A single erased type can hold a unique resource. Its signature gives
 a generic consumer no evidence that the resource can be duplicated.
@@ -202,8 +202,8 @@ repeatable owner into an escaping one-shot value, use the ordinary
 owned capture rule.
 
 ```text
-fn run_once(work: own fn() -> Int64) -> fn once() -> Int64 {
-  fn() own work { work() }
+fun run_once(work: move fun() -> Int64) -> fun once() -> Int64 {
+  fun() move work { work() }
 }
 ```
 
@@ -329,8 +329,8 @@ environment allocation.
 
 The [storage qualifier](../GUIDE.md#storable-closures) records the
 environment guarantee in the function type. A generic relay can
-forward an `own fn once storable()` to a channel without inspecting the
-producer. An `own fn once()` can borrow a local and fails the bound.
+forward an `move fun once storable()` to a channel without inspecting the
+producer. An `move fun once()` can borrow a local and fails the bound.
 
 The checker verifies every runtime capture at construction. The
 ownership pass selects independent storage for a nonempty qualified

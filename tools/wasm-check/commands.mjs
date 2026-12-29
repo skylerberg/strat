@@ -101,12 +101,12 @@ const testDir = mkdtempSync(join(tmpdir(), 'strat-wasi-test-cli-'))
 const target = ['--target', 'wasm32-wasi']
 try {
   const testFile = join(testDir, 'suite.strat')
-  writeFileSync(testFile, `use standard.debug
-use standard.console
+  writeFileSync(testFile, `import standard.debug
+import standard.console
 
-capability fn read() -> Int64
+capability fun read() -> Int64
 type Fixed(value: Int64)
-capability fn Fixed.read(self) -> Int64 implements read { self.value }
+capability fun Fixed.read(self) -> Int64 implements read { self.value }
 
 test group "fixed" {
   provide read from Fixed(value: 1) {
@@ -156,7 +156,7 @@ test "panic" can panic, console.print_error {
   assert.deepEqual(outcomes(share), outcomes(prebuilt.filter((_, index) => index % 2 === 0)))
 
   writeFileSync(join(testDir, 'strat.toml'), '[package]\nname = "suite"\nstrat = "0.1"\n[test]\ntime_limit = 1\n')
-  writeFileSync(testFile, `use standard.time
+  writeFileSync(testFile, `import standard.time
 test "slow" can time.sleep { time.sleep(Duration.nanoseconds(3000000000)) }
 test "fast" { assert true }
 `)

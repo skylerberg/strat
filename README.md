@@ -81,8 +81,8 @@ exports = ["invert"]
 Define each export in `root.strat`. A library needs no `main`.
 
 ```strat
-public fn invert(bytes: List[UInt8]) -> List[UInt8] {
-  bytes.map(fn(byte) { 255 - byte })
+public fun invert(bytes: List[UInt8]) -> List[UInt8] {
+  bytes.map(fun(byte) { 255 - byte })
 }
 ```
 
@@ -148,7 +148,7 @@ To call JavaScript, declare a foreign function from
 byte lists, booleans, integers and floats and return a scalar or
 `Unit`. The loader copies list arguments and validates scalar results.
 Application imports cannot declare postconditions. A `foreign nonblocking`
-function must complete synchronously. A `foreign fn` can suspend and
+function must complete synchronously. A `foreign fun` can suspend and
 receives an extra trailing `AbortSignal`. It can return a value or a
 Promise of that value. Its callers require JSPI even for an immediate
 answer. For `Unit`, return `undefined`.
@@ -164,7 +164,7 @@ a fake in tests. For example, a drawing provider can submit one batch of
 commands per call.
 
 ```text
-foreign nonblocking fn draw(commands: List[UInt8]) -> UInt32 from "strat_application"
+foreign nonblocking fun draw(commands: List[UInt8]) -> UInt32 from "strat_application"
   can system.foreign_io
 ```
 
@@ -340,7 +340,7 @@ Copies share one cursor. Close is idempotent and interrupts a pending read.
   a chunk counts toward the idle timeout. The total deadline includes
   pauses between reads. Set `max_bytes` to a cumulative byte limit or
   `None` for an open-ended stream.
-- `browser.read_into(body, mut buffer, max_bytes)` appends up to a positive
+- `browser.read_into(body, ref buffer, max_bytes)` appends up to a positive
   bound and returns the count. Clear the buffer between reads to reuse
   its capacity. A zero count means EOF and retires the handle. A later
   read returns `Closed`. A second simultaneous read returns `Busy`.
@@ -350,7 +350,7 @@ Copies share one cursor. Close is idempotent and interrupts a pending read.
   storage. An excessive suffix or cumulative body returns `TooLarge`.
 - For SSE, check the response status and content type, then create a
   `browser.EventStream` with the response body, a line limit and a data
-  limit in bytes. Call `mut events.next()` until it returns `Ok(None)`.
+  limit in bytes. Call `events.next()` until it returns `Ok(None)`.
   It shares [the HTTP parser](standard/http.strat) with native clients.
   The data limit includes the newlines between successive data fields.
   Reconnection and replay are application decisions.
@@ -547,20 +547,20 @@ exports = ["App.new", "App.increment", "App.render", "App.close"]
 ```strat
 public opaque type App(count: Int32, label: String)
 
-public fn App.new(initial: Int32, label: String) -> App {
-  App(count: initial, label: copy label)
+public fun App.new(initial: Int32, label: String) -> App {
+  App(count: initial, label: copy(label))
 }
 
-public fn App.increment(mut self, delta: Int32) can panic {
+public fun App.increment(ref self, delta: Int32) can panic {
   self.count += delta
 }
 
-public fn App.render(self) -> String {
+public fun App.render(self) -> String {
   "${self.label} ${self.count}"
 }
 
-public fn App.close(own self) -> String {
-  own self.label
+public fun App.close(move self) -> String {
+  move self.label
 }
 ```
 
@@ -588,8 +588,8 @@ Where `Symbol.dispose` is available, a `using` declaration releases the
 handle at scope exit. Include `esnext.disposable` in TypeScript's
 `lib` when using that syntax.
 
-A read borrows the value. A `mut` argument changes it in place. An
-`own` argument consumes the handle as the call enters Strat. For example,
+A read borrows the value. A `ref` argument changes it in place. An
+`move` argument consumes the handle as the call enters Strat. For example,
 `app.close()` returns the label and invalidates `app`. Returning the
 same value creates a new handle. The loader checks every argument before
 consuming any handle. A receiver counts as an argument. Repeating a
@@ -598,7 +598,7 @@ handle is valid only when every occurrence borrows it for reading.
 Each handle belongs to exactly one instance. Suspended calls retain their
 borrows. Concurrent readers can share a handle. A mutable borrow excludes
 all other access, and a move or disposal requires an unborrowed handle.
-A conflict throws `Handle is already borrowed` immediately. An `own`
+A conflict throws `Handle is already borrowed` immediately. An `move`
 argument becomes unusable when the call enters Strat. A rejected argument
 check leaves all owners usable. Keep a `using` scope open until the last
 call borrowing its handle settles. Disposal after failure is harmless.

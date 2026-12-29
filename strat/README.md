@@ -18,17 +18,17 @@ time. Update in place instead:
 
 | Instead of | Write |
 |---|---|
-| `fn f(x: T, ...) -> T` that copies `x` to change it, called as `x = f(x, ...)` | `fn f(x: mut T, ...)`, or `fn f(x: own T, ...) -> T` that returns `own x with (...)` |
-| A map value copied out, changed, and inserted again | `mut map.get_or_insert(key, default: ...).push(...)` |
-| `var item = copy items[i]`, changed, then `items[i] = own item` | `mut items[i].push(...)` |
-| A list rebuilt to drop elements | `mut items.retain(...)` |
-| A list rebuilt to insert one element | `mut items.insert_at(i, item: ...)` |
-| `let saved = copy s.f`, then `s.f = []` | `let saved = own s.f`, then `s.f = []` |
-| A visited list copied into each recursive call | A `mut` list, pushed before the call and popped after it |
-| A map of bindings copied into each nested scope | One `mut` map and an undo log of the entries that each binding replaced, restored to a mark when the scope ends, as `Scope` in `type_checker/resolve` does |
+| `fun f(x: T, ...) -> T` that copies `x` to change it, called as `x = f(x, ...)` | `fun f(x: ref T, ...)`, or `fun f(x: move T, ...) -> T` that returns `move x with (...)` |
+| A map value copied out, changed, and inserted again | `map.get_or_insert(key, default: ...).push(...)` |
+| `var item = copy(items[i])`, changed, then `items[i] = move item` | `items[i].push(...)` |
+| A list rebuilt to drop elements | `items.retain(...)` |
+| A list rebuilt to insert one element | `items.insert_at(i, item: ...)` |
+| `val saved = copy(s.f)`, then `s.f = []` | `val saved = move s.f`, then `s.f = []` |
+| A visited list copied into each recursive call | A `ref` list, pushed before the call and popped after it |
+| A map of bindings copied into each nested scope | One `ref` map and an undo log of the entries that each binding replaced, restored to a mark when the scope ends, as `Scope` in `type_checker/resolve` does |
 | A lookup that returns a copy of a table's entry | `-> view T`, or `-> Option[view T]` |
 | A record that copies a table's entries to serialize them | A record of `view` fields for encoding, beside a record of owned fields for decoding |
-| A decoded record copied into a table | An `own` parameter, whose fields move into the table |
+| A decoded record copied into a table | An `move` parameter, whose fields move into the table |
 
 Copy only where the old value must survive and no log can undo the change;
 the `copy` then shows the cost where it is paid.

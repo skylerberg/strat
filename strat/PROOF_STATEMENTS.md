@@ -11,7 +11,7 @@ proof var steps: Integer = 0
 proof steps += 1
 ```
 
-An explicit proof block admits local mutable bindings. At the top level of a `proof fn`, declare a mutable binding with `proof var`. Permission to update proof state alone does not introduce a proof block. The following variable ends at the closing brace.
+An explicit proof block admits local mutable bindings. At the top level of a `proof fun`, declare a mutable binding with `proof var`. Permission to update proof state alone does not introduce a proof block. The following variable ends at the closing brace.
 
 ```text
 proof {
@@ -27,7 +27,7 @@ A prefixed nonbinding statement has the same typing, flow narrowing, proof oblig
 
 Keep the existing placement rules for proof blocks, bindings and choices. A direct `proof choose` in a proof function could supply its result with an arbitrary witness. Keep that witness inside a nested proof block. Preserve existing nested proof statements and reject two prefixes on the same statement. Tests retain their ordinary executable assertions.
 
-An explicit proof binding or choice enters specification context. Writable proof statements may update proof state. They cannot update runtime state, propagate an error to runtime code or transfer control out of erased code. Runtime code cannot read a proof binding. Existing restrictions on `proof let ... else` and read-only formulas remain.
+An explicit proof binding or choice enters specification context. Writable proof statements may update proof state. They cannot update runtime state, propagate an error to runtime code or transfer control out of erased code. Runtime code cannot read a proof binding. Existing restrictions on `proof val ... else` and read-only formulas remain.
 
 The parameter or field declaration still determines erasure of an argument or field initializer. A statement prefix erases the entire statement. Marking individual arguments and initializers is a separate language decision.
 

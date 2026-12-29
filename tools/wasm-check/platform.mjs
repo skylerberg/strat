@@ -12,104 +12,104 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const sync = `
-public fn render() -> Bool can browser.Dom {
+public fun render() -> Bool can browser.Dom {
   if browser.mount() is Err(_) { return false }
   var batch = browser.Batch.new()
-  let id = browser.NodeId(300)
-  mut batch.push(browser.Command.Element(id, tag: "input"))
-  mut batch.push(browser.Command.Attribute(id, name: "type", value: "checkbox"))
-  mut batch.push(browser.Command.Toggle(id, property: browser.Property.Checked, enabled: true))
-  mut batch.push(browser.Command.AddListener(node: id, listener: browser.ListenerId(900), kind: browser.EventKind.KeyDown,
+  val id = browser.NodeId(300)
+  batch.push(browser.Command.Element(id, tag: "input"))
+  batch.push(browser.Command.Attribute(id, name: "type", value: "checkbox"))
+  batch.push(browser.Command.Toggle(id, property: browser.Property.Checked, enabled: true))
+  batch.push(browser.Command.AddListener(node: id, listener: browser.ListenerId(900), kind: browser.EventKind.KeyDown,
     flags: browser.Flags(prevent_default: true, stop_propagation: false, passive: false, capture: false, once: false)))
-  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  batch.push(browser.Command.Append(parent: browser.root, child: id))
   browser.apply(batch).is_ok() && browser.read_checked(id) == Ok(true) &&
     browser.measure(id) is Ok(rect) && rect.width > 0.0 && browser.viewport() is Ok(size) && size.width > 0.0
 }
 
-public fn graphics() -> Bool can browser.apply {
+public fun graphics() -> Bool can browser.apply {
   var batch = browser.Batch.new()
-  let id = browser.NodeId(301)
-  mut batch.push(browser.Command.ElementNs(id, namespace: browser.Namespace.Svg, tag: "svg"))
-  mut batch.push(browser.Command.Attribute(id, name: "viewBox", value: "0 0 10 10"))
-  mut batch.push(browser.Command.SetStyle(id, property: "width", value: "10px", important: false))
-  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  val id = browser.NodeId(301)
+  batch.push(browser.Command.ElementNs(id, namespace: browser.Namespace.Svg, tag: "svg"))
+  batch.push(browser.Command.Attribute(id, name: "viewBox", value: "0 0 10 10"))
+  batch.push(browser.Command.SetStyle(id, property: "width", value: "10px", important: false))
+  batch.push(browser.Command.Append(parent: browser.root, child: id))
   browser.apply(batch).is_ok()
 }
 
-public fn link(url: String) -> Bool can browser.apply {
+public fun link(url: String) -> Bool can browser.apply {
   var batch = browser.Batch.new()
-  let id = browser.NodeId(302)
-  mut batch.push(browser.Command.Element(id, tag: "a"))
-  mut batch.push(browser.Command.Attribute(id, name: "href", value: copy url))
-  mut batch.push(browser.Command.Attribute(id, name: "rel", value: "opener author"))
-  mut batch.push(browser.Command.Attribute(id, name: "target", value: "_blank"))
-  mut batch.push(browser.Command.SetStyle(id, property: "--gap", value: "4px", important: false))
-  mut batch.push(browser.Command.SetStyle(id, property: "margin-inline", value: "var(--gap)", important: true))
-  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  val id = browser.NodeId(302)
+  batch.push(browser.Command.Element(id, tag: "a"))
+  batch.push(browser.Command.Attribute(id, name: "href", value: copy(url)))
+  batch.push(browser.Command.Attribute(id, name: "rel", value: "opener author"))
+  batch.push(browser.Command.Attribute(id, name: "target", value: "_blank"))
+  batch.push(browser.Command.SetStyle(id, property: "--gap", value: "4px", important: false))
+  batch.push(browser.Command.SetStyle(id, property: "margin-inline", value: "var(--gap)", important: true))
+  batch.push(browser.Command.Append(parent: browser.root, child: id))
   browser.apply(batch).is_ok()
 }
 
-public fn controls() -> Bool can browser.apply {
+public fun controls() -> Bool can browser.apply {
   var batch = browser.Batch.new()
-  let id = browser.NodeId(303)
-  let child = browser.NodeId(304)
-  mut batch.push(browser.Command.Element(id, tag: "dialog"))
-  mut batch.push(browser.Command.Element(id: child, tag: "canvas"))
-  mut batch.push(browser.Command.Attribute(id: child, name: "width", value: "128"))
-  mut batch.push(browser.Command.Append(parent: id, child))
-  mut batch.push(browser.Command.AddListener(node: id, listener: browser.ListenerId(901), kind: browser.EventKind.Named("paint"),
+  val id = browser.NodeId(303)
+  val child = browser.NodeId(304)
+  batch.push(browser.Command.Element(id, tag: "dialog"))
+  batch.push(browser.Command.Element(id: child, tag: "canvas"))
+  batch.push(browser.Command.Attribute(id: child, name: "width", value: "128"))
+  batch.push(browser.Command.Append(parent: id, child))
+  batch.push(browser.Command.AddListener(node: id, listener: browser.ListenerId(901), kind: browser.EventKind.Named("paint"),
     flags: browser.Flags(prevent_default: false, stop_propagation: false, passive: true, capture: true, once: true)))
-  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
-  mut batch.push(browser.Command.ShowDialog(id, modal: false))
+  batch.push(browser.Command.Append(parent: browser.root, child: id))
+  batch.push(browser.Command.ShowDialog(id, modal: false))
   browser.apply(batch).is_ok()
 }
 
-public fn painted() -> Bool can browser.try_next_event {
+public fun painted() -> Bool can browser.try_next_event {
   browser.try_next_event() is Ok(Some(event)) && event.kind == browser.EventKind.Named("paint") &&
     event.target == Some(browser.NodeId(304)) && browser.try_next_event() == Ok(None)
 }
 
-public fn picture() -> Bool can browser.apply, browser.Resources {
+public fun picture() -> Bool can browser.apply, browser.Resources {
   var batch = browser.Batch.new()
-  let id = browser.NodeId(305)
-  mut batch.push(browser.Command.Element(id, tag: "img"))
-  mut batch.push(browser.Command.Attribute(id, name: "alt", value: "Preview"))
-  mut batch.push(browser.Command.Attribute(id, name: "srcset", value: "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs= 1x"))
-  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  val id = browser.NodeId(305)
+  batch.push(browser.Command.Element(id, tag: "img"))
+  batch.push(browser.Command.Attribute(id, name: "alt", value: "Preview"))
+  batch.push(browser.Command.Attribute(id, name: "srcset", value: "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs= 1x"))
+  batch.push(browser.Command.Append(parent: browser.root, child: id))
   browser.apply(batch) is Err(Invalid) && browser.apply_resources(batch).is_ok()
 }
 
-public fn markup() -> Bool can browser.apply, browser.Resources, browser.UnsafeDom {
+public fun markup() -> Bool can browser.apply, browser.Resources, browser.UnsafeDom {
   var batch = browser.Batch.new()
-  let id = browser.NodeId(306)
-  mut batch.push(browser.Command.Element(id, tag: "article"))
-  mut batch.push(browser.Command.AppendHtml(parent: id, markup: "<b>Trusted</b>"))
-  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
+  val id = browser.NodeId(306)
+  batch.push(browser.Command.Element(id, tag: "article"))
+  batch.push(browser.Command.AppendHtml(parent: id, markup: "<b>Trusted</b>"))
+  batch.push(browser.Command.Append(parent: browser.root, child: id))
   browser.apply(batch) is Err(Invalid) && browser.apply_resources(batch) is Err(Invalid) && browser.apply_unsafe(batch).is_ok()
 }
 
-public fn discard() -> Bool can browser.apply, browser.try_next_event {
+public fun discard() -> Bool can browser.apply, browser.try_next_event {
   var batch = browser.Batch.new()
-  mut batch.push(browser.Command.Remove(id: browser.NodeId(300)))
+  batch.push(browser.Command.Remove(id: browser.NodeId(300)))
   browser.apply(batch).is_ok() && browser.try_next_event() == Ok(None)
 }
 
-public fn poll() -> String can browser.try_next_event {
+public fun poll() -> String can browser.try_next_event {
   if browser.try_next_event() is Ok(Some(event)) && event.listener.value == 900 &&
-      event.detail is Key(key, modifiers, repeat: _, composing: _) && modifiers == 2 { return copy key }
+      event.detail is Key(key, modifiers, repeat: _, composing: _) && modifiers == 2 { return copy(key) }
   ""
 }
 
-public fn rejected(tag: String, name: String, value: String) -> Bool can browser.apply {
+public fun rejected(tag: String, name: String, value: String) -> Bool can browser.apply {
   var batch = browser.Batch.new()
-  let id = browser.NodeId(2)
-  mut batch.push(browser.Command.Element(id, tag: copy tag))
-  mut batch.push(browser.Command.Append(parent: browser.root, child: id))
-  mut batch.push(browser.Command.Attribute(id, name: copy name, value: copy value))
+  val id = browser.NodeId(2)
+  batch.push(browser.Command.Element(id, tag: copy(tag)))
+  batch.push(browser.Command.Append(parent: browser.root, child: id))
+  batch.push(browser.Command.Attribute(id, name: copy(name), value: copy(value)))
   browser.apply(batch) is Err(Invalid)
 }
 
-public fn storage() -> Bool can browser.Storage {
+public fun storage() -> Bool can browser.Storage {
   for area in [browser.Area.Local, browser.Area.Session] {
     if !browser.set(area, key: "α", value: "β").is_ok() || browser.get(area, key: "α") != Ok(Some("β")) ||
        browser.keys(area) != Ok(["α"]) || !browser.remove(area, key: "α").is_ok() ||
@@ -119,33 +119,33 @@ public fn storage() -> Bool can browser.Storage {
   true
 }
 
-public fn crash() can panic { panic("platform failure") }
+public fun crash() can panic { panic("platform failure") }
 `
 
 const asyncSource = `
-public fn frame() -> Float64 can browser.next_frame, panic {
+public fun frame() -> Float64 can browser.next_frame, panic {
   browser.next_frame().expect("no frame")
 }
 
-public fn post(limit: UInt32) -> Bool can browser.fetch_request {
-  let request = browser.Request(method: http.Method.Post, url: "/post",
+public fun post(limit: UInt32) -> Bool can browser.fetch_request {
+  val request = browser.Request(method: http.Method.Post, url: "/post",
     headers: [http.Header(name: "X-Test", value: "yes")], body: Some([0, 255]),
     mode: browser.Mode.SameOrigin, credentials: browser.Credentials.Omit, redirect: browser.Redirect.Error,
     limit, timeout_ms: 5000)
-  let result = browser.fetch_request(request)
+  val result = browser.fetch_request(request)
   if limit == 1 { return result is Err(TooLarge) }
   result is Ok(response) && response.status == 201 && response.body == [0, 255] &&
     response.headers.contains(http.Header(name: "x-echo", value: "yes"))
 }
 
-public fn timed_out() -> Bool can browser.fetch_request {
-  let request = browser.Request(method: http.Method.Get, url: "/stall",
+public fun timed_out() -> Bool can browser.fetch_request {
+  val request = browser.Request(method: http.Method.Get, url: "/stall",
     headers: [], body: None, mode: browser.Mode.SameOrigin, credentials: browser.Credentials.Omit,
     redirect: browser.Redirect.Error, limit: 2, timeout_ms: 10)
   browser.fetch_request(request) is Err(TimedOut)
 }
 
-public fn navigate() -> Bool can browser.Navigation {
+public fun navigate() -> Bool can browser.Navigation {
   if !(browser.push("https://example.org/") is Err(Invalid)) { return false }
   if browser.push("/test") is Err(_) || browser.replace("/changed") is Err(_) { return false }
   if !(browser.current() is Ok(page) && page.pathname == "/changed") { return false }
@@ -153,36 +153,36 @@ public fn navigate() -> Bool can browser.Navigation {
   browser.next_change() is Ok(previous) && previous.pathname == "/"
 }
 
-public fn external() -> Bool can browser.connect, browser.connect_external, browser.close {
-  let url = "wss://example.org/echo"
+public fun external() -> Bool can browser.connect, browser.connect_external, browser.close {
+  val url = "wss://example.org/echo"
   if !(browser.connect(url, protocols: [], max_message_bytes: 4, timeout_ms: 5000) is Err(Invalid)) { return false }
   if !(browser.connect_external("ws://example.org/", protocols: [], max_message_bytes: 4, timeout_ms: 5000) is Err(Invalid)) { return false }
-  let Ok(socket) = browser.connect_external(url, protocols: [], max_message_bytes: 4, timeout_ms: 5000) else { return false }
+  val Ok(socket) = browser.connect_external(url, protocols: [], max_message_bytes: 4, timeout_ms: 5000) else { return false }
   browser.close(socket, code: 1000, reason: "").is_ok()
 }
 
 public opaque type Connection(socket: browser.Socket)
 
-public fn connect() -> Connection can browser.connect, panic {
+public fun connect() -> Connection can browser.connect, panic {
   Connection(browser.connect("/echo", protocols: [], max_message_bytes: 4, timeout_ms: 5000).expect("connect"))
 }
 
-public fn Connection.read(self) -> String can browser.receive, panic {
-  let Ok(Some(Text(text))) = browser.receive(self.socket) else { panic("expected text") }
-  copy text
+public fun Connection.read(self) -> String can browser.receive, panic {
+  val Ok(Some(Text(text))) = browser.receive(self.socket) else { panic("expected text") }
+  copy(text)
 }
 
-public fn Connection.send(self) -> Bool can browser.send {
+public fun Connection.send(self) -> Bool can browser.send {
   browser.send(self.socket, browser.Message.Text("large")) is Err(TooLarge) &&
     browser.send(self.socket, browser.Message.Text("hé")).is_ok()
 }
 
-public fn Connection.echo(self) -> Bool can browser.send, browser.receive {
-  let binary = browser.Message.Bytes([0, 255])
+public fun Connection.echo(self) -> Bool can browser.send, browser.receive {
+  val binary = browser.Message.Bytes([0, 255])
   browser.send(self.socket, binary).is_ok() && browser.receive(self.socket) == Ok(Some(binary))
 }
 
-public fn Connection.close(own self) -> Bool can browser.close, browser.receive {
+public fun Connection.close(move self) -> Bool can browser.close, browser.receive {
   browser.close(self.socket, code: 1000, reason: "").is_ok() && browser.receive(self.socket) is Err(Closed)
 }
 `
@@ -190,7 +190,7 @@ public fn Connection.close(own self) -> Bool can browser.close, browser.receive 
 export async function buildPlatform(compiler, directory) {
   mkdirSync(directory, { recursive: true })
   const board = readFileSync(new URL('../../examples/browser-tasks/root.strat', import.meta.url), 'utf8')
-  writeFileSync(join(directory, 'root.strat'), imports + 'use standard.http\n' + board + sync + asyncSource + features + streaming + files + subscriptions + persistence)
+  writeFileSync(join(directory, 'root.strat'), imports + 'import standard.http\n' + board + sync + asyncSource + features + streaming + files + subscriptions + persistence)
   function build(name, exports, types = []) {
     writeFileSync(join(directory, 'strat.toml'), `[package]
 name = "platform"

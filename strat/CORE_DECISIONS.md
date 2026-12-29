@@ -60,7 +60,7 @@ own expansion when required. Test two iterations containing a local,
 a capture and an indexed write. Distinct occurrences must have distinct
 points while both writes to a captured outer binding reach the same ID.
 
-The pattern in `let` enters scope only on success. The initializer and
+The pattern in `val` enters scope only on success. The initializer and
 failure block use the incoming scope. A guard sees successful bindings.
 An owning pattern may need a temporary view until the guard succeeds.
 [MIR](mir/builder.strat) allocates that view locally. A failed guard must
@@ -87,7 +87,7 @@ Give a sink its own variant of `CapabilityBody`. A `Callable` with a result,
 effects or a postcondition could then never be a sink, and a consumer needs no
 check of a flag. A call of a sink uses the existing capability callee and
 requires no capability, because no requirement in Core names a sink. A
-provider of a sink uses the existing `Provide` form with the mode `own`. The
+provider of a sink uses the existing `Provide` form with the mode `move`. The
 kind of a capability set separates sets of sinks from the sets that a `can`
 clause names.
 
@@ -170,7 +170,7 @@ A break must allow a second loop to resume from the advanced cursor.
 | `Refine` | Construction of a named refinement and the obligation of its invariants. The type checker decides variant membership from the control flow, so no conversion restricts the variants of a sum |
 | `ToView` | A view of an existing place or a materialized value |
 | `ToOwned` | Acquisition of the computed value into owned storage |
-| `RequireCopy` | An owned position reads a place without `own`. The source must stay available, so the type must be plain |
+| `RequireCopy` | An owned position reads a place without `move`. The source must stay available, so the type must be plain |
 
 Keep the last two separate until [MIR consumption](mir/builder.strat)
 can express both directly. Apply the shared type property rules for
@@ -189,7 +189,7 @@ evaluate the receiver, index and value once in that order and invoke
 the setter. Neither form needs a search for another method.
 
 For element iteration, bind a nontrivial iterable once in an enclosing
-`let`. The collection, count and element refer to the same stable place.
+`val`. The collection, count and element refer to the same stable place.
 The collection identifies the loan owner. It causes no additional
 evaluation. The count is checked before iteration. The position exists
 only while selecting an element. A short-circuit connective checks its

@@ -32,15 +32,15 @@ function provider(name, parameters, result, service) {
   const call = `${decode}(${service}(${bulk ? '\n        ' + storage + ',\n      ' : storage}))`
   const args = names.length === 1 ? names[0] : '(' + names.join(', ') + ')'
   const body = names.length ? `{
-      let ${encoded} = binary.encode(${args})
+      val ${encoded} = binary.encode(${args})
       ${call}
     }` : call
   const signature = '(' + (parameters ? 'self, ' + parameters : 'self') + ') -> ' + result
   const qualified = signature.replace(/(?<!\.)\b[A-Z]\w*/g, type => types.has(type) ? 'browser.' + type : type)
-  return `foreign nonblocking fn ${service}(${inputs}) -> Int32 from "strat_browser"
+  return `foreign nonblocking fun ${service}(${inputs}) -> Int32 from "strat_browser"
 ${requirements}  can system.foreign_io
 
-capability fn SystemBrowser.${name}${qualified}
+capability fun SystemBrowser.${name}${qualified}
   implements browser.${name}
   can system.foreign_io
 {
@@ -59,7 +59,7 @@ export function providers(imports) {
   if (prefix.length !== 2) throw new Error('Expected one SystemBrowser declaration')
   const manual = prefix[0]
   const services = new Map()
-  for (const [, name] of manual.matchAll(/^foreign nonblocking fn (web_\w+)/gm)) {
+  for (const [, name] of manual.matchAll(/^foreign nonblocking fun (web_\w+)/gm)) {
     if (!imports.delete(name)) throw new Error('Missing service ' + name)
   }
   for (const service of imports) {
@@ -69,8 +69,8 @@ export function providers(imports) {
   }
   const methods = [manual + marker]
   for (const line of api.split('\n')) {
-    if (!line.startsWith('public capability fn ')) continue
-    const [, name, parameters, result] = /^public capability fn (\w+)\((.*)\) -> (Result\[.*\])$/.exec(line)
+    if (!line.startsWith('public capability fun ')) continue
+    const [, name, parameters, result] = /^public capability fun (\w+)\((.*)\) -> (Result\[.*\])$/.exec(line)
     if (manual.includes('  implements browser.' + name + '\n')) continue
     if (!services.has(name)) throw new Error('Missing provider for ' + name)
     methods.push(provider(name, parameters, result, services.get(name)))

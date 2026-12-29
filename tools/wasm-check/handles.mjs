@@ -5,54 +5,54 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const source = `
-use standard.time
-use standard.files
-use standard.console
+import standard.time
+import standard.files
+import standard.console
 
 public opaque type App(count: Int32, label: String)
-public fn App.new(initial: Int32, label: String) -> App { App(count: initial, label: copy label) }
-public fn App.increment(mut self, delta: Int32) can panic { self.count += delta }
-public fn App.render(self) -> String { "\${self.label} \${self.count}" }
-public fn App.close(own self) -> String { own self.label }
-public fn App.merge(mut self, other: App) { self.count = other.count }
-public fn App.announce(self) can console.print_line { console.print_line(self.label) }
-public fn App.crash(self) can panic { panic("handle failure") }
-public fn App.delay(mut self) can time.sleep, panic {
-  mut self.increment(1)
+public fun App.new(initial: Int32, label: String) -> App { App(count: initial, label: copy(label)) }
+public fun App.increment(ref self, delta: Int32) can panic { self.count += delta }
+public fun App.render(self) -> String { "\${self.label} \${self.count}" }
+public fun App.close(move self) -> String { move self.label }
+public fun App.merge(ref self, other: App) { self.count = other.count }
+public fun App.announce(self) can console.print_line { console.print_line(self.label) }
+public fun App.crash(self) can panic { panic("handle failure") }
+public fun App.delay(ref self) can time.sleep, panic {
+  self.increment(1)
   time.sleep(time.Duration.milliseconds(1))
-  mut self.increment(2)
+  self.increment(2)
 }
-public fn App.move_later(own self) -> App can time.sleep {
+public fun App.move_later(move self) -> App can time.sleep {
   time.sleep(time.Duration.milliseconds(1))
-  own self
+  move self
 }
-public fn App.dispose(self) {}
-public fn App.guarded(self) requires self.count > 0 {}
-public fn replace(value: own App, text: own String, count: Int32) -> App { App(count, label: own text) }
-public fn pair(left: own App, right: own App) -> App { own left }
-public fn compare(left: App, right: App) -> Bool { left.render() == right.render() }
-public fn assign(target: mut App, first: App, second: App) { mut target.merge(first) }
-public fn swap(left: mut App, right: mut App) { mut left.merge(right) }
-public fn consume(left: own App, right: App) -> App { own left }
+public fun App.dispose(self) {}
+public fun App.guarded(self) requires self.count > 0 {}
+public fun replace(value: move App, text: move String, count: Int32) -> App { App(count, label: move text) }
+public fun pair(left: move App, right: move App) -> App { move left }
+public fun compare(left: App, right: App) -> Bool { left.render() == right.render() }
+public fun assign(target: ref App, first: App, second: App) { target.merge(first) }
+public fun swap(left: ref App, right: ref App) { left.merge(right) }
+public fun consume(left: move App, right: App) -> App { move left }
 
 public type Marker()
-public fn Marker.new() -> Marker { Marker() }
-public fn Marker.consume(own self) -> Marker { own self }
-public fn markers(first: mut Marker, second: Marker) {}
+public fun Marker.new() -> Marker { Marker() }
+public fun Marker.consume(move self) -> Marker { move self }
+public fun markers(first: ref Marker, second: Marker) {}
 
 public type Token()
-public fn Token.new() -> Token { Token() }
-public fn token(value: Token) {}
+public fun Token.new() -> Token { Token() }
+public fun token(value: Token) {}
 public type Promise()
-public fn promise() -> Promise { Promise() }
+public fun promise() -> Promise { Promise() }
 
-public fn identity(x: UInt32) -> UInt32 { x }
+public fun identity(x: UInt32) -> UInt32 { x }
 type Private()
 public type Generic[T](value: T)
 public type Borrowed(text: view String)
 public type Nested(borrow: Borrowed)
 public opaque type Reader(file: files.FileReader)
-public fn accepts_reader(reader: Reader) {}
+public fun accepts_reader(reader: Reader) {}
 `
 
 const names = ['App.new', 'App.increment', 'App.render', 'App.close', 'App.merge', 'App.announce',
@@ -219,8 +219,8 @@ async function checkEdits(file, select, compile, refuse) {
   select(['Document'], ['Document.new', 'Document.read'])
   const initial = `
 public opaque type Document(value: UInt32)
-public fn Document.new(value: UInt32) -> Document { Document(value) }
-public fn Document.read(own self) -> UInt32 { self.value }
+public fun Document.new(value: UInt32) -> Document { Document(value) }
+public fun Document.read(move self) -> UInt32 { self.value }
 `
   writeFileSync(file('root.strat'), initial)
   const first = compile('initial')
@@ -230,7 +230,7 @@ public fn Document.read(own self) -> UInt32 { self.value }
   assert.equal(before.read(), 41)
   assert.throws(() => before.read(), /Disposed/)
 
-  const changed = initial.replace('own self', 'mut self')
+  const changed = initial.replace('move self', 'ref self')
   writeFileSync(file('root.strat'), changed)
   const second = compile('updated')
   await assert.rejects(consuming.instantiate(second), /Missing export/)
@@ -249,10 +249,10 @@ public fn Document.read(own self) -> UInt32 { self.value }
   const document = rebuilt.Document.new(43)
   assert.equal(document.read(), 43)
   document.dispose()
-  writeFileSync(file('root.strat'), 'public opaque type Document(title: view String)\npublic fn identity(x: UInt32) -> UInt32 { x }')
+  writeFileSync(file('root.strat'), 'public opaque type Document(title: view String)\npublic fun identity(x: UInt32) -> UInt32 { x }')
   refuse(['Document'], ['identity'], /Storable/)
   select(['Document'], ['Document.new', 'Document.read'])
-  const final = initial.replace('own self', 'self')
+  const final = initial.replace('move self', 'self')
   writeFileSync(file('root.strat'), final)
   const fourth = compile('shared')
   await assert.rejects(borrowing.instantiate(fourth), /Missing export/)

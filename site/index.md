@@ -15,17 +15,17 @@ costs. The compiler proves all three.
 :::::: tour-stage
 ::::: {.file .file-verified file="feed.strat" status="Proven"}
 ```strat
-use standard.console
+import standard.console
 
-fn newest_first(feed: mut List[String])
+fun newest_first(feed: ref List[String])
   ensures feed.length() == old(feed.length())
   cost time O(feed.length())
   cost allocations == 0
 {
-  mut feed.reverse()
+  feed.reverse()
 }
 
-fn show_newest(feed: List[String])
+fun show_newest(feed: List[String])
   can console.print_line, panic
 {
   console.print_line(feed[0])
@@ -65,9 +65,9 @@ Proofs replace work that other languages do while your program runs.
 :::::: tour-stage
 ::::: {.file .file-verified file="mix.strat" status="Checks erased"}
 ```strat
-fn add_track(
-  mix: mut List[Float64],
-  track: own List[Float64],
+fun add_track(
+  mix: ref List[Float64],
+  track: move List[Float64],
 )
   requires track.length() == mix.length()
 {
@@ -82,7 +82,7 @@ fn add_track(
 ::: {.tour-note code="mix: mut List"}
 ### No hidden aliasing
 
-Nothing else can refer to a `mut` argument. The optimizer knows it, with no annotations or `unsafe` from you.
+Nothing else can refer to a `ref` argument. The optimizer knows it, with no annotations or `unsafe` from you.
 :::
 
 ::: {.tour-note code="track: own List"}
@@ -452,9 +452,9 @@ strat = "0.1"
 
 :::: {.file .file-verified file="hello/root.strat" status="Generated"}
 ```strat
-use standard.console
+import standard.console
 
-fn main(arguments: List[String]) -> ExitCode
+fun main(arguments: List[String]) -> ExitCode
   can console.print_line
 {
   console.print_line("Hello, world!")

@@ -172,7 +172,7 @@ fields of `List` nor the invariant of `Positive`.
 | Intrinsic storage or shared value | Intrinsic constructor and element type |
 | Vector or mask | Form and lane type, which is a number or a type parameter bounded by `Lane` |
 | Anonymous tuple | Ordered element types |
-| `view T` and `mut T` | Borrow kind and referent type |
+| `view T` and `ref T` | Borrow kind and referent type |
 | Function | Invocation multiplicity, ordered parameter types, modes, proof flags, result and effect requirements |
 
 This is a list of semantic distinctions. The [current type definition](https://github.com/skylerberg/strat/blob/f25711fc204742c456e86d99bd514e1910c374e1/strat/core/types.strat)
@@ -218,7 +218,7 @@ against its owning declaration. Changing the variant order must invalidate
 dependent selections before reuse.
 
 For example, consider a parameter `items: List[Positive]` and a call
-`let n: Int64 = first(items)` where `first` takes `List[T]` and returns
+`val n: Int64 = first(items)` where `first` takes `List[T]` and returns
 `T`. Core records the following decisions.
 
 | Site | Checked fact |
@@ -233,14 +233,14 @@ and the instantiated callee even though the final binding type is primitive.
 
 ### Borrow types and parameter modes
 
-Each parameter has a passing mode (`read`, `own` or `mut`) and a value
+Each parameter has a passing mode (`read`, `move` or `ref`) and a value
 type. Keep the mode on the parameter. Type substitution acts on the
 value type and preserves the mode. A borrow carried by a value belongs
 in its type.
 
 For example, [`List[Element].get_mut`](../standard/list.strat) takes
-`mut self` and returns `Option[mut Element]`. The receiver has mode
-`mut` and type `List[Element]`. The result contains a mutable borrow
+`ref self` and returns `Option[ref Element]`. The receiver has mode
+`ref` and type `List[Element]`. The result contains a mutable borrow
 of an element. Ownership needs the selected operation's result sources
 to connect that borrow to the receiver.
 
@@ -736,7 +736,7 @@ distinction between an omitted `views` clause and `views nothing`.
 
 An inferred function type should preserve value conditions on capabilities.
 If `divide` declares `can panic unless y != 0`, then after
-`let f = divide` the prover should be able to discharge the requirement
+`val f = divide` the prover should be able to discharge the requirement
 at `f(x, y)` by proving `y != 0`. A caller whose only guarantee is an
 explicit function type with unconditional `can panic` must allow for
 that effect.
@@ -843,7 +843,7 @@ A [qualified method call](../integration-tests/inference/modes/qualified_method_
 supplies the receiver as its first argument. When deriving the function
 type of an unbound method value, include the receiver as the first input.
 For example, [`Counter.reset`](../integration-tests/inference/methods/private_mut_self_method_is_first_class_function_value.strat)
-has type `fn(mut Counter)`. Preserve receiver references when translating
+has type `fun(ref Counter)`. Preserve receiver references when translating
 effect clauses to positions in that type.
 
 Use lexical scope for type parameters. In

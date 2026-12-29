@@ -67,8 +67,8 @@ Two parts of a prover diagnostic are missing from what `strat/prover/diagnostics
 ### Own `ensures` spans and final-`if` refutation
 
 `verify.strat` reports a function's own postcondition failure at `postcondition.origin`.
-Failures on `?` early returns and `let ... else` returns therefore point to the `ensures` clause instead of the return expression.
-For a `mut` parameter whose `ensures` fails in one branch of a final `if`, `verify_if_expr` merges the branches into an SSA phi before checking the postcondition once, so the refutation query is not valid and `"always fails when reached"` is omitted.
+Failures on `?` early returns and `val ... else` returns therefore point to the `ensures` clause instead of the return expression.
+For a `ref` parameter whose `ensures` fails in one branch of a final `if`, `verify_if_expr` merges the branches into an SSA phi before checking the postcondition once, so the refutation query is not valid and `"always fails when reached"` is omitted.
 
 - `stage0/test/prover_tests.ml:1852`, `3425`, `3430`
 
