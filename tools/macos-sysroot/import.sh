@@ -51,6 +51,8 @@ do
 done
 cp "$include/pthread/pthread.h" "$include/pthread/sched.h" "$include"
 cp "$work/xnu/bsd/sys/cdefs.h" "$include/sys/cdefs.h"
+cp "$work/Libinfo/gen.subproj/ifaddrs.h" "$include"
+cp "$work/xnu/libsyscall/mach/mach/vm_page_size.h" "$include/mach"
 
 availability=$work/sdk/usr/local/libexec/availability.pl
 source=$work/AvailabilityVersions
