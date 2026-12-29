@@ -1,22 +1,26 @@
+import standard.console
 import standard.files
 import standard.intrinsic
 import standard.map
 import standard.streams
 import standard.text
+import standard.time
 
 public capability fun run(command: Command) -> Result[Output, SystemError]
 public capability fun spawn(command: Command) -> Result[Child, SystemError]
+public capability fun spawn_terminal(command: Command, size: console.Size, mode: TerminalMode) -> Result[Session, SystemError]
 public capability fun wait_signal(signals: List[Signal]) -> Option[Signal]
 
 public capability Run = run, spawn
 
-public capability All = Run, wait_signal
+public capability All = Run, spawn_terminal, wait_signal
 
 public opaque type Command(
   program: String,
   arguments: List[String],
-  variables: List[Variable],
+  variables: List[VariableChange],
   inherits_variables: Bool,
+  group: Group,
   directory: Option[files.Path],
   input: Redirect,
   output: Redirect,
@@ -25,7 +29,19 @@ public opaque type Command(
 
 public type Variable(name: String, value: String)
 
-public type Redirect = Inherit | Capture | Discard | Pipe
+internal type VariableChange(name: String, value: Option[String])
+
+public type Group = Inherit | New | NewSession
+
+public type Redirect =
+  | Inherit
+  | Capture
+  | Discard
+  | Pipe
+  | Bytes(bytes: List[UInt8])
+  | StandardOutput
+  | File(path: files.Path)
+  | Append(path: files.Path)
 
 public opaque type Argument(text: String)
 
@@ -140,6 +156,7 @@ public fun Command.new(program: String) -> Command {
     arguments: [],
     variables: [],
     inherits_variables: true,
+    group: Group.Inherit,
     directory: None,
     input: Redirect.Inherit,
     output: Redirect.Inherit,
@@ -163,7 +180,13 @@ public fun Command.arguments(move self, arguments: List[String]) -> Command {
 
 public fun Command.variable(move self, name: String, value: String) -> Command {
   var command = move self
-  command.variables.push(Variable(name: copy(name), value: copy(value)))
+  command.variables.push(VariableChange(name: copy(name), value: Some(copy(value))))
+  command
+}
+
+public fun Command.without_variable(move self, name: String) -> Command {
+  var command = move self
+  command.variables.push(VariableChange(name: copy(name), value: None))
   command
 }
 
@@ -179,21 +202,27 @@ public fun Command.directory(move self, directory: move files.Path) -> Command {
   command
 }
 
+public fun Command.group(move self, group: Group) -> Command {
+  var command = move self
+  command.group = group
+  command
+}
+
 public fun Command.input(move self, input: Redirect) -> Command {
   var command = move self
-  command.input = input
+  command.input = copy(input)
   command
 }
 
 public fun Command.output(move self, output: Redirect) -> Command {
   var command = move self
-  command.output = output
+  command.output = copy(output)
   command
 }
 
 public fun Command.error_output(move self, error_output: Redirect) -> Command {
   var command = move self
-  command.error_output = error_output
+  command.error_output = copy(error_output)
   command
 }
 
@@ -256,7 +285,13 @@ public fun Output.text(self) -> Result[String, text.Utf8Error]
   String.from_utf8(copy(self.output))
 }
 
+public fun Output.error_text(self) -> Result[String, text.Utf8Error] {
+  String.from_utf8(copy(self.error_output))
+}
+
 public opaque type Child(
+  status: Option[ExitStatus],
+  owns_group: Bool,
   handle: streams.Handle,
   identifier: UInt32,
   input: Option[ChildInput],
@@ -291,13 +326,46 @@ public fun Child.take_error_output(ref self) -> Option[ChildOutput]
 public fun Child.wait(ref self) -> Result[ExitStatus, SystemError]
   can streams.Handles
 {
-  streams.wait(self.handle)
+  if self.status is Some(status) { return Ok(status) }
+  val _ = self.input.take()
+  val Some(status) = streams.wait(self.handle, blocking: true)? else { return Err(SystemError.InvalidData) }
+  self.status = Some(status)
+  Ok(status)
+}
+
+public fun Child.try_wait(ref self) -> Result[Option[ExitStatus], SystemError]
+  can streams.Handles
+{
+  if self.status is None { self.status = streams.wait(self.handle, blocking: false)? }
+  Ok(self.status)
+}
+
+public fun Child.wait_for(ref self, timeout: Duration) -> Result[Option[ExitStatus], SystemError]
+  can streams.Handles, time.Clock, run_forever
+{
+  if timeout.is_negative() { return Err(SystemError.InvalidInput) }
+  val deadline = time.monotonic().checked_add(timeout).ok_or(SystemError.InvalidInput)?
+  while true {
+    if self.try_wait()? is Some(status) { return Ok(Some(status)) }
+    val remaining = deadline.checked_subtract(time.monotonic()).ok_or(SystemError.InvalidData)?
+    if remaining.total_nanoseconds() <= 0 { return Ok(None) }
+    time.sleep(if remaining.total_nanoseconds() < 5000000 { remaining } else { Duration.milliseconds(5) })
+  }
 }
 
 public fun Child.signal(ref self, signal: Signal) -> Result[Unit, SystemError]
   can streams.Handles
 {
-  streams.signal(self.handle, signal: signal)
+  if self.status is Some(_) { return Err(SystemError.Closed) }
+  streams.signal(self.handle, signal: signal, group: false)
+}
+
+public fun Child.signal_group(ref self, signal: Signal) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  if self.status is Some(_) { return Err(SystemError.Closed) }
+  if !self.owns_group { return Err(SystemError.InvalidInput) }
+  streams.signal(self.handle, signal: signal, group: true)
 }
 
 public opaque type ChildInput(handle: streams.Handle)
@@ -317,16 +385,7 @@ public fun ChildInput.flush(ref self) -> Result[Unit, SystemError]
 public fun ChildInput.write_all(ref self, bytes: List[UInt8]) -> Result[Unit, SystemError]
   can streams.Handles
 {
-  var writer = streams.Writer.new(fun(action) modifies self {
-    match action {
-      Write(chunk) => self.write(chunk)
-      Flush => match self.flush() {
-        Ok(_) => Ok(0)
-        Err(error) => Err(error)
-      }
-    }
-  })
-  writer.write_all(bytes)
+  streams.write_fully(bytes, fun(part) modifies self { self.write(part) }, SystemError.InvalidData, SystemError.NothingWritten)
 }
 
 public fun ChildInput.write_text(ref self, text: String) -> Result[Unit, SystemError]
@@ -354,6 +413,72 @@ public fun ChildOutput.read_to_end(ref self, buffer: ref List[UInt8]) -> Result[
 {
   var reader = streams.Reader.new(fun(buf, limit) modifies self { self.read(ref buf, limit) })
   reader.read_to_end(ref buffer)
+}
+
+public fun ChildOutput.close(move self) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  streams.close(move self.handle)
+}
+
+public type TerminalMode = Cooked | NoEcho | Raw
+
+public type Session(child: Child, terminal: PseudoTerminal)
+
+public opaque type PseudoTerminal(handle: streams.Handle)
+
+public fun PseudoTerminal.read(self, buffer: ref List[UInt8], limit: UInt64) -> Result[UInt64, SystemError]
+  can streams.Handles
+{
+  streams.read(self.handle, buffer: ref buffer, limit: limit)
+}
+
+public fun PseudoTerminal.write(self, bytes: List[UInt8]) -> Result[UInt64, SystemError]
+  can streams.Handles
+{
+  streams.write(self.handle, bytes: bytes)
+}
+
+public fun PseudoTerminal.write_all(self, bytes: List[UInt8]) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  streams.write_fully(bytes, fun(part) { self.write(part) }, SystemError.InvalidData, SystemError.NothingWritten)
+}
+
+public fun PseudoTerminal.write_text(self, text: String) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  self.write_all(text.bytes())
+}
+
+public fun PseudoTerminal.size(self) -> Result[console.Size, SystemError]
+  can streams.Handles
+{
+  streams.terminal_size(self.handle)
+}
+
+public fun PseudoTerminal.resize(self, size: console.Size) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  streams.configure_terminal(self.handle, option: streams.TerminalOption.Size(size))
+}
+
+public fun PseudoTerminal.set_echo(self, enabled: Bool) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  streams.configure_terminal(self.handle, option: streams.TerminalOption.Echo(enabled))
+}
+
+public fun PseudoTerminal.set_raw_mode(self, enabled: Bool) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  streams.set_raw_mode(self.handle, enabled: enabled)
+}
+
+public fun PseudoTerminal.close(move self) -> Result[Unit, SystemError]
+  can streams.Handles
+{
+  streams.close(move self.handle)
 }
 
 public type ShellWordsError = UnclosedSingleQuote | UnclosedDoubleQuote

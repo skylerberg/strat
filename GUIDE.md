@@ -1323,6 +1323,9 @@ always in scope; import the module of any other capability as for a function.
 | `time.Read`, `time.sleep` | Wall/monotonic time, sleeping | `time.FixedClock`, `time.ManualClock` |
 | `random.next` | OS randomness | `random.SeededRandom` |
 | `environment.Read` | Env vars, cwd, platform | `environment.FixedEnvironment` |
+| `environment.Telemetry` | Host and process resources | None |
+| `files.Volumes` | Mounts and volume capacity | None |
+| `processes.spawn_terminal` | Interactive processes | None |
 | `processes.Run`, `processes.wait_signal` | Subprocesses, OS signals | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks | `tasks.SeededTasks` |
 | `main_thread.Hold` | Pinning a task to the main thread | `tasks.SeededTasks` |
@@ -1408,6 +1411,57 @@ test "file handle" can panic, run_forever {
   assert counted == Ok(2)
 }
 ```
+
+### Processes and terminals
+
+`processes.Command.new(program)` passes each argument literally. The parent’s
+search path selects the executable. Use an absolute path to select a specific
+binary. The child inherits the environment by default. The last `variable`
+or `without_variable` for a name wins.
+
+`processes.run` waits for exit and returns an `Output`. Use `Redirect.Bytes`
+for stdin and `Redirect.Capture` for stdout or stderr. The runtime writes
+stdin while draining both output pipes. It closes stdin after the last byte
+and accepts an early close by the child. Capture buffers the entire stream.
+`Redirect.StandardOutput` sends stderr to the final stdout destination.
+`Redirect.File` reads stdin or truncates an output file. `Redirect.Append`
+appends output. Relative paths resolve in the child’s working directory.
+
+Use `processes.spawn` with `Redirect.Pipe` for streaming. Take each pipe
+once and drain stdout and stderr concurrently. Close the input after writing.
+`Child.wait` closes any input still held by the child handle. `try_wait`
+and `wait_for` leave the pipes open and return `Ok(None)` while the child
+runs. A timeout leaves the child running. Always reap a spawned child.
+Repeated waits return the same status. Signaling a reaped child returns
+`Closed`. Use `Group.New` or `Group.NewSession` to direct `signal_group`
+to a process group created for the child.
+
+`processes.spawn_terminal` creates a session with a controlling terminal.
+Leave all three redirects at `Inherit`. The terminal carries stdin and the
+combined output. Choose `TerminalMode.Cooked` for line editing, `NoEcho`
+for line editing without echo, or `Raw` for binary protocols. Supply positive
+columns and rows in `console.Size`. The controller supports concurrent reads
+and writes, echo and raw mode changes, size queries, and resizing. A read
+appends up to its limit and returns zero at EOF. Close the controller to
+hang up and wait on the session’s child to collect its exit status.
+
+### Host and filesystem telemetry
+
+On Linux and macOS, `files.mounts()` lists the source, mount point,
+filesystem type and read-only flag of each mount. Query `files.volume(path)`
+for the filesystem containing an existing path. Free space includes reserved
+blocks. Available space excludes blocks reserved for privileged callers.
+Both counts are bytes. File counts refer to filesystem nodes.
+
+`environment.kernel()` and `identity()` report kernel and process identity.
+`memory()` reports physical memory, swap and page size in bytes. Linux also
+reports its estimate of available memory when present in procfs.
+`uptime()` includes suspend time. `load_average()` reports one, five and
+fifteen minute averages. `usage()` reports cumulative CPU time, peak resident
+bytes, faults, block operations and context switches for the calling process.
+`limit(resource)` reports soft and hard limits. `None` denotes infinity.
+The resource types live in `standard.system`. These capabilities return
+`Unsupported` on WebAssembly.
 
 ### Custom and narrowing capabilities
 
