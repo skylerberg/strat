@@ -1318,7 +1318,8 @@ always in scope; import the module of any other capability as for a function.
 |---|---|---|
 | `console.Write`, `console.Read`, `console.terminal` | Standard output and error, input, terminal | `console.CapturedConsole` |
 | `files.Read`, `files.Write` | Reading and listing, writing files | `files.MemoryFiles` |
-| `streams.Handles` | Using open OS handles | `files.MemoryFiles` (for files) |
+| `streams.Transfer`, `streams.Children` | Byte I/O and close, child control | `simulation.World` |
+| `streams.Handles` | All open handle operations | `files.MemoryFiles` (for files) |
 | `network.Client`, `network.Server` | Outgoing/incoming network | `simulation.World` |
 | `time.Read`, `time.sleep` | Wall/monotonic time, sleeping | `time.FixedClock`, `time.ManualClock` |
 | `random.next` | OS randomness | `random.SeededRandom` |
@@ -1326,17 +1327,23 @@ always in scope; import the module of any other capability as for a function.
 | `system.Telemetry` | Host counters and OS information | `system.Snapshot` |
 | `files.Volumes` | Mounts, volume capacity, quotas and devices | `files.MemoryFiles` with a `files.VolumeTable` |
 | `network.interfaces` | Interface addresses, flags and byte counters | `network.FixedInterfaces` or `simulation.World` |
-| `processes.Run`, `processes.pipeline`, `processes.spawn_with` | Subprocesses and child settings | `simulation.World` |
+| `processes.Run`, `processes.pipeline`, `processes.configure_child` | Subprocesses and child settings | `simulation.World` |
 | `processes.Inspect`, `processes.send_signal`, `processes.wait_signal` | Process inspection and signals | `simulation.World` |
 | `processes.limit`, `processes.set_limit` | Current process resource limits | `simulation.World` |
 | `terminals.open`, `terminals.spawn` | Terminal pairs and interactive processes | `simulation.World` |
+| `terminals.Query`, `terminals.Configure` | Terminal queries, attribute and device controls | `simulation.World` |
 | `tasks.Run` | `concurrent` tasks | `tasks.SeededTasks` |
 | `main_thread.Hold` | Pinning a task to the main thread | `tasks.SeededTasks` |
 | `panic` | Crashing the process | None (uncatchable) |
 | `run_forever` | Unproven termination | None |
 
-`time.Clock` combines `time.Read` and `time.sleep`; `console.All`, `files.All`,
-`network.All`, and `processes.All` hold every capability of their module.
+`time.Clock` combines `time.Read` and `time.sleep`. `files.All` combines
+`files.Read` and `files.Write`. `network.All` combines `network.Client` and
+`network.Server`. `processes.All` combines `processes.Run` and
+`processes.wait_signal`. Grant volume queries, interface enumeration,
+process inspection, replacement, configuration and signaling by PID
+separately. Prefer individual capabilities where possible. For example,
+`processes.arguments` can expose secrets in other programs’ command lines.
 `simulation.World` deterministically simulates files, networking, processes,
 and clocks from a seed.
 
@@ -1447,7 +1454,10 @@ pipe can prevent the child from exiting. `try_wait` and `wait_for` keep the
 pipes open and return `Ok(None)` while the child runs. Repeated waits return
 the same status. After reaping, `Child.usage` returns the exit accounting
 when available. `next_event` also reports stop and continue transitions.
-`suspend` and `resume` send the corresponding platform signals.
+Use `Child.signal` with `Signal.Stop`, `Signal.TerminalStop` or
+`Signal.Continue` for job control. `streams.Children` covers these
+operations. Timed waits also use `tasks.Run` and `time.sleep` to race a
+blocking wait against a timer. Child pipe I/O uses `streams.Transfer`.
 
 Every successful spawn needs a wait or cleanup. `with_child` runs a callback
 and calls `finish` when it returns, including when the callback returns an
@@ -1470,13 +1480,19 @@ the caller. `None` denotes infinity. `set_limit` changes the calling process
 and requires a separate grant. Lowering a hard limit can be irreversible
 for an unprivileged process.
 
-To configure only the child, pass a `processes.Settings` to `spawn_with`.
-Its builders select limits, nice value, Linux CPU affinity, file creation
-mask, credentials with supplementary groups, and open files to inherit at
-descriptors 3 and above. The parent receives setup and execution errors.
+`processes.configure_child(move command, move settings)` attaches
+`processes.Settings` to a command. Use the resulting command with
+`run`, `run_with_input`, `run_for`, `spawn`, `with_child`, `pipeline` or
+`terminals.spawn`. Settings select resource limits, nice value, Linux CPU
+affinity, file creation mask, credentials with supplementary groups, and
+open files to inherit at descriptors 3 and above. The child sets up file
+descriptors before applying resource limits. The parent receives setup and
+execution errors. Configured commands resolve relative search path entries
+in the child’s working directory.
+
 `processes.replace` replaces the calling process and returns only on error.
-It accepts arguments and environment changes and requires inherited
-streams, group and working directory.
+It accepts arguments and environment changes. It requires inherited
+streams, group and working directory and rejects child settings.
 
 ### Terminals
 
@@ -1488,12 +1504,15 @@ echo, or `Raw` for binary protocols. Supply positive columns and rows in
 `terminals.Size`.
 
 The controller, slave and `console.terminal()` share `terminals.Terminal`.
-Use `attributes` and `restore` to preserve the original settings across
-changes to raw mode, echo or control characters. `set_raw_mode(false)`
-selects cooked defaults. `resize` changes the window size. A controlling
-terminal also supports foreground process groups and line disciplines.
-Use `drain` to wait for output transmission, `flush` to discard queued
-bytes and `send_break` for a terminal break.
+`terminals.Query` covers attribute snapshots, control characters, queue
+lengths, readiness and foreground group queries. `terminals.Configure`
+includes queries and permits changes. `enter_raw_mode()` returns the
+previous attributes. Pass them to `restore` on exit. Use `attributes` to
+save the settings before changing echo or individual control characters.
+`resize` changes the window size. A controlling terminal also supports
+foreground process groups and platform-specific line discipline numbers.
+Use `drain` to wait for transmission, `flush` to discard queued bytes and
+`send_break` for a terminal break on devices that support it.
 
 A read appends up to its limit. With a positive limit, `try_read` on a
 terminal or child pipe returns `Ok(None)` when no bytes are ready and
@@ -1506,18 +1525,22 @@ than requested. Close the controller to hang up and wait on the child.
 `system.kernel()` and `system.release()` identify the kernel and OS.
 `system.uptime()` includes suspend time. `boot_time()` subtracts uptime
 from the wall clock. `load_average()` returns one, five and fifteen minute
-averages. `processors()` reports physical core count when available and
-cumulative ticks per logical processor. Compare successive samples to
-measure utilization. Topology IDs are optional.
+averages. Compare successive samples of `processors()` to measure
+utilization from cumulative ticks per logical processor. Query `topology()`
+separately for physical core count and package and core IDs where available.
 
 `system.memory()` reports physical memory, swap and page size in bytes.
 Optional fields distinguish counters the OS publishes. Linux exposes its
 estimate of available memory, locked pages and reclaimable slab. macOS
-reports wired, compressed and purgeable pages. `pressure()` returns Linux
-stall counters or the macOS pressure level. `control_group()` reads the
-calling process’s cgroup v2 counters and limits from the unified hierarchy
-at `/sys/fs/cgroup`. A missing controller or a nonstandard mount can make
-this query unavailable. CPU affinity and cgroup queries are Linux-specific.
+reports wired, compressed and purgeable pages. `pressure()` reports the
+macOS pressure level. `memory_stalls()` reports cumulative partial and
+full stall durations on Linux. Process CPU times also use `Duration`.
+
+On Linux, `control_group()` locates the calling process’s cgroup v2 mount
+through procfs. Absent controller files yield `None` for individual metrics.
+`MemoryLimit.Unlimited` represents a present controller with no limit.
+A CPU limit reports a period and an optional quota, both durations.
+Processor ranges have inclusive endpoints. CPU affinity is Linux-specific.
 
 `files.mounts()` lists mount sources, directories, filesystem types and
 options. Linux supplies its mount option list. macOS supplies the common
@@ -1525,8 +1548,9 @@ read-only, execution, set-ID, device and synchronous flags.
 `files.volume(path)` reports the filesystem ID, allocation size, capacity
 and file counts for an existing path. Free bytes include reserved blocks.
 Available bytes exclude blocks reserved for privileged callers.
-`files.quota` takes a device path on Linux or a filesystem path on macOS
-and a user or group. `files.devices()` reports Linux block device counters
+Pass a mount from `files.mounts()` and a user or group to `files.quota`.
+The library selects the mount source or directory for the host OS.
+`files.devices()` reports Linux block device counters
 from procfs. `network.interfaces()` returns addresses, link flags and
 traffic counters. Counters can wrap or reset when a device restarts.
 
