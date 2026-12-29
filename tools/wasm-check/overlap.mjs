@@ -19,7 +19,7 @@ public fn Box.new(value: UInt32) -> Box { Box(value) }
 public fn Box.read(self) -> UInt32 { self.value }
 public fn Box.set(mut self, value: UInt32) { self.value = value }
 public fn Box.update(mut self, id: UInt32) can system.foreign_io { self.value = pause(id) }
-public fn Box.move(own self, id: UInt32) -> Box can system.foreign_io {
+public fn Box.consume(own self, id: UInt32) -> Box can system.foreign_io {
   let _ = pause(id)
   own self
 }
@@ -53,7 +53,7 @@ public fn timer() can time.sleep { time.sleep(time.Duration.seconds(60)) }
 public fn cancelled() -> Bool can tasks.Run { tasks.is_cancelled() }
 `
 
-export const exportsList = ['Box.new', 'Box.read', 'Box.set', 'Box.update', 'Box.move',
+export const exportsList = ['Box.new', 'Box.read', 'Box.set', 'Box.update', 'Box.consume',
   'inspect', 'transfer', 'text', 'bytes', 'crash', 'repeat', 'group', 'timer']
 
 export function buildOverlap(compiler, directory, name, exports, ...flags) {

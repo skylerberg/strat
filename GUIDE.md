@@ -570,8 +570,8 @@ fn Message.at_origin(self: Self.Move) -> Bool {
   self.x == 0 && self.y == 0
 }
 
-fn coordinate(move: Message.Move) -> Int64 {
-  move.x
+fn coordinate(message: Message.Move) -> Int64 {
+  message.x
 }
 
 fn read_x(message: Message.Move | Message.Stop) -> Int64 {
