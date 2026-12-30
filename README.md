@@ -14,7 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 against the release's `SHA256SUMS`, and installs the compiler as
 `~/.strat/bin/strat` and its standard library under
 `~/.strat/share/strat/standard`. Releases are built for Linux on x86-64,
-with glibc 2.34 or later, and macOS on ARM64. Put `~/.strat/bin` on `PATH`.
+with glibc 2.34 or later, macOS on ARM64, and Windows on x86-64. Put
+`~/.strat/bin` on `PATH`.
 
 | Option | Default |
 |---|---|
@@ -39,6 +40,36 @@ Packages that supply C code or bind C headers need `clang` or `cc` on `PATH`,
 or the compiler named by `STRAT_CC`. Building Strat from source also needs a
 C compiler. The compiler proves programs with Z3
 5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
+
+## Windows x86-64
+
+Run the PowerShell installer from a checkout. The installer verifies the
+archive against the release's `SHA256SUMS` before replacing the compiler
+and standard library.
+
+```powershell
+.\install.ps1
+$env:Path = "$HOME\.strat\bin;$env:Path"
+strat build hello.strat
+.\hello.exe
+```
+
+Use `-Version TAG` to select a release and `-Prefix DIRECTORY` to change
+the installation directory. The default is `STRAT_HOME` or
+`$HOME\.strat`. A release must contain the `windows-x86_64` archive.
+Install [Z3 5.3.3](https://github.com/Z3Prover/z3/releases/tag/z3-5.3.3)
+and put its `bin` directory on `PATH` for proofs.
+
+The Windows compiler emits PE32+ executables. The standard library uses
+the system's `winsqlite3.dll`. To compile C companions or rebuild the
+compiler, set `STRAT_CC` to the full path of
+`x86_64-w64-mingw32-clang.exe` from the x86-64 UCRT distribution of
+[LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases).
+
+To cross-compile from Linux or macOS, use `strat build --target windows-x86_64`.
+For packages with C code, run the build under `tools/release/windows.sh`
+from the repository root. The script downloads the pinned LLVM-MinGW
+toolchain, SQLite header and Windows import library into `_build`.
 
 ## Running WebAssembly
 
@@ -672,9 +703,12 @@ git tag v0.0.98 origin/main
 git push origin v0.0.98
 ```
 
-The Release workflow builds the `linux-x86_64` and `macos-arm64` archives on
-Linux and publishes the release. It builds both compilers with the latest
-release, and it compiles C for macOS with the headers of `tools/macos-sysroot`.
+The Release workflow builds the `linux-x86_64`, `macos-arm64` and
+`windows-x86_64` archives on Linux. The latest release builds the Linux
+and macOS compilers. The Linux compiler builds the Windows compiler.
+The macOS build uses the headers of `tools/macos-sysroot`. The Windows
+build uses `tools/release/windows.sh`. A Windows job installs the archive
+and runs the smoketest before publication.
 Each archive holds the prebuilt standard library database and a native archive
 for its target. The native archive contains machine code and imports resolved
 against the target libraries. A job on macOS runs the smoketest with the

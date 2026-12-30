@@ -6,7 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #define COLUMNS 32
 #define INPUT_TYPE "strat_query_input"
@@ -268,22 +274,52 @@ int32_t step_input(sqlite3_stmt *statement, query_input *input, strat_uint8_list
 }
 
 int32_t open_log(const char *path) {
+#ifdef _WIN32
+  int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+  if (!length) return -1;
+  wchar_t *name = malloc(length * sizeof *name);
+  if (!name) return -1;
+  int descriptor = -1;
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, name, length))
+    descriptor = _wopen(name, _O_WRONLY | _O_CREAT | _O_APPEND | _O_NOINHERIT | _O_BINARY, _S_IREAD | _S_IWRITE);
+  free(name);
+#else
   int descriptor;
   do descriptor = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
   while (descriptor < 0 && errno == EINTR);
+#endif
   return descriptor;
 }
 
+void close_log(int32_t log) {
+#ifdef _WIN32
+  _close(log);
+#else
+  close(log);
+#endif
+}
+
 int64_t write_log_chunk(int32_t log, strat_uint8_list bytes) {
+#ifdef _WIN32
+  return _write(log, bytes.data, bytes.length > INT_MAX ? INT_MAX : (unsigned int)bytes.length);
+#else
   ssize_t count;
   do count = write(log, bytes.data, bytes.length); while (count < 0 && errno == EINTR);
   return count;
+#endif
 }
 
 bool read_log_clock(int64_t *seconds, int64_t *nanoseconds) {
+#ifdef _WIN32
+  LARGE_INTEGER counter, frequency;
+  if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&counter)) return false;
+  *seconds = counter.QuadPart / frequency.QuadPart;
+  *nanoseconds = counter.QuadPart % frequency.QuadPart * 1000000000 / frequency.QuadPart;
+#else
   struct timespec now;
   if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
   *seconds = now.tv_sec;
   *nanoseconds = now.tv_nsec;
+#endif
   return true;
 }

@@ -12,6 +12,8 @@ import standard.system.memory
 import standard.system.processes
 import standard.system.statuses
 import standard.system.threads
+import standard.system.windows
+import standard.system.windows_processes
 import standard.writing
 
 foreign nonblocking fun count_tests() -> UInt32 = "strat_runtime_test_count"
@@ -25,7 +27,7 @@ foreign nonblocking fun find_test_group(index: UInt32) -> UInt32 = "strat_runtim
 foreign nonblocking fun test_name(index: UInt32) -> UInt64 = "strat_runtime_test_name"
   requires index < count_tests()
 
-foreign nonblocking fun count_live_blocks() -> UInt64 = "strat_runtime_live_blocks"
+internal foreign nonblocking fun count_live_blocks() -> UInt64 = "strat_runtime_live_blocks"
   can system.foreign_io
 
 foreign nonblocking fun report_tests_to(descriptor: Int32) = "strat_runtime_report_tests_to"
@@ -73,7 +75,7 @@ foreign nonblocking fun end_process(code: Int32) = "_exit" from "libc"
 fun redirect_output(descriptor: Int32) -> Bool
   can system.foreign_io
 {
-  val outputs = calls.standard_descriptors.here()
+  val outputs = calls.standard_descriptors
   duplicate_to(descriptor, outputs.stdout_fileno) is Ok(_) && duplicate_to(descriptor, outputs.stderr_fileno) is Ok(_)
 }
 
@@ -101,7 +103,7 @@ fun fill_standard_descriptors() -> Bool
 {
   while true {
     val Ok(descriptor) = open_null(calls.open_numbers.here().o_rdwr) else { return false }
-    if descriptor > calls.standard_descriptors.here().stderr_fileno {
+    if descriptor > calls.standard_descriptors.stderr_fileno {
       return calls.close(intrinsic.descriptor_from_number(descriptor)) is Ok(_)
     }
   }
@@ -111,7 +113,7 @@ fun discard_input() -> Bool
   can system.foreign_io
 {
   val Ok(empty) = open_null(calls.open_numbers.here().o_rdonly) else { return false }
-  val input = calls.standard_descriptors.here().stdin_fileno
+  val input = calls.standard_descriptors.stdin_fileno
   if empty == input { return true }
   val redirected = duplicate_to(empty, input) is Ok(_)
   close_end(empty)
@@ -171,7 +173,7 @@ type Phase =
   | Ending
 
 internal type Worker(
-  process: Int32,
+  process: Option[processes.Process],
   commands: Int32,
   reports: Int32,
   output: Int32,
@@ -192,7 +194,7 @@ val leave_group_command: UInt32 = 4294967295
 
 fun no_worker() -> Worker {
   Worker(
-    process: -1,
+    process: None,
     commands: -1,
     reports: -1,
     output: -1,
@@ -282,7 +284,7 @@ fun read_command_word(commands: Int32) -> Option[UInt32]
       val word = test_command()
       if word == leave_group_command { None } else { Some(word) }
     }
-    Wasi | LinuxX8664 | LinuxArm64 | Macos => read_descriptor_command(commands)
+    Wasi | LinuxX8664 | LinuxArm64 | Macos | WindowsX8664 => read_descriptor_command(commands)
   }
 }
 
@@ -395,7 +397,10 @@ fun run_group(group: UInt32, commands: Int32, reports: Int32)
 fun leave_process(code: Int32) -> Never
   can system.foreign_io
 {
-  end_process(code)
+  match intrinsic.target() {
+    WindowsX8664 => windows_processes.exit(code)
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => end_process(code)
+  }
   intrinsic.out_of_memory("a worker of the test runner did not exit")
 }
 
@@ -416,7 +421,7 @@ fun work(commands: Int32, reports: Int32)
     val Some(word) = read_command_word(commands) else { return }
     match intrinsic.target() {
       Wasi | Browser => run_command(word, commands, reports)
-      LinuxX8664 | LinuxArm64 | Macos => {
+      LinuxX8664 | LinuxArm64 | Macos | WindowsX8664 => {
         val before = count_live_blocks()
         intrinsic.run_root(work: fun(_) { run_command(word, commands, reports) }, item: 0)
         val after = count_live_blocks()
@@ -430,7 +435,9 @@ fun work(commands: Int32, reports: Int32)
   }
 }
 
-fun start(workers: ref List[Worker], index: UInt64, life: (Int32, Int32))
+type Coordinator = Posix(reader: Int32, writer: Int32) | Windows
+
+fun start(workers: ref List[Worker], index: UInt64, life: Coordinator)
   requires index < workers.length()
   ensures workers.length() == old(workers.length())
   can run_forever, system.foreign_io
@@ -438,40 +445,50 @@ fun start(workers: ref List[Worker], index: UInt64, life: (Int32, Int32))
   val (command_read, command_write) = open_pipe()
   val (report_read, report_write) = open_pipe()
   val (output_read, output_write) = open_pipe()
-  val (reader, writer) = life
-  val process = fork_worker(reader, writer)
-  if process < 0 {
-    intrinsic.out_of_memory("the system started no worker for the test runner")
-  }
-  if process == 0 {
-    for other in 0..workers.length() {
-      val others_process = workers[other].process
-      if other != index && others_process > 0 {
-        val others_commands = workers[other].commands
-        val others_reports = workers[other].reports
-        val others_output = workers[other].output
-        close_end(others_commands)
-        close_end(others_reports)
-        close_end(others_output)
+  val process: processes.Process = match intrinsic.target() {
+    WindowsX8664 => {
+      val Ok(worker) = windows_processes.worker(command_read, report_write, output_write) else {
+        intrinsic.out_of_memory("cannot launch a test worker")
       }
+      move worker
     }
-    close_end(command_write)
-    close_end(report_read)
-    close_end(output_read)
-    if !redirect_output(output_write) {
-      intrinsic.out_of_memory("the test runner cannot give a worker its output pipe")
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {
+      val Posix(reader, writer) = life else { intrinsic.out_of_memory("missing test coordinator pipe") }
+      val process = fork_worker(reader, writer)
+      if process < 0 {
+        intrinsic.out_of_memory("the system started no worker for the test runner")
+      }
+      if process == 0 {
+        for other in 0..workers.length() {
+          if other != index && workers[other].process is Some(_) {
+            val others_commands = workers[other].commands
+            val others_reports = workers[other].reports
+            val others_output = workers[other].output
+            close_end(others_commands)
+            close_end(others_reports)
+            close_end(others_output)
+          }
+        }
+        close_end(command_write)
+        close_end(report_read)
+        close_end(output_read)
+        if !redirect_output(output_write) {
+          intrinsic.out_of_memory("the test runner cannot give a worker its output pipe")
+        }
+        close_end(output_write)
+        report_tests_to(report_write)
+        work(command_read, reports: report_write)
+        leave_process(0)
+      }
+      val _ = calls.without_blocking(output_read)
+      processes.Process.Posix(process)
     }
-    close_end(output_write)
-    report_tests_to(report_write)
-    work(command_read, reports: report_write)
-    leave_process(0)
   }
   close_end(command_read)
   close_end(report_write)
   close_end(output_write)
-  val _ = calls.without_blocking(output_read)
   workers[index] = Worker(
-    process: process,
+    process: Some(move process),
     commands: command_write,
     reports: report_read,
     output: output_read,
@@ -525,7 +542,7 @@ fun Worker.begin(ref self, selected: SelectedTest)
   val _ = calls.write_fully(self.commands, bytes: command)
   var started_record: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
   add_low_bytes_first(ref started_record, number: selected.number)
-  write_record(calls.standard_descriptors.here().stdout_fileno, kind: 0, content: started_record)
+  write_record(calls.standard_descriptors.stdout_fileno, kind: 0, content: started_record)
 }
 
 fun report_end(
@@ -546,7 +563,7 @@ fun report_end(
   add_counted(ref ended, content: message)
   add_counted(ref ended, content: echoed)
   add_counted(ref ended, content: printed)
-  write_record(calls.standard_descriptors.here().stdout_fileno, kind: 1, content: ended)
+  write_record(calls.standard_descriptors.stdout_fileno, kind: 1, content: ended)
 }
 
 fun Worker.ended(ref self, failed: ref Bool, outcome: UInt8, message: intrinsic.Storage[UInt8])
@@ -600,6 +617,10 @@ fun read_output(output: ref Int32, printed: ref intrinsic.Storage[UInt8]) -> Boo
 {
   if output < 0 {
     return false
+  }
+  match intrinsic.target() {
+    WindowsX8664 => if windows.available(output) == Ok(0) { return false }
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {}
   }
   match calls.read_onto_end(output, buffer: ref printed, count: 65536, mode: calls.ReadMode.Available) {
     Ok(read) => {
@@ -658,13 +679,28 @@ fun Worker.take_records(ref self, failed: ref Bool)
   self.discard_consumed(consumed)
 }
 
+fun wait_for_worker(process: move Option[processes.Process]) -> Result[calls.ProcessEnd, Int32]
+  can system.foreign_io, run_forever
+{
+  match intrinsic.target() {
+    WindowsX8664 => {
+      val Some(Windows(handle, ..)) = process else { return Err(errors.windows.ebadf) }
+      windows_processes.reap(intrinsic.windows_handle_number(handle).to_unsigned_bits())
+    }
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {
+      val Some(Posix(identifier)) = process else { return Err(errors.numbers().ebadf) }
+      end_group(identifier)
+      calls.wait_for(identifier)
+    }
+  }
+}
+
 fun Worker.bury(ref self, failed: ref Bool, outcome: UInt8)
   can run_forever, system.foreign_io
 {
   close_end(self.commands)
   close_end(self.reports)
-  end_group(self.process)
-  val end = calls.wait_for(self.process)
+  val end = wait_for_worker(self.process.take())
   if self.is_reporting() {
     var why: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
     if outcome == 5 {
@@ -679,7 +715,6 @@ fun Worker.bury(ref self, failed: ref Bool, outcome: UInt8)
     self.ended(ref failed, outcome: outcome, message: why)
   }
   close_output(ref self.output)
-  self.process = -1
 }
 
 fun Worker.read_reports(ref self, failed: ref Bool) -> Bool
@@ -719,11 +754,9 @@ fun Worker.leave(ref self, failed: ref Bool)
   close_end(self.commands)
   close_end(self.reports)
   close_output(ref self.output)
-  end_group(self.process)
-  if !(calls.wait_for(self.process) is Ok(end) && end.code == 0 && end.ending_signal == 0) {
+  if !(wait_for_worker(self.process.take()) is Ok(end) && end.code == 0 && end.ending_signal == 0) {
     failed = true
   }
-  self.process = -1
 }
 
 fun any_running(workers: List[Worker]) -> Bool {
@@ -820,13 +853,13 @@ fun list_tests(selected: List[SelectedTest], separator: String) -> ExitCode
     growth.append_copies(ref names, source: name)
     growth.append_copies(ref names, source: separator.storage)
   }
-  match calls.write_fully(calls.standard_descriptors.here().stdout_fileno, bytes: names) {
+  match calls.write_fully(calls.standard_descriptors.stdout_fileno, bytes: names) {
     Ok(_) => ExitCode.success
     Err(_) => ExitCode.failure
   }
 }
 
-fun hand_out(workers: ref List[Worker], life: (Int32, Int32), order: List[SelectedTest], next: UInt64, failed: ref Bool) -> UInt64
+fun hand_out(workers: ref List[Worker], life: Coordinator, order: List[SelectedTest], next: UInt64, failed: ref Bool) -> UInt64
   ensures workers.length() == old(workers.length())
   can run_forever, system.foreign_io
 {
@@ -836,7 +869,7 @@ fun hand_out(workers: ref List[Worker], life: (Int32, Int32), order: List[Select
   for index in 0..width
     invariant workers.length() == width
   {
-    val gone = workers[index].process < 0
+    val gone = workers[index].process is None
     if gone && handed < tests {
       start(ref workers, index: index, life)
     }
@@ -847,7 +880,7 @@ fun hand_out(workers: ref List[Worker], life: (Int32, Int32), order: List[Select
         workers[index].leave_group(spent)
       }
     }
-    val free = workers[index].process >= 0 && workers[index].phase is Idle
+    val free = workers[index].process is Some(_) && workers[index].phase is Idle
     if free && handed < tests {
       workers[index].begin(order[handed])
       handed += 1
@@ -861,7 +894,7 @@ fun poll_requests(workers: List[Worker], report: Int32) -> List[UInt64]
 {
   var requests: List[UInt64] = []
   for worker in workers {
-    requests.push(calls.request_input(if worker.process >= 0 { worker.reports } else { -1 }))
+    requests.push(calls.request_input(if worker.process is Some(_) { worker.reports } else { -1 }))
     requests.push(calls.request_input(worker.output))
   }
   requests.push(calls.request_hangup(report))
@@ -874,9 +907,8 @@ fun milliseconds_until_a_limit(workers: List[Worker], longest_microseconds: UInt
   val now = microseconds()
   var soonest: Int32 = -1
   for index in 0..workers.length() {
-    val process = workers[index].process
     val running = workers[index].is_reporting()
-    if process >= 0 && running {
+    if workers[index].process is Some(_) && running {
       val left = workers[index].milliseconds_left(now, longest_microseconds: longest_microseconds)
       if soonest < 0 || left < soonest {
         soonest = left
@@ -900,8 +932,7 @@ fun read_what_came(
   for index in 0..width
     invariant workers.length() == width
   {
-    val process = workers[index].process
-    if process >= 0 {
+    if workers[index].process is Some(Posix(process)) {
       if calls.has_event(requests[index * 2 + 1], input: true) {
         val _ = read_output(ref workers[index].output, printed: ref workers[index].printed)
       }
@@ -926,8 +957,7 @@ fun leave_all(workers: ref List[Worker], failed: ref Bool)
   for index in 0..width
     invariant workers.length() == width
   {
-    val process = workers[index].process
-    if process >= 0 {
+    if workers[index].process is Some(_) {
       workers[index].leave(ref failed)
     }
   }
@@ -941,6 +971,18 @@ internal fun run(command_line: List[String]) -> ExitCode
       work(commands: wasm_test_channel, reports: wasm_test_channel)
       ExitCode.success
     }
+    WindowsX8664 => {
+      if command_line.length() == 4 && command_line[1] == windows_processes.worker_option {
+        val Ok(input) = UInt64.parse(command_line[2]) else { return ExitCode.failure }
+        val Ok(output) = UInt64.parse(command_line[3]) else { return ExitCode.failure }
+        val Ok(reader) = windows.adopt(input, reading: true) else { return ExitCode.failure }
+        val Ok(writer) = windows.adopt(output, reading: false) else { return ExitCode.failure }
+        report_tests_to(calls.number_of(writer))
+        work(commands: calls.number_of(reader), reports: calls.number_of(writer))
+        return ExitCode.success
+      }
+      run_native(command_line)
+    }
     LinuxX8664 | LinuxArm64 | Macos => run_native(command_line)
   }
 }
@@ -951,15 +993,15 @@ fun run_native(command_line: List[String]) -> ExitCode
   val options = match read_options(command_line[ordering.min(command_line.length(), 1)..]) {
     Ok(written) => written
     Err(HelpRequested) => {
-      val _ = calls.write_fully(calls.standard_descriptors.here().stdout_fileno, bytes: usage.storage)
+      val _ = calls.write_fully(calls.standard_descriptors.stdout_fileno, bytes: usage.storage)
       return ExitCode.success
     }
     Err(Unknown(argument)) => {
-      val _ = calls.write_fully(calls.standard_descriptors.here().stderr_fileno, bytes: "unexpected argument `${argument}`\n${usage}".storage)
+      val _ = calls.write_fully(calls.standard_descriptors.stderr_fileno, bytes: "unexpected argument `${argument}`\n${usage}".storage)
       return ExitCode(2)
     }
     Err(InvalidShare) => {
-      val _ = calls.write_fully(calls.standard_descriptors.here().stderr_fileno, bytes: "invalid --share argument\n".storage)
+      val _ = calls.write_fully(calls.standard_descriptors.stderr_fileno, bytes: "invalid --share argument\n".storage)
       return ExitCode(2)
     }
   }
@@ -984,11 +1026,45 @@ fun run_native(command_line: List[String]) -> ExitCode
   {
     workers.push(no_worker())
   }
+  match intrinsic.target() {
+    WindowsX8664 => {
+      val life = Coordinator.Windows
+      var failed = false
+      var next: UInt64 = 0
+      while next < tests || any_running(workers)
+        invariant workers.length() == width
+      {
+        next = hand_out(ref workers, life, order: order, next: next, failed: ref failed)
+        var progressed = false
+        for index in 0..width
+          invariant workers.length() == width
+        {
+          if workers[index].process is None { continue }
+          if read_output(ref workers[index].output, printed: ref workers[index].printed) { progressed = true }
+          if windows.available(workers[index].reports) != Ok(0) {
+            val _ = workers[index].read_reports(ref failed)
+            progressed = true
+          }
+          if workers[index].is_reporting() && microseconds_since(workers[index].started) > longest_microseconds {
+            if workers[index].process is Some(Windows(job: Some(job), ..)) {
+              windows_processes.kill_worker(job)
+            }
+            workers[index].bury(ref failed, outcome: 5)
+          }
+        }
+        if !progressed { clock.sleep_milliseconds(1) }
+      }
+      leave_all(ref workers, ref failed)
+      return if failed { ExitCode.failure } else { ExitCode.success }
+    }
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {}
+  }
   if !fill_standard_descriptors() {
     intrinsic.out_of_memory("the system gave the test runner no descriptor")
   }
   calls.keep_ended_children()
-  val life = open_pipe()
+  val (reader, writer) = open_pipe()
+  val life = Coordinator.Posix(reader, writer)
   for index in 0..width
     invariant workers.length() == width
   {
@@ -996,7 +1072,7 @@ fun run_native(command_line: List[String]) -> ExitCode
   }
   var failed = false
   var next: UInt64 = 0
-  val output = calls.standard_descriptors.here().stdout_fileno
+  val output = calls.standard_descriptors.stdout_fileno
   val report = if statuses.is_pipe(output) { output } else { -1 }
   while next < tests || any_running(workers) {
     next = hand_out(ref workers, life, order: order, next: next, failed: ref failed)
@@ -1015,7 +1091,6 @@ fun run_native(command_line: List[String]) -> ExitCode
     read_what_came(ref workers, requests, longest_microseconds: longest_microseconds, failed: ref failed)
   }
   leave_all(ref workers, ref failed)
-  val (reader, writer) = life
   close_end(reader)
   close_end(writer)
   if failed { ExitCode.failure } else { ExitCode.success }

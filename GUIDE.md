@@ -51,7 +51,7 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 ### Setup and commands
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
-and ARM64) and macOS (ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
+and ARM64), macOS (ARM64) and Windows (x86-64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
 override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
 Systems with musl, such as Alpine, are unsupported.
 
@@ -1422,11 +1422,25 @@ test "file handle" can panic, run_forever {
 }
 ```
 
+On Windows, `files.Path.from_windows` parses drive letters, UNC shares and
+backslashes. `path.windows_text()` renders a path with backslashes.
+`files.Path.new` uses portable slash syntax. Joining a string to a path
+with a Windows volume interprets the string as a Windows path.
+File metadata reports synthetic permission bits. Setting permissions
+changes the read-only attribute. Windows access control lists determine
+access rights. `files.mounts()` enumerates local volumes and their mount
+paths. Windows returns `Unsupported` for `files.volume`, `files.quota` and
+`files.devices`. These interfaces require inode counts, Unix owner IDs or
+Linux block device counters.
+
 ### Processes
 
 `processes.Command.new(program)` passes each argument literally. Use an
 absolute path to select a particular executable. `find_executable` searches
-the parent’s `PATH` for a bare name. The child inherits the environment by
+the parent’s `PATH` for a bare name. On Windows the launcher uses
+`CreateProcessW` and quotes arguments for the C runtime. Windows passes a
+single command line to the child. A child with its own parser may interpret
+quoting differently. The child inherits the environment by
 default. The last `variable` or `without_variable` for a name wins.
 `without_inherited_variables` keeps only explicit assignments.
 
@@ -1466,6 +1480,13 @@ SIGTERM, waits for a grace period and escalates to SIGKILL. A `wait_for`
 timeout leaves the child running. A `run_for` timeout cancels the run and
 returns `TimedOut`. Use `Group.New` or `Group.NewSession` for group cleanup
 and `signal_group`. By default, cancellation targets only the direct child.
+
+On Windows, a new process group owns a job object. `Kill` and `Terminate`
+end the process immediately. Group termination ends the job. Windows
+returns `Unsupported` for Unix signals, resource limits, configured
+children, process replacement and pseudo-terminal spawning.
+`processes.arguments` cannot inspect another process’s command line on
+Windows. CPU affinity masks cover one processor group.
 
 `processes.identifiers` enumerates PIDs. Query `info`, `executable`,
 `arguments`, `inspect`, `priority` and `affinity` separately. Permissions
@@ -1540,7 +1561,7 @@ On Linux, `control_group()` locates the calling process’s cgroup v2 mount
 through procfs. Absent controller files yield `None` for individual metrics.
 `MemoryLimit.Unlimited` represents a present controller with no limit.
 A CPU limit reports a period and an optional quota, both durations.
-Processor ranges have inclusive endpoints. CPU affinity is Linux-specific.
+Processor ranges have inclusive endpoints. CPU affinity is available on Linux and Windows.
 
 `files.mounts()` lists mount sources, directories, filesystem types and
 options. Linux supplies its mount option list. macOS supplies the common
@@ -2686,7 +2707,7 @@ test "cost bounds" {
   lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
   (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
-  `linux-arm64`, `macos-arm64`, `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
+  `linux-arm64`, `macos-arm64`, `windows-x86_64`, `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
   or `wasm32-browser` (using `[browser]` `types`/`exports` in `strat.toml` and
   `standard.browser.fetch`). Cross-compiling C bindings requires `clang`,
   including for the standard library when the target lacks a native archive.

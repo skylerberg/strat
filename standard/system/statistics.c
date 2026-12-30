@@ -1,3 +1,4 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
 #include "statistics.strat.h"
 #include <errno.h>
@@ -293,3 +294,4 @@ int32_t mac_arguments(int32_t pid, strat_uint8_buffer *arguments) {
   return ENOTSUP;
 #endif
 }
+#endif

@@ -6,9 +6,19 @@ import standard.system.clock
 import standard.system.errors
 import standard.system.memory
 import standard.system.tasks
+import standard.system.wasi_files
+import standard.system.windows
+import standard.system.windows_files
+import standard.system.windows_console
 
 internal foreign type Descriptor: Int32 from "libc"
   released by "close"
+
+internal foreign type WindowsHandle: Int64 from "KERNEL32.dll"
+  released by "CloseHandle"
+
+internal foreign type Socket: Int64 from "WS2_32.dll"
+  released by "closesocket"
 
 internal fun adopt(number: Int32) -> Option[Descriptor] {
   if number < 0 { None } else { Some(intrinsic.descriptor_from_number(number)) }
@@ -52,9 +62,7 @@ foreign fun close_number(number: Int32) -> Result[Int32, Int32] = "close" from "
 
 internal type StandardDescriptors(stdin_fileno: Int32, stdout_fileno: Int32, stderr_fileno: Int32)
 
-internal val standard_descriptors: system.BySystem[StandardDescriptors] = system.BySystem.everywhere(
-  StandardDescriptors(stdin_fileno: 0, stdout_fileno: 1, stderr_fileno: 2),
-)
+internal val standard_descriptors: StandardDescriptors = StandardDescriptors(stdin_fileno: 0, stdout_fileno: 1, stderr_fileno: 2)
 
 internal type OpenNumbers(
   o_rdonly: Int32, o_wronly: Int32, o_rdwr: Int32, o_creat: Int32, o_excl: Int32, o_trunc: Int32,
@@ -339,7 +347,7 @@ internal fun cancelled() -> Bool
 {
   match intrinsic.target() {
     Wasi | Browser => false
-    LinuxX8664 | LinuxArm64 | Macos => tasks.is_cancelled()
+    LinuxX8664 | LinuxArm64 | Macos | WindowsX8664 => tasks.is_cancelled()
   }
 }
 
@@ -620,6 +628,20 @@ internal fun read_onto_end(descriptor: Int32, buffer: ref intrinsic.Storage[UInt
   val length = intrinsic.storage_length(buffer)
   val target = locate_end(buffer)
   match intrinsic.target() {
+    WindowsX8664 => {
+      if !(mode is At(_)) && windows_console.console_handle(descriptor) is Some(console) {
+        val bytes = windows_console.read(console, limit: count, blocking: mode is Wait)?
+        growth.append_copies(ref buffer, source: bytes)
+        return Ok(intrinsic.storage_length(bytes))
+      }
+      val added = match mode {
+        At(position) => windows_files.transfer_at(descriptor, address: target.number, length: count, writing: false, offset: position)?
+        Available => windows.read_available(descriptor, address: target.number, length: count)?
+        Wait => windows.transfer(descriptor, address: target.number, length: count, writing: false)?
+      }
+      intrinsic.storage_lengthen(ref buffer, by: added)
+      Ok(added)
+    }
     Wasi | Browser => {
       val offset = match mode {
         At(position) => Some(position)
@@ -660,6 +682,11 @@ internal fun write_some(descriptor: Int32, bytes: intrinsic.Storage[UInt8]) -> R
   can run_forever, system.foreign_io
 {
   match intrinsic.target() {
+    WindowsX8664 => if windows_console.console_handle(descriptor) is Some(console) {
+      windows_console.write(console, bytes)
+    } else {
+      windows.transfer(descriptor, address: intrinsic.storage_address(bytes), length: intrinsic.storage_length(bytes), writing: true)
+    }
     Browser => {
       val length = intrinsic.storage_length(bytes)
       browser_write(descriptor, bytes, length)
@@ -683,6 +710,7 @@ internal fun write_some_at(descriptor: Int32, bytes: intrinsic.Storage[UInt8], o
   can run_forever, system.foreign_io
 {
   match intrinsic.target() {
+    WindowsX8664 => windows_files.transfer_at(descriptor, address: intrinsic.storage_address(bytes), length: intrinsic.storage_length(bytes), writing: true, offset)
     Wasi | Browser => wasi_transfer(descriptor, intrinsic.storage_address(bytes), intrinsic.storage_length(bytes), writing: true, offset: Some(offset))
     LinuxX8664 | LinuxArm64 | Macos => while true {
       match pwrite(descriptor, bytes, length: intrinsic.storage_length(bytes), offset) {
@@ -718,22 +746,34 @@ internal fun synchronize(descriptor: Int32) -> Result[Unit, Int32]
       Ok(_) => return Ok(Unit)
       Err(error) => if error != errors.numbers().enotsup && error != errors.numbers().einval { return Err(error) }
     }
+    WindowsX8664 => return windows_files.synchronize(descriptor)
     LinuxX8664 | LinuxArm64 | Wasi | Browser => {}
   }
   finish(fun() { fsync(descriptor) })
 }
 
+fun try_lock(descriptor: Int32, is_exclusive: Bool) -> Result[Unit, Int32]
+  can system.foreign_io
+{
+  match intrinsic.target() {
+    WindowsX8664 => return windows_files.try_lock(descriptor, is_exclusive)
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {}
+  }
+  val locks = lock_numbers.here()
+  val operation = (if is_exclusive { locks.lock_ex } else { locks.lock_sh }) | locks.lock_nb
+  val _ = flock(descriptor, operation)?
+  Ok(Unit)
+}
+
 internal fun lock_file(descriptor: Int32, is_exclusive: Bool, timeout_ns: Int64) -> Result[Unit, Int32]
   can run_forever, system.foreign_io
 {
-  val locks = lock_numbers.here()
-  val operation: Int32 = (if is_exclusive { locks.lock_ex } else { locks.lock_sh }) | locks.lock_nb
   val start = clock.monotonic_nanoseconds()
   var wait_ns: Int64 = 50000
   while true
     invariant 0 < wait_ns && wait_ns <= 5000000
   {
-    match flock(descriptor, operation) {
+    match try_lock(descriptor, is_exclusive) {
       Ok(_) => return Ok(Unit)
       Err(error) => {
         val numbers = errors.numbers()
@@ -754,6 +794,10 @@ internal fun lock_file(descriptor: Int32, is_exclusive: Bool, timeout_ns: Int64)
 internal fun unlock_file(descriptor: Int32)
   can system.foreign_io
 {
+  match intrinsic.target() {
+    WindowsX8664 => return windows_files.unlock(descriptor)
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {}
+  }
   val _ = flock(descriptor, operation: lock_numbers.here().lock_un)
 }
 
@@ -792,9 +836,8 @@ fun copy_descriptor_contents(source: Int32, target: Int32) -> Result[Unit, Int32
 internal fun clone_file(source: Int32, destination: String) -> Result[Unit, Int32]
   can run_forever, system.foreign_io
 {
-  val target_path = name_path(destination)?
   match intrinsic.target() {
-    Macos => match fclonefileat(source, directory: file_numbers.here().at_fdcwd, destination: target_path, flags: 0) {
+    Macos => match fclonefileat(source, directory: file_numbers.here().at_fdcwd, destination: name_path(destination)?, flags: 0) {
       Ok(_) => return Ok(Unit)
       Err(error) => {
         val nums = errors.numbers()
@@ -803,11 +846,16 @@ internal fun clone_file(source: Int32, destination: String) -> Result[Unit, Int3
         }
       }
     }
-    LinuxX8664 | LinuxArm64 | Wasi | Browser => {}
+    LinuxX8664 | LinuxArm64 | Wasi | Browser | WindowsX8664 => {}
   }
-  val numbers = open_numbers.here()
-  val flags = numbers.o_wronly | numbers.o_creat | numbers.o_excl | numbers.o_cloexec
-  val opened = adopt_opened(open_descriptor(target_path, flags, mode: 0o644))?
+  val opened = match intrinsic.target() {
+    WindowsX8664 => windows_files.open_file(destination, access: Access.Write, creation: Creation.New, appends: false)?
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {
+      val numbers = open_numbers.here()
+      val flags = numbers.o_wronly | numbers.o_creat | numbers.o_excl | numbers.o_cloexec
+      adopt_opened(open_descriptor(name_path(destination)?, flags, mode: 0o644))?
+    }
+  }
   val target = number_of(opened)
   val copied: Result[Unit, Int32] = match intrinsic.target() {
     LinuxX8664 => match ioctl_int(target, request: linux_clone_numbers.linux_x86_64.ficlone, argument: source) {
@@ -818,14 +866,14 @@ internal fun clone_file(source: Int32, destination: String) -> Result[Unit, Int3
       Ok(_) => Ok(Unit)
       Err(_) => copy_descriptor_contents(source, target)
     }
-    Macos | Wasi | Browser => copy_descriptor_contents(source, target)
+    Macos | Wasi | Browser | WindowsX8664 => copy_descriptor_contents(source, target)
   }
   val synced = match copied {
     Ok(_) => synchronize(target)
     Err(error) => Err(error)
   }
   val closed = close(move opened)
-  if synced is Err(_) || closed is Err(_) { val _ = remove_path(target_path) }
+  if synced is Err(_) || closed is Err(_) { val _ = remove(destination) }
   synced?
   closed
 }
@@ -833,7 +881,13 @@ internal fun clone_file(source: Int32, destination: String) -> Result[Unit, Int3
 internal fun close(descriptor: move Descriptor) -> Result[Unit, Int32]
   can system.foreign_io
 {
-  match close_number(intrinsic.descriptor_into_number(move descriptor)) {
+  val number = intrinsic.descriptor_into_number(move descriptor)
+  match intrinsic.target() {
+    WindowsX8664 => return windows.close(number)
+    Wasi | Browser => return wasi_files.close(number)
+    LinuxX8664 | LinuxArm64 | Macos => {}
+  }
+  match close_number(number) {
     Ok(_) => Ok(Unit)
     Err(error) => if can_retry(error) { Ok(Unit) } else { Err(error) }
   }
@@ -849,6 +903,10 @@ internal fun make_directory(path: String) -> Result[Unit, Int32]
 internal fun remove(path: String) -> Result[Unit, Int32]
   can system.foreign_io
 {
+  match intrinsic.target() {
+    WindowsX8664 => return windows_files.remove(path)
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {}
+  }
   val _ = remove_path(name_path(path)?)?
   Ok(Unit)
 }
@@ -910,7 +968,7 @@ internal fun resolve(path: String) -> Result[intrinsic.Storage[UInt8], Int32]
   val resolved = match intrinsic.target() {
     LinuxX8664 | LinuxArm64 => resolve_on_linux(name, resolved: allocated)?
     Macos => resolve_on_macos(name, resolved: allocated)?
-    Wasi | Browser => return Err(errors.numbers().enosys)
+    Wasi | Browser | WindowsX8664 => return Err(errors.numbers().enosys)
   }
   Ok(memory.take_text(resolved))
 }
