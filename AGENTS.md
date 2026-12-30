@@ -151,20 +151,36 @@ the tools.
   and every directory containing `strat.toml` (multi-file test) under
   `integration-tests/`, always checks and proves it against the full standard
   library, and compiles and runs every test under `integration-tests/codegen/`.
-  Expected diagnostic codes are encoded as dash-separated prefixes before the
-  `snake_case` test name (for example
+  It builds and runs every test under `integration-tests/wasm/wasi/` and
+  `integration-tests/wasm/browser/` for that WebAssembly target instead of the
+  host. Expected diagnostic codes are encoded as dash-separated prefixes before
+  the `snake_case` test name (for example
   `prover.termination-infinite_recursion.strat` or
   `capabilities.not_granted-dependency_clock/`); no prefix expects zero
-  diagnostics. Keeping integration-test execution in `integration-tests/runner/`
+  diagnostics. A test that runs, under `codegen/` or `wasm/`, takes no prefix.
+  Keeping integration-test execution in `integration-tests/runner/`
   keeps disk standard-library grants out of every compiler package.
+- **A WebAssembly test runs its `test` blocks, its `main`, or a check module.**
+  Without a check module, the runner runs the `test` blocks, or the `main` of a
+  WASI program, in the host of `strat test` and `strat run`. A claim about the
+  module's output or about its JavaScript caller needs a project directory with
+  a check module, `check.mjs`. The runner builds the `main` of a WASI program or
+  the `[browser]` library, and runs `node check.mjs <module>` once for each
+  profile. Exit status 0 passes the test. `<module>` is the absolute path of the
+  `.wasm` file, in a temporary directory that the check can write to. The loader
+  and the declarations of a browser library are beside it, with the extensions
+  `.mjs` and `.d.mts`. These tests need a `node` on `PATH` with WebAssembly JSPI,
+  such as Node.js 26, and the runner refuses to start them without one.
 - **An integration test asserts the behavior of a Strat program.** It checks
-  either that a program passes (and runs, under `integration-tests/codegen/`)
+  either that a program passes (and runs, under `integration-tests/codegen/`
+  or `integration-tests/wasm/`)
   or that it fails with specific diagnostic codes, so it holds across every
   refactoring that preserves the language. A test that reads core, MIR, the
   call graph, a solver query, emitted C, panic locations, backtraces, or build
   refusals is a unit test of the package that owns the structure (or of
   `pipeline`, where `refusals.tests.strat` and `runtime_behavior.tests.strat`
-  check and run against a stub of the standard library).
+  check and run against a stub of the standard library). The backtrace that a
+  WebAssembly module writes is the exception: a check module asserts its text.
 - **A defect without a fix is an integration test under
   `integration-tests/known-defects/`.** The test states the behavior that the
   compiler should have, at the path it will have in the suite. The runner

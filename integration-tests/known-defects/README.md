@@ -24,5 +24,8 @@ An edit sequence under `edits/` runs the compiler that `STRAT_COMPILER` names,
 or the `strat` on `PATH`. Set it to `_build/toolchain/bin/strat` to test the
 checkout.
 
+The tests under `wasm/` run in `node`, which must have WebAssembly JSPI, as
+Node.js 26 does.
+
 A defect that crashes or hangs the compiler stops the runner, so run such a
 test by itself.
