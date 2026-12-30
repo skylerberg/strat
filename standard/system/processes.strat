@@ -15,6 +15,7 @@ import standard.system.handles
 import standard.system.signals as signals_module
 import standard.system.tasks
 import standard.system.windows_processes
+import standard.system.windows
 
 val action_words: UInt64 = 10
 
@@ -268,13 +269,13 @@ fun start_with_actions(
     calls.done(posix_spawn_file_actions_adddup2(ref actions, descriptor: standard.stdin_fileno, target: standard.stdout_fileno))?
     calls.done(posix_spawn_file_actions_adddup2(ref actions, descriptor: standard.stdin_fileno, target: standard.stderr_fileno))?
     val process = start_process(processes.Group.NewSession, actions, arguments, variables)?
-    return Ok(Started(process, input: None, output: None, error_output: None))
+    return Ok(Started(process: Process.Posix(process), input: None, output: None, error_output: None))
   }
   val input = redirect(ref actions, descriptor: standard.stdin_fileno, command.input)?
   val output = redirect(ref actions, descriptor: standard.stdout_fileno, command.output)?
   val error_output = redirect(ref actions, descriptor: standard.stderr_fileno, command.error_output)?
   val process = start_process(command.group, actions, arguments, variables)?
-  Ok(Started(process, input: move input.ours, output: move output.ours, error_output: move error_output.ours))
+  Ok(Started(process: Process.Posix(process), input: move input.ours, output: move output.ours, error_output: move error_output.ours))
 }
 
 fun start_program(
@@ -306,8 +307,10 @@ internal type Configured(
     -> Result[Started, SystemError] can system.foreign_io, run_forever),
 )
 
+internal type Process = Posix(identifier: Int32) | Windows(handle: UInt64, identifier: UInt32)
+
 internal type Started(
-  process: Int32,
+  process: Process,
   input: Option[calls.Descriptor],
   output: Option[calls.Descriptor],
   error_output: Option[calls.Descriptor],
@@ -318,11 +321,10 @@ capability fun SystemProcesses.run(self, command: processes.Command) -> Result[p
   can run_forever, system.foreign_io
 {
   match intrinsic.target() {
-    Wasi | Browser | WindowsX8664 => return Err(SystemError.Unsupported)
-    LinuxX8664 | LinuxArm64 | Macos => {}
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 | Macos | WindowsX8664 => {}
   }
   val started = begin(command, terminal: None)?
-  val process = started.process
   var output: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
   var error_output: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
   val collected = collect(
@@ -332,12 +334,22 @@ capability fun SystemProcesses.run(self, command: processes.Command) -> Result[p
     error_output: move started.error_output,
     error_into: ref error_output,
   )
-  val ended = match collected {
-    Ok(_) => calls.wait_for(process)
-    Err(error) => Err(error)
-  }
-  if collected is Err(_) || ended == Err(errors.numbers().eintr) {
-    val _ = calls.end_process(process, group: !(command.group is Inherit))
+  val ended = match intrinsic.target() {
+    WindowsX8664 => {
+      val Windows(handle, ..) = started.process else { intrinsic.out_of_memory("missing Windows process handle") }
+      windows_processes.finish(handle, collected)
+    }
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {
+      val Posix(process) = started.process else { intrinsic.out_of_memory("missing POSIX process identifier") }
+      val result = match collected {
+        Ok(_) => calls.wait_for(process)
+        Err(error) => Err(error)
+      }
+      if collected is Err(_) || result == Err(errors.numbers().eintr) {
+        val _ = calls.end_process(process, group: !(command.group is Inherit))
+      }
+      result
+    }
   }
   val end = handles.with_file_error(ended)?
   Ok(processes.Output(
@@ -352,20 +364,24 @@ capability fun SystemProcesses.spawn(self, command: processes.Command) -> Result
   can run_forever, system.foreign_io
 {
   match intrinsic.target() {
-    Wasi | Browser | WindowsX8664 => return Err(SystemError.Unsupported)
-    LinuxX8664 | LinuxArm64 | Macos => {}
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 | Macos | WindowsX8664 => {}
   }
   val started = begin(command, terminal: None)?
   Ok(child_from(move started, owns_group: !(command.group is Inherit)))
 }
 
 internal fun child_from(started: move Started, owns_group: Bool) -> processes.Child {
+  val (handle, identifier): (streams.Handle, UInt32) = match started.process {
+    Windows(handle: native_handle, identifier: id) => (streams.Handle.simulated(native_handle), id)
+    Posix(id) => (handles.of_process(id), if id > 0 { intrinsic.convert(id) } else { 0 })
+  }
   processes.Child(
     usage: None,
     status: None,
     owns_group: owns_group,
-    handle: handles.of_process(started.process),
-    identifier: if started.process > 0 { intrinsic.convert(started.process) } else { 0 },
+    move handle,
+    identifier,
     input: adopt_end(move started.input).map(fun(handle) { processes.ChildInput(move handle) }),
     output: adopt_end(move started.output).map(fun(handle) { processes.ChildOutput(move handle) }),
     error_output: adopt_end(move started.error_output).map(fun(handle) { processes.ChildOutput(move handle) }),
@@ -375,6 +391,13 @@ internal fun child_from(started: move Started, owns_group: Bool) -> processes.Ch
 internal fun begin(command: processes.Command, terminal: Option[String]) -> Result[Started, SystemError]
   can run_forever, system.foreign_io
 {
+  match intrinsic.target() {
+    WindowsX8664 => {
+      if terminal is Some(_) { return Err(SystemError.Unsupported) }
+      return handles.with_file_error(windows_processes.begin(command))
+    }
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {}
+  }
   calls.keep_ended_children()
   val arguments = list_arguments(command)?
   val variables = handles.with_file_error(list_variables(command))?
@@ -467,6 +490,12 @@ fun collect(
 ) -> Result[Unit, Int32]
   can run_forever, system.foreign_io
 {
+  match intrinsic.target() {
+    WindowsX8664 => if input is Some(pipe) && source is Bytes(_) {
+      windows_processes.without_blocking(calls.number_of(pipe))?
+    }
+    LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {}
+  }
   var writer = move input
   var written: UInt64 = 0
   var stdout = pipe_number(output)
@@ -478,9 +507,18 @@ fun collect(
       if source is Bytes(bytes) && written < bytes.length() {
         val count = if bytes.length() - written > 65536 { 65536 } else { bytes.length() - written }
         val remaining = intrinsic.storage_range(bytes.storage, start: written, stop: written + count)
-        match calls.write(calls.number_of(descriptor), remaining, length: count) {
-          Ok(0) => return Err(errors.numbers().eio)
-          Ok(count) => written += intrinsic.convert(count)
+        val result: Result[UInt64, Int32] = match intrinsic.target() {
+          WindowsX8664 => windows.transfer(calls.number_of(descriptor), intrinsic.storage_address(remaining), count, writing: true)
+          LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => match calls.write(calls.number_of(descriptor), remaining, length: count) {
+            Ok(length) => if length <= 0 { Err(errors.numbers().eio) } else { Ok(intrinsic.convert(length)) }
+            Err(error) => Err(error)
+          }
+        }
+        match result {
+          Ok(length) => {
+            if length > count { return Err(errors.numbers().eio) }
+            written += length
+          }
           Err(error) => {
             if error == errors.numbers().epipe { writer = None }
             else if error != errors.numbers().eagain && !calls.can_retry(error) { return Err(error) }
@@ -493,6 +531,14 @@ fun collect(
     if stderr >= 0 { stderr = drain(stderr, into: ref error_into, other: intrinsic.storage_length(into), limit)? }
     val stdin = pipe_number(writer)
     if stdin >= 0 || stdout >= 0 || stderr >= 0 {
+      match intrinsic.target() {
+        WindowsX8664 => {
+          val _ = tasks.wait_on(key, ticket, cancellable: true, timeout: Some(1000000))
+          if calls.cancelled() { return Err(errors.numbers().eintr) }
+          continue
+        }
+        LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => {}
+      }
       if (stdin < 0 || tasks.register_descriptor(stdin, key, writing: true))
         && (stdout < 0 || tasks.register_descriptor(stdout, key, writing: false))
         && (stderr < 0 || tasks.register_descriptor(stderr, key, writing: false)) {
@@ -799,8 +845,8 @@ capability fun SystemProcesses.pipeline(self, commands: List[processes.Command])
   can run_forever, system.foreign_io
 {
   match intrinsic.target() {
-    Wasi | Browser | WindowsX8664 => return Err(SystemError.Unsupported)
-    LinuxX8664 | LinuxArm64 | Macos => {}
+    Wasi | Browser => return Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 | Macos | WindowsX8664 => {}
   }
   processes.validate_pipeline(commands)?
   var previous: Option[calls.Descriptor] = None
@@ -810,8 +856,11 @@ capability fun SystemProcesses.pipeline(self, commands: List[processes.Command])
       Ok(child) => children.push(move child)
       Err(error) => {
         for child in children {
-          if child.identifier > 0 && child.identifier <= 2147483647 {
-            val _ = calls.end_process(intrinsic.convert(child.identifier), group: child.owns_group)
+          match intrinsic.target() {
+            WindowsX8664 => { val _ = windows_processes.observe(child.handle.number(), streams.Wait.Finish(group: child.owns_group)) }
+            LinuxX8664 | LinuxArm64 | Macos | Wasi | Browser => if child.identifier > 0 && child.identifier <= 2147483647 {
+              val _ = calls.end_process(intrinsic.convert(child.identifier), group: child.owns_group)
+            }
           }
         }
         return Err(error)
@@ -864,7 +913,8 @@ capability fun SystemProcesses.find_executable(self, program: String) -> Result[
   can system.foreign_io, run_forever
 {
   match intrinsic.target() {
-    Wasi | Browser | WindowsX8664 => Err(SystemError.Unsupported)
+    WindowsX8664 => windows_processes.find_executable(program)
+    Wasi | Browser => Err(SystemError.Unsupported)
     LinuxX8664 | LinuxArm64 | Macos => launch.find_executable(program)
   }
 }
