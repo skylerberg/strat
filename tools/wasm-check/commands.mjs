@@ -24,7 +24,6 @@ assert.equal(run(executable).length, 0)
 assert.equal(run(executable, { args: ['app', '', 'café'] }).toString(), 'app\n\ncafé\n')
 assert.equal(run(build('write', '--release')).toString(), 'hello\n')
 assert.equal(run(build('lines', '--release'), { input: 'one\ntwo' }).toString(), 'one\ntwo\n')
-assert.equal(run(build('unsupported')).toString(), 'resolve\nsocket\nprocess\n')
 const streams = build('streams')
 assert.equal(run(streams, { input: 'hello' }).toString(), 'hello')
 
@@ -73,18 +72,6 @@ try {
 } finally {
   rmSync(workDir, { recursive: true })
 }
-
-let traceErr
-try {
-  run(build('backtrace'), { args: ['backtrace', 'panic'] })
-} catch (error) {
-  traceErr = error
-}
-assert.ok(traceErr && /exit status 101$/.test(traceErr.message))
-assert.match(traceErr.stderr, /panic: trace boom/)
-assert.match(traceErr.stderr, /at .*backtrace\.strat:2:/)
-assert.match(traceErr.stderr, /called at .*backtrace\.strat:7:/)
-assert.match(traceErr.stderr, /called at .*backtrace\.strat:11:/)
 
 const runOut = execFileSync(process.argv[2], [
   'run', '--skip-proofs', '--target', 'wasm32-wasi', 'integration-tests/codegen/wasi/arguments.strat', '--', 'one', 'two',

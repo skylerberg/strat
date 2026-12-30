@@ -9,6 +9,7 @@ import foreign.c_compiler
 import foreign.units
 import integration_tests.discovery
 import integration_tests.edits
+import integration_tests.wasm
 import kv
 import packages.manifest
 import packages.project
@@ -247,14 +248,15 @@ fun judge_records(records: List[test_runs.TestRecord]) -> TestOutcome {
   if failures.is_empty() { TestOutcome.Passed } else { TestOutcome.Failed(message: format.join(failures, separator: "\n")) }
 }
 
-fun run_program(path: files.Path, time_limit: UInt32) -> TestOutcome
+fun run_program(command: move processes.Command, time_limit: UInt32) -> TestOutcome
   can time.Clock, panic, processes.Run, run_forever, tasks.Run
 {
-  val command = processes.Command.new(path.text().unwrap_or(""))
+  val captured = command
+    .input(processes.Redirect.Discard)
     .output(processes.Redirect.Capture)
     .error_output(processes.Redirect.Capture)
   val finished = tasks.with_timeout(time.Duration.milliseconds(integers.from_integer(time_limit)), fun() {
-    test_runs.start_fresh(fun() { processes.run(command) })
+    test_runs.start_fresh(fun() { processes.run(captured) })
   })
   val Some(outcome) = move finished else { return TestOutcome.Failed(message: "program ran past the time limit") }
   match outcome {
@@ -284,10 +286,12 @@ fun choose_entries(declared: pipeline.EntryPoints, time_limit: UInt32) -> Option
   declared.mains.first().map(fun(main) { entries.Entries.Program(main) })
 }
 
+type Execution(started: entries.Entries, check_module: Option[files.Path])
+
 fun run_build(
   store: ref database.Store,
   prepared: move preparation.Prepared,
-  declared: pipeline.EntryPoints,
+  execution: Execution,
   c_compiler: c_compiler.Compiler,
   target: target.Target,
   build_profile: profile.Profile,
@@ -296,18 +300,25 @@ fun run_build(
 ) -> TestOutcome
   can time.Clock, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, run_forever, tasks.Run
 {
-  val outcome = if declared.tests.is_empty() {
-    val output = program_build.Output(path: copy(program_path), build_profile)
-    program_build.build_executable(ref store, move prepared, fun() { Ok(copy(c_compiler)) }, target, output)
-      .map(fun(_) { run_program(program_path, time_limit) })
-  } else {
+  val outcome = if execution.started is Tests(tests, ..) {
     val request = test_program.Request(
-      tests: copy(declared.tests), checked_package_ids: [], time_limit,
+      tests: copy(tests), checked_package_ids: [], time_limit,
       hash_seed: test_runs.resolve_test_seed(), build_profile, program_path: copy(program_path),
     )
     test_program.run_pending(
       ref store, move prepared, Some(c_compiler), target, request, stored_count: 0,
     ).map(fun(records) { judge_records(records) })
+  } else {
+    val output = program_build.Output(path: copy(program_path), build_profile)
+    program_build.build_executable(ref store, move prepared, fun() { Ok(copy(c_compiler)) }, target, output)
+      .map(fun(_) {
+        val program = program_path.text().unwrap_or("")
+        val command = match execution.check_module {
+          Some(check_module) => wasm.check_command(check_module, program)
+          None => test_runs.program_command(program, target: Some(target.system))
+        }
+        run_program(move command, time_limit)
+      })
   }
   outcome.unwrap_or_else(fun(failure) { TestOutcome.Failed(message: describe_failure(failure)) })
 }
@@ -315,7 +326,7 @@ fun run_build(
 fun execute_compiled_test(
   store: ref database.Store,
   checked: move preparation.Checked,
-  declared: pipeline.EntryPoints,
+  execution: Execution,
   c_compiler: c_compiler.Compiler,
   target: target.Target,
   foreign_builds: move List[ForeignBuild],
@@ -323,16 +334,13 @@ fun execute_compiled_test(
 ) -> TestOutcome
   can time.Clock, environment.Read, files.Read, files.Write, streams.Handles, panic, processes.Run, random.next, run_forever, tasks.Run
 {
-  val Some(started) = choose_entries(declared, time_limit) else {
-    return TestOutcome.Failed(message: "codegen test defines neither tests nor main")
-  }
   val directory = match files.create_temporary_directory(files.temporary_root(), prefix: "strat-integration-") {
     Ok(created) => move created
     Err(error) => return TestOutcome.Failed(message: "could not create temporary directory: ${format.system_error(error)}")
   }
   var failures: List[String] = []
   match preparation.prepare(
-    ref store, move checked, started, compiled_foreign: units.ForeignCode.Absent,
+    ref store, move checked, execution.started, compiled_foreign: units.ForeignCode.Absent,
     remaining_foreign: foreign_pass.Declarations.empty(),
   ) {
     Ok(shared) => {
@@ -340,9 +348,9 @@ fun execute_compiled_test(
         val (build_profile, foreign_units) = move foreign_build
         var prepared = copy(shared)
         prepared.program.compiled_foreign = units.ForeignCode.Compiled(c_compiler: copy(c_compiler), units: move foreign_units)
-        val program_path = directory.join(show_profile(build_profile))
+        val program_path = directory.join(target.system.name_executable(show_profile(build_profile)))
         if run_build(
-          ref store, move prepared, declared, c_compiler, target, build_profile, program_path, time_limit,
+          ref store, move prepared, execution, c_compiler, target, build_profile, program_path, time_limit,
         ) is Failed(message) {
           failures.push("in the ${show_profile(build_profile)} profile: ${message}")
         }
@@ -398,7 +406,8 @@ fun run_single_test_outcome(
     Ok(loaded) => move loaded
     Err(message) => return TestOutcome.Failed(move message)
   }
-  val target = target.Target.of(host, x86_64_level)
+  val system = if test_case.mode is RunWasm(wasm_host) { target_system.System.Wasm(wasm_host) } else { host }
+  val target = target.Target.of(system, x86_64_level)
   val target_packages: List[path.Package] = case_packages.map(fun(package) { copy(package.name) })
   if store.retain_packages([path.standard_package().to_string()]) is Err(error) {
     return TestOutcome.Failed(message: "could not clear the integration database: ${error.message}")
@@ -422,7 +431,26 @@ fun run_single_test_outcome(
     Err(Rejected(reported)) => return compare_reported_codes(test_case.expected_codes, reported)
     Err(Store(error)) => return TestOutcome.Failed(message: "could not load foreign declarations: ${error.message}")
   }
-  val run = if test_case.mode is Run { choose_entries(declared, time_limit_ms) } else { None }
+  val execution: Option[Execution] = match test_case.mode {
+    Check => None
+    Run => match choose_entries(declared, time_limit_ms) {
+      Some(started) => Some(Execution(move started, check_module: None))
+      None => return TestOutcome.Failed(message: "codegen test defines neither tests nor main")
+    }
+    RunWasm(wasm_host) => {
+      val check_module = wasm.find_check_module(test_case.source)
+      match wasm.choose_entries(
+        ref store, ref core_definitions, all_packages, declared, wasm_host, has_check_module: check_module is Some(_), time_limit_ms,
+      ) {
+        Ok(started) => Some(Execution(move started, move check_module))
+        Err(message) => return TestOutcome.Failed(move message)
+      }
+    }
+  }
+  val run = match execution {
+    Some(planned) => Some(copy(planned.started))
+    None => None
+  }
   val analyzed = match compilation.lower_and_check(
     ref core_definitions,
     ref file_table,
@@ -436,7 +464,8 @@ fun run_single_test_outcome(
   if analyzed.status is Err(errors) {
     return compare_reported_codes(test_case.expected_codes, errors)
   }
-  match sink_pass.check_sinks(ref store, ref core_definitions, ref file_table, declared.mains, worker_count: 1) {
+  val sink_roots = if run is Some(started) && started is Reactor(_) { started.list_definitions() } else { copy(declared.mains) }
+  match sink_pass.check_sinks(ref store, ref core_definitions, ref file_table, sink_roots, worker_count: 1) {
     Ok(reported) => if !reported.is_empty() { return compare_reported_codes(test_case.expected_codes, reported) }
     Err(error) => return TestOutcome.Failed(message: "integration database sink check error: ${error.message}")
   }
@@ -457,10 +486,14 @@ fun run_single_test_outcome(
   if proved.status is Err(proof_reported) { return compare_reported_codes(test_case.expected_codes, proof_reported) }
   val profiles = match test_case.mode {
     Check => [profile.Profile.Development]
-    Run => [profile.Profile.Development, profile.Profile.Release]
+    Run | RunWasm(_) => [profile.Profile.Development, profile.Profile.Release]
   }
   var foreign_builds: List[ForeignBuild] = []
   for build_profile in profiles {
+    if system is Wasm(_) {
+      foreign_builds.push(ForeignBuild(build_profile, foreign_units: []))
+      continue
+    }
     match foreign_pass.compile(
       ref store, ref file_table, c_compiler, target, build_profile,
       foreign_declarations.definitions, foreign_declarations.packages, reached: None, earlier: [],
@@ -474,12 +507,12 @@ fun run_single_test_outcome(
   if !(check_outcome is Passed) {
     return check_outcome
   }
-  match test_case.mode {
-    Check => TestOutcome.Passed
-    Run => execute_compiled_test(
+  match execution {
+    None => TestOutcome.Passed
+    Some(planned) => execute_compiled_test(
       ref store,
       preparation.Checked(paths: move file_table.paths, proof_graph: move proved.proof_graph),
-      declared,
+      planned,
       c_compiler,
       target,
       move foreign_builds,
@@ -534,6 +567,7 @@ fun run_workers(
   if total == 0 {
     return Ok([])
   }
+  if cases.any(fun(test_case) { test_case.mode is RunWasm(_) }) { wasm.require_node()? }
   val standard = prepare_standard()?
   val host = target_system.find_host(environment.platform())?
   val c_compiler = c_compiler.find(files.temporary_root(), host, touch_time: Some(time.now()))?
