@@ -1,5 +1,4 @@
 import backend.system
-import backend.target
 import standard.binary
 import standard.cryptography
 import standard.environment
@@ -226,31 +225,21 @@ fun x86_64_architecture_name(level: x86_64_level.Level) -> view String
   }
 }
 
-fun target_flags(target: target.Target, system: system.Native) -> List[String] {
-  var flags: List[String] = []
-  match target.machine() {
-    X8664(level, ..) => flags.push("-march=${x86_64_architecture_name(level)}")
-    Arm64(..) | Wasm => {}
-  }
-  if system is Posix(_) { flags.push("-fno-asynchronous-unwind-tables") }
-  match system {
-    Posix(Linux(_)) => flags.append(["-fPIC", "-fstack-clash-protection"])
-    Posix(Macos) => flags.push("-fPIC")
-    Windows => flags.push("-fasynchronous-unwind-tables")
-  }
-  flags
-}
-
-fun profile_flags(build_profile: profile.Profile) -> List[String] {
-  match build_profile {
+fun compile_flags(c_compiler: Compiler, level: x86_64_level.Level, build_profile: profile.Profile) -> List[String] {
+  var flags = match build_profile {
     Development => ["-O1"]
     Release => ["-O3"]
   }
-}
-
-fun compile_flags(c_compiler: Compiler, target: target.Target, build_profile: profile.Profile) -> List[String] {
-  var flags = profile_flags(build_profile)
-  flags.append(target_flags(target, c_compiler.system))
+  if c_compiler.system is Posix(Linux(X8664)) | Windows {
+    flags.push("-march=${x86_64_architecture_name(level)}")
+  }
+  match c_compiler.system {
+    Posix(posix) => {
+      flags.append(["-fno-asynchronous-unwind-tables", "-fPIC"])
+      if posix is Linux(_) { flags.push("-fstack-clash-protection") }
+    }
+    Windows => flags.push("-fasynchronous-unwind-tables")
+  }
   flags.append_items(c_compiler.added_flags)
   flags.append(required_flags())
   flags
@@ -273,20 +262,18 @@ internal fun combine_digests(first: Array[UInt8, 32], second: Array[UInt8, 32]) 
   cryptography.blake3(encoder.finish())
 }
 
-fun flags_fingerprint(
-  c_compiler: Compiler,
-  target: target.Target,
-  build_profile: profile.Profile,
-) -> Array[UInt8, 32] {
-  val flags = compile_flags(c_compiler, target, build_profile)
+internal type Options(flags: List[String], fingerprint: Array[UInt8, 32])
+
+internal fun Compiler.options(self, level: x86_64_level.Level, build_profile: profile.Profile) -> Options {
+  val flags = compile_flags(self, level, build_profile)
   var encoder = binary.Encoder.new()
   write_length_prefixed_text(ref encoder, "strat-c-compiler-flags-v2")
-  write_length_prefixed_text(ref encoder, c_compiler.identity)
+  write_length_prefixed_text(ref encoder, self.identity)
   encoder.uint64(flags.length(), order: binary.ByteOrder.LittleEndian)
   for flag in flags {
     write_length_prefixed_text(ref encoder, flag)
   }
-  cryptography.blake3(encoder.finish())
+  Options(move flags, fingerprint: cryptography.blake3(encoder.finish()))
 }
 
 type Stamp(path: String, length: UInt64, modified_nanoseconds: Int64)
@@ -420,8 +407,7 @@ fun list_dependencies(
 
 type Build(
   c_compiler: view Compiler,
-  target: view target.Target,
-  build_profile: profile.Profile,
+  options: view Options,
   unit: view CUnit,
   directory: files.Path,
   source: files.Path,
@@ -434,7 +420,7 @@ fun describe_failure(c_compiler: Compiler, error: SystemError) -> String {
 fun Build.command(self) -> processes.Command {
   val mapped = "-ffile-prefix-map=${path_string(self.directory)}/="
   val command = processes.Command.new(self.c_compiler.command)
-    .arguments(compile_flags(self.c_compiler, self.target, self.build_profile))
+    .arguments(self.options.flags)
     .argument(mapped)
   match self.unit.quoted_directory {
     Some(quoted) => command
@@ -550,7 +536,7 @@ fun Build.place(self, object: files.Path) -> Result[List[UInt8], String]
   Ok(move bytes)
 }
 
-fun Build.finish(self, fingerprint: Array[UInt8, 32]) -> Result[CompiledUnit, String]
+fun Build.finish(self) -> Result[CompiledUnit, String]
   can environment.Read, files.Read, files.Write, processes.Run, run_forever
 {
   val c_compiler = self.c_compiler
@@ -558,10 +544,10 @@ fun Build.finish(self, fingerprint: Array[UInt8, 32]) -> Result[CompiledUnit, St
     Some(directory) => path_string(directory)
     None => ""
   }
-  val source_key = combine_digests(combine_digests(fingerprint, cryptography.blake3(quoted.bytes())), cryptography.blake3(self.unit.text))
+  val source_key = combine_digests(combine_digests(self.options.fingerprint, cryptography.blake3(quoted.bytes())), cryptography.blake3(self.unit.text))
   val record_path = c_compiler.objects_directory.join("${hex.encode(source_key[..])}.unit")
   val record = self.describe(record_path)?
-  val object_key = hex.encode(combine_digests(fingerprint, cryptography.blake3(record.digest.bytes()))[..])
+  val object_key = hex.encode(combine_digests(self.options.fingerprint, cryptography.blake3(record.digest.bytes()))[..])
   val kept = c_compiler.objects_directory.join("${object_key}.o")
   val object = if record.assembles_files { read_object(self.compile()?)? } else { self.place(kept)? }
   if c_compiler.touch_time is Some(time) {
@@ -571,19 +557,18 @@ fun Build.finish(self, fingerprint: Array[UInt8, 32]) -> Result[CompiledUnit, St
 }
 
 internal fun Compiler.compile_unit(
-  self, target: target.Target, build_profile: profile.Profile, unit: CUnit,
+  self, options: Options, unit: CUnit,
 ) -> Result[CompiledUnit, String]
   can environment.Read, files.Read, files.Write, processes.Run, run_forever
 {
   files.create_directories(self.objects_directory).map_error(fun(error) {
     "cannot create objects directory: ${format.system_error(error)}"
   })?
-  val fingerprint = flags_fingerprint(self, target, build_profile)
   val build_directory = claim_build_directory(self.objects_directory)?
   val build = Build(
-    c_compiler: self, target, build_profile, unit, directory: copy(build_directory), source: build_directory.join("unit.c"),
+    c_compiler: self, options, unit, directory: copy(build_directory), source: build_directory.join("unit.c"),
   )
-  val outcome = build.finish(fingerprint)
+  val outcome = build.finish()
   val _ = files.remove_all(build_directory)
   move outcome
 }
