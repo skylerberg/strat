@@ -429,8 +429,9 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 ```
 
 `install.sh` verifies the release archive against `SHA256SUMS` and installs
-`~/.strat/bin/strat` for Linux (x86-64) and macOS (ARM64). Requires `clang` or
-`cc` and Z3 5.3.3, and on Linux glibc 2.34 or later.
+`~/.strat/bin/strat` for Linux (x86-64) and macOS (ARM64).
+On Windows (x86-64), use the [PowerShell installer](https://github.com/skylerberg/strat#windows-x86-64).
+Proofs require Z3 5.3.3. Linux requires glibc 2.34 or later.
 
 ``` {.sh .commands}
 strat new hello

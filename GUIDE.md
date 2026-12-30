@@ -1428,7 +1428,10 @@ backslashes. `path.windows_text()` renders a path with backslashes.
 with a Windows volume interprets the string as a Windows path.
 File metadata reports synthetic permission bits. Setting permissions
 changes the read-only attribute. Windows access control lists determine
-access rights.
+access rights. `files.mounts()` enumerates local volumes and their mount
+paths. Windows returns `Unsupported` for `files.volume`, `files.quota` and
+`files.devices`. These interfaces require inode counts, Unix owner IDs or
+Linux block device counters.
 
 ### Processes
 
@@ -1477,6 +1480,13 @@ SIGTERM, waits for a grace period and escalates to SIGKILL. A `wait_for`
 timeout leaves the child running. A `run_for` timeout cancels the run and
 returns `TimedOut`. Use `Group.New` or `Group.NewSession` for group cleanup
 and `signal_group`. By default, cancellation targets only the direct child.
+
+On Windows, a new process group owns a job object. `Kill` and `Terminate`
+end the process immediately. Group termination ends the job. Windows
+returns `Unsupported` for Unix signals, resource limits, configured
+children, process replacement and pseudo-terminal spawning.
+`processes.arguments` cannot inspect another process’s command line on
+Windows. CPU affinity masks cover one processor group.
 
 `processes.identifiers` enumerates PIDs. Query `info`, `executable`,
 `arguments`, `inspect`, `priority` and `affinity` separately. Permissions
@@ -1551,7 +1561,7 @@ On Linux, `control_group()` locates the calling process’s cgroup v2 mount
 through procfs. Absent controller files yield `None` for individual metrics.
 `MemoryLimit.Unlimited` represents a present controller with no limit.
 A CPU limit reports a period and an optional quota, both durations.
-Processor ranges have inclusive endpoints. CPU affinity is Linux-specific.
+Processor ranges have inclusive endpoints. CPU affinity is available on Linux and Windows.
 
 `files.mounts()` lists mount sources, directories, filesystem types and
 options. Linux supplies its mount option list. macOS supplies the common
