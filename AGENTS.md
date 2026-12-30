@@ -175,17 +175,27 @@ the tools.
   prebuilt standard library. A rule that only code in `standard` can reach,
   such as the obligation of a call of an intrinsic, is a unit test of the pass
   that enforces it, as in `strat/prover/lowering/intrinsics.tests.strat`.
-- **A test of the result of an edit is an incremental test.** Each other
+- **A test of the result of an edit is an edit sequence.** Each other
   integration test clears its worker's database of every package but `standard`
-  before checking, so it cannot compare two runs.
-  `integration-tests/incremental/` runs the `strat` executable on successive
-  versions of a project in one database, and requires each report to equal the
-  report from an empty database. It visits the versions forward, backward, and
-  forward again, so a dependency that one edit loses fails a later step. A new
-  kind of dependency, or a fix of a result that only a stored database gets
-  wrong, adds a scenario there. A test of which definitions an edit computes
-  again, or of a stored row, is in the database tests of `pipeline` or
-  `database`, such as `codegen_database.tests.strat`.
+  before checking, so it cannot compare two runs. An edit sequence is a
+  directory under `integration-tests/edits/check/`, whose steps run
+  `strat check`, or under `integration-tests/edits/test/`, whose steps run
+  `strat test`. `0-start/` holds the first version of a project. Each later
+  step is a unified diff of the version before it, such as
+  `1-resolve.unknown_module-the_dependency_is_removed.diff`. The name of a step
+  states the diagnostic codes that the step expects, as the name of an
+  integration test does. `failed.reads_a_value` states that the test
+  "reads a value" fails. A line such as `strat check -C library` before the
+  diff replaces the step's command, and a step without a diff changes no file.
+  The runner runs the `strat` executable that `STRAT_COMPILER` names on the
+  steps in one database, and requires each report to equal the report from an
+  empty database. It visits the versions forward, backward, and forward again,
+  so a dependency that one edit loses fails a later step. A new kind of
+  dependency, or a fix of a result that only a stored database gets wrong, adds
+  a sequence there. `integration-tests/incremental/` holds the comparison and
+  the scenarios that generate their sources. A test of which definitions an
+  edit computes again, or of a stored row, is in the database tests of
+  `pipeline` or `database`, such as `codegen_database.tests.strat`.
 - **A check of a package checks its dependencies' test files.**
   `strat check -C strat/driver` checks the tests of every
   package that the driver reaches.
@@ -244,7 +254,9 @@ incremental tests with a compiler built from the checkout, which
 `STRAT_COMPILER` names. Without it, they test the `strat` on `PATH`:
 
 ```sh
-STRAT_COMPILER="$PWD/_build/toolchain/bin/strat" strat test --skip-proofs -C integration-tests/incremental
+export STRAT_COMPILER="$PWD/_build/toolchain/bin/strat"
+strat test --skip-proofs -C integration-tests/incremental
+_build/toolchain/bin/integration-tests integration-tests/edits
 ```
 
 If the change needs a feature that the release lacks, or a document's block

@@ -20,5 +20,9 @@ _build/toolchain/bin/integration-tests \
   integration-tests/known-defects/prover/<test>.strat
 ```
 
+An edit sequence under `edits/` runs the compiler that `STRAT_COMPILER` names,
+or the `strat` on `PATH`. Set it to `_build/toolchain/bin/strat` to test the
+checkout.
+
 A defect that crashes or hangs the compiler stops the runner, so run such a
 test by itself.
