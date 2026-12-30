@@ -71,6 +71,20 @@ For packages with C code, run the build under `tools/release/windows.sh`
 from the repository root. The script downloads the pinned LLVM-MinGW
 toolchain, SQLite header and Windows import library into `_build`.
 
+To check the standard library's Windows bindings from a cross-compilation
+host, run these commands from the repository root.
+
+```sh
+strat build --skip-proofs -C tools/strat-declarations -o "$PWD/_build/strat-declarations"
+tools/release/windows.sh _build/strat-declarations "$PWD" --windows
+```
+
+The check compares the selected declarations against the Windows headers
+and import libraries. The manual benchmark in
+`tools/socket_readiness_benchmark.strat` measures TCP round trips while
+other tasks wait for connections on idle listeners. Set `STRAT_WORKERS=2`
+to compare runs with the same worker count.
+
 ## Running WebAssembly
 
 `strat run --target wasm32-wasi` and `strat test --target wasm32-wasi` use

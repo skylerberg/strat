@@ -8,7 +8,6 @@ import backend.lowering.lowered
 import backend.lowering.places
 import backend.meaning
 import backend.numbers
-import backend.object.libraries
 import backend.routines
 import backend.scalar
 import backend.shapes
@@ -26,53 +25,12 @@ import core
 import core.foreign
 import core.types
 import foreign.adapters as c_adapters
+import foreign.system_libraries
 import specialization
 import standard_library.well_known
-import support.format
 import support.path
 import support.platform
 import support.tables
-
-fun name_version(numbers: List[UInt64]) -> symbol.LinkName
-  can panic
-{
-  symbol.LinkName.create("GLIBC_${format.join(numbers.map(fun(number) { "${number}" }), separator: ".")}")
-    .expect("a version holds digits and points")
-}
-
-fun is_present(library: foreign.LibraryName, system: system.System, name: String) -> Bool {
-  match library {
-    CLibrary => system is Posix(_) || (system is Windows && name is "calloc" | "free" | "memcpy" | "strlen")
-    LinuxCLibrary => system is Posix(Linux(_))
-    Windows(_) => system is Windows
-    MacosCLibrary => system is Posix(Macos)
-    BrowserHost | Application => system is Wasm(Browser)
-    WasiInterface => system is Wasm(Wasi)
-  }
-}
-
-fun locate_library(library: foreign.Library) -> symbol.Library
-  can panic
-{
-  if library.name is Windows(dll) {
-    val name = match dll {
-      Kernel => copy(libraries.windows_kernel)
-      Runtime => copy(libraries.windows_runtime)
-      Sockets => symbol.LinkName("WS2_32.dll")
-      Cryptography => symbol.LinkName("bcrypt.dll")
-      IpHelper => symbol.LinkName("IPHLPAPI.dll")
-      Nt => symbol.LinkName("ntdll.dll")
-    }
-    return symbol.Library.Named(move name, version: None)
-  }
-  if library.name is Application { return symbol.Library.Named(name: copy(libraries.application), version: None) }
-  if library.name is BrowserHost { return symbol.Library.Named(name: copy(libraries.browser_host), version: None) }
-  if library.name is WasiInterface { return symbol.Library.Named(name: copy(libraries.wasi_interface), version: None) }
-  symbol.Library.C(symbol.Versions(
-    x86_64: name_version(library.version_on(platform.Architecture.X8664)),
-    arm64: name_version(library.version_on(platform.Architecture.Arm64)),
-  ))
-}
 
 fun describe_value(value: foreign.LibraryValue) -> scalar_functions.Returned.Number {
   match value {
@@ -136,17 +94,31 @@ fun LibraryCall.add(
   }
 }
 
-fun is_failure(builder: ref emission.Builder, value: foreign.LibraryValue, returned: tables.Id[ssa.Node]) -> tables.Id[ssa.Node]
+fun is_failure(
+  builder: ref emission.Builder, value: foreign.LibraryValue, failure: foreign.Failure, returned: tables.Id[ssa.Node],
+) -> tables.Id[ssa.Node]
   can panic
 {
-  val (width, comparison): (scalar.Width, meaning.IntegerComparison) = match value {
-    Address => (scalar.Width.Bits64, meaning.IntegerComparison.Equal)
-    Number(Int32) => (scalar.Width.Bits32, meaning.IntegerComparison.Less(scalar.Signedness.Signed))
-    Number(Int64) => (scalar.Width.Bits64, meaning.IntegerComparison.Less(scalar.Signedness.Signed))
-    Number(_) => panic("a function that can fail returns another number")
+  val Number(type) = describe_value(value)
+  val Integer(width) = type else { panic("a fallible library function must return an integer") }
+  val comparison = if failure is Negative { meaning.IntegerComparison.Less(scalar.Signedness.Signed) } else { meaning.IntegerComparison.Equal }
+  val bits: UInt64 = if failure is AllOnes { UInt64.maximum >> (64 - width.bytes() * 8) } else { 0 }
+  val sentinel = builder.constant(type, bits)
+  numbers.compare_integers(ref builder, comparison, width, left: returned, right: sentinel)
+}
+
+fun read_windows_error(builder: ref emission.Builder, library: foreign.Library, origin: sites.Origin) -> tables.Id[ssa.Node]
+  can panic
+{
+  val (dll, name) = if library.name is Windows(Sockets) {
+    (platform.WindowsLibrary.Sockets, "WSAGetLastError")
+  } else {
+    (platform.WindowsLibrary.Kernel, "GetLastError")
   }
-  val zero = builder.constant(scalar.Scalar.Integer(width), bits: 0)
-  numbers.compare_integers(ref builder, comparison, width, left: returned, right: zero)
+  val source = foreign.Library(name: foreign.LibraryName.Windows(dll), version: None)
+  val result = scalar_functions.Returned.Number(scalar.Scalar.Integer(scalar.Width.Bits32))
+  val callee = import_function(source, name, [], result, may_ask_system: false)
+  builder.call(ssa.Callee.Named(move callee), [], Some(origin))[0]
 }
 
 fun write_part(
@@ -156,7 +128,8 @@ fun write_part(
 {
   val index = types.VariantIndex(variant.index())
   val shape = shapes.list_parts(target.shape(), Some(index))[0].shape
-  values.write_variant(shapes, ref builder, target, index, components: [values.hold_one(part, shape)])
+  val payload = if shapes.read(shape).type is Primitive(Unit) { values.Value.Held(registers: [], shape) } else { values.hold_one(part, shape) }
+  values.write_variant(shapes, ref builder, target, index, components: [move payload])
 }
 
 fun import_function(
@@ -171,7 +144,7 @@ fun import_function(
   }
   signature.Function.Imported(
     symbol: symbol.Import(
-      library: locate_library(library),
+      library: system_libraries.link(library),
       name: symbol.LinkName.create(name).expect("the name of a function holds no zero byte"),
     ),
     signature: scalar_functions.describe(convention, parameters, returned, signature.ExternalAccess.Written),
@@ -180,17 +153,17 @@ fun import_function(
 }
 
 internal fun call_release(
-  builder: ref emission.Builder, system: system.System, library: foreign.Library, release: String,
+  builder: ref emission.Builder, system: system.System, library: foreign.Library, resource: types.ForeignResource,
   handle: tables.Id[ssa.Node], origin: sites.Origin,
 )
   can panic
 {
-  val width = if library.name is Windows(_) { scalar.Width.Bits64 } else { scalar.Width.Bits32 }
-  val parameters = [scalar_functions.Passed.Number(scalar.Scalar.Integer(width))]
+  val release = resource.release
+  val parameters = [scalar_functions.Passed.Number(foreign_functions.find_resource_scalar(resource))]
   val status = scalar_functions.Returned.Number(scalar.Scalar.Integer(scalar.Width.Bits32))
   val callee = match system, library.name, release {
     Windows, CLibrary, "close" => import_function(
-      foreign.Library(name: foreign.LibraryName.Windows(foreign.WindowsLibrary.Runtime), version: None), "_close", parameters, status, may_ask_system: true,
+      foreign.Library(name: foreign.LibraryName.Windows(platform.WindowsLibrary.Runtime), version: None), "_close", parameters, status, may_ask_system: true,
     )
     Wasm(Wasi), CLibrary, "close" => import_function(
       foreign.Library(name: foreign.LibraryName.WasiInterface, version: None), "fd_close", parameters, status, may_ask_system: true,
@@ -213,9 +186,8 @@ public fun lower(
   can panic, run_forever
 {
   if library.name is BrowserHost && shapes.definitions.locate_package(instance.definition) != path.standard_package() { return None }
-  if !is_present(library.name, system, binding.c_name) { return None }
-  val returning = foreign.classify_library_result(library.name, function.result).expect("a result that the C library cannot return")
-  if system is Windows && returning is Fallible(_) { return None }
+  val returning = foreign.classify_library_result(library.name, binding.c_name, function.result).expect("a result that the C library cannot return")
+  val selected = system_libraries.resolve(library.name, system, binding.c_name, is_fallible: returning is Fallible(..))?
   val (declared: (parameters: received, output, ..), function: declared) = callees.find_function(instance)
   var opened = adapters.open(callees, declared.symbol, declared.callable)
   val origin = copy(opened.origin)
@@ -232,35 +204,35 @@ public fun lower(
   val (parameters, arguments) = move call
   val returned: scalar_functions.Returned.Nothing | scalar_functions.Returned.Number = match returning {
     Nothing => scalar_functions.Returned.Nothing
-    Returned(value) | Fallible(value) => describe_value(value)
+    Returned(value) | Fallible(value, ..) => describe_value(value)
   }
   val name = if library.name is Application {
     val Primitive(result) = function.result else { panic("an application import returns a scalar or Unit") }
     browser.Callback(name: copy(binding.c_name), parameters: move inputs, result: copy(result.show()), suspending: binding.form is Blocking).link_name()
   } else { copy(binding.c_name) }
-  val callee = import_function(library, name, parameters, returned, may_ask_system: binding.form is Blocking)
+  val callee = import_function(copy(library) with (name: selected), name, parameters, returned, may_ask_system: binding.form is Blocking)
   val is_blocking = binding.form is Blocking && !(library.name is Application)
   if is_blocking { foreign_functions.call_hook(ref opened.builder, routines.Routine.BeginBlocking, origin) }
   val results = opened.builder.call(ssa.Callee.Named(move callee), move arguments, Some(origin))
-  val (value, posix) = match returning, system {
-    Fallible(value), Posix(posix) => (value, posix)
-    _, _ => {
-      if is_blocking { foreign_functions.call_hook(ref opened.builder, routines.Routine.EndBlocking, origin) }
-      return Some(opened.finish(declared.callable, move results))
-    }
+  val Fallible(value, failure) = returning else {
+    if is_blocking { foreign_functions.call_hook(ref opened.builder, routines.Routine.EndBlocking, origin) }
+    return Some(opened.finish(declared.callable, move results))
   }
   val target = values.begin_storage(shapes, ref opened.builder, output.expect("a function that can fail returns no result"))
-  val failed = is_failure(ref opened.builder, value, results[0])
+  val failed = is_failure(ref opened.builder, value, failure, results[0])
   val arms = opened.builder.branch(failed)
   opened.builder.resume(arms.yes)
-  val error = read_error_number(ref opened.builder, posix, origin)
-  if is_blocking { foreign_functions.call_hook(ref opened.builder, routines.Routine.EndBlocking, origin) }
+  val error = match system {
+    Posix(posix) => read_error_number(ref opened.builder, posix, origin)
+    Windows => read_windows_error(ref opened.builder, library, origin)
+    Wasm(_) => return None
+  }
   write_part(shapes, ref opened.builder, target, well_known.Variant.ResultErr, error)
   val refused = opened.builder.leave([])
   opened.builder.resume(arms.no)
-  if is_blocking { foreign_functions.call_hook(ref opened.builder, routines.Routine.EndBlocking, origin) }
   write_part(shapes, ref opened.builder, target, well_known.Variant.ResultOk, results[0])
   val _ = opened.builder.join([move refused, opened.builder.leave([])], types: [])
+  if is_blocking { foreign_functions.call_hook(ref opened.builder, routines.Routine.EndBlocking, origin) }
   val outcome = values.read(shapes, ref opened.builder, target)
   value_calls.return_value(shapes, ref opened.builder, opened.result_address, outcome)
   Some(opened.finish_diverging())

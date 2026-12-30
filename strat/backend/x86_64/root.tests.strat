@@ -8,6 +8,7 @@ import backend.selection.calls
 import backend.signature
 import backend.ssa
 import backend.ssa.addressing
+import backend.ssa.frame_size
 import backend.ssa.sites
 import backend.ssa.switches
 import backend.symbol
@@ -159,7 +160,7 @@ fun select_straight(
 fun assemble(selected: stack_frame.Selection) -> object.Fragment
   can panic
 {
-  val allocated = register_machine.allocate(selected.problem, selected.slots_end, stack_frame.measure_saved).expect("the frame is arranged")
+  val allocated = register_machine.allocate(selected.problem, selected.slots, stack_frame.measure_saved).expect("the frame is arranged")
   val options = encoding.Options(use_vex: false, has_fixed_addresses: false)
   match assembly.assemble(tested, "f", alignment: 16, selected, allocated, options, windows: None) {
     Ok(generated) => move generated
@@ -436,7 +437,7 @@ test "a store of zero joins an element at a constant index behind it, and leaves
   assert clear_words(fun(draft, base) { field(ref draft, base, offset: 24) }) == 2
 }
 
-fun copy_bytes(into_slot: Bool, count: UInt64) -> stack_frame.Selection
+fun copy_bytes(into_slot: Bool, count: UInt64, abi: Abi) -> stack_frame.Selection
   can panic
 {
   var draft = begin([pointer, pointer], [word])
@@ -447,12 +448,14 @@ fun copy_bytes(into_slot: Bool, count: UInt64) -> stack_frame.Selection
   val bytes = constant(ref draft, count)
   val moved = draft.compute(ssa.Operator.Copy, [target, source, bytes])
   val loaded = load(ref draft, word, target)
-  select_straight(move draft, if into_slot { [begun, moved, loaded] } else { [moved, loaded] }, [loaded], v1)
+  add_block(ref draft, [], if into_slot { [begun, moved, loaded] } else { [moved, loaded] }, returning([loaded]))
+  val selected = select(schedule(move draft), v1, abi, [:]).expect("the frame fits")
+  block_drafts.separate(move selected, single_prologue: abi is Windows).expect("the selected code is sound")
 }
 
 test "a copy into memory of the function's own is inline up to 256 bytes and any other up to 64" can panic {
-  assert count(copy_bytes(into_slot: true, count: 256), is_call) == 0 && count(copy_bytes(into_slot: true, count: 257), is_call) == 1
-  assert count(copy_bytes(into_slot: false, count: 64), is_call) == 0 && count(copy_bytes(into_slot: false, count: 65), is_call) == 1
+  assert count(copy_bytes(into_slot: true, count: 256, Abi.SystemV), is_call) == 0 && count(copy_bytes(into_slot: true, count: 257, Abi.SystemV), is_call) == 1
+  assert count(copy_bytes(into_slot: false, count: 64, Abi.SystemV), is_call) == 0 && count(copy_bytes(into_slot: false, count: 65, Abi.SystemV), is_call) == 1
 }
 
 fun copy_out_of_slot(is_exposed: Bool) -> stack_frame.Selection
@@ -477,7 +480,7 @@ test "a copy out of a slot is apart from a loaded address unless the slot is exp
 }
 
 test "a copy whose sides may overlap loads each piece before it stores one" can panic {
-  val copied = list_instructions(copy_bytes(into_slot: false, count: 64)).filter(fun(step) { step.templates.length() == 8 })
+  val copied = list_instructions(copy_bytes(into_slot: false, count: 64, Abi.SystemV)).filter(fun(step) { step.templates.length() == 8 })
   val loading: encoding.Form[UInt64, UInt64] = encoding.load_vector(0, 0)
   assert copied.length() == 1 && copied[0].templates[..4].all(fun(template) {
     template is EncodeFurther(form, ..) && form.opcode == loading.opcode
@@ -2301,7 +2304,7 @@ test "Windows reserves the home space for a foreign call without arguments" can 
   val called = call(ref draft, callee_symbol, signature.Convention.Foreign, [], [])
   add_block(ref draft, [], [called], returning([]))
   val selected = select(schedule(move draft), v1, Abi.Windows, [:]).expect("the frame fits")
-  if selected.slots_end != 32 { panic("expected 32 bytes of home space, got ${selected.slots_end}") }
+  if selected.slots.end != 32 { panic("expected 32 bytes of home space, got ${selected.slots.end}") }
 }
 
 test "a variadic Windows call duplicates a double in its corresponding integer register" can panic {
@@ -2341,10 +2344,117 @@ test "a Windows function with a foreign call carries one unwind range over its e
   val called = call(ref draft, callee_symbol, signature.Convention.Foreign, [], [])
   add_block(ref draft, [], [called], returning([]))
   val generated = generate(schedule(move draft), "f", v1, Abi.Windows, [:]).expect("the frame fits")
-  val WindowsCode(ranges) = generated.fragment.section else { panic("expected unwind ranges, got none") }
+  val Code(ranges) = generated.fragment.section else { panic("expected unwind ranges, got none") }
   if ranges.length() != 1 { panic("expected one unwind range, got ${ranges.length()}") }
   val bytes = generated.fragment.bytes.length()
   if ranges[0].start != 0 || ranges[0].end != bytes {
     panic("expected unwind range 0..${bytes}, got ${ranges[0].start}..${ranges[0].end}")
   }
+}
+
+test "the Windows current fiber is the FiberData pointer at GS offset 32" can panic {
+  val code = generate_machine_routine(symbol.MachineRoutine.ReadCurrentFiber, v1)
+  assert code.bytes == [0x65, 0x48, 0x8B, 0x04, 0x25, 0x20, 0, 0, 0, 0xC3]
+}
+
+test "an inline Windows copy leaves the first slot at the stack pointer" can panic {
+  val selected = copy_bytes(into_slot: true, count: 256, Abi.Windows)
+  if selected.slots.start != 0 { panic("expected slot offset 0, got ${selected.slots.start}") }
+}
+
+test "an implicit Windows memcpy call puts home space below the local slot" can panic {
+  val selected = copy_bytes(into_slot: true, count: 257, Abi.Windows)
+  if selected.slots.start != 32 { panic("expected slot offset 32, got ${selected.slots.start}") }
+  val instructions = assemble(selected).bytes
+  if instructions.find_sublist([0x48, 0x8D, 0x4C, 0x24, 0x20]) is None {
+    panic("expected memcpy destination rcx at rsp + 32, got ${instructions.length()} bytes without that address")
+  }
+}
+
+fun floor_home_space(level: x86_64_level.Level) -> UInt64
+  can panic
+{
+  var draft = begin([double], [double])
+  val floor = meaning.Unary.OnFloat(operator: meaning.FloatUnary.Floor, precision: meaning.Precision.Double)
+  val result = draft.compute(ssa.Operator.Unary(floor), [argument(ref draft, 0)])
+  add_block(ref draft, [], [], returning([result]))
+  select(schedule(move draft), level, Abi.Windows, [:]).expect("the frame fits").slots.start
+}
+
+test "a Windows floor instruction needs no home space" can panic {
+  val bytes = floor_home_space(v3)
+  if bytes != 0 { panic("expected no home space for round, got ${bytes} bytes") }
+}
+
+test "a Windows call to floor reserves home space" can panic {
+  val bytes = floor_home_space(v1)
+  if bytes != 32 { panic("expected 32 bytes of home space for floor, got ${bytes}") }
+}
+
+fun call_beside_copy(argument_count: UInt64) -> UInt64
+  can panic
+{
+  var draft = begin([pointer, pointer], [])
+  val source = argument(ref draft, 0)
+  val target = argument(ref draft, 1)
+  val count = constant(ref draft, 65)
+  val copied = draft.compute(ssa.Operator.Copy, [target, source, count])
+  val called = call(ref draft, callee_symbol, signature.Convention.Native, List.filled(count, count: argument_count), [])
+  add_block(ref draft, [], [called, copied], returning([]))
+  select(schedule(move draft), v1, Abi.Windows, [:]).expect("the frame fits").slots.start
+}
+
+test "an implicit memcpy shares its home space with the larger argument area of a native call" can panic {
+  val bytes = call_beside_copy(argument_count: 12)
+  if bytes != 48 { panic("expected 48 outgoing bytes, got ${bytes}") }
+}
+
+test "an implicit memcpy grows the smaller argument area of a native call" can panic {
+  val bytes = call_beside_copy(argument_count: 7)
+  if bytes != 32 { panic("expected 32 outgoing bytes, got ${bytes}") }
+}
+
+test "a library call exceeding the largest local frame reports the full size" can panic {
+  var draft = begin([pointer], [word])
+  val source = argument(ref draft, 0)
+  val slot = draft.slots.add(ssa.Slot(bytes: frame_size.greatest_stack_bytes, alignment: 16))
+  val address = draft.compute(ssa.Operator.SlotAddress(slot), [])
+  val begun = draft.compute(ssa.Operator.Begin(slot), [])
+  val copied = draft.compute(ssa.Operator.Copy, [address, source, constant(ref draft, 257)])
+  val loaded = load(ref draft, word, address)
+  add_block(ref draft, [], [begun, copied, loaded], returning([loaded]))
+  val result = select(schedule(move draft), v1, Abi.Windows, [:])
+  val expected = frame_size.greatest_stack_bytes + 32
+  match result {
+    Ok(selected) => panic("expected an oversized frame, got ${selected.slots.end} bytes")
+    Err(excess) => if excess.bytes != expected { panic("expected ${expected} bytes, got ${excess.bytes}") }
+  }
+}
+
+fun tail_call_after_copy(received: UInt64) -> UInt64
+  can panic
+{
+  var inputs = [pointer, pointer]
+  inputs.append(List.filled(word, count: received))
+  var draft = begin(inputs, [])
+  val value = constant(ref draft, 1)
+  val source = argument(ref draft, 0)
+  val target = argument(ref draft, 1)
+  val copied = draft.compute(ssa.Operator.Copy, [target, source, constant(ref draft, 65)])
+  val described = describe(signature.Convention.Native, List.filled(word, count: 12), [])
+  val callee = draft.callees.add(ssa.Callee.Named(signature.Function.Defined(symbol: callee_symbol, signature: move described)))
+  add_block(ref draft, [], [copied], ssa.Exit(
+    kind: ssa.ExitKind.TailCall(callee, site: None), operands: List.filled(value, count: 12), edges: [],
+  ))
+  select(schedule(move draft), v1, Abi.Windows, [:]).expect("the frame fits").slots.start
+}
+
+test "a tail jump reuses incoming space but leaves home space for a Windows library call" can panic {
+  val bytes = tail_call_after_copy(received: 10)
+  if bytes != 32 { panic("expected only the 32-byte home space, got ${bytes}") }
+}
+
+test "a tail call that must return shares its argument area with a Windows library call" can panic {
+  val bytes = tail_call_after_copy(received: 0)
+  if bytes != 48 { panic("expected 48 bytes for the tail call, got ${bytes}") }
 }

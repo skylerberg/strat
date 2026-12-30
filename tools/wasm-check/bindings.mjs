@@ -45,8 +45,8 @@ capability fun SystemBrowser.${name}${qualified}
   can system.foreign_io
 {
   match intrinsic.target() {
-    LinuxX8664 | LinuxArm64 | Macos | Wasi | WindowsX8664 => Err(browser.Error.Unsupported)
     Browser => ${body}
+    _ => Err(browser.Error.Unsupported)
   }
 }`
 }

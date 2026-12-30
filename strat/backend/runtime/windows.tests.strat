@@ -1,0 +1,138 @@
+import backend.interpreter
+import backend.interpreter.objects
+import backend.interpreter.values
+import backend.routines
+import backend.runtime
+import backend.runtime.simulation
+import backend.signature
+import backend.symbol
+import backend.system
+
+fun enter_host_thread(converted: Bool) -> UInt64
+  can panic, run_forever
+{
+  val (symbol: name, signature: described) = routines.define_routine(routines.Routine.FindThread)
+  var body = runtime.Body.create(move described, system.System.Windows)
+  body.builder.return_values([current_fiber(ref body)])
+  var program = interpreter.Program.empty()
+  program.add(name, body.finish(name).expect("the fiber lookup is well formed"))
+  val finished = interpreter.run(
+    program, fun(callee, _, _) {
+      val returned: UInt64 = match callee {
+        Imported((name: (text: "IsThreadAFiber"), ..)) => if converted { 1 } else { 0 }
+        Imported((name: (text: "ConvertThreadToFiberEx"), ..)) if !converted => 42
+        Defined(Machine(ReadCurrentFiber)) if converted => 93
+        _ => panic("the host thread used the wrong fiber operation")
+      }
+      Ok(interpreter.Answer.Returned([values.word(returned)]))
+    },
+    objects.Memory.empty(), name, [], step_limit: 100,
+  )
+  val Returned(results) = finished.ending else { panic("the fiber lookup did not return") }
+  val Some(Word(fiber)) = results.first() else { panic("the fiber lookup returned no pointer") }
+  fiber.address
+}
+
+test "a Windows thread that already runs a fiber retains that fiber" can panic, run_forever {
+  assert enter_host_thread(converted: true) == 93
+}
+
+test "a Windows thread without a fiber adopts the result of conversion" can panic, run_forever {
+  assert enter_host_thread(converted: false) == 42
+}
+
+fun resume_context(host: Bool) -> UInt64
+  can panic, run_forever
+{
+  val (symbol: name, signature: described) = routines.define_routine(routines.Routine.FindThread)
+  var body = runtime.Body.create(move described, system.System.Windows)
+  val saved = body.slot(8)
+  val restored = body.slot(8)
+  body.builder.store(restored, value: body.builder.constant(runtime.pointer, bits: 23))
+  switch_stack(ref body, saved, restored)
+  body.builder.return_values([borrowed_thread(ref body)])
+  var program = interpreter.Program.empty()
+  program.add(name, body.finish(name).expect("the fiber switch is well formed"))
+  var memory = objects.Memory.empty()
+  val key = symbol.Referent.Defined(routines.static_symbol(routines.StaticObject.ThreadKey))
+  val _ = memory.define_zeroed(key, count: 8, is_writable: true)
+  var thread: UInt64 = if host { 0 } else { 100 }
+  val finished = interpreter.run(
+    program, fun(callee, arguments, _) modifies thread {
+      val returned: UInt64 = match callee {
+        Imported((name: (text: "TlsGetValue"), ..)) => thread
+        Imported((name: (text: "FlsGetValue"), ..)) if host => 100
+        Imported((name: (text: "TlsSetValue"), ..)) => {
+          val Word(value) = arguments[1] else { panic("the thread slot requires an address") }
+          thread = value.address
+          1
+        }
+        Imported((name: (text: "IsThreadAFiber"), ..)) => 1
+        Defined(Machine(ReadCurrentFiber)) => 17
+        Imported((name: (text: "SwitchToFiber"), ..)) => {
+          if thread != 100 { panic("expected context 100 at suspension, got ${thread}") }
+          if !host { thread = 200 }
+          return Ok(interpreter.Answer.Returned([]))
+        }
+        _ => panic("the fiber switch called an unexpected function")
+      }
+      Ok(interpreter.Answer.Returned([values.word(returned)]))
+    },
+    move memory, name, [], step_limit: 200,
+  )
+  val Returned(results) = finished.ending else { panic("the fiber switch did not return") }
+  val Some(Word(context)) = results.first() else { panic("the thread slot returned no pointer") }
+  context.address
+}
+
+test "a returning host fiber removes the thread's reference to its context" can panic, run_forever {
+  assert resume_context(host: true) == 0
+}
+
+test "a migrating fiber retains the receiving worker's context" can panic, run_forever {
+  assert resume_context(host: false) == 200
+}
+
+test "the Windows thread callback returns a DWORD and the pthread callback returns a pointer" can panic, run_forever {
+  val windows = simulation.lower(routines.Routine.RunThread, system.System.Windows, counts_blocks: false)
+  val linux = simulation.lower(routines.Routine.RunThread, simulation.linux, counts_blocks: false)
+  assert windows.signature().outcome() == signature.Outcome.Returns([runtime.int])
+  assert linux.signature().outcome() == signature.Outcome.Returns([runtime.pointer])
+}
+
+test "a Windows wait adopts its thread before passing the key to the installed callback" can panic, run_forever {
+  val prepare = routines.routine_symbol(routines.Routine.PrepareWait)
+  val run = routines.routine_symbol(routines.Routine.RunWait)
+  val adopt = routines.routine_symbol(routines.Routine.AdoptThread)
+  val callback = symbol.Symbol.Item(high: 1, low: 2)
+  var program = interpreter.Program.empty()
+  var memory = objects.Memory.empty()
+  val hooks = routines.StaticObject.Hooks
+  val ZeroedData(length) = runtime.render_static_object(hooks, system.System.Windows).section else { panic("the hooks must start empty") }
+  val _ = memory.define_zeroed(symbol.Referent.Defined(routines.static_symbol(hooks)), count: length, is_writable: true)
+  val entry = memory.define_code(symbol.Referent.Defined(run))
+  val wake = memory.define_code(symbol.Referent.Defined(callback))
+  for routine in [routines.Routine.PrepareWait, routines.Routine.RunWait] {
+    program.add(routines.routine_symbol(routine), simulation.lower(routine, system.System.Windows, counts_blocks: false))
+  }
+  val installed = interpreter.run(
+    program, fun(_, _, _) { panic("installing the callback makes no calls") },
+    move memory, prepare, [values.word(wake.address), values.word(29)], step_limit: 100,
+  )
+  if installed.ending != interpreter.Ending.Returned([values.word(entry.address)]) { panic("expected the Windows wait entry") }
+  var adopted = false
+  var called = false
+  val finished = interpreter.run(
+    program, fun(callee, arguments, _) modifies adopted, called {
+      if callee == symbol.Referent.Defined(adopt) {
+        adopted = true
+      } else if callee == symbol.Referent.Defined(callback) {
+        if !adopted || arguments != [values.word(29), values.word(43)] { panic("expected the context and key on an adopted thread") }
+        called = true
+      } else { panic("unexpected call from the Windows wait entry") }
+      Ok(interpreter.Answer.Returned([]))
+    },
+    move installed.memory, run, [values.word(43), values.word(0)], step_limit: 100,
+  )
+  assert called && finished.ending == interpreter.Ending.Returned([])
+}
