@@ -19,7 +19,8 @@
     const { context } = audioState(reader)
     const optional = value => value === undefined ? [unsigned(0)] : [unsigned(1), doubles(value)]
     return [doubles(context.sampleRate), ...field(context.state), ...optional(context.baseLatency),
-      ...optional(context.outputLatency), ...(context.renderQuantumSize === undefined ? [unsigned(0)] : [unsigned(1), unsigned(context.renderQuantumSize)])]
+      ...optional(context.outputLatency), ...(context.renderQuantumSize === undefined ? [unsigned(0)] : [unsigned(1), unsigned(context.renderQuantumSize)]),
+      unsigned(context.destination.maxChannelCount)]
   })
   host.web_sound_audio_sink = operation(reader => {
     const { context } = audioState(reader)
@@ -33,16 +34,30 @@
     return [doubles(stamp.contextTime, stamp.performanceTime)]
   })
   host.web_sound_node_info = operation(reader => {
-    const node = audioNode(audioState(reader), reader.number())
+    const id = reader.number(), state = contexts.get(id)
+    if (!state) return closed
+    const node = audioNode(state, reader.number())
+    if (node.context !== state.context) return invalid
     return [unsigned(node.numberOfInputs), unsigned(node.numberOfOutputs), unsigned(node.channelCount),
-      ...field(node.channelCountMode), ...field(node.channelInterpretation)]
+      ...field(node.channelCountMode), ...field(node.channelInterpretation), unsigned(id)]
   })
-  host.web_sound_parameter_info = operation(reader => {
-    const param = audioParameter(audioNode(audioState(reader), reader.number()), reader.number())
+  function listenerParameter(reader) {
+    const listener = audioState(reader).context.listener
+    const name = ['positionX', 'positionY', 'positionZ', 'forwardX', 'forwardY', 'forwardZ', 'upX', 'upY', 'upZ'][reader.number()]
+    if (!listener?.[name]) throw unsupported
+    return listener[name]
+  }
+  function nodeParameter(reader) {
+    return audioParameter(audioNode(audioState(reader), reader.number()), reader.number())
+  }
+  function parameterFields(param) {
     return [doubles(param.value, param.defaultValue, param.minValue, param.maxValue), ...field(param.automationRate)]
-  })
-  host.web_sound_automate = operation(reader => {
-    const param = audioParameter(audioNode(audioState(reader), reader.number()), reader.number())
+  }
+  host.web_sound_parameter_info = operation(reader => parameterFields(nodeParameter(reader)))
+  host.web_sound_listener_info = operation(reader => parameterFields(listenerParameter(reader)))
+  host.web_sound_automate = operation(reader => automateParameter(reader, nodeParameter(reader)))
+  host.web_sound_automate_listener = operation(reader => automateParameter(reader, listenerParameter(reader)))
+  function automateParameter(reader, param) {
     switch (reader.number()) {
       case $$browserAutomation.Exponential$$: param.exponentialRampToValueAtTime(reader.double(), reader.double()); break
       case $$browserAutomation.Target$$: param.setTargetAtTime(reader.double(), reader.double(), reader.double()); break
@@ -56,7 +71,7 @@
       default: return invalid
     }
     return 0
-  })
+  }
   host.web_sound_poll_audio = (address, length) => {
     try { return notices(audioState(input(address, length))).poll(active) } catch (error) { return webError(error) }
   }

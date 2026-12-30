@@ -13,11 +13,14 @@
     return peer
   }
   host.web_rtc_open_peer = operation(reader => {
-    if (!globalThis.RTCPeerConnection) return unsupported
     const count = reader.number()
     if (count > 16) return tooLarge
     const iceServers = Array.from({ length: count }, () => ({ urls: reader.text() }))
-    const connection = new RTCPeerConnection({ iceServers })
+    return openPeer({ iceServers })
+  })
+  function openPeer(configuration) {
+    if (!globalThis.RTCPeerConnection) return unsupported
+    const connection = new RTCPeerConnection(configuration)
     const stream = new MediaStream()
     const peer = { connection, stream, channels: new Set(), outputs: new Set(), pending: new Set(), controller: new AbortController() }
     connection.ontrack = event => {
@@ -27,11 +30,15 @@
     const id = peers.add(peer)
     if (id < 0) { connection.close(); return id }
     return [unsigned(id)]
-  })
+  }
+  function captureStream(reader) {
+    const node = mountedElement(reader.number())
+    if (!captures.has(node) || !node.srcObject) throw unavailable
+    return node.srcObject
+  }
   host.web_rtc_publish_tracks = operation(reader => {
-    const peer = peerEntry(reader), node = mountedElement(reader.number())
-    if (!captures.has(node) || !node.srcObject) return unavailable
-    for (const track of node.srcObject.getTracks()) peer.connection.addTrack(track, node.srcObject)
+    const peer = peerEntry(reader), stream = captureStream(reader)
+    for (const track of stream.getTracks()) peer.connection.addTrack(track, stream)
     return 0
   })
   host.web_rtc_attach_remote = operation(reader => {

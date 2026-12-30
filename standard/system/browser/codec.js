@@ -4,15 +4,17 @@
   function input(address, length, payload, size) {
     const bytes = view(address, length)
     let position = 0
-    function number() {
+    function integer(bits, maximum) {
       let value = 0
-      for (let shift = 0; shift <= 28 && position < bytes.length; shift += 7) {
+      for (let shift = 0; shift < bits && position < bytes.length; shift += 7) {
         const byte = bytes[position++]
         value += (byte & 127) * 2 ** shift
-        if (byte < 128 && value <= 0xffffffff) return value
+        if (byte < 128 && value <= maximum) return value
       }
       throw new RangeError('Invalid unsigned integer')
     }
+    function number() { return integer(32, 0xffffffff) }
+    function offset() { return integer(53, Number.MAX_SAFE_INTEGER) }
     function take(size) {
       const start = position
       position += size
@@ -32,7 +34,7 @@
       if (value > 1) throw new RangeError('Invalid boolean')
       return Boolean(value)
     }
-    return { payload: payload === undefined ? undefined : view(payload, size), number, flag, data, take, double: () => floating(8), single: () => floating(4), text: () => decodeText.decode(data()), done: () => position === bytes.length }
+    return { payload: payload === undefined ? undefined : view(payload, size), number, offset, flag, data, take, double: () => floating(8), single: () => floating(4), text: () => decodeText.decode(data()), done: () => position === bytes.length }
   }
   function unsigned(value) {
     const bytes = []

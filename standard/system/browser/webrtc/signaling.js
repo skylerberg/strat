@@ -2,7 +2,7 @@
     return pending(async (reader, request) => {
       const peer = peerEntry(reader)
       peer.pending.add(request.close)
-      try { return await run(peer.connection, reader, request) }
+      try { return await run(peer.connection, reader, request, peer) }
       finally { peer.pending.delete(request.close) }
     })
   }

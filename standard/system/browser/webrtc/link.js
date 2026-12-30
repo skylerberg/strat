@@ -52,8 +52,9 @@
     connection.setConfiguration(configuration)
     return 0
   })
+  const trackDirections = ['sendrecv', 'sendonly', 'recvonly', 'inactive']
   function direction(reader) {
-    return ['sendrecv', 'sendonly', 'recvonly', 'inactive'][reader.number()]
+    return trackDirections[reader.number()]
   }
   function indexOfTrack(peer, item) {
     if (!peer.ids) { peer.ids = new WeakMap(); peer.nextId = 0 }

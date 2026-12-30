@@ -1,6 +1,7 @@
   function shutTransport(state) {
     if (state.ended) return
     state.ended = true
+    for (const release of state.groups) release()
     for (const close of state.streams) close()
     state.streams.clear()
   }

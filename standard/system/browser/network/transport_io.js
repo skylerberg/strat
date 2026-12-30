@@ -1,8 +1,3 @@
-  host.web_async_wt_create_sender = pending(async (reader, request) => {
-    const state = transportState(reader)
-    const stream = await state.transport.createUnidirectionalStream()
-    return transportHandles(state, request, undefined, stream)
-  })
   function acceptStream(bidirectional) {
     return pending(async (reader, request) => {
       const state = transportState(reader)

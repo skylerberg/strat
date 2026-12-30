@@ -9,16 +9,43 @@ export async function checkFeatures(check) {
   badge.content.firstChild.textContent = 'Badge'
   try {
     const { port1, port2 } = new MessageChannel()
+    const child = document.createElement('iframe')
+    const loaded = new Promise(resolve => child.addEventListener('load', resolve, { once: true }))
+    child.src = '/popup'
+    root.after(child)
+    await loaded
     const api = await instantiate(await fetch('./features.wasm'), {
-      parentPort: port1, root, signal: lifetime.signal, storageNamespace: 'features', templates: { badge },
+      frames: { child }, parentPort: port1, root, signal: lifetime.signal, storageNamespace: 'features', templates: { badge },
       workers: { compute: './worker-entry.mjs' }, serviceWorkers: { offline: './offline/app.mjs' },
     })
+    const exchange = api.frame_exchange(location.origin)
+    window.dispatchEvent(new MessageEvent('message', {
+      data: Uint8Array.of(7), source: child.contentWindow, origin: 'https://untrusted.invalid',
+    }))
+    check(await exchange, 'frame port filters wrong origins and preserves binary data')
+    child.remove()
+    const originalOpen = window.open
+    try {
+      window.open = url => {
+        const frame = document.createElement('iframe')
+        frame.src = url
+        document.body.append(frame)
+        return frame.contentWindow
+      }
+      const reply = api.popup_exchange(location.origin)
+      window.postMessage('wrong source', location.origin)
+      check(await reply, 'window port checks source and origin and closes with its owner')
+    } finally {
+      window.open = originalOpen
+      document.querySelector('iframe[src$="/popup"]')?.remove()
+    }
     check(await api.listen_parent(), 'register parent port')
     const queued = new Promise(resolve => port1.addEventListener('message', resolve, { once: true }))
     port2.postMessage(Uint8Array.of(42))
     await queued
     check(await api.receive_ready(), 'a committed receive survives sibling cancellation')
     port2.close()
+    await checkMusic(api, root, check)
     const Recorder = globalThis.MediaRecorder
     try {
       globalThis.MediaRecorder = class {
@@ -110,13 +137,42 @@ export async function checkFeatures(check) {
         async createUnidirectionalStream() { return writable() }
       }
       check(await api.transport_test() && writes.join('|') === '8|1,2', 'transport boundaries and teardown')
+      globalThis.WebTransport = class {
+        static supportsReliableOnly = false
+        ready = Promise.resolve()
+        closed = new Promise(resolve => { this.close = resolve })
+        responseHeaders = new Headers({ 'x-session': 'ready' })
+        constructor(url, options) {
+          check(options.requireUnreliable && options.congestionControl === 'low-latency' &&
+            options.protocols[0] === 'notes' && new Headers(options.headers).get('x-tag') === 'note', 'transport options')
+          Object.assign(this, options)
+        }
+        createSendGroup() {
+          return this.group = { async getStats() { return { bytesWritten: 3, bytesSent: 2, bytesAcknowledged: 1 } } }
+        }
+        async createUnidirectionalStream(options) {
+          check(options.sendGroup === this.group && options.sendOrder === -7 && options.waitUntilAvailable, 'stream options')
+          return writable()
+        }
+        async createBidirectionalStream(options) {
+          return { readable: new ReadableStream(), writable: await this.createUnidirectionalStream(options) }
+        }
+      }
+      check(await api.transport_options(), 'transport headers, incoming limits and send group lifetime')
     } finally { globalThis.WebTransport = nativeTransport }
     check(await api.offline_samples(), 'offline automation curve samples')
+    if (globalThis.VideoFrame) check(await api.frame_properties(), 'video frame color space and metadata')
     if (globalThis.VideoEncoder && globalThis.VideoDecoder) check(await api.codec_test(), 'two VP8 frames and reset')
+    if (globalThis.RTCPeerConnection) check(await api.peer_settings(), 'ICE configuration and sender controls')
     if (globalThis.RTCPeerConnection) check(await api.negotiate(), 'two local peers negotiate and report statistics')
     root.append(document.createElement('canvas'))
     check(await api.buffers_test(), 'WebGL 2 buffer update, readback and resource deletion')
     if (navigator.gpu && await navigator.gpu.requestAdapter()) {
+      check(await api.gpu_bundles(`@vertex fn vertex(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f {
+        let positions = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
+        return vec4f(positions[i],0,1);
+      }
+      @fragment fn fragment() -> @location(0) vec4f { return vec4f(1,0,0,1); }`), 'WebGPU bundle occlusion query')
       check(await api.gpu_buffers(`@group(0) @binding(0) var<storage, read_write> data: array<u32>;
         @compute @workgroup_size(1) fn main() { data[0] *= 2u; }`), 'WebGPU managed buffers')
     }
@@ -152,5 +208,65 @@ export async function checkFeatures(check) {
   } finally {
     lifetime.abort()
     root.remove()
+  }
+}
+
+export async function checkMusic(api, root, check) {
+  check(await api.listener_graph(), 'listener, channel configuration and parameter routing')
+  let reset = false
+  const stats = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'playbackStats')
+  try {
+    Object.defineProperty(AudioContext.prototype, 'playbackStats', { configurable: true, value: {
+      underrunDuration: 3.5, underrunEvents: 7, totalDuration: 42,
+      averageLatency: 0.25, minimumLatency: 0.125, maximumLatency: 0.5,
+      resetLatency() { reset = true }
+    } })
+    check(await api.stats_test() && reset, 'playback metrics and latency reset')
+  } finally {
+    if (stats) Object.defineProperty(AudioContext.prototype, 'playbackStats', stats)
+    else delete AudioContext.prototype.playbackStats
+  }
+  const context = new AudioContext()
+  try {
+    const stream = document.createElement('audio')
+    stream.srcObject = context.createMediaStreamDestination().stream
+    root.append(document.createElement('audio'), stream)
+    check(await api.media_sources(!!context.createMediaStreamTrackSource), 'audio sources follow managed element lifetime')
+  } finally { await context.close() }
+  const original = Object.getOwnPropertyDescriptor(navigator, 'requestMIDIAccess')
+  const access = new EventTarget()
+  const input = Object.assign(new EventTarget(), {
+    type: 'input', id: 'keys', state: 'connected', connection: 'closed', name: 'Keyboard',
+    async open() {
+      this.connection = 'open'
+      access.dispatchEvent(Object.assign(new Event('statechange'), { port: this }))
+    },
+    async close() { this.connection = 'closed' },
+  })
+  const output = Object.assign(new EventTarget(), {
+    type: 'output', id: 'synth', state: 'connected', connection: 'closed',
+    send(bytes, time) {
+      check(time === 123 && String(bytes) === '144,60,100', 'MIDI timestamp and bytes')
+      this.connection = 'open'
+      const data = bytes.slice()
+      input.dispatchEvent(Object.assign(new Event('midimessage'), { data }))
+      data.fill(0)
+    },
+    clear() { this.cleared = true },
+    async close() { this.connection = 'closed' },
+  })
+  access.inputs = new Map([[input.id, input]])
+  access.outputs = new Map([[output.id, output]])
+  access.sysexEnabled = false
+  try {
+    Object.defineProperty(navigator, 'requestMIDIAccess', { configurable: true, value: async options => {
+      check(options.software && !options.sysex, 'MIDI access flags')
+      return access
+    } })
+    check(await api.midi_test() && output.cleared, 'MIDI state, messages and output queue')
+    check(input.connection === 'closed' && output.connection === 'closed', 'MIDI release closes active ports')
+  } finally {
+    if (original) Object.defineProperty(navigator, 'requestMIDIAccess', original)
+    else delete navigator.requestMIDIAccess
   }
 }

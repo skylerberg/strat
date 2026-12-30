@@ -1,7 +1,7 @@
   host.web_async_graphics_gpu_submit = pending(async reader => {
     const device = gpuDevice(reader)
     const { objects } = gpuStates.get(device)
-    const [buffers, textures, samplers, shaders, pipelines, groups, groupLayouts, pipelineLayouts] = objects
+    const [buffers, textures, samplers, shaders, pipelines, groups, groupLayouts, pipelineLayouts, queries, bundles] = objects
     const { number, text, flag } = reader
     function get(table) { return gpuResource(table, number()) }
     function create(table, build) {
@@ -17,6 +17,11 @@
     }
     function binding() {
       const kind = number(), binding = number()
+      if (kind === $$webgpuBinding.ExternalTexture$$) {
+        if (!device.importExternalTexture) throw unsupported
+        const source = flag() ? getFrame(reader) : mountedElement(number())
+        return { binding, resource: device.importExternalTexture({ source, colorSpace: text() }) }
+      }
       if (kind === $$webgpuBinding.Buffer$$) return { binding, resource: { buffer: get(buffers), offset: number(), size: number() } }
       if (kind === $$webgpuBinding.Texture$$) return { binding, resource: get(textures).createView() }
       if (kind === $$webgpuBinding.Sampler$$) return { binding, resource: get(samplers) }
@@ -28,17 +33,40 @@
       return { arrayStride, stepMode, attributes }
     }
     function layoutEntry() {
-      const kind = number(), binding = number(), visibility = number(), type = text()
+      const kind = number(), binding = number(), visibility = number()
+      if (kind === $$webgpuBindingLayout.ExternalTexture$$) return { binding, visibility, externalTexture: {} }
+      const type = text()
       if (kind === $$webgpuBindingLayout.Buffer$$) return { binding, visibility, buffer: { type } }
       if (kind === $$webgpuBindingLayout.Texture$$) return { binding, visibility, texture: { sampleType: type } }
       if (kind !== $$webgpuBindingLayout.Sampler$$) throw invalid
       return { binding, visibility, sampler: { type } }
     }
-    function bind(pass, pipeline) {
-      pass.setPipeline(pipeline)
-      const slots = number()
-      if (slots > 16) throw invalid
-      for (let i = 0; i < slots; i++) pass.setBindGroup(number(), get(groups))
+    function readPipeline() {
+      const pipeline = get(pipelines), slots = list(() => [number(), get(groups)])
+      return pass => {
+        pass.setPipeline(pipeline)
+        for (const [slot, group] of slots) pass.setBindGroup(slot, group)
+      }
+    }
+    function draw(pass, bind) {
+      bind(pass)
+      list(() => get(buffers)).forEach((buffer, index) => pass.setVertexBuffer(index, buffer))
+      pass.draw(number(), number())
+    }
+    function target() {
+      if (!flag()) return get(textures)
+      const surface = gpuSurfaces.get(gpuCanvas(reader))
+      if (surface?.device !== device) throw invalid
+      return surface.context.getCurrentTexture()
+    }
+    function render(texture, issue, occlusionQuerySet, timestampWrites) {
+      const encoder = device.createCommandEncoder()
+      const pass = encoder.beginRenderPass({ occlusionQuerySet, timestampWrites, colorAttachments: [{
+        view: texture.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]
+      }] })
+      issue(pass)
+      pass.end()
+      device.queue.submit([encoder.finish()])
     }
     function dispatch() {
       const command = number()
@@ -77,31 +105,45 @@
         })); break
         case $$webgpuCommand.Dispatch$$: {
           const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass()
-          bind(pass, get(pipelines))
+          readPipeline()(pass)
           pass.dispatchWorkgroups(number(), number(), number())
           pass.end()
           device.queue.submit([encoder.finish()])
           break
         }
         case $$webgpuCommand.Draw$$: {
-          const pipeline = get(pipelines)
-          const slots = list(() => [number(), get(groups)])
-          let texture
-          if (flag()) {
-            const surface = gpuSurfaces.get(gpuCanvas(reader))
-            if (surface?.device !== device) throw invalid
-            texture = surface.context.getCurrentTexture()
-          } else texture = get(textures)
+          const bind = readPipeline()
+          render(target(), pass => draw(pass, bind))
+          break
+        }
+        case $$webgpuCommand.QuerySet$$: create(queries, () => device.createQuerySet({
+          type: flag() ? 'timestamp' : 'occlusion', count: number()
+        })); break
+        case $$webgpuCommand.ResolveQueries$$: {
           const encoder = device.createCommandEncoder()
-          const pass = encoder.beginRenderPass({ colorAttachments: [{
-            view: texture.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]
-          }] })
-          pass.setPipeline(pipeline)
-          for (const [slot, group] of slots) pass.setBindGroup(slot, group)
-          list(() => get(buffers)).forEach((buffer, index) => pass.setVertexBuffer(index, buffer))
-          pass.draw(number(), number())
-          pass.end()
+          encoder.resolveQuerySet(get(queries), number(), number(), get(buffers), number())
           device.queue.submit([encoder.finish()])
+          break
+        }
+        case $$webgpuCommand.RenderBundle$$: create(bundles, () => {
+          const encoder = device.createRenderBundleEncoder({ colorFormats: [text()] })
+          const count = number()
+          if (count > 65536) throw tooLarge
+          for (let index = 0; index < count; index++) draw(encoder, readPipeline())
+          return encoder.finish()
+        }); break
+        case $$webgpuCommand.ExecuteBundles$$: {
+          const texture = target(), commands = list(() => get(bundles))
+          const occlusion = flag() ? get(queries) : undefined
+          const index = occlusion ? number() : undefined
+          const timestamps = flag() ? {
+            querySet: get(queries), beginningOfPassWriteIndex: number(), endOfPassWriteIndex: number()
+          } : undefined
+          render(texture, pass => {
+            if (occlusion) pass.beginOcclusionQuery(index)
+            pass.executeBundles(commands)
+            if (occlusion) pass.endOcclusionQuery()
+          }, occlusion, timestamps)
           break
         }
         case $$webgpuCommand.Label$$: get(objects[number()]).label = text(); break

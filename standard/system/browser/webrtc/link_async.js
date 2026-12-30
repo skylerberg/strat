@@ -13,8 +13,11 @@
     await connection.addIceCandidate(candidate)
     return 0
   })
-  host.web_async_link_peer_stats = signalPeer(async connection => {
-    const stats = await connection.getStats()
+  host.web_async_link_peer_stats = signalPeer(connection => rtcStats(connection))
+  host.web_async_link_sender_stats = signalPeer((connection, reader, request, peer) =>
+    rtcStats(transceiver(reader, peer).sender))
+  async function rtcStats(source) {
+    const stats = await source.getStats()
     if (stats.size > 2048) return tooLarge
     const parts = [unsigned(stats.size)]
     let bytes = 0
@@ -25,4 +28,4 @@
       parts.push(...field(report.id), ...field(report.type), doubles(report.timestamp), ...field(data))
     }
     return parts
-  })
+  }

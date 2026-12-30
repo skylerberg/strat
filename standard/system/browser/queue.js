@@ -9,6 +9,7 @@
       const entry = entries.shift()
       if (entry) {
         discard(entry.size)
+        if (entry.tail) entry.parts.push(...entry.tail.chunks)
         onTake?.(entry.owner)
         return supply(task, poll ? [unsigned(1), ...entry.parts] : entry.parts)
       }
@@ -51,14 +52,17 @@
       }
       finish(reason)
     }
-    function push(parts, owner, continuous, target, pointer) {
+    function push(parts, owner, continuous, target, pointer, append) {
       if (terminal) return
-      const size = parts.reduce((total, part) => total + part.length, 0)
       const last = entries.at(-1)
+      let previous
       if (continuous && last && last.owner === owner && last.target === target && last.pointer === pointer) {
+        previous = last.tail
         discard(last.size)
         entries.pop()
       }
+      const tail = append?.(previous)
+      const size = parts.reduce((total, part) => total + part.length, tail?.size ?? 0)
       if (entries.length >= 256 || size > maxBytes - bytes || size > availableBytes) return stop(overflow)
       for (let index = 0; index < parts.length; index++) {
         const part = parts[index]
@@ -67,7 +71,7 @@
         }
       }
       availableBytes -= size
-      entries.push({ parts, size, owner, target, pointer })
+      entries.push({ parts, size, owner, target, pointer, tail })
       bytes += size
       if (!last) wake()
     }

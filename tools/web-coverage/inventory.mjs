@@ -76,8 +76,8 @@ export function review(rows, decisions, capabilities) {
     row.status = 'unreviewed'
   }
   for (const { owner, status, names, binding, note } of decisions) {
-    if (!['missing', 'partial', 'bound'].includes(status) || !note) throw new Error('Invalid decision for ' + owner)
-    if (status !== 'missing' && !capabilities.has(binding)) throw new Error('Unknown browser capability ' + binding)
+    if (!['missing', 'partial', 'bound', 'excluded'].includes(status) || !note?.trim()) throw new Error('Invalid decision for ' + owner)
+    if (status !== 'missing' && status !== 'excluded' && !capabilities.has(binding)) throw new Error('Unknown browser capability ' + binding)
     for (const name of names.split(/\s+/)) {
       const key = owner + (name.startsWith('@') ? '' : '.') + name
       const matches = index.get(key)

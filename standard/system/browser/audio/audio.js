@@ -1,4 +1,7 @@
+  const audioRemovals = new WeakMap()
   function releaseAudioNode(node) {
+    audioRemovals.get(node)?.()
+    audioRemovals.delete(node)
     node.onended = null
     node.disconnect()
     node.port?.close()
@@ -23,6 +26,16 @@
     const node = state.nodes.get(id)
     if (!node) throw invalid
     return node
+  }
+  function requireAudioSlot(state, id) {
+    if (!id || state.nodes.has(id)) throw invalid
+    if (state.nodes.size >= 1024) throw overflow
+  }
+  function removeAudioNode(state, id) {
+    const node = audioNode(state, id)
+    state.notices?.remove(node)
+    releaseAudioNode(node)
+    state.nodes.delete(id)
   }
   function registerAudio(context) {
     const state = { context, nodes: new Map(), clips: new Map(), pending: new Set() }
@@ -58,7 +71,18 @@
     const state = audioState(reader)
     const { context, nodes, clips } = state
     const { number, double, text } = reader
-    const command = number(), id = number()
+    const command = number()
+    if (command === $$browserAudioCommand.ListenerPosition$$) {
+      if (!context.listener?.setPosition) return unsupported
+      context.listener.setPosition(double(), double(), double())
+      return 0
+    }
+    if (command === $$browserAudioCommand.ListenerOrientation$$) {
+      if (!context.listener?.setOrientation) return unsupported
+      context.listener.setOrientation(double(), double(), double(), double(), double(), double())
+      return 0
+    }
+    const id = number()
     if (command === $$browserAudioCommand.Forget$$) return clips.get(id) && clips.delete(id) ? 0 : invalid
     if (command === $$browserAudioCommand.Buffer$$) {
       const count = number()
@@ -75,11 +99,19 @@
       clips.set(id, buffer)
       return 0
     }
+    switch (command) {
+      case $$browserAudioCommand.ChannelCount$$: audioNode(state, id).channelCount = number(); return 0
+      case $$browserAudioCommand.ChannelMode$$:
+        audioNode(state, id).channelCountMode = ['max', 'clamped-max', 'explicit'][number()]
+        return 0
+      case $$browserAudioCommand.ChannelInterpretation$$:
+        audioNode(state, id).channelInterpretation = ['speakers', 'discrete'][number()]
+        return 0
+    }
     if (!id) return invalid
     function createNode() {
-      if (nodes.has(id)) return invalid
+      requireAudioSlot(state, id)
       let node
-      if (nodes.size >= 1024) return overflow
       switch (command) {
         case $$browserAudioCommand.Oscillator$$:
           node = context.createOscillator()
@@ -128,6 +160,21 @@
     switch (command) {
       case $$browserAudioCommand.Connect$$: audioNode(state, id).connect(audioNode(state, number())); break
       case $$browserAudioCommand.Disconnect$$: audioNode(state, id).disconnect(); break
+      case $$browserAudioCommand.DisconnectOutput$$: audioNode(state, id).disconnect(number()); break
+      case $$browserAudioCommand.DisconnectRoute$$: {
+        const source = audioNode(state, id), destination = audioNode(state, number()), output = number()
+        if (reader.flag()) source.disconnect(destination, output, number())
+        else source.disconnect(destination, output)
+        break
+      }
+      case $$browserAudioCommand.ConnectParameter$$:
+      case $$browserAudioCommand.DisconnectParameter$$: {
+        const source = audioNode(state, id), parameter = audioParameter(audioNode(state, number()), number())
+        if (command === $$browserAudioCommand.ConnectParameter$$) source.connect(parameter, number())
+        else if (reader.flag()) source.disconnect(parameter, number())
+        else source.disconnect(parameter)
+        break
+      }
       case $$browserAudioCommand.Set$$:
       case $$browserAudioCommand.Ramp$$:
       case $$browserAudioCommand.Cancel$$: {
@@ -139,13 +186,7 @@
       }
       case $$browserAudioCommand.Start$$: audioNode(state, id).start(double()); break
       case $$browserAudioCommand.Stop$$: audioNode(state, id).stop(double()); break
-      case $$browserAudioCommand.Release$$: {
-        const node = audioNode(state, id)
-        state.notices?.remove(node)
-        releaseAudioNode(node)
-        nodes.delete(id)
-        break
-      }
+      case $$browserAudioCommand.Release$$: removeAudioNode(state, id); break
       case $$browserAudioCommand.Route$$: audioNode(state, id).connect(audioNode(state, number()), number(), number()); break
       case $$browserAudioCommand.Unroute$$: audioNode(state, id).disconnect(audioNode(state, number())); break
       case $$browserAudioCommand.Periodic$$: audioNode(state, id).setPeriodicWave(context.createPeriodicWave(audioValues(reader), audioValues(reader))); break

@@ -1,10 +1,10 @@
 export const families = {
   WebGPU: 'GPU GPUAdapter GPUDevice GPUQueue GPUCanvasContext GPUObjectBase',
   WebGL: 'WebGLRenderingContext WebGLRenderingContextBase WebGLRenderingContextOverloads WebGL2RenderingContext WebGL2RenderingContextBase WebGL2RenderingContextOverloads',
-  WebRTC: 'RTCPeerConnection RTCDataChannel RTCRtpTransceiver',
+  WebRTC: 'RTCPeerConnection RTCDataChannel RTCRtpTransceiver RTCRtpSender RTCSctpTransport',
   WebCodecs: 'VideoEncoder VideoDecoder AudioEncoder AudioDecoder VideoFrame',
-  'Web Audio': 'AudioContext BaseAudioContext AudioNode AudioParam AudioScheduledSourceNode',
-  WebTransport: 'WebTransport WebTransportBidirectionalStream',
+  'Web Audio': 'AudioContext BaseAudioContext AudioNode AudioParam AudioScheduledSourceNode AudioPlaybackStats AudioDestinationNode AudioListener',
+  WebTransport: 'WebTransport WebTransportBidirectionalStream WebTransportSendGroup',
   WebUSB: 'USB USBDevice',
 }
 
@@ -41,7 +41,7 @@ partial('WebGL2RenderingContextBase', 'createVertexArray bindVertexArray deleteV
 bound('WebGL2RenderingContextBase', 'vertexAttribDivisor', 'render_gl', 'Divisor accepts a location and divisor.')
 partial('WebGL2RenderingContextBase', 'drawArraysInstanced', 'render_gl', 'Non-indexed instancing with unsigned ranges.')
 
-partial('RTCPeerConnection', 'constructor', 'open_peer', 'ICE server URLs only.')
+partial('RTCPeerConnection', 'constructor', 'configured_peer', 'ICE credentials, candidate pool size, bundle policy and relay selection. Uses browser-managed certificates.')
 partial('RTCPeerConnection', 'setRemoteDescription', 'remote_description', 'Offer or answer SDP only.')
 partial('RTCPeerConnection', 'addTrack', 'publish_tracks', 'Publishes all tracks of a managed capture without exposing senders.')
 bound('RTCPeerConnection', 'close', 'close_peer', 'Closes the peer and its associated channels.')
@@ -55,25 +55,24 @@ bound('AudioContext', 'resume suspend', 'run_audio', 'The running flag chooses t
 partial('AudioContext', 'close', 'close_audio', 'Initiates close without returning its promise.')
 partial('AudioContext', 'createMediaStreamDestination', 'record_audio', 'The destination feeds a recorder directly.')
 bound('BaseAudioContext', 'currentTime', 'audio_time', 'Returns seconds on the context clock.')
-partial('BaseAudioContext', 'destination', 'audio_command', 'The speakers ID selects the destination. No destination properties.')
+partial('BaseAudioContext', 'destination', 'audio_command', 'The speakers ID selects the destination. Read channel limits with audio_info.')
 partial('BaseAudioContext', 'audioWorklet', 'load_worklet', 'Host-approved modules only.')
 partial('BaseAudioContext', 'decodeAudioData', 'decode_audio', 'Stores a decoded clip by ID and returns duration.')
 partial('BaseAudioContext', 'createBiquadFilter createBufferSource createGain createOscillator createStereoPanner', 'audio_command', 'A command allocates the node. Controls are a subset of native node properties.')
 partial('AudioParam', 'setValueAtTime linearRampToValueAtTime cancelScheduledValues', 'audio_command', 'Available on the parameters in AudioParameter.')
 bound('AudioScheduledSourceNode', 'start stop', 'audio_command', 'Schedules a supported source at the specified context time.')
 
-partial('WebTransport', 'constructor ready', 'open_transport', 'Opening awaits readiness with default options.')
-partial('WebTransport', 'createBidirectionalStream', 'transport_stream', 'Outgoing streams with default options.')
+partial('WebTransport', 'constructor ready', 'connect_transport', 'Supports headers, protocols, server certificate hashes, congestion, pooling, reliability and stream limits. Returns after readiness.')
+partial('WebTransport', 'createBidirectionalStream', 'open_stream', 'Stream creation supports groups, a signed 32-bit send order and waiting for availability.')
 partial('WebTransportBidirectionalStream', 'readable writable', 'transport_stream', 'Adapted to a body and destination with bounded transfers.')
 
 
-{
-  const reason = "The managed pipeline API has no public operation for this member."
-  missing('GPUDevice', 'importExternalTexture', reason)
-  missing('GPUDevice', 'createRenderBundleEncoder createQuerySet', reason)
-  missing('GPUDevice', 'onuncapturederror @uncapturederror', reason)
-  missing('GPUCanvasContext', 'canvas', reason)
-}
+partial('GPUDevice', 'importExternalTexture', 'gpu_submit', 'Bind a mounted video or a managed VideoFrame as an external texture with a color space.')
+partial('GPUDevice', 'createRenderBundleEncoder', 'gpu_submit', 'Managed bundles encode draw lists targeting one color format.')
+partial('GPUDevice', 'createQuerySet', 'gpu_submit', 'Managed timestamp and occlusion queries on bundle passes resolve into a buffer.')
+bound('GPUDevice', '@uncapturederror', 'watch_gpu_errors', 'A device subscription reports error class and message.')
+missing('GPUDevice', 'onuncapturederror', 'Error subscriptions do not expose a writable handler attribute.')
+partial('GPUCanvasContext', 'canvas', 'gpu_canvases', 'The device lists node IDs for configured canvas contexts.')
 
 {
   const reason = "The peer and negotiated port bindings expose neither this control nor this notification."
@@ -82,11 +81,9 @@ partial('WebTransportBidirectionalStream', 'readable writable', 'transport_strea
   missing('RTCPeerConnection', 'onnegotiationneeded', reason)
   missing('RTCPeerConnection', 'onicecandidate onicecandidateerror onsignalingstatechange oniceconnectionstatechange', reason)
   missing('RTCPeerConnection', 'onicegatheringstatechange onconnectionstatechange generateCertificate', reason)
-  missing('RTCPeerConnection', 'ontrack sctp ondatachannel', reason)
-  missing('RTCDataChannel', 'priority', reason)
+  missing('RTCPeerConnection', 'ontrack ondatachannel', reason)
   missing('RTCDataChannel', 'onopen onbufferedamountlow onerror onclosing onclose', reason)
   missing('RTCDataChannel', 'onmessage binaryType', reason)
-  missing('RTCRtpTransceiver', 'getHeaderExtensionsToNegotiate setHeaderExtensionsToNegotiate getNegotiatedHeaderExtensions', reason)
 }
 
 {
@@ -95,33 +92,34 @@ partial('WebTransportBidirectionalStream', 'readable writable', 'transport_strea
   missing('VideoDecoder', 'ondequeue', reason)
   missing('AudioEncoder', 'ondequeue', reason)
   missing('AudioDecoder', 'ondequeue', reason)
-  missing('VideoFrame', 'colorSpace metadata', reason)
+  bound('VideoFrame', 'colorSpace', 'video_info', 'Optional primaries, transfer, matrix and range fields.')
+  partial('VideoFrame', 'metadata', 'video_metadata', 'A JSON snapshot of data properties and a managed segmentation bitmap when available.')
 }
 
 {
   const reason = "The audio graph command set does not expose this member."
-  missing('AudioContext', 'onsinkchange onerror playbackStats', reason)
-  missing('AudioContext', 'createMediaElementSource createMediaStreamSource createMediaStreamTrackSource', reason)
-  missing('BaseAudioContext', 'listener onstatechange', reason)
-  missing('BaseAudioContext', 'createScriptProcessor', reason)
-  missing('AudioNode', 'context', reason)
+  missing('AudioContext', 'onsinkchange onerror', reason)
+  missing('BaseAudioContext', 'onstatechange', reason)
   missing('AudioScheduledSourceNode', 'onended', reason)
 }
 
 {
   const reason = "The transport binding has no public operation for this setting or feature."
   missing('WebTransport', 'exportKeyingMaterial', reason)
-  missing('WebTransport', 'anticipatedConcurrentIncomingUnidirectionalStreams anticipatedConcurrentIncomingBidirectionalStreams', reason)
-  missing('WebTransport', 'responseHeaders', reason)
-  missing('WebTransport', 'createSendGroup supportsReliableOnly', reason)
+
 }
 
 {
   const reason = "Connection events use subscriptions. Handler attributes are not writable."
   missing('USB', 'onconnect ondisconnect', reason)
 }
+bound('WebTransport', 'anticipatedConcurrentIncomingUnidirectionalStreams anticipatedConcurrentIncomingBidirectionalStreams', 'stream_limits', 'Read nullable stream limits. Change them with set_stream_limits.')
+partial('WebTransport', 'responseHeaders', 'transport_headers', 'Returns optional response headers with the HTTP header size limit.')
+bound('WebTransport', 'createSendGroup', 'create_send_group', 'Groups belong to their session and expire at closure.')
+bound('WebTransport', 'supportsReliableOnly', 'reliable_only_supported', 'Queries the static browser capability.')
+bound('WebTransportSendGroup', 'getStats', 'send_group_stats', 'Reports written, sent and acknowledged byte counts.')
 partial('WebTransport', 'incomingBidirectionalStreams', 'accept_stream', 'Pull one incoming stream at a time through managed reader and destination handles.')
-partial('WebTransport', 'createUnidirectionalStream', 'create_sender', 'Creates a writable stream with default send options.')
+partial('WebTransport', 'createUnidirectionalStream', 'open_sender', 'Creates a destination with optional group, signed 32-bit send order and waiting for availability.')
 partial('WebTransport', 'incomingUnidirectionalStreams', 'accept_body', 'Pull a receive-only body. No raw stream handles.')
 partial('WebTransport', 'datagrams', 'send_datagram', 'Send and receive discrete messages with bounded sizes and default queue settings.')
 bound('WebTransport', 'close', 'end_transport', 'Accepts a code and UTF-8 reason. Release the handle separately after observing closure.')
@@ -139,8 +137,6 @@ partial('AudioContext', 'sinkId', 'audio_sink', 'String ID or None for a non-dev
 partial('AudioContext', 'setSinkId', 'set_audio_sink', 'Accepts device IDs only.')
 partial('AudioContext', '@sinkchange @error', 'next_audio', 'Queued notifications without original event objects.')
 bound('AudioNode', 'numberOfInputs numberOfOutputs', 'node_info', 'Counts for managed nodes.')
-partial('AudioNode', 'channelCount channelCountMode channelInterpretation', 'node_info', 'Reads channel configuration.')
-partial('AudioNode', 'connect disconnect', 'audio_command', 'Indexed node routing and per-destination disconnect. No AudioParam connection overload.')
 partial('AudioParam', 'value automationRate defaultValue minValue maxValue', 'parameter_info', 'Inspect supported parameters and change value and rate with automate.')
 partial('AudioParam', 'exponentialRampToValueAtTime setTargetAtTime setValueCurveAtTime cancelAndHoldAtTime', 'automate', 'Automation is limited to parameters selected by AudioParameter.')
 partial('AudioScheduledSourceNode', '@ended', 'next_audio', 'An ended notice identifies the managed source.')
@@ -186,8 +182,8 @@ bound('RTCPeerConnection', 'signalingState iceGatheringState iceConnectionState 
 bound('RTCPeerConnection', 'currentLocalDescription pendingLocalDescription localDescription remoteDescription currentRemoteDescription pendingRemoteDescription', 'peer_description', 'Each slot returns its optional SDP and type.')
 partial('RTCPeerConnection', 'addIceCandidate', 'add_candidate', 'Candidate text, media section, username fragment and end-of-candidates.')
 bound('RTCPeerConnection', 'restartIce', 'restart_ice', 'Requests ICE restart for the next negotiation.')
-partial('RTCPeerConnection', 'getConfiguration', 'ice_servers', 'Read ICE server URLs without credentials.')
-partial('RTCPeerConnection', 'setConfiguration', 'set_ice_servers', 'Replace URL list while retaining other options.')
+partial('RTCPeerConnection', 'getConfiguration', 'peer_configuration', 'Reads the server list, credentials, policies and candidate pool size.')
+partial('RTCPeerConnection', 'setConfiguration', 'configure_peer', 'Updates ICE servers, transport policy, bundle policy and candidate pool size.')
 partial('RTCPeerConnection', 'createOffer createAnswer setLocalDescription', 'begin_description', 'Creates and installs local SDP without waiting for gathering.')
 partial('RTCPeerConnection', '@track @connectionstatechange @datachannel @icecandidate @icecandidateerror @iceconnectionstatechange @icegatheringstatechange @negotiationneeded @signalingstatechange', 'next_peer', 'Typed event snapshots after first poll or wait.')
 partial('RTCPeerConnection', 'getStats', 'peer_stats', 'Whole-peer statistics with typed metadata and JSON detail. No track selector.')
@@ -199,7 +195,24 @@ bound('RTCRtpTransceiver', 'mid currentDirection', 'transceivers', 'Nullable neg
 partial('RTCRtpTransceiver', 'direction', 'set_direction', 'Set one of four active negotiation directions.')
 bound('RTCRtpTransceiver', 'stop', 'stop_transceiver', 'Stops the selected managed transceiver.')
 partial('RTCRtpTransceiver', 'setCodecPreferences', 'set_codecs', 'Orders supported codecs by MIME type.')
-partial('RTCRtpTransceiver', 'sender receiver', 'transceivers', 'Track identifiers only.')
+partial('RTCRtpTransceiver', 'sender receiver', 'transceivers', 'Track identifiers and peer-local indexes for sender operations.')
+bound('RTCRtpTransceiver', 'getHeaderExtensionsToNegotiate getNegotiatedHeaderExtensions', 'rtp_extensions', 'Returns URI and direction for each proposed or negotiated extension.')
+bound('RTCRtpTransceiver', 'setHeaderExtensionsToNegotiate', 'set_rtp_extensions', 'Sets an ordered list of proposed header extensions.')
+bound('RTCDataChannel', 'priority', 'channel_priority', 'Returns the channel priority where available.')
+partial('RTCRtpSender', 'track', 'transceivers', 'Sender track ID only.')
+partial('RTCRtpSender', 'getParameters', 'sender_encodings', 'Reads the RID, enabled flag, bitrate, frame rate, scaling factor and priorities per encoding.')
+partial('RTCRtpSender', 'setParameters', 'set_sender_encodings', 'Updates the exposed encoding fields in the current transaction.')
+partial('RTCRtpSender', 'replaceTrack', 'replace_track', 'Replaces the sender track with a track from a managed capture or detaches it.')
+partial('RTCRtpSender', 'setStreams', 'set_sender_streams', 'Associates the sender with managed capture streams.')
+partial('RTCRtpSender', 'getStats', 'sender_stats', 'Returns bounded reports with typed metadata and JSON detail.')
+partial('RTCRtpSender', 'transport', 'sender_transport_state', 'Reports the transport state without exposing a mutable DTLS handle.')
+partial('RTCRtpSender', 'dtmf', 'sender_tones', 'Reports the tone buffer and availability. Schedule tones through insert_tones.')
+partial('RTCRtpSender', 'getCapabilities', 'sender_capabilities', 'Reports codecs and header extension URIs for the media kind.')
+missing('RTCRtpSender', 'transform disableHardwareEncoding', 'No encoded transforms or hardware codec controls.')
+partial('RTCPeerConnection', 'sctp', 'sctp_info', 'Snapshot of the current transport and negotiated limits.')
+partial('RTCSctpTransport', 'transport', 'sctp_info', 'DTLS state only.')
+bound('RTCSctpTransport', 'state maxMessageSize maxChannels', 'sctp_info', 'Reads current SCTP state and nullable limits.')
+missing('RTCSctpTransport', 'onstatechange @statechange', 'No SCTP state subscription.')
 bound('RTCDataChannel', 'label ordered maxPacketLifeTime maxRetransmits protocol negotiated id readyState bufferedAmount', 'channel_info', 'Channel state and options snapshot.')
 bound('RTCDataChannel', 'bufferedAmountLowThreshold', 'set_buffer_threshold', 'Read using channel_info and set a byte threshold.')
 partial('RTCDataChannel', '@open @closing @bufferedamountlow', 'next_peer', 'Channel state notices on the peer queue.')
@@ -280,3 +293,248 @@ partial('USBDevice', 'transferOut', 'transfer_out', 'Return transfer status and 
 partial('USBDevice', 'isochronousTransferIn', 'isochronous_in', 'Up to 1024 packets and 1 MiB per batch. Preserves individual status.')
 partial('USBDevice', 'isochronousTransferOut', 'isochronous_out', 'Up to 1024 packets and 1 MiB per batch. Preserves written counts.')
 bound('USBDevice', 'reset', 'reset_usb', 'Reset the opened device.')
+
+families.Input = 'KeyboardEvent MouseEvent PointerEvent Touch TouchEvent TouchList'
+families.Display = 'VisualViewport MediaQueryList MediaQueryListEvent'
+families.Gamepads = 'Gamepad GamepadButton GamepadHapticActuator GamepadEvent'
+families.Messaging = 'MessageChannel MessagePort MessageEvent WindowPostMessageOptions BroadcastChannel CustomEvent'
+
+partial('Window', 'open', 'open_window', 'New tab or popup. Cross-origin destinations require an explicit origin grant.')
+partial('Window', 'close', 'close_window', 'Only windows opened by this instance.')
+partial('Window', 'closed', 'window_closed', 'Only managed windows.')
+partial('Window', 'focus', 'focus_window', 'Requests focus for a managed window.')
+partial('Window', 'postMessage @message parent opener', 'window_port', 'A port binds an exact source and origin for text or byte messages.')
+partial('WindowPostMessageOptions', 'targetOrigin', 'window_port', 'A canonical HTTP(S) origin is mandatory.')
+partial('MessageEvent', 'origin source data', 'window_port', 'Filters by peer and origin before delivering bytes. Text ports encode strings as UTF-8.')
+missing('MessageEvent', 'lastEventId ports initMessageEvent constructor', 'Window ports do not construct arbitrary message events or import transferred ports.')
+bound('MessageChannel', 'constructor port1 port2', 'channel', 'Creates two connected managed ports.')
+partial('MessagePort', 'postMessage', 'post', 'Copies bytes. Use transfer to move a managed buffer.')
+bound('MessagePort', 'close', 'close_port', 'Releases the port and detaches listeners.')
+partial('MessagePort', 'start', 'channel', 'Delivery starts automatically during port registration.')
+partial('MessagePort', '@message @messageerror @close', 'next_message', 'Bytes, decoding failure and end of stream surface through a queue.')
+partial('BroadcastChannel', 'constructor', 'broadcast', 'Requires a storage namespace.')
+missing('BroadcastChannel', 'name onmessage onmessageerror', 'No name readback or writable handler attributes.')
+partial('BroadcastChannel', 'postMessage', 'post', 'Sends byte arrays.')
+bound('BroadcastChannel', 'close', 'close_port', 'Closes the underlying channel.')
+partial('BroadcastChannel', '@message @messageerror', 'next_message', 'Delivers bytes or an error from the associated port.')
+bound('Window', 'visualViewport', 'visual_viewport', 'Reads a snapshot. Unsupported when the visual viewport is absent.')
+bound('VisualViewport', 'offsetLeft offsetTop pageLeft pageTop width height scale', 'visual_viewport', 'Returns CSS pixel offsets and dimensions with the current scale.')
+bound('VisualViewport', '@resize @scroll @scrollend', 'watch_visual_viewport', 'Each notification identifies its event and carries a snapshot. Consecutive resizes or scrolls coalesce.')
+missing('VisualViewport', 'onresize onscroll onscrollend', 'Subscriptions do not expose writable handler properties.')
+partial('Window', 'matchMedia', 'matches_media', 'Reads the match state. The subscription owns the live query.')
+bound('MediaQueryList', 'matches', 'matches_media', 'Checks one query against the current document.')
+partial('MediaQueryList', 'media', 'watch_media', 'The normalized query is available on changes.')
+bound('MediaQueryList', '@change', 'watch_media', 'A change reports the media query and match state.')
+missing('MediaQueryList', 'onchange addListener removeListener', 'Subscriptions replace handler properties and the legacy listener methods.')
+bound('MediaQueryListEvent', 'media matches', 'watch_media', 'Each change carries the normalized media query and the new result.')
+missing('MediaQueryListEvent', 'constructor', 'Only browser-generated changes have a typed binding.')
+partial('DocumentOrShadowRoot', 'activeElement', 'active_element', 'Returns the active element if the application manages it.')
+partial('Document', 'elementFromPoint', 'element_from_point', 'Only mounted elements with a node ID are visible.')
+partial('CustomEvent', 'constructor', 'apply', 'DispatchCustom constructs and dispatches an event with text, byte, JSON or empty detail.')
+partial('CustomEvent', 'detail', 'next_event', 'Copies strings, bytes and JSON values. Does not retain JavaScript object references.')
+missing('CustomEvent', 'initCustomEvent', 'DispatchCustom creates a fresh event.')
+partial('EventTarget', 'dispatchEvent', 'apply', 'Only custom events on managed elements. Batch execution does not return the cancellation flag.')
+partial('Navigator', 'getGamepads', 'gamepads', 'Returns connected controllers with their original indices.')
+bound('Gamepad', 'index id mapping axes buttons', 'gamepads', 'Reads connected controller state.')
+bound('GamepadButton', 'pressed touched value', 'gamepads', 'Preserves the three button fields.')
+partial('Gamepad', 'connected timestamp', 'watch_gamepads', 'Reports connection state and controller timestamp at connection and disconnection.')
+missing('Gamepad', 'touches', 'Gamepad snapshots do not include touch surface data.')
+partial('Gamepad', 'vibrationActuator', 'gamepad_effects', 'Actuator commands address controllers by index.')
+bound('GamepadHapticActuator', 'effects', 'gamepad_effects', 'Returns supported dual-rumble and trigger-rumble effects.')
+partial('GamepadHapticActuator', 'playEffect', 'play_gamepad_effect', 'Supports both effects. Duration and delay use 32-bit milliseconds.')
+bound('GamepadHapticActuator', 'reset', 'reset_gamepad', 'Awaits the complete or preempted result.')
+bound('Window', '@gamepadconnected @gamepaddisconnected', 'watch_gamepads', 'Each transition carries the controller state.')
+partial('GamepadEvent', 'gamepad', 'watch_gamepads', 'Snapshots the controller when the event occurs.')
+missing('GamepadEvent', 'constructor', 'Synthetic GamepadEvent objects are unavailable.')
+missing('WindowEventHandlers', 'ongamepadconnected ongamepaddisconnected', 'Gamepad subscriptions do not expose writable handler properties.')
+bound('KeyboardEvent', 'key repeat isComposing', 'try_next_event', 'Detail.Key preserves text, repeat and composition state.')
+bound('KeyboardEvent', 'code location', 'try_next_event', 'Input.Keyboard preserves the physical key and location.')
+for (const owner of ['KeyboardEvent', 'MouseEvent', 'TouchEvent']) {
+  bound(owner, 'ctrlKey shiftKey altKey metaKey', 'try_next_event', 'Modifier bits are Shift 1, Control 2, Alt 4 and Meta 8.')
+  missing(owner, 'constructor', 'Typed event dispatch does not construct native input events.')
+}
+for (const owner of ['KeyboardEvent', 'MouseEvent', 'TouchEvent']) {
+  partial(owner, 'getModifierState', 'try_next_event', 'A snapshot lists active standard modifiers. Listener rules can also test a named modifier at dispatch.')
+}
+missing('KeyboardEvent', 'initKeyboardEvent charCode keyCode', 'No legacy keyboard initialization or numeric key aliases.')
+bound('MouseEvent', 'x y clientX clientY screenX screenY offsetX offsetY pageX pageY button buttons', 'try_next_event', 'The detail and input payloads describe the latest mouse or pointer event.')
+partial('MouseEvent', 'movementX movementY', 'try_next_event', 'Adjacent moves from the same target and pointer sum relative motion. Individual samples retain their own deltas.')
+partial('MouseEvent', 'relatedTarget', 'try_next_event', 'Targets outside the mount return None.')
+missing('MouseEvent', 'layerX layerY initMouseEvent', 'No legacy layer coordinates or mouse initialization.')
+bound('PointerEvent', 'pointerId pointerType isPrimary', 'try_next_event', 'Input.Pointer adds device type and primary state to Detail.Pointer.')
+partial('PointerEvent', 'width height pressure tangentialPressure tiltX tiltY twist altitudeAngle azimuthAngle getCoalescedEvents', 'try_next_event', 'Ordered pointer samples preserve these properties. Without coalesced samples the dispatched event provides one sample. Adjacent moves share a batch.')
+partial('PointerEvent', 'getPredictedEvents', 'try_next_event', 'Predictions describe the latest event in the batch, with an empty list when unavailable.')
+bound('PointerEvent', 'persistentDeviceId', 'try_next_event', 'The signed device identifier is optional when the browser omits it.')
+missing('PointerEvent', 'constructor', 'No synthetic pointer event construction.')
+bound('TouchEvent', 'touches targetTouches changedTouches', 'try_next_event', 'Input.Touches preserves the three contact lists.')
+bound('TouchList', 'length item', 'try_next_event', 'The application receives ordered lists of Touch records.')
+missing('Touch', 'constructor', 'No synthetic touch construction.')
+bound('Touch', 'identifier screenX screenY clientX clientY pageX pageY radiusX radiusY rotationAngle force', 'try_next_event', 'Each contact retains the signed identifier, coordinates and pressure.')
+partial('Touch', 'altitudeAngle azimuthAngle touchType target', 'try_next_event', 'Optional angles and type default to zero or empty. Targets must be managed nodes.')
+bound('Element', 'setPointerCapture releasePointerCapture', 'apply', 'CapturePointer sets and releases capture for a pointer ID.')
+bound('Element', 'hasPointerCapture', 'has_pointer_capture', 'Checks capture on a mounted element.')
+partial('Element', 'requestPointerLock', 'pointer_lock', 'A mounted node can request pointer lock with optional unadjusted movement.')
+partial('Document', 'exitPointerLock', 'pointer_lock', 'Release is restricted to managed nodes.')
+partial('DocumentOrShadowRoot', 'pointerLockElement', 'pointer_lock_element', 'Returns the locked managed element under an open shadow root or document.')
+partial('Document', '@pointerlockchange @pointerlockerror', 'watch_page', 'Document notifications carry event names and page state. Query the current owner separately.')
+partial('Event', 'preventDefault stopPropagation stopImmediatePropagation', 'apply', 'Declarative listener rules test a key, physical code, changed button, held buttons or named modifier synchronously.')
+partial('Event', 'currentTarget target', 'try_next_event', 'The managed node ID is absent outside the mount.')
+bound('Event', 'bubbles composed isTrusted eventPhase', 'try_next_event', 'Captured at dispatch.')
+bound('Event', 'cancelable defaultPrevented timeStamp', 'try_next_event', 'The event snapshot records the values at listener invocation after default prevention.')
+families['File System Access'] = 'FileSystemHandle FileSystemDirectoryHandle FileSystemFileHandle FileSystemWritableFileStream FileSystemSyncAccessHandle'
+families.Clipboard = 'Clipboard ClipboardItem'
+bound('Window', 'showOpenFilePicker', 'pick_files', 'Select one or more files with a location, file types and extensions.')
+bound('Window', 'showDirectoryPicker', 'pick_directory', 'Supports both access modes, picker IDs and starting location.')
+bound('Window', 'showSaveFilePicker', 'pick_save_file', 'Selects a handle with optional suggested name, filters and location.')
+bound('FileSystemHandle', 'queryPermission', 'file_permission', 'Reports the current grant for read or read-write access.')
+bound('FileSystemHandle', 'requestPermission', 'request_file_permission', 'Requests read or read-write access.')
+bound('FileSystemHandle', 'kind name', 'child_handle', 'The selected entry pairs the handle with its name and kind.')
+bound('FileSystemHandle', 'isSameEntry', 'same_entry', 'Compares the identity of two entries.')
+bound('FileSystemFileHandle', 'getFile', 'file_blob', 'Provides a snapshot as a managed Blob.')
+bound('FileSystemFileHandle', 'createWritable', 'begin_file_write', 'Opens a destination with optional preservation of existing bytes.')
+partial('FileSystemFileHandle', 'createSyncAccessHandle', 'open_sync_file', 'Opens namespaced OPFS files in dedicated workers.')
+partial('FileSystemSyncAccessHandle', 'read', 'read_sync_file', 'Returns up to 64 KiB with optional offset.')
+partial('FileSystemSyncAccessHandle', 'write', 'write_sync_file', 'Writes up to 64 KiB with optional offset.')
+bound('FileSystemSyncAccessHandle', 'getSize', 'sync_file_size', 'Reports a safe integer byte count.')
+bound('FileSystemSyncAccessHandle', 'truncate', 'truncate_sync_file', 'Changes file size in bytes.')
+bound('FileSystemSyncAccessHandle', 'flush', 'flush_sync_file', 'Flushes pending changes.')
+bound('FileSystemSyncAccessHandle', 'close', 'close_sync_file', 'Releases the exclusive handle.')
+partial('FileSystemDirectoryHandle', 'async_iterable', 'directory_entries', 'Lists bounded names and kinds. Use child_handle to open each child.')
+bound('FileSystemDirectoryHandle', 'getFileHandle getDirectoryHandle', 'child_handle', 'Opens or creates a named child of the requested kind.')
+bound('FileSystemDirectoryHandle', 'removeEntry', 'remove_entry', 'Supports recursive removal.')
+bound('FileSystemDirectoryHandle', 'resolve', 'resolve_entry', 'Returns an optional list of path components.')
+partial('FileSystemWritableFileStream', 'write', 'write_from', 'Writes a bounded chunk of bytes at the current offset.')
+bound('FileSystemWritableFileStream', 'seek', 'seek_file', 'Sets the byte offset of the next write.')
+bound('FileSystemWritableFileStream', 'truncate', 'truncate_file', 'Changes file length before commit.')
+bound('Clipboard', 'readText', 'read_clipboard', 'Reads plain text with a byte limit.')
+bound('Clipboard', 'writeText', 'write_clipboard', 'Writes plain text.')
+partial('Clipboard', 'read', 'read_clipboard_items', 'Reads all representations under an aggregate byte limit with configurable sanitization.')
+bound('Clipboard', 'write', 'write_clipboard_items', 'Accepts a list of items with multiple MIME representations.')
+partial('ClipboardItem', 'constructor', 'write_clipboard_items', 'Builds items from eagerly supplied byte sequences and presentation styles.')
+bound('ClipboardItem', 'presentationStyle types', 'read_clipboard_items', 'Returns the presentation style and MIME types alongside each payload.')
+partial('ClipboardItem', 'getType', 'read_clipboard_items', 'Reads all representations eagerly.')
+bound('ClipboardItem', 'supports', 'clipboard_supports', 'Queries browser MIME support.')
+
+families.Navigation = 'History Storage StorageManager'
+families.Observers = 'ResizeObserver ResizeObserverEntry ResizeObserverSize IntersectionObserver IntersectionObserverEntry MutationObserver MutationRecord'
+families.Streams = 'WebSocket EventSource'
+families.Geolocation = 'Geolocation GeolocationCoordinates GeolocationPosition'
+families.Music = 'MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamTrackAudioSourceNode MIDIAccess MIDIPort MIDIInput MIDIOutput MIDIMessageEvent MIDIConnectionEvent'
+
+function excluded(owner, names, note) {
+  decisions.push({ owner, names, status: 'excluded', note })
+}
+
+partial('EventTarget', 'addEventListener removeEventListener', 'apply', 'Managed nodes with listener IDs. Only supported payloads reach the event queue.')
+missing('EventTarget', 'constructor when', 'No independent event target or Observable interface.')
+partial('Window', 'getComputedStyle', 'computed_style', 'Reads one property at a time on a mounted element.')
+bound('Window', 'devicePixelRatio', 'page_state', 'Page snapshots include the current pixel ratio.')
+bound('Window', 'innerWidth innerHeight scrollX scrollY pageXOffset pageYOffset', 'viewport', 'Returns layout dimensions and scroll offsets in CSS pixels.')
+partial('Window', 'getSelection', 'selection', 'Selection endpoints must have registered node IDs.')
+partial('Window', 'history location', 'current', 'Location parts and history operations are separate.')
+partial('Window', '@blur @focus @resize @offline @online @pagehide @pageshow @languagechange @load @beforeunload @unload', 'watch_page', 'Passive notifications carry page state and the persisted flag.')
+partial('Window', '@hashchange @popstate', 'next_change', 'Returns the new location. State is available separately.')
+excluded('Window', 'captureEvents releaseEvents clientInformation', 'Obsolete compatibility APIs. Use DOM listener capture and typed device capabilities.')
+
+partial('History', 'state', 'history_state', 'Accepts a null value or bytes written by the application.')
+partial('History', 'pushState', 'push_state', 'Same-origin navigation with at most one MiB of bytes.')
+partial('History', 'replaceState', 'replace_state', 'Same-origin replacement with at most one MiB of bytes.')
+bound('History', 'back', 'back', 'Requests backward navigation.')
+bound('History', 'forward', 'forward', 'Requests forward navigation.')
+missing('History', 'length scrollRestoration go', 'No direct length, restoration policy or arbitrary delta.')
+partial('Storage', 'length key', 'keys', 'Returns a list within the application namespace.')
+partial('Storage', 'getItem', 'get', 'Reads a key in the application namespace.')
+partial('Storage', 'setItem', 'set', 'Writes a key in the application namespace.')
+partial('Storage', 'removeItem', 'remove', 'Removes a key in the application namespace.')
+partial('Storage', 'clear', 'clear', 'Removes keys in the application namespace.')
+partial('StorageManager', 'getDirectory', 'private_files', 'Private storage is scoped to the application directory.')
+bound('StorageManager', 'persisted', 'storage_persisted', 'Queries persistent storage status.')
+bound('StorageManager', 'persist', 'request_persistence', 'Requests persistent storage.')
+partial('StorageManager', 'estimate', 'storage_estimate', 'Optional byte counts for usage and quota.')
+
+partial('ResizeObserver', 'constructor observe', 'observe_resize', 'One mounted target and box per subscription.')
+bound('ResizeObserver', 'unobserve disconnect', 'unsubscribe', 'Releases the single target and observer.')
+bound('ResizeObserverEntry', 'target contentRect', 'next_observation', 'Resize notifications carry an ID and content rectangle.')
+partial('ResizeObserverEntry', 'borderBoxSize contentBoxSize devicePixelContentBoxSize', 'observe_resize', 'Select one size list when subscribing.')
+bound('ResizeObserverSize', 'inlineSize blockSize', 'next_observation', 'Both dimensions per fragment.')
+partial('IntersectionObserver', 'constructor observe root rootMargin thresholds', 'observe_intersection', 'One mounted target, optional mounted root, margin and thresholds at registration.')
+bound('IntersectionObserver', 'unobserve disconnect', 'unsubscribe', 'Releases the observer and its target.')
+missing('IntersectionObserver', 'scrollMargin delay trackVisibility takeRecords', 'No visibility configuration or synchronous native queue drain.')
+bound('IntersectionObserverEntry', 'time rootBounds boundingClientRect intersectionRect isIntersecting intersectionRatio target', 'next_observation', 'Snapshot of intersection geometry for a mounted target.')
+missing('IntersectionObserverEntry', 'constructor isVisible', 'No synthetic entry or visibility measurement.')
+partial('MutationObserver', 'constructor observe', 'observe_mutations', 'Mounted target with child, attribute, text and subtree flags.')
+bound('MutationObserver', 'disconnect', 'unsubscribe', 'Detaches the observer.')
+missing('MutationObserver', 'takeRecords', 'Polling reads delivered batches only.')
+bound('MutationRecord', 'type target attributeName attributeNamespace', 'next_observation', 'Discriminated changes for managed targets.')
+partial('MutationRecord', 'addedNodes removedNodes', 'next_observation', 'Child lists expose counts.')
+missing('MutationRecord', 'previousSibling nextSibling oldValue', 'No sibling identities or old value.')
+
+partial('WebSocket', 'constructor @open', 'connect_external', 'Connect waits for open. External hosts require wss.')
+bound('WebSocket', 'protocol extensions bufferedAmount', 'socket_info', 'Negotiated protocol, extensions and pending byte count.')
+partial('WebSocket', 'close', 'close', 'Accepts a code and reason.')
+partial('WebSocket', 'send', 'send', 'Text or bytes on an open socket.')
+partial('WebSocket', '@message @close @error', 'socket_event', 'Receives data, close details or an error.')
+missing('WebSocket', 'url readyState binaryType onopen onerror onclose onmessage', 'No property binding. Opening and delivery use asynchronous operations.')
+partial('EventSource', 'constructor withCredentials', 'event_source', 'Supports the credentials flag at construction and a fixed list of event names.')
+bound('EventSource', 'close', 'close_source', 'Releases the source and closes the browser connection.')
+partial('EventSource', '@open @error @message', 'next_source', 'Connected, reconnecting, data with event ID or a terminal error.')
+missing('EventSource', 'url readyState onopen onerror onmessage', 'No property binding for source state or handlers.')
+
+partial('Geolocation', 'getCurrentPosition', 'position', 'Accuracy flag and timeout only.')
+partial('Geolocation', 'watchPosition', 'watch_position', 'Accuracy flag and timeout only.')
+bound('Geolocation', 'clearWatch', 'unsubscribe', 'Closes the position subscription.')
+bound('GeolocationPosition', 'coords timestamp', 'position', 'Coordinates and timestamp share a record.')
+bound('GeolocationCoordinates', 'latitude longitude accuracy altitude speed', 'position', 'Optional altitude and speed.')
+missing('GeolocationCoordinates', 'altitudeAccuracy heading', 'Position lacks vertical accuracy and bearing.')
+for (const owner of ['GeolocationPosition', 'GeolocationCoordinates']) {
+  excluded(owner, 'toJSON', 'Serialize the Strat position record with standard.json.')
+}
+partial('AudioContext', 'createMediaElementSource createMediaStreamSource createMediaStreamTrackSource', 'audio_source', 'Sources use mounted media elements, their streams or an indexed audio track.')
+partial('MediaElementAudioSourceNode', 'constructor', 'audio_source', 'Selects a mounted HTML media element.')
+partial('MediaStreamAudioSourceNode', 'constructor', 'audio_source', 'Uses the stream attached to a mounted media element.')
+partial('MediaStreamTrackAudioSourceNode', 'constructor', 'audio_source', 'Selects an audio track by index in a mounted media stream.')
+missing('MediaElementAudioSourceNode', 'mediaElement', 'Sources do not expose a reverse lookup of their mounted element.')
+missing('MediaStreamAudioSourceNode', 'mediaStream', 'The stream object is not exposed.')
+bound('Navigator', 'requestMIDIAccess', 'request_midi', 'Requests access with software and system exclusive options.')
+partial('MIDIAccess', 'inputs outputs', 'midi_info', 'Reads a snapshot of the ports in both maps with IDs and directions.')
+bound('MIDIAccess', 'sysexEnabled', 'midi_info', 'Reports the granted system exclusive flag.')
+bound('MIDIAccess', '@statechange', 'next_midi', 'Port state changes share the access event queue with incoming messages.')
+missing('MIDIAccess', 'onstatechange', 'Notifications use the access queue.')
+bound('MIDIPort', 'id manufacturer name type version state connection', 'midi_info', 'Includes nullable name, manufacturer and version.')
+partial('MIDIPort', 'open close', 'set_midi_port', 'Selects a port by direction and ID and awaits completion without returning the port.')
+partial('MIDIPort', '@statechange', 'next_midi', 'The access queue receives changes across ports.')
+missing('MIDIPort', 'onstatechange', 'The port has no writable event handler.')
+bound('MIDIInput', '@midimessage', 'next_midi', 'Receives timestamped bytes after opening the input.')
+missing('MIDIInput', 'onmidimessage', 'Input uses the access queue.')
+partial('MIDIOutput', 'send', 'send_midi', 'Accepts at most one MiB and a timestamp in milliseconds.')
+bound('MIDIOutput', 'clear', 'clear_midi', 'Clears the selected output queue.')
+partial('MIDIMessageEvent', 'data', 'next_midi', 'Copies non-null data into the bounded event queue.')
+partial('MIDIConnectionEvent', 'port', 'next_midi', 'Snapshots a non-null port when the state changes.')
+missing('MIDIMessageEvent', 'constructor', 'No synthetic MIDI message events.')
+missing('MIDIConnectionEvent', 'constructor', 'No synthetic MIDI connection events.')
+bound('AudioContext', 'playbackStats', 'playback_stats', 'Snapshots playback statistics when the browser exposes them.')
+bound('AudioPlaybackStats', 'underrunDuration underrunEvents totalDuration averageLatency minimumLatency maximumLatency', 'playback_stats', 'Preserves the native duration, latency and event fields.')
+bound('AudioPlaybackStats', 'resetLatency', 'reset_latency', 'Resets latency measurements for the current context.')
+partial('AudioPlaybackStats', 'toJSON', 'playback_stats', 'Returns the same fields in a typed record.')
+bound('AudioNode', 'context', 'node_info', 'Identifies the context owning the selected node.')
+bound('AudioNode', 'channelCount channelCountMode channelInterpretation', 'audio_command', 'Set channel configuration with commands and read it with node_info.')
+partial('AudioNode', 'connect disconnect', 'audio_command', 'Indexed node and parameter routes. Parameters use a fixed list of names.')
+bound('AudioDestinationNode', 'maxChannelCount', 'audio_info', 'Reports the destination channel limit.')
+bound('BaseAudioContext', 'listener', 'listener_info', 'Listener parameters belong to the current context.')
+bound('AudioListener', 'setPosition setOrientation', 'audio_command', 'ListenerPosition and ListenerOrientation set the spatial coordinates.')
+partial('AudioListener', 'positionX positionY positionZ forwardX forwardY forwardZ upX upY upZ', 'listener_info', 'Inspect all nine axes. The automate_listener operation schedules supported automation curves.')
+excluded('BaseAudioContext', 'createScriptProcessor', 'Deprecated synchronous audio callback. Use browser.load_worklet and AudioCommand.Worklet for processing on the audio thread.')
+
+partial('KeyboardEvent', 'DOM_KEY_LOCATION_STANDARD DOM_KEY_LOCATION_LEFT DOM_KEY_LOCATION_RIGHT DOM_KEY_LOCATION_NUMPAD', 'try_next_event', 'Input.Keyboard returns the numerical location. There are no named Strat constants.')
+missing('WebSocket', 'CONNECTING OPEN CLOSING CLOSED', 'The socket API does not expose numeric ready states.')
+missing('EventSource', 'CONNECTING OPEN CLOSED', 'Connection transitions use a tagged union.')
+
+export function glConstants(rows) {
+  return rows.filter(row =>
+    row.kind === 'const' && ['WebGLRenderingContextBase', 'WebGL2RenderingContextBase'].includes(row.owner)
+      && /^[A-Z][A-Z0-9_x]*$/.test(row.name)
+  ).map(row => ({
+    owner: row.owner, names: row.name, status: 'partial', binding: 'gl_query',
+    note: 'Inspection.Constant looks up a numerical constant by name on the selected context at runtime.',
+  }))
+}

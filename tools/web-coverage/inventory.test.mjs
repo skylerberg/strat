@@ -52,3 +52,24 @@ test('overlapping reviews are rejected', () => {
   const decision = { owner: 'Port', names: 'constructor', status: 'missing', note: 'Absent' }
   assert.throws(() => review(rows, [decision, decision], new Set()), /Repeated/)
 })
+
+test('an intentional exclusion must explain the decision', () => {
+  const { rows } = inventory([['a', parse('interface Peer { undefined legacy(); };')]], [])
+  const decision = { owner: 'Peer', names: 'legacy', status: 'excluded', note: 'Replaced by the asynchronous operation.' }
+  review(rows, [decision], new Set())
+  assert.equal(rows[0].status, 'excluded')
+  assert.throws(() => review(rows, [{ ...decision, note: ' ' }], new Set()), /Invalid decision/)
+})
+
+test('the WebGL lookup decision applies only to constants accepted by the host', async () => {
+  const { glConstants } = await import('./reviews.mjs')
+  const { rows } = inventory([['a', parse(`
+    interface WebGLRenderingContextBase {
+      const unsigned long COLOR = 1;
+      const unsigned long other = 2;
+      attribute unsigned long CACHE;
+    };
+  `)]], [])
+  review(rows, glConstants(rows), new Set(['gl_query']))
+  assert.deepEqual(rows.map(row => row.status), ['partial', 'unreviewed', 'unreviewed'])
+})

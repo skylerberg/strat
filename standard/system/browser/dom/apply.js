@@ -1,29 +1,40 @@
   const eventKinds = ['click', 'dblclick', 'input', 'change', 'submit', 'keydown', 'keyup',
     'focus', 'blur', 'pointerdown', 'pointerup', 'pointermove', 'resize', 'scroll',
-    null, 'dragstart', 'drag', 'dragenter', 'dragleave', 'dragover', 'drop', 'dragend', 'paste', 'copy', 'cut']
+    null, 'dragstart', 'drag', 'dragenter', 'dragleave', 'dragover', 'drop', 'dragend', 'paste', 'copy', 'cut',
+    'pointercancel', 'touchstart', 'touchmove', 'touchend', 'touchcancel', 'mousemove', 'mousedown', 'mouseup']
   const namedEvent = eventKinds.indexOf(null)
   function subscribe(state, node, id, index, kind, prevent, stop, passive, capturing, once) {
     const target = kind === 'resize' ? window : node
+    const registration = { detach, passive, rules: [] }
     function capture(event) {
-      if (prevent) event.preventDefault()
-      if (stop) event.stopPropagation()
       const modifiers = +event.shiftKey | event.ctrlKey << 1 | event.altKey << 2 | event.metaKey << 3
+      if (prevent) event.preventDefault()
+      for (const rule of registration.rules) {
+        if (!rule.matches(event, modifiers)) continue
+        if (rule.prevent) event.preventDefault()
+        switch (rule.propagation) {
+          case $$browserPropagation.Continue$$: break
+          case $$browserPropagation.Stop$$: event.stopPropagation(); break
+          case $$browserPropagation.StopImmediate$$: event.stopImmediatePropagation(); break
+        }
+      }
+      if (stop) event.stopPropagation()
       const parts = [unsigned(id), unsigned(index)]
       if (index === namedEvent) parts.push(...field(kind))
-      const targetId = state.identities.get(event.target)
-      if (targetId === undefined) parts.push(unsigned(0))
-      else parts.push(unsigned(1), unsigned(targetId))
-      if (kind === 'beforeinput') {
+      eventTarget(parts, state.identities, event.target)
+      if (globalThis.CustomEvent && event instanceof CustomEvent) {
+        parts.push(...customEventFields(event.detail))
+      } else if (kind === 'beforeinput') {
         parts.push(unsigned(7), ...field(event.inputType ?? ''), unsigned(+(event.data != null)))
         if (event.data != null) parts.push(...field(event.data))
         parts.push(unsigned(+!!event.isComposing))
       } else if (kind === 'input' || kind === 'change') {
-        const value = targetId !== undefined ? event.target.value ?? '' : ''
+        const value = state.identities.has(event.target) ? event.target.value ?? '' : ''
         if (value.length > 1048576) return state.queue.stop(overflow)
         parts.push(unsigned(1), ...field(String(value)), unsigned(+!!event.target.checked), unsigned(+!!event.isComposing))
       } else if (kind === 'keydown' || kind === 'keyup') {
         parts.push(unsigned(2), ...field(event.key ?? ''), unsigned(modifiers), unsigned(+!!event.repeat), unsigned(+!!event.isComposing))
-      } else if (kind === 'click' || kind === 'dblclick' || kind.startsWith('pointer')) {
+      } else if (pointerKind(kind)) {
         parts.push(unsigned(3), doubles(event.clientX ?? 0, event.clientY ?? 0), unsigned(modifiers), unsigned(event.buttons ?? 0), unsigned((event.pointerId ?? 0) >>> 0))
       } else if (kind === 'wheel') {
         parts.push(unsigned(4), doubles(event.deltaX, event.deltaY, event.deltaZ), unsigned(event.deltaMode), unsigned(modifiers))
@@ -32,7 +43,7 @@
       } else if (event.dataTransfer || event.clipboardData) {
         if (!transferDetail(state, node, event, parts)) return state.queue.stop(overflow)
       } else parts.push(unsigned(0))
-      state.queue.push(parts, capture, ['pointermove', 'resize', 'scroll'].includes(kind), event.target, event.pointerId)
+      deliverEvent(state, event, parts, modifiers, capture)
     }
     target.addEventListener(kind, capture, { passive, capture: capturing, once })
     if (!state.subscriptions.has(node)) state.subscriptions.set(node, new Set())
@@ -45,7 +56,7 @@
       ids.delete(id)
       if (!ids.size) state.subscriptions.delete(node)
     }
-    state.listeners.set(id, detach)
+    state.listeners.set(id, registration)
   }
   function prepare(state, reader, resources, unsafe) {
     const { nodes, listeners, subscriptions, root } = state
@@ -100,7 +111,14 @@
       if (command === $$browserCommand.RemoveListener$$) {
         requireDom(registrations.get(id) ?? listeners.has(id))
         registrations.set(id, false)
-        operations.push(() => listeners.get(id)?.())
+        operations.push(() => listeners.get(id)?.detach())
+        continue
+      }
+      if (command === $$browserCommand.ListenerRules$$) {
+        const registration = registrations.get(id) ?? listeners.get(id)
+        requireDom(registration)
+        const rules = listenerRules(reader, registration.passive)
+        operations.push(() => { listeners.get(id).rules = rules })
         continue
       }
       const node = lookup(id)
@@ -113,7 +131,7 @@
             const descendant = stack.pop()
             if (descendant.shadowRoot && state.hosts.has(descendant.shadowRoot)) stack.push(descendant.shadowRoot)
             for (const child of descendant.childNodes) stack.push(child)
-            for (const key of subscriptions.get(descendant) ?? []) listeners.get(key)()
+            for (const key of subscriptions.get(descendant) ?? []) listeners.get(key).detach()
             state.queue.remove(descendant)
             releaseNode(state, descendant)
             state.drops.delete(descendant)
@@ -151,7 +169,7 @@
         const capturing = reader.flag(), once = reader.flag()
         requireDom(!(registrations.get(listener) ?? listeners.has(listener)))
         requireDom(kind && (kind !== 'resize' || node === root) && !(prevent && passive))
-        registrations.set(listener, true)
+        registrations.set(listener, { passive })
         operations.push(() => subscribe(state, node, listener, index, kind, prevent, stop, passive, capturing, once))
         continue
       }
@@ -252,6 +270,15 @@
           for (let i = 0; i < count; i++) entries.push([reader.text(), reader.text()])
           const table = command === $$browserCommand.DragData$$ ? state.drag : state.clipboard
           operations.push(() => table.set(node, entries))
+          break
+        }
+        case $$browserCommand.DispatchCustom$$: {
+          const name = reader.text(), detail = customEventDetail(reader)
+          requireDom(name && name.length <= 256)
+          const event = new CustomEvent(name, {
+            detail, bubbles: reader.flag(), cancelable: reader.flag(), composed: reader.flag()
+          })
+          operations.push(() => node.dispatchEvent(event))
           break
         }
         case $$browserCommand.DropEffect$$: {
