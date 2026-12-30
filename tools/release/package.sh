@@ -114,7 +114,12 @@ else
   "${stage_dir}/bin/strat" test -C "$smoketest_dir" --target "$target" -o "$work_dir/tests"
   "${stage_dir}/bin/strat" build -C "$smoketest_dir" --target "$target" -o "$work_dir/smoketest-program"
 fi
-cp "$compiler" "${stage_dir}/bin/strat"
+if [ "$target" = windows-x86_64 ]; then
+  rm "${stage_dir}/bin/strat"
+  cp "$compiler" "${stage_dir}/bin/strat.exe"
+else
+  cp "$compiler" "${stage_dir}/bin/strat"
+fi
 
 mkdir -p "$(dirname "$output")"
 tar -czf "$output" -C "${work_dir}/package" "$package_name"

@@ -21,6 +21,11 @@ case $(uname -s)-$(uname -m) in
     ;;
 esac
 
+download() {
+  curl -fsSL --retry 3 "$1" -o "$2"
+  printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c - >&2
+}
+
 name=llvm-mingw-${version}-ucrt-${host}
 directory=$(cd "$(dirname "$0")/../.." && pwd)/_build
 toolchain=$directory/$name
@@ -30,11 +35,30 @@ if [ ! -x "$toolchain/bin/x86_64-w64-mingw32-clang" ]; then
     temporary=$(mktemp -d "$directory/llvm-mingw.XXXXXX")
     trap 'rm -rf "$temporary"' EXIT
     cd "$temporary"
-    curl -fsSL --retry 3 "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$name.tar.xz" -o toolchain.tar.xz
-    printf '%s  toolchain.tar.xz\n' "$digest" | shasum -a 256 -c - >&2
+    download "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$name.tar.xz" toolchain.tar.xz "$digest"
     tar -xf toolchain.tar.xz
     mv "$name" "$toolchain"
   )
 fi
+sqlite=3550000
+sdk=10.0.26100.3916
+headers=$directory/winsqlite3-$sqlite-$sdk
+if [ ! -f "$headers/sqlite3.lib" ]; then
+  (
+    temporary=$(mktemp -d "$directory/winsqlite3.XXXXXX")
+    trap 'rm -rf "$temporary"' EXIT
+    cd "$temporary"
+    download "https://www.sqlite.org/2026/sqlite-amalgamation-$sqlite.zip" sqlite.zip \
+      c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782
+    package=microsoft.windows.sdk.cpp.x64
+    download "https://api.nuget.org/v3-flatcontainer/$package/$sdk/$package.$sdk.nupkg" sdk.zip \
+      ce31d6d47c1333c79501814538ad5f9dbdfb78ac0123fb0ec7978fccbc6a7e82
+    mkdir sqlite
+    unzip -p sqlite.zip "sqlite-amalgamation-$sqlite/sqlite3.h" > sqlite/sqlite3.h
+    unzip -p sdk.zip c/um/x64/winsqlite3.lib > sqlite/sqlite3.lib
+    mv sqlite "$headers"
+  )
+fi
+export STRAT_CFLAGS="${STRAT_CFLAGS:+$STRAT_CFLAGS }-I\"$headers\" -L\"$headers\""
 export STRAT_CC="$toolchain/bin/x86_64-w64-mingw32-clang"
 exec "$@"

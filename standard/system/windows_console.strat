@@ -1,0 +1,220 @@
+import standard.growth
+import standard.intrinsic
+import standard.streams
+import standard.system
+import standard.system.calls
+import standard.system.errors
+import standard.system.tasks
+import standard.system.windows
+import standard.system.windows_files
+import standard.system.windows_text
+import standard.system.windows_threads
+import standard.terminals
+
+foreign nonblocking fun get_mode(handle: UInt64, mode: ref UInt32) -> Int32 = "GetConsoleMode" from "KERNEL32.dll"
+  can system.foreign_io
+
+foreign nonblocking fun set_mode(handle: UInt64, mode: UInt32) -> Int32 = "SetConsoleMode" from "KERNEL32.dll"
+  can system.foreign_io
+
+foreign nonblocking fun screen(handle: UInt64, information: ref Array[UInt16, 11]) -> Int32
+  = "GetConsoleScreenBufferInfo" from "KERNEL32.dll"
+  can system.foreign_io
+
+foreign nonblocking fun clear_input(handle: UInt64) -> Int32 = "FlushConsoleInputBuffer" from "KERNEL32.dll"
+  can system.foreign_io
+
+foreign nonblocking fun wait(handle: UInt64, milliseconds: UInt32) -> UInt32 = "WaitForSingleObject" from "KERNEL32.dll"
+  can system.foreign_io
+
+foreign nonblocking fun read_console(
+  handle: UInt64, units: ref intrinsic.Storage[UInt16], count: UInt32, read: ref UInt32, control: UInt64,
+) -> Int32 = "ReadConsoleW" from "KERNEL32.dll"
+  requires control == 0 && count <= intrinsic.storage_length(units)
+  ensures intrinsic.storage_length(units) == old(intrinsic.storage_length(units))
+  can system.foreign_io
+
+foreign nonblocking fun write_console(
+  handle: UInt64, units: intrinsic.Storage[UInt16], count: UInt32, written: ref UInt32, reserved: UInt64,
+) -> Int32 = "WriteConsoleW" from "KERNEL32.dll"
+  requires reserved == 0 && count <= intrinsic.storage_length(units)
+  can system.foreign_io
+
+val echo_input: UInt32 = 4
+val line_input: UInt32 = 2
+val processed_input: UInt32 = 1
+
+internal fun open() -> Result[streams.Handle, Int32]
+  can system.foreign_io
+{
+  val input = windows_files.open_file("CONIN$", calls.Access.ReadWrite, calls.Creation.Never, appends: false)?
+  val output = windows_files.open_file("CONOUT$", calls.Access.ReadWrite, calls.Creation.Never, appends: false)?
+  Ok(streams.Handle.Console(move input, move output))
+}
+
+fun mode(handle: UInt64) -> Result[UInt32, Int32]
+  can system.foreign_io
+{
+  var flags: UInt32 = 0
+  if get_mode(handle, ref flags) == 0 { Err(windows.last_error()) } else { Ok(flags) }
+}
+
+internal fun console_handle(descriptor: Int32) -> Option[UInt64]
+  can system.foreign_io
+{
+  val handle = windows.handle(descriptor).ok()?
+  if mode(handle) is Ok(_) { Some(handle) } else { None }
+}
+
+internal fun size(descriptor: Int32) -> Result[terminals.Size, Int32]
+  can system.foreign_io
+{
+  var info: Array[UInt16, 11] = intrinsic.array_filled(0)
+  val handle = windows.handle(descriptor)?
+  if screen(handle, ref info) == 0 { return Err(windows.last_error()) }
+  dimensions(info[5], info[6], info[7], info[8])
+}
+
+fun dimensions(left: UInt16, top: UInt16, right: UInt16, bottom: UInt16) -> Result[terminals.Size, Int32] {
+  if right >= 32768 || bottom >= 32768 || left > right || top > bottom { return Err(errors.windows.eio) }
+  Ok(terminals.Size(columns: right - left + 1, rows: bottom - top + 1))
+}
+
+internal fun attributes(descriptor: Int32) -> Result[terminals.Attributes, Int32]
+  can system.foreign_io
+{
+  val flags = mode(windows.handle(descriptor)?)?
+  var words: Array[UInt64, 9] = intrinsic.array_filled(0)
+  words[0] = intrinsic.convert(flags)
+  Ok(terminals.Attributes.Native(move words))
+}
+
+internal fun configure(descriptor: Int32, option: terminals.TerminalOption) -> Result[Unit, Int32]
+  can system.foreign_io
+{
+  val handle = windows.handle(descriptor)?
+  val flags = mode(handle)?
+  val changed = match option {
+    Echo(enabled) => if enabled { flags | echo_input | line_input } else { flags & ~echo_input }
+    Raw => flags & ~(processed_input | line_input | echo_input)
+    Restore(Native(words)) => {
+      if words[0] > 0xFFFF_FFFF { return Err(errors.windows.einval) }
+      val restored: UInt32 = intrinsic.convert(words[0])
+      restored
+    }
+    Restore(Simulated(..)) => return Err(errors.windows.einval)
+    Flush(Input) | Flush(Both) => return windows_files.check(clear_input(handle))
+    Drain | Flush(Output) => return Ok(Unit)
+    Size(_) | Character(..) | Foreground(_) | Discipline(_) | Break => return Err(errors.windows.enotsup)
+  }
+  windows_files.check(set_mode(handle, changed))
+}
+
+fun ready(handle: UInt64, milliseconds: UInt32) -> Result[Bool, Int32]
+  can system.foreign_io
+{
+  match wait(handle, milliseconds) {
+    0 => Ok(true)
+    258 => Ok(false)
+    _ => Err(windows.last_error())
+  }
+}
+
+internal fun query(descriptor: Int32, query: terminals.TerminalQuery) -> Result[Int32, Int32]
+  can system.foreign_io
+{
+  val handle = windows.handle(descriptor)?
+  val _ = mode(handle)?
+  match query {
+    Ready(direction: Write, ..) => Ok(1)
+    Ready(direction: Read, milliseconds) => if ready(handle, milliseconds.to_unsigned_bits())? { Ok(1) } else { Ok(0) }
+    Character(_) | Foreground | Discipline | Queued(_) => Err(errors.windows.enotsup)
+  }
+}
+
+internal fun write(handle: UInt64, bytes: intrinsic.Storage[UInt8]) -> Result[UInt64, Int32]
+  ensures !(result is Ok(count) && count > intrinsic.storage_length(bytes))
+  can system.foreign_io
+{
+  val Ok(text) = String.from_utf8(List.from_storage(copy(bytes))) else { return Err(errors.windows.einval) }
+  val units = text.to_utf16()
+  var start: UInt64 = 0
+  while start < units.length()
+    invariant start <= units.length()
+    decreases units.length() - start
+  {
+    val remaining = units.length() - start
+    var count: UInt64 = if remaining > 16384 { 16384 } else { remaining }
+    if count < remaining && is_high_surrogate(units[start + count - 1]) { count -= 1 }
+    var written: UInt32 = 0
+    val part = units[start..start + count]
+    if write_console(handle, part.storage_view(), intrinsic.convert(count), ref written, reserved: 0) == 0 {
+      return Err(windows.last_error())
+    }
+    val advanced: UInt64 = intrinsic.convert(written)
+    if advanced == 0 || advanced > count { return Err(errors.windows.eio) }
+    start += advanced
+  }
+  Ok(intrinsic.storage_length(bytes))
+}
+
+fun is_high_surrogate(unit: UInt16) -> Bool {
+  unit >= 0xD800 && unit <= 0xDBFF
+}
+
+type InputLock(word: UInt64)
+
+fun fetch(handle: UInt64, limit: UInt64, blocking: Bool) -> Result[intrinsic.Storage[UInt8], Int32]
+  requires limit > 0
+  can system.foreign_io
+{
+  if !blocking && !ready(handle, milliseconds: 0)? { return Err(errors.windows.eagain) }
+  val capacity: UInt32 = if limit > 8192 { 8192 } else { intrinsic.convert(limit) }
+  var units = windows_text.buffer(capacity)
+  var count: UInt32 = 0
+  val success = read_console(handle, ref units, capacity, ref count, control: 0)
+  if success == 0 { return Err(windows.last_error()) }
+  if count > capacity { return Err(errors.windows.eio) }
+  val length: UInt64 = intrinsic.convert(count)
+  intrinsic.storage_remove_range(ref units, start: length, stop: intrinsic.storage_length(units))
+  if length > 0 && is_high_surrogate(intrinsic.storage_at(units, index: length - 1)) {
+    var last = windows_text.buffer(1)
+    var received: UInt32 = 0
+    if read_console(handle, ref last, 1, ref received, control: 0) == 0 { return Err(windows.last_error()) }
+    if received != 1 { return Err(errors.windows.eio) }
+    growth.push(ref units, value: intrinsic.storage_at(last, index: 0))
+  }
+  val Ok(text) = String.from_utf16(List.from_storage(move units)) else { return Err(errors.windows.eio) }
+  Ok(move text.storage)
+}
+
+fun read_locked(handle: UInt64, limit: UInt64, blocking: Bool) -> Result[intrinsic.Storage[UInt8], Int32]
+  requires limit > 0
+  ensures result is Ok(bytes) ==> intrinsic.storage_length(bytes) <= limit
+  can system.foreign_io
+{
+  val slot = intrinsic.StaticMemory[intrinsic.Storage[UInt8]]()
+  var pending: intrinsic.Storage[UInt8] = intrinsic.storage_empty()
+  intrinsic.exchange_storage(ref pending, slot)
+  if intrinsic.storage_length(pending) == 0 { pending = fetch(handle, limit, blocking)? }
+  val length = intrinsic.storage_length(pending)
+  if length <= limit { return Ok(move pending) }
+  val prefix = copy(intrinsic.storage_range(pending, start: 0, stop: limit))
+  intrinsic.storage_remove_range(ref pending, start: 0, stop: limit)
+  intrinsic.exchange_storage(ref pending, slot)
+  Ok(move prefix)
+}
+
+internal fun read(handle: UInt64, limit: UInt64, blocking: Bool) -> Result[intrinsic.Storage[UInt8], Int32]
+  ensures result is Ok(bytes) ==> intrinsic.storage_length(bytes) <= limit
+  can system.foreign_io
+{
+  if limit == 0 { return Ok(intrinsic.storage_empty()) }
+  val lock = intrinsic.StaticMemory[InputLock]()
+  tasks.blocking_begin()
+  windows_threads.lock(lock)
+  val result = read_locked(handle, limit, blocking)
+  windows_threads.unlock(lock)
+  tasks.blocking_end()
+  move result
+}

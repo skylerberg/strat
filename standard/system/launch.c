@@ -1,3 +1,4 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
 #include "launch.strat.h"
 #include <errno.h>
@@ -174,3 +175,4 @@ cleanup:
   close(channel[0]);
   return error;
 }
+#endif
