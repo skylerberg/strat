@@ -24,7 +24,7 @@ template <bool Signed, unsigned long Bytes> struct integer {
   }
   template <class Type> static constexpr bool returns = [] {
 #ifdef _WIN32
-    if constexpr (__is_pointer(Type)) return Bytes == sizeof(Type);
+    if constexpr (__is_pointer(Type)) return !Signed && Bytes == sizeof(Type);
 #endif
     if constexpr (ARE_NUMBERS(Type)) return Bytes == sizeof(Type) && Signed == (Type(-1) < Type(0)); else return false;
   }();
@@ -41,17 +41,19 @@ struct address {
   }
   template <class Type> static constexpr bool returns = receives<Type>();
 };
-struct memory {
-  template <class Type> static constexpr bool receives() { return pointee<Type>::is_pointer; }
-};
-template <unsigned long Bytes, unsigned long Alignment> struct block {
+template <unsigned long Alignment> struct memory {
   template <class Type> static constexpr bool receives() {
 #ifdef _WIN32
     if constexpr (pointee<Type>::bytes != 0) {
       if (Alignment < alignof(__remove_pointer(Type))) return false;
     }
 #endif
-    return pointee<Type>::is_pointer && Bytes >= pointee<Type>::bytes;
+    return pointee<Type>::is_pointer;
+  }
+};
+template <unsigned long Bytes, unsigned long Alignment> struct block {
+  template <class Type> static constexpr bool receives() {
+    return memory<Alignment>::template receives<Type>() && Bytes >= pointee<Type>::bytes;
   }
 };
 #ifdef _WIN32
@@ -65,7 +67,7 @@ template <class Output, class... Declared> struct declaration {
     else return Output::template returns<Result> && (Declared::template receives<Inputs>() && ...);
   }
   template <class Result, class... Inputs> static constexpr bool is_fixed(Result (STRAT_ABI *)(Inputs...)) { return agrees<Result, Inputs...>(); }
-  template <class Result, class... Inputs> static constexpr bool is_variadic(Result (*)(Inputs..., ...)) { return agrees<Result, Inputs...>(); }
+  template <class Result, class... Inputs> static constexpr bool is_variadic(Result (STRAT_ABI *)(Inputs..., ...)) { return agrees<Result, Inputs...>(); }
   static constexpr bool is_fixed(...) { return false; }
   static constexpr bool is_variadic(...) { return false; }
 };
