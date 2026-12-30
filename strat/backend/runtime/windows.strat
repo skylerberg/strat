@@ -1,0 +1,223 @@
+import backend.imports
+import backend.meaning
+import backend.object.libraries
+import backend.routines
+import backend.runtime
+import backend.runtime.allocator
+import backend.runtime.objects
+import backend.runtime.services
+import backend.scalar
+import backend.signature.scalar_functions
+import backend.ssa
+import backend.symbol
+import support.tables
+
+val kernel: symbol.Library = symbol.Library.Named(name: copy(libraries.windows_kernel), version: None)
+val shell: symbol.Library = symbol.Library.Named(name: symbol.LinkName("SHELL32.dll"), version: None)
+
+fun call(
+  body: ref runtime.Body, name: String, arguments: move List[imports.Passed[tables.Id[ssa.Node]]], returned: scalar_functions.Returned,
+) -> tables.Id[ssa.Node]
+  requires !name.bytes().contains(0)
+  requires scalar_functions.names_parameter(returned, arguments.length())
+{
+  body.require_result(body.call_import(imports.call_function(name, kernel, move arguments, returned)))
+}
+
+fun invoke(body: ref runtime.Body, name: String, arguments: move List[imports.Passed[tables.Id[ssa.Node]]])
+  requires !name.bytes().contains(0)
+{
+  val _ = body.call_import(imports.call_function(name, kernel, move arguments, scalar_functions.Returned.Nothing))
+}
+
+internal fun exit(body: ref runtime.Body, status: tables.Id[ssa.Node]) {
+  invoke(ref body, "ExitProcess", [imports.unsigned32.pass(status)])
+  body.builder.end_unreachable()
+}
+
+val reserve: UInt64 = 0x2000
+val commit: UInt64 = 0x1000
+val release: UInt64 = 0x8000
+val reset: UInt64 = 0x80000
+val read_write: UInt64 = 4
+
+fun virtual_alloc(
+  body: ref runtime.Body, address: tables.Id[ssa.Node], bytes: tables.Id[ssa.Node], flags: UInt64,
+) -> tables.Id[ssa.Node] {
+  call(ref body, "VirtualAlloc", [
+    imports.pointer.pass(address), imports.unsigned64.pass(bytes),
+    imports.unsigned32.pass(body.builder.constant(runtime.int, flags)),
+    imports.unsigned32.pass(body.builder.constant(runtime.int, read_write)),
+  ], scalar_functions.Returned.External)
+}
+
+fun allocate(
+  body: ref runtime.Body, address: tables.Id[ssa.Node], bytes: tables.Id[ssa.Node], flags: UInt64,
+) -> tables.Id[ssa.Node] {
+  val mapping = virtual_alloc(ref body, address, bytes, flags)
+  body.fail_if(body.is_null(mapping), routines.Failure.OutOfMemory)
+  mapping
+}
+
+internal fun map_pages(body: ref runtime.Body, bytes: tables.Id[ssa.Node]) {
+  val pages = allocate(ref body, body.null(), bytes, reserve | commit)
+  body.builder.return_values([pages])
+}
+
+internal fun map_chunk(body: ref runtime.Body) -> tables.Id[ssa.Node] {
+  val region = allocate(ref body, body.null(), body.builder.word(2 * allocator.chunk_bytes), reserve)
+  val bytes = body.builder.word(allocator.chunk_bytes)
+  val aligned = body.round_up(body.to_word(region), power_of_two: bytes)
+  allocate(ref body, body.to_pointer(aligned), bytes, commit)
+}
+
+internal fun purge_pages(body: ref runtime.Body, start: tables.Id[ssa.Node], bytes: tables.Id[ssa.Node]) {
+  val _ = virtual_alloc(ref body, start, bytes, reset)
+}
+
+internal fun unmap_pages(body: ref runtime.Body, start: tables.Id[ssa.Node]) {
+  val _ = call(ref body, "VirtualFree", [
+    imports.pointer.pass(start), imports.unsigned64.pass(body.builder.word(0)),
+    imports.unsigned32.pass(body.builder.constant(runtime.int, release)),
+  ], imports.status)
+  body.builder.return_values([])
+}
+
+internal fun lock(body: ref runtime.Body, mutex: tables.Id[ssa.Node]) {
+  invoke(ref body, "AcquireSRWLockExclusive", [imports.pointer.pass(mutex)])
+}
+
+internal fun unlock(body: ref runtime.Body, mutex: tables.Id[ssa.Node]) {
+  invoke(ref body, "ReleaseSRWLockExclusive", [imports.pointer.pass(mutex)])
+}
+
+fun key_address(body: ref runtime.Body) -> tables.Id[ssa.Node] {
+  body.static_address(routines.StaticObject.ThreadKey)
+}
+
+fun thread_key(body: ref runtime.Body) -> tables.Id[ssa.Node] {
+  body.builder.load(runtime.int, key_address(ref body))
+}
+
+internal fun find_thread(body: ref runtime.Body) -> tables.Id[ssa.Node] {
+  call(ref body, "FlsGetValue", [imports.unsigned32.pass(thread_key(ref body))], scalar_functions.Returned.External)
+}
+
+internal fun lower_thread_adoption(body: ref runtime.Body) {
+  val threads = body.builder.branch(body.is_null(find_thread(ref body)))
+  body.builder.resume(threads.no)
+  body.builder.return_values([])
+  body.builder.resume(threads.yes)
+  val thread = services.map_pages(ref body, body.null(), body.builder.word(runtime.thread_size))
+  body.store_field(thread, objects.thread.state, value: body.builder.word(runtime.is_adopted))
+  val stored = call(ref body, "FlsSetValue", [
+    imports.unsigned32.pass(thread_key(ref body)), imports.pointer.pass(thread),
+  ], imports.status)
+  body.fail_if(body.is_zero(scalar.Width.Bits32, stored), routines.Failure.OutOfThreadData)
+  body.builder.return_values([])
+}
+
+internal fun lower_thread_destruction(body: ref runtime.Body) {
+  val thread = body.parameter()
+  services.drain_thread(ref body, thread)
+  unmap_pages(ref body, thread)
+}
+
+internal fun prepare(body: ref runtime.Body) {
+  val low = body.slot(8)
+  val high = body.slot(8)
+  invoke(ref body, "GetCurrentThreadStackLimits", [imports.written_elements.pass(low), imports.written_elements.pass(high)])
+  val bytes = body.subtract(body.builder.load(runtime.word, high), body.builder.load(runtime.word, low))
+  body.store_static(routines.StaticObject.StackBytes, value: bytes)
+  val destructor = body.symbol_address(routines.routine_symbol(routines.Routine.DestroyThread))
+  val key = call(ref body, "FlsAlloc", [imports.pointer.pass(destructor)], imports.status)
+  val exhausted = body.builder.constant(runtime.int, 0xFFFF_FFFF)
+  body.fail_if(body.compare(meaning.IntegerComparison.Equal, scalar.Width.Bits32, key, exhausted), routines.Failure.OutOfThreadData)
+  body.builder.store(key_address(ref body), key)
+  body.run(runtime.Target.Routine(routines.Routine.AdoptThread), [])
+}
+
+internal fun lower_text_write(body: ref runtime.Body) {
+  val descriptor = body.parameter()
+  val text = body.passed_text()
+  val stdout = body.builder.constant(runtime.int, bits: 0xFFFF_FFF5)
+  val stderr = body.builder.constant(runtime.int, bits: 0xFFFF_FFF4)
+  val is_output = body.compare(meaning.IntegerComparison.Equal, scalar.Width.Bits32, descriptor, body.builder.constant(runtime.int, 1))
+  val stream = body.select(runtime.int, condition: is_output, yes: stdout, no: stderr)
+  val handle = call(ref body, "GetStdHandle", [imports.unsigned32.pass(stream)], scalar_functions.Returned.External)
+  val written = body.slot(4)
+  val head = body.builder.start_loop([text.address, text.length], [runtime.pointer, runtime.word])
+  val remaining = runtime.Text(address: head.parameters[0], length: head.parameters[1])
+  body.return_if(body.is_zero(scalar.Width.Bits64, remaining.length), [])
+  val part = body.minimum(remaining.length, body.builder.word(0xFFFF_FFFF))
+  val status = call(ref body, "WriteFile", [
+    imports.pointer.pass(handle), imports.read_elements.pass(remaining.address),
+    imports.unsigned32.pass(body.narrow(part)), imports.written_elements.pass(written), imports.pointer.pass(body.null()),
+  ], imports.status)
+  body.return_if(body.is_zero(scalar.Width.Bits32, status), [])
+  val count = body.load_count(written, offset: 0)
+  body.return_if(body.is_zero(scalar.Width.Bits64, count), [])
+  body.return_if(body.is_less(part, count), [])
+  val later = body.builder.element(remaining.address, index: count, stride: 1)
+  body.builder.repeat(head.loop, [later, body.subtract(remaining.length, count)])
+}
+
+fun encode_argument(
+  body: ref runtime.Body, source: tables.Id[ssa.Node], destination: tables.Id[ssa.Node], capacity: tables.Id[ssa.Node],
+) -> tables.Id[ssa.Node] {
+  val length = call(ref body, "WideCharToMultiByte", [
+    imports.unsigned32.pass(body.builder.constant(runtime.int, 65001)), imports.unsigned32.pass(body.builder.constant(runtime.int, 0)),
+    imports.read_elements.pass(source), imports.signed32.pass(body.builder.constant(runtime.int, 0xFFFF_FFFF)),
+    imports.written_elements.pass(destination), imports.signed32.pass(body.narrow(capacity)),
+    imports.pointer.pass(body.null()), imports.pointer.pass(body.null()),
+  ], imports.status)
+  val conversion = body.builder.branch(body.is_zero(scalar.Width.Bits32, length))
+  body.builder.resume(conversion.yes)
+  exit(ref body, body.builder.constant(runtime.int, runtime.crashed_status))
+  body.builder.resume(conversion.no)
+  body.widen(length)
+}
+
+type Arguments(count: tables.Id[ssa.Node], wide: tables.Id[ssa.Node])
+
+type Buffer(vector: tables.Id[ssa.Node], bytes: tables.Id[ssa.Node])
+
+fun convert_arguments(body: ref runtime.Body, arguments: Arguments, buffer: Option[Buffer]) -> tables.Id[ssa.Node] {
+  val zero = body.builder.word(0)
+  val pointers = body.add(arguments.count, body.builder.word(1))
+  val vector_bytes = body.binary(meaning.IntegerBinary.Multiply, pointers, body.builder.word(8))
+  val head = body.builder.start_loop([zero, vector_bytes], [runtime.word, runtime.word])
+  val index = head.parameters[0]
+  val used = head.parameters[1]
+  val arguments_left = body.builder.branch(body.is_less(index, arguments.count))
+  body.builder.resume(arguments_left.yes)
+  val source = body.builder.load(runtime.pointer, body.builder.element(arguments.wide, index, stride: 8))
+  val (destination, capacity) = match buffer {
+    None => (body.null(), zero)
+    Some(storage) => {
+      val text = body.builder.element(storage.vector, index: used, stride: 1)
+      body.builder.store(body.builder.element(storage.vector, index, stride: 8), value: text)
+      (text, body.subtract(storage.bytes, used))
+    }
+  }
+  val length = encode_argument(ref body, source, destination, capacity)
+  body.builder.repeat(head.loop, [body.add(index, body.builder.word(1)), body.add(used, length)])
+  body.builder.resume(arguments_left.no)
+  used
+}
+
+internal fun load_arguments(body: ref runtime.Body) -> (tables.Id[ssa.Node], tables.Id[ssa.Node]) {
+  val command = call(ref body, "GetCommandLineW", [], scalar_functions.Returned.External)
+  val size = body.slot(4)
+  val wide = body.require_result(body.call_import(imports.call_function("CommandLineToArgvW", shell, [
+    imports.read_elements.pass(command), imports.written_elements.pass(size),
+  ], scalar_functions.Returned.External)))
+  body.fail_if(body.is_null(wide), routines.Failure.OutOfMemory)
+  val count = body.load_count(size, offset: 0)
+  val arguments = Arguments(count, wide)
+  val bytes = convert_arguments(ref body, arguments, None)
+  val vector = services.map_pages(ref body, body.null(), bytes)
+  val _ = convert_arguments(ref body, arguments, Some(Buffer(vector, bytes)))
+  val _ = call(ref body, "LocalFree", [imports.pointer.pass(wide)], scalar_functions.Returned.External)
+  (count, body.to_word(vector))
+}

@@ -1,0 +1,250 @@
+import backend.image.strings
+import backend.linker
+import backend.linker.layout
+import standard.binary
+import standard.numbers.integers
+import support.rounding
+
+val little: binary.ByteOrder = binary.ByteOrder.LittleEndian
+val image_base: UInt64 = 0x1_4000_0000
+val page: UInt64 = 4096
+val executable_code: UInt32 = 0x6000_0020
+val read_only_data: UInt32 = 0x4000_0040
+val writable_data: UInt32 = 0xC000_0040
+
+public fun describe_space() -> layout.AddressSpace {
+  layout.AddressSpace(
+    base: image_base, page, limit: 0x7F00_0000, shares_pages: false,
+    segments: [
+      layout.SegmentPlan(header_length: page, sections: []),
+      layout.SegmentPlan(header_length: 0, sections: [layout.Section.Code]),
+      layout.SegmentPlan(header_length: 0, sections: [layout.Section.ReadOnly]),
+      layout.SegmentPlan(header_length: 0, sections: [layout.Section.Relocated, layout.Section.Writable, layout.Section.Zeroed]),
+    ],
+  )
+}
+
+type Section(name: String, flags: UInt32, rva: UInt64, length: UInt64, offset: UInt64, file_length: UInt64)
+
+fun Section.from_segment(segment: layout.Segment) -> Section
+  can panic
+{
+  val (name, flags) = match segment.sections[0].section {
+    Code => (".text", executable_code)
+    ReadOnly => (".rdata", read_only_data)
+    Relocated | Writable => (".data", writable_data)
+    Zeroed => (".bss", 0xC000_0080)
+  }
+  Section(
+    move name, flags, rva: segment.address - image_base, length: segment.memory_length,
+    offset: if segment.file_length == 0 { 0 } else { segment.offset },
+    file_length: rounding.round_up(segment.file_length, page),
+  )
+}
+
+fun Section.encode(self, encoder: ref binary.Encoder)
+  can panic
+{
+  encoder.bytes(self.name.bytes())
+  for _ in self.name.length()..8 { encoder.uint8(0) }
+  strings.append_uint32s(ref encoder, [
+    strings.narrow(self.length), strings.narrow(self.rva), strings.narrow(self.file_length),
+    strings.narrow(self.offset), 0, 0, 0, self.flags,
+  ])
+}
+
+type Directory(rva: UInt64, length: UInt64)
+
+val absent: Directory = Directory(rva: 0, length: 0)
+
+fun encode_header(
+  sections: List[Section], entry: UInt64, image_length: UInt64,
+  imports: Directory, addresses: Directory, relocations: Directory,
+) -> List[UInt8]
+  can panic
+{
+  var header = binary.Encoder.new()
+  header.bytes([0x4D, 0x5A])
+  header.bytes(List.filled(0, count: 58))
+  header.uint32(64, little)
+  header.bytes([0x50, 0x45, 0, 0])
+  header.uint16(0x8664, little)
+  header.uint16(integers.from_integer(sections.length()), little)
+  strings.append_uint32s(ref header, [0, 0, 0])
+  header.uint16(240, little)
+  header.uint16(0x22, little)
+  var code: UInt64 = 0
+  var initialized: UInt64 = 0
+  var uninitialized: UInt64 = 0
+  for section in sections {
+    if section.flags == executable_code { code += section.file_length }
+    else { initialized += section.file_length }
+    if section.length > section.file_length { uninitialized += section.length - section.file_length }
+  }
+  header.uint16(0x20B, little)
+  header.uint16(0, little)
+  strings.append_uint32s(ref header, [
+    strings.narrow(code), strings.narrow(initialized), strings.narrow(uninitialized), strings.narrow(entry), strings.narrow(page),
+  ])
+  header.uint64(image_base, little)
+  strings.append_uint32s(ref header, [
+    strings.narrow(page), strings.narrow(page), 6, 0, 6, 0, strings.narrow(image_length), strings.narrow(page), 0,
+  ])
+  header.uint16(3, little)
+  header.uint16(0x8160, little)
+  strings.append_uint64s(ref header, [0x80_0000, 0x80_0000, 0x10_0000, page])
+  strings.append_uint32s(ref header, [0, 16])
+  for index in 0..16 {
+    val directory = match index {
+      1 => imports
+      5 => relocations
+      12 => addresses
+      _ => absent
+    }
+    strings.append_uint32s(ref header, [strings.narrow(directory.rva), strings.narrow(directory.length)])
+  }
+  for section in sections { section.encode(ref header) }
+  header.finish()
+}
+
+fun encode_relocations(pointers: move List[UInt64]) -> List[UInt8]
+  can panic
+{
+  var ordered = move pointers
+  ordered.sort()
+  var blocks = binary.Encoder.new()
+  var start: UInt64 = 0
+  while start < ordered.length()
+    decreases ordered.length() - start
+  {
+    val base = ordered[start] - ordered[start] % page
+    var end = start + 1
+    while end < ordered.length() && ordered[end] - base < page
+      invariant start < end && end <= ordered.length()
+      decreases ordered.length() - end
+    { end += 1 }
+    blocks.uint32(strings.narrow(base - image_base), little)
+    blocks.uint32(strings.narrow(rounding.round_up(8 + 2 * (end - start), 4)), little)
+    for address in ordered[start..end] {
+      blocks.uint16(0xA000 | integers.from_integer(address - base), little)
+    }
+    if (end - start) % 2 == 1 { blocks.uint16(0, little) }
+    start = end
+  }
+  blocks.finish()
+}
+
+type Imports(descriptors: Directory, addresses: Directory, bytes: List[UInt8], thunks: List[UInt64])
+
+fun encode_imports(slots: List[linker.ImportSlot], rva: UInt64) -> Imports
+  can panic
+{
+  var libraries: Map[String, List[UInt64]] = [:]
+  for (index, slot) in slots.enumerate() {
+    libraries.get_or_insert(copy(slot.symbol.library.text), default: []).push(index)
+  }
+  val descriptors = Directory(rva, length: 20 * (libraries.length() + 1))
+  val lookup = rounding.round_up(rva + descriptors.length, 8)
+  val table_length = 8 * (slots.length() + libraries.length())
+  val addresses = Directory(rva: lookup + table_length, length: table_length)
+  val names_rva = addresses.rva + addresses.length
+  var directory = binary.Encoder.new()
+  var table = binary.Encoder.new()
+  var names = binary.Encoder.new()
+  var thunks: List[UInt64] = List.filled(0, count: slots.length())
+  for (library, indices) in libraries {
+    strings.append_uint32s(ref directory, [
+      strings.narrow(lookup + table.length()), 0, 0, strings.narrow(names_rva + names.length()),
+      strings.narrow(addresses.rva + table.length()),
+    ])
+    names.bytes(library.bytes())
+    names.uint8(0)
+    for index in indices {
+      if names.length() % 2 != 0 { names.uint8(0) }
+      thunks[index] = addresses.rva + table.length()
+      table.uint64(names_rva + names.length(), little)
+      names.uint16(0, little)
+      names.bytes(slots[index].symbol.name.text.bytes())
+      names.uint8(0)
+    }
+    table.uint64(0, little)
+  }
+  directory.bytes(List.filled(0, count: lookup - rva - directory.length()))
+  directory.bytes(table.written())
+  directory.bytes(table.written())
+  directory.bytes(names.written())
+  Imports(descriptors, addresses, bytes: directory.finish(), move thunks)
+}
+
+fun append_relative(code: ref binary.Encoder, rva: UInt64, target: UInt64)
+  can panic
+{
+  val next: Int64 = integers.from_integer(rva + code.length() + 4)
+  val destination: Int64 = integers.from_integer(target)
+  code.int32(integers.from_integer(destination - next), little)
+}
+
+fun encode_start(rva: UInt64, slots: List[linker.ImportSlot], thunks: List[UInt64], entry: UInt64) -> List[UInt8]
+  can panic
+{
+  var code = binary.Encoder.new()
+  for (index, slot) in slots.enumerate() {
+    code.bytes([0x48, 0x8B, 0x05])
+    append_relative(ref code, rva, target: thunks[index])
+    if slot.offset != 0 {
+      code.bytes([0x48, 0x05])
+      code.int32(integers.from_integer(slot.offset), little)
+    }
+    code.bytes([0x48, 0x89, 0x05])
+    append_relative(ref code, rva, target: slot.address - image_base)
+  }
+  code.uint8(0xE9)
+  append_relative(ref code, rva, target: entry)
+  code.finish()
+}
+
+fun append_section(
+  file: ref List[UInt8], sections: ref List[Section], rva: UInt64, name: move String, flags: UInt32, bytes: move List[UInt8],
+) -> UInt64
+  can panic
+{
+  val length = bytes.length()
+  val file_length = rounding.round_up(length, page)
+  sections.push(Section(move name, flags, rva, length, offset: file.length(), file_length))
+  file.append(move bytes)
+  strings.pad_to_multiple(ref file, page)
+  rva + file_length
+}
+
+public fun render(linked: move linker.Linked) -> List[UInt8]
+  can panic
+{
+  var (file, segments, imports: slots, pointers, entry, ..) = move linked
+  var sections: List[Section] = []
+  var end = page
+  for segment in segments {
+    if segment.sections.is_empty() || segment.memory_length == 0 { continue }
+    sections.push(Section.from_segment(segment))
+    end = rounding.round_up(segment.address - image_base + segment.memory_length, page)
+  }
+  strings.pad_to_multiple(ref file, page)
+  var start = entry - image_base
+  var imports = absent
+  var addresses = absent
+  if !slots.is_empty() {
+    val (descriptors, addresses: table, bytes, thunks) = encode_imports(slots, rva: end)
+    imports = descriptors
+    addresses = table
+    start = append_section(ref file, ref sections, rva: end, name: ".idata", flags: read_only_data, move bytes)
+    val code = encode_start(start, slots, thunks, entry: entry - image_base)
+    end = append_section(ref file, ref sections, rva: start, name: ".start", flags: executable_code, bytes: move code)
+  }
+  var relocations = absent
+  if !pointers.is_empty() {
+    val blocks = encode_relocations(move pointers)
+    relocations = Directory(rva: end, length: blocks.length())
+    end = append_section(ref file, ref sections, rva: end, name: ".reloc", flags: 0x4200_0040, bytes: move blocks)
+  }
+  strings.write_at(ref file, offset: 0, bytes: encode_header(sections, entry: start, image_length: end, imports, addresses, relocations))
+  move file
+}

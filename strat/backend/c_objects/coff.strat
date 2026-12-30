@@ -1,0 +1,261 @@
+import backend.c_objects.contents
+import backend.object
+import backend.symbol
+import standard.numbers.integers
+
+val amd64: UInt64 = 0x8664
+val symbol_size: UInt64 = 18
+val external: UInt64 = 2
+val local: UInt64 = 3
+
+fun read_import(bytes: contents.Bytes) -> Result[contents.CObject, contents.ObjectError] {
+  val machine = bytes.read_uint16(6)?
+  if machine != amd64 { return Err(contents.ObjectError.UnsupportedMachine(machine)) }
+  val strings = contents.Bytes(bytes.slice(20, length: bytes.read_uint32(12)?)?)
+  val name = strings.read_name(0)?
+  val library = strings.read_name(contents.add(name.length(), 1)?)?
+  val flags = bytes.read_uint16(18)?
+  if bytes.read_uint16(4)? != 0 || (flags >> 2) != 1 || (flags & 3) > 2 || name.is_empty() || library.is_empty() {
+    return Err(contents.ObjectError.UnsupportedSymbol(copy(name)))
+  }
+  val target = symbol.Referent.Imported(symbol.Import(
+    library: symbol.Library.Named(name: contents.name_link(library)?, version: None), name: contents.name_link(name)?,
+  ))
+  val slot = "__imp_${name}"
+  val reference = object.Reference(
+    offset: 0, field: object.Field.Absolute64, access: object.Access.Direct, target: copy(target), addend: 0,
+  )
+  val fragment = contents.make_fragment(
+    symbol.c_symbol(slot), slot, object.Section.ReadOnlyData, alignment: 8,
+    bytes: List.filled(0, count: 8), references: [move reference],
+  )?
+  var definitions = [contents.CDefinition(name: copy(slot), is_weak: false)]
+  var aliases: Map[String, object.Alias] = [:]
+  if (flags & 3) == 0 {
+    definitions.push(contents.CDefinition(name: copy(name), is_weak: false))
+    aliases.insert(move name, object.Alias(move target, offset: 0))
+  }
+  Ok(contents.CObject(fragments: [move fragment], move definitions, undefined: [], weakly_undefined: [], move aliases))
+}
+
+type Section(
+  name: String, symbol: symbol.Symbol, kind: object.NativeSection, alignment: UInt64, offset: UInt64,
+  length: UInt64, relocations: UInt64, count: UInt64, is_comdat: Bool,
+)
+  invariant alignment >= 1
+
+fun read_section(
+  header: contents.Bytes, strings: contents.Bytes, place: symbol.Symbol, index: UInt64,
+) -> Result[Option[Section], contents.ObjectError] {
+  val flags = header.read_uint32(36)?
+  if (flags & 0x200) != 0 { return Ok(None) }
+  val written = header.read_padded_name(0, width: 8)?
+  val name = if written.strip_prefix("/") is Some(offset) {
+    strings.read_name(UInt64.parse(offset).map_error(fun(_) { contents.ObjectError.Truncated })?)?
+  } else { copy(written) }
+  if name.starts_with(".debug") { return Ok(None) }
+  if name.starts_with(".tls") {
+    return Err(contents.ObjectError.UnsupportedFeature(feature: contents.Feature.ThreadLocalVariable, move name))
+  }
+  if name.starts_with(".CRT$XT") || name.starts_with(".dtors") {
+    return Err(contents.ObjectError.UnsupportedFeature(feature: contents.Feature.Destructor, move name))
+  }
+  if name.starts_with(".CRT$") || name.starts_with(".ctors") {
+    return Err(contents.ObjectError.UnsupportedFeature(feature: contents.Feature.Constructor, move name))
+  }
+  val length = header.read_uint32(16)?
+  val alignment_code = (flags >> 20) & 15
+  if alignment_code == 15 || (flags & 0x0100_0000) != 0 || (flags & 0xE0) == 0 {
+    return Err(contents.ObjectError.UnsupportedSection(move name))
+  }
+  val alignment: UInt64 = if alignment_code == 0 { 16 } else { 1 << (alignment_code - 1) }
+  if alignment == 0 { return Err(contents.ObjectError.Truncated) }
+  val kind: object.NativeSection = if (flags & 0x80) != 0 {
+    object.Section.ZeroedData(length)
+  } else if (flags & 0x20) != 0 {
+    object.Section.Code
+  } else if (flags & 0x8000_0000) != 0 {
+    object.Section.WritableData
+  } else {
+    object.Section.ReadOnlyData
+  }
+  Ok(Some(Section(
+    move name, symbol: symbol.derive_symbol("c section", place, offset: index), move kind, alignment,
+    offset: header.read_uint32(20)?, length, relocations: header.read_uint32(24)?, count: header.read_uint16(32)?,
+    is_comdat: (flags & 0x1000) != 0,
+  )))
+}
+
+type NamedSymbol(name: String, section: UInt64, value: UInt64, storage: UInt64)
+
+fun read_symbols(
+  symbols: contents.Bytes, count: UInt64, strings: contents.Bytes, sections: Map[UInt64, Section],
+) -> Result[Map[UInt64, NamedSymbol], contents.ObjectError] {
+  var entries: Map[UInt64, NamedSymbol] = [:]
+  var skipped: UInt64 = 0
+  for index in 0..count {
+    if skipped > 0 {
+      skipped -= 1
+      continue
+    }
+    val entry = symbols.entry(index, symbol_size)?
+    skipped = entry.read(17, width: 1)?
+    val name = if entry.read_uint32(0)? == 0 {
+      strings.read_name(entry.read_uint32(4)?)?
+    } else { entry.read_padded_name(0, width: 8)? }
+    val section = entry.read_uint16(12)?
+    val storage = entry.read(16, width: 1)?
+    val value = entry.read_uint32(8)?
+    if storage == external && section == 0 && value != 0 {
+      return Err(contents.ObjectError.UnsupportedFeature(feature: contents.Feature.CommonSymbol, move name))
+    }
+    if storage == local && skipped > 0 && sections.get(section) is Some(holder) && holder.is_comdat {
+      val selection = entry.enter(symbol_size)?.read(14, width: 1)?
+      if selection != 2 && !(selection == 5 && holder.is_unwind()) { return Err(contents.ObjectError.UnsupportedSection(copy(holder.name))) }
+    }
+    entries.insert(index, NamedSymbol(move name, section, value, storage))
+  }
+  if skipped > 0 { return Err(contents.ObjectError.Truncated) }
+  Ok(move entries)
+}
+
+fun Section.is_unwind(self) -> Bool {
+  self.name.starts_with(".pdata") || self.name.starts_with(".xdata")
+}
+
+type Position(section: UInt64, offset: UInt64)
+
+fun read_positions(
+  bytes: contents.Bytes, section: Section, entries: Map[UInt64, NamedSymbol],
+) -> Result[Map[UInt64, Position], contents.ObjectError] {
+  val data = contents.Bytes(bytes.slice(section.offset, section.length)?)
+  val records = bytes.enter(section.relocations)?
+  var positions: Map[UInt64, Position] = [:]
+  for index in 0..section.count {
+    val relocation = records.entry(index, stride: 10)?
+    val kind = relocation.read_uint16(8)?
+    if kind != 3 { return Err(contents.ObjectError.UnsupportedRelocation(kind, section: copy(section.name))) }
+    val offset = relocation.read_uint32(0)?
+    val named = entries.get(relocation.read_uint32(4)?).ok_or(contents.ObjectError.Truncated)?
+    val target = contents.add(named.value, data.read_uint32(offset)?)?
+    positions.insert(offset, Position(section: named.section, offset: target))
+  }
+  Ok(move positions)
+}
+
+fun read_unwind(
+  bytes: contents.Bytes, sections: Map[UInt64, Section], entries: Map[UInt64, NamedSymbol],
+) -> Result[Map[UInt64, List[object.UnwindRange]], contents.ObjectError] {
+  var ranges: Map[UInt64, List[object.UnwindRange]] = [:]
+  for (_, section) in sections {
+    if !section.name.starts_with(".pdata") { continue }
+    if section.length % 12 != 0 || section.length / 4 != section.count { return Err(contents.ObjectError.Truncated) }
+    val positions = read_positions(bytes, section, entries)?
+    for index in 0..section.length / 12 {
+      val start = positions.get(index * 12).ok_or(contents.ObjectError.Truncated)?
+      val end = positions.get(index * 12 + 4).ok_or(contents.ObjectError.Truncated)?
+      val info = positions.get(index * 12 + 8).ok_or(contents.ObjectError.Truncated)?
+      val code = sections.get(start.section).ok_or(contents.ObjectError.Truncated)?
+      if !(code.kind is Code) || start.section != end.section || start.offset >= end.offset || end.offset > code.length {
+        return Err(contents.ObjectError.Truncated)
+      }
+      val unwind = sections.get(info.section).ok_or(contents.ObjectError.Truncated)?
+      val record = contents.Bytes(bytes.slice(unwind.offset, unwind.length)?).enter(info.offset)?
+      if !unwind.name.starts_with(".xdata") || unwind.count != 0 || record.read(0, width: 1)? != 1 {
+        return Err(contents.ObjectError.UnsupportedSection(copy(unwind.name)))
+      }
+      val count = record.read(2, width: 1)?
+      if count > 255 { return Err(contents.ObjectError.Truncated) }
+      val length = 4 + 4 * ((count + 1) / 2)
+      ranges.get_or_insert(start.section, default: []).push(object.UnwindRange(
+        start: start.offset, end: end.offset, info: copy(record.slice(0, length)?),
+      ))
+    }
+  }
+  Ok(move ranges)
+}
+
+fun read_references(
+  bytes: contents.Bytes, section: Section, data: contents.Bytes,
+  entries: Map[UInt64, NamedSymbol], sections: Map[UInt64, Section], undefined: ref Set[String],
+) -> Result[List[object.Reference], contents.ObjectError] {
+  var references: List[object.Reference] = []
+  val relocations = bytes.enter(section.relocations)?
+  for index in 0..section.count {
+    val record = relocations.entry(index, stride: 10)?
+    val kind = record.read_uint16(8)?
+    if kind == 0 { continue }
+    val offset = record.read_uint32(0)?
+    val (field, addend) = if kind == 1 {
+      if section.kind is Code || offset % 8 != 0 {
+        return Err(contents.ObjectError.UnsupportedFeature(feature: contents.Feature.MisplacedPointer, name: copy(section.name)))
+      }
+      (object.Field.Absolute64, data.read_uint64(offset)?.to_signed_bits())
+    } else if 4 <= kind && kind <= 9 {
+      val shifted = (data.read_uint32(offset)? << 32).to_signed_bits()
+      val displacement = shifted / 0x1_0000_0000
+      (object.Field.Relative32, integers.checked_subtract(displacement, kind.to_signed_bits()).ok_or(contents.ObjectError.Truncated)?)
+    } else {
+      return Err(contents.ObjectError.UnsupportedRelocation(kind, section: copy(section.name)))
+    }
+    val named = entries.get(record.read_uint32(4)?).ok_or(contents.ObjectError.Truncated)?
+    val (target, distance) = if named.storage == external {
+      if named.section == 0 { undefined.insert(copy(named.name)) }
+      (symbol.c_symbol(named.name), 0)
+    } else if named.storage == local && sections.get(named.section) is Some(holder) && named.value <= holder.length {
+      (holder.symbol, named.value.to_signed_bits())
+    } else {
+      return Err(contents.ObjectError.UnsupportedSymbol(copy(named.name)))
+    }
+    references.push(object.Reference(
+      offset, field, access: object.Access.Direct, target: symbol.Referent.Defined(target),
+      addend: integers.checked_add(addend, distance).ok_or(contents.ObjectError.Truncated)?,
+    ))
+  }
+  Ok(move references)
+}
+
+public fun read(identity: String, contents_of_file: List[UInt8]) -> Result[contents.CObject, contents.ObjectError] {
+  val bytes = contents.Bytes(contents_of_file)
+  if bytes.read_uint32(0)? == 0xFFFF_0000 { return read_import(bytes) }
+  val machine = bytes.read_uint16(0)?
+  if machine != amd64 { return Err(contents.ObjectError.UnsupportedMachine(machine)) }
+  val optional = bytes.read_uint16(16)?
+  if optional != 0 { return Err(contents.ObjectError.UnsupportedFormat(contents.Format.OtherFileType(optional))) }
+  val place = contents.name_place(identity, contents_of_file)
+  val headers = bytes.enter(20)?
+  val symbols = bytes.enter(bytes.read_uint32(8)?)?
+  val count = bytes.read_uint32(12)?
+  val table = symbols.entry(count, symbol_size)?
+  val strings = if count == 0 { table } else { contents.Bytes(table.slice(0, length: table.read_uint32(0)?)?) }
+  var sections: Map[UInt64, Section] = [:]
+  for index in 0..bytes.read_uint16(2)? {
+    if read_section(headers.entry(index, stride: 40)?, strings, place, index)? is Some(section) {
+      sections.insert(index + 1, move section)
+    }
+  }
+  val entries = read_symbols(symbols, count, strings, sections)?
+  var ranges = read_unwind(bytes, sections, entries)?
+  var definitions: List[contents.CDefinition] = []
+  var aliases: Map[String, object.Alias] = [:]
+  for (_, entry) in entries {
+    if entry.storage != external || entry.section == 0 { continue }
+    val section = sections.get(entry.section).ok_or(contents.ObjectError.Truncated)?
+    if section.is_unwind() { return Err(contents.ObjectError.UnsupportedSymbol(copy(entry.name))) }
+    if entry.value > section.length { return Err(contents.ObjectError.Truncated) }
+    definitions.push(contents.CDefinition(name: copy(entry.name), is_weak: section.is_comdat))
+    aliases.insert(copy(entry.name), object.Alias(target: symbol.Referent.Defined(section.symbol), offset: entry.value))
+  }
+  var undefined: Set[String] = []
+  var fragments: List[object.Fragment] = []
+  for (index, section) in sections {
+    if section.is_unwind() { continue }
+    val data: List[UInt8] = if section.kind is ZeroedData(_) { [] } else { copy(bytes.slice(section.offset, section.length)?) }
+    val references = read_references(bytes, section, contents.Bytes(data), entries, sections, ref undefined)?
+    val kind: object.NativeSection = if ranges.take(index) is Some(unwind) {
+      object.Section.WindowsCode(move unwind)
+    } else { copy(section.kind) }
+    fragments.push(contents.make_fragment(section.symbol, section.name, kind, section.alignment, move data, move references)?)
+  }
+  Ok(contents.CObject(move fragments, move definitions, move undefined, weakly_undefined: [], move aliases))
+}
