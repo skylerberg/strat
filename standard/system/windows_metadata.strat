@@ -1,0 +1,233 @@
+import standard.files
+import standard.intrinsic
+import standard.system
+import standard.system.clock
+import standard.system.errors
+import standard.system.handles
+import standard.system.windows
+import standard.system.windows_files
+import standard.system.windows_text
+
+val reparse_point: UInt32 = 0x400
+val open_reparse_point: UInt32 = 0x0020_0000
+val symbolic_link: UInt32 = 0xA000_000C
+val mount_point: UInt32 = 0xA000_0003
+
+foreign nonblocking fun file_type(handle: UInt64) -> UInt32 = "GetFileType" from "KERNEL32.dll"
+  can system.foreign_io
+
+internal fun is_pipe(descriptor: Int32) -> Bool
+  can system.foreign_io
+{
+  windows.handle(descriptor) is Ok(handle) && file_type(handle) == 3
+}
+
+foreign nonblocking fun information(handle: UInt64, fields: ref Array[UInt32, 13]) -> Int32
+  = "GetFileInformationByHandle" from "KERNEL32.dll"
+  can system.foreign_io
+
+foreign nonblocking fun extended_information(handle: UInt64, kind: UInt32, fields: ref Array[UInt64, 5], length: UInt32) -> Int32
+  = "GetFileInformationByHandleEx" from "KERNEL32.dll"
+  requires length <= 40
+  can system.foreign_io
+
+fun classify(attributes: UInt32, tag: UInt32) -> files.FileKind {
+  if (attributes & reparse_point) != 0 && (tag & 0x2000_0000) != 0 { return files.FileKind.SymbolicLink }
+  if (attributes & windows_files.directory) != 0 { files.FileKind.Directory } else { files.FileKind.File }
+}
+
+fun combine(high: UInt32, low: UInt32) -> UInt64 {
+  val upper: UInt64 = intrinsic.convert(high)
+  (upper << 32) | intrinsic.convert(low)
+}
+
+fun describe(handle: UInt64) -> Result[files.Metadata, Int32]
+  can system.foreign_io
+{
+  var fields: Array[UInt32, 13] = intrinsic.array_filled(0)
+  windows_files.check(information(handle, ref fields))?
+  var basic: Array[UInt64, 5] = intrinsic.array_filled(0)
+  windows_files.check(extended_information(handle, kind: 0, fields: ref basic, length: 40))?
+  val tag: UInt32 = if (fields[0] & reparse_point) != 0 {
+    var tagged: Array[UInt64, 5] = intrinsic.array_filled(0)
+    windows_files.check(extended_information(handle, kind: 9, fields: ref tagged, length: 8))?
+    intrinsic.convert(tagged[0] >> 32)
+  } else { 0 }
+  val kind = classify(fields[0], tag)
+  var permissions = files.Permissions.synthetic(kind)
+  if (fields[0] & 1) != 0 && kind is File { permissions.mode = 0o444 }
+  Ok(files.Metadata(
+    kind, device: intrinsic.convert(fields[7]), inode: combine(fields[11], fields[12]), length: combine(fields[8], fields[9]),
+    permissions, modified: clock.from_file_time(basic[2]).ok_or(errors.windows.eio)?,
+    changed: clock.from_file_time(basic[3]).ok_or(errors.windows.eio)?,
+    accessed: clock.from_file_time(basic[1]), created: clock.from_file_time(basic[0]),
+  ))
+}
+
+internal fun describe_descriptor(descriptor: Int32) -> Result[files.Metadata, Int32]
+  can system.foreign_io
+{
+  describe(windows.handle(descriptor)?)
+}
+
+fun open_path(path: String, follows_links: Bool) -> Result[UInt64, Int32]
+  can system.foreign_io
+{
+  val flags = windows_files.backup_semantics | (if follows_links { 0 } else { open_reparse_point })
+  windows_files.open_handle(path, access: 0x80, creation: windows_files.open_existing, flags)
+}
+
+internal fun describe_path(path: String, follows_links: Bool) -> Result[files.Metadata, Int32]
+  can system.foreign_io
+{
+  val handle = open_path(path, follows_links)?
+  val result = describe(handle)
+  val _ = windows.close_handle(handle)
+  result
+}
+
+foreign nonblocking fun final_path(handle: UInt64, buffer: ref intrinsic.Storage[UInt16], count: UInt32, flags: UInt32) -> UInt32
+  = "GetFinalPathNameByHandleW" from "KERNEL32.dll"
+  requires count <= intrinsic.storage_length(buffer)
+  ensures intrinsic.storage_length(buffer) == old(intrinsic.storage_length(buffer))
+  can system.foreign_io
+
+fun decode_path(text: String) -> files.Path {
+  for prefix in ["\\\\?\\", "\\??\\"] {
+    if text.strip_prefix(prefix) is Some(path) {
+      if path.strip_prefix("UNC\\") is Some(share) { return files.Path.from_windows("//${share}") }
+      return files.Path.from_windows(path)
+    }
+  }
+  files.Path.from_windows(text)
+}
+
+internal fun resolve(path: String) -> Result[files.Path, SystemError]
+  can system.foreign_io
+{
+  val handle = handles.with_file_error(open_path(path, follows_links: true))?
+  val capacity: UInt32 = 32768
+  var buffer = windows_text.buffer(capacity)
+  val length = final_path(handle, ref buffer, count: capacity, flags: 0)
+  val outcome: Result[files.Path, SystemError] = if length == 0 {
+    Err(handles.file_error(windows.last_error()))
+  } else if length >= capacity {
+    Err(SystemError.InvalidData)
+  } else {
+    windows_text.decode(buffer, length).map(fun(text) { decode_path(text) })
+  }
+  val _ = windows.close_handle(handle)
+  move outcome
+}
+
+foreign nonblocking fun control(
+  handle: UInt64, operation: UInt32, input: UInt64, size: UInt32, output: ref intrinsic.Storage[UInt16],
+  capacity: UInt32, received: ref UInt32, overlapped: UInt64,
+) -> Int32 = "DeviceIoControl" from "KERNEL32.dll"
+  requires input == 0 && size == 0 && overlapped == 0
+  requires capacity <= 2 * intrinsic.storage_length(output)
+  ensures intrinsic.storage_length(output) == old(intrinsic.storage_length(output))
+  can system.foreign_io
+
+fun decode_link(data: List[UInt16]) -> Result[files.Path, SystemError] {
+  if data.length() < 8 { return Err(SystemError.InvalidData) }
+  val tag: UInt32 = (intrinsic.convert(data[1]) << 16) | intrinsic.convert(data[0])
+  val base: UInt64 = match tag {
+    _ if tag == symbolic_link => 10
+    _ if tag == mount_point => 8
+    _ => return Err(SystemError.InvalidInput)
+  }
+  val offset: UInt64 = intrinsic.convert(if data[7] > 0 { data[6] } else { data[4] })
+  val length: UInt64 = intrinsic.convert(if data[7] > 0 { data[7] } else { data[5] })
+  if offset % 2 != 0 || length % 2 != 0 || length == 0 { return Err(SystemError.InvalidData) }
+  val start = base + offset / 2
+  val end = start + length / 2
+  if end > data.length() { return Err(SystemError.InvalidData) }
+  val text = String.from_utf16(data[start..end]).map_error(fun(_) { SystemError.InvalidData })?
+  Ok(decode_path(text))
+}
+
+internal fun read_link(path: String) -> Result[files.Path, SystemError]
+  can system.foreign_io
+{
+  val handle = handles.with_file_error(open_path(path, follows_links: false))?
+  var output = windows_text.buffer(8192)
+  var received: UInt32 = 0
+  val result = windows_files.check(control(
+    handle, operation: 0x900A8, input: 0, size: 0, ref output, capacity: 16384, ref received, overlapped: 0,
+  ))
+  val _ = windows.close_handle(handle)
+  handles.with_file_error(result)?
+  val length: UInt64 = intrinsic.convert(received)
+  val data = List.from_storage(move output)
+  if length % 2 != 0 || length / 2 > data.length() { return Err(SystemError.InvalidData) }
+  decode_link(data[..length / 2])
+}
+
+foreign nonblocking fun find_first(pattern: intrinsic.Storage[UInt16], data: ref Array[UInt16, 296]) -> UInt64
+  = "FindFirstFileW" from "KERNEL32.dll"
+  requires intrinsic.storage_length(pattern) > 0 && intrinsic.storage_model(pattern)[intrinsic.storage_length(pattern) - 1] == 0
+  can system.foreign_io
+
+foreign nonblocking fun find_next(search: UInt64, data: ref Array[UInt16, 296]) -> Int32
+  = "FindNextFileW" from "KERNEL32.dll"
+  can system.foreign_io
+
+foreign nonblocking fun find_close(search: UInt64) -> Int32 = "FindClose" from "KERNEL32.dll"
+  can system.foreign_io
+
+fun read_entries(search: UInt64, data: ref Array[UInt16, 296]) -> Result[List[files.DirectoryEntry], SystemError]
+  can system.foreign_io, run_forever
+{
+  var listed: List[files.DirectoryEntry] = []
+  while true {
+    var end: UInt64 = 22
+    while end < 282 && data[end] != 0
+      invariant 22 <= end && end <= 282
+      decreases 282 - end
+    { end += 1 }
+    if end == 282 || end == 22 { return Err(SystemError.InvalidData) }
+    val name = String.from_utf16(data[22..end]).map_error(fun(_) { SystemError.InvalidData })?
+    if name != "." && name != ".." {
+      val attributes: UInt32 = intrinsic.convert(data[0])
+      val tag: UInt32 = intrinsic.convert(data[19]) << 16
+      listed.push(files.DirectoryEntry(move name, kind: classify(attributes, tag)))
+    }
+    if find_next(search, ref data) == 0 {
+      val error = windows.last_error()
+      if error == 18 { return Ok(move listed) }
+      return Err(handles.file_error(error))
+    }
+  }
+}
+
+internal fun entries(directory: files.Path) -> Result[List[files.DirectoryEntry], SystemError]
+  can system.foreign_io, run_forever
+{
+  val pattern = handles.with_file_error(windows_files.path(directory.join("*").text))?
+  var data: Array[UInt16, 296] = intrinsic.array_filled(0)
+  val search = find_first(pattern, ref data)
+  if search == UInt64.maximum {
+    val error = windows.last_error()
+    if error == errors.windows.enoent { return Ok([]) }
+    return Err(handles.file_error(error))
+  }
+  val result = read_entries(search, ref data)
+  val _ = find_close(search)
+  move result
+}
+
+internal fun synchronize(directory: files.Path) -> Result[Unit, Int32]
+  can system.foreign_io
+{
+  val handle = windows_files.open_handle(
+    directory.text, access: windows_files.write, creation: windows_files.open_existing, flags: windows_files.backup_semantics,
+  )?
+  val outcome: Result[Unit, Int32] = match describe(handle) {
+    Err(error) => Err(error)
+    Ok(entry) if entry.kind is Directory => windows_files.check(windows_files.flush(handle))
+    Ok(_) => Err(errors.windows.enotdir)
+  }
+  val _ = windows.close_handle(handle)
+  outcome
+}

@@ -1,7 +1,16 @@
 #define _GNU_SOURCE 1
+#ifdef __MINGW32__
+#define __USE_MINGW_ANSI_STDIO 0
+#endif
 #include "lmdb.strat.h"
 
+#ifdef _WIN32
+#define MDB_NO_TLS_CALLBACK
+#include <string.h>
+#define strdup _strdup
+#else
 #include "clone_file.h"
+#endif
 #include "vendor/mdb.c"
 #include "vendor/midl.c"
 
@@ -171,6 +180,9 @@ void copy_value(struct environment *environment, strat_uint8_buffer *output) {
 int32_t clone_environment(struct environment *environment, strat_uint8_list destination, bool is_read_only) {
   const char *path = (const char *)destination.data;
   if (is_read_only) return mdb_env_copy2(environment->handle, path, MDB_CP_COMPACT);
+#ifdef _WIN32
+  return mdb_env_copy(environment->handle, path);
+#else
   mdb_filehandle_t descriptor;
   int code = mdb_env_get_fd(environment->handle, &descriptor);
   if (code == MDB_SUCCESS) code = begin_transaction(environment, false);
@@ -178,16 +190,27 @@ int32_t clone_environment(struct environment *environment, strat_uint8_list dest
   code = clone_file(descriptor, path);
   abort_transaction(environment);
   return code;
+#endif
 }
 
 int32_t classify_code(int32_t code) {
   switch (code) {
     case MDB_SUCCESS: return 0;
     case MDB_NOTFOUND: return 1;
+#ifdef _WIN32
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND: return 2;
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS: return 3;
+    case ERROR_BUSY:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+#else
     case ENOENT: return 2;
     case EEXIST: return 3;
     case EBUSY:
     case EAGAIN:
+#endif
     case MDB_READERS_FULL: return 4;
     case MDB_VERSION_MISMATCH: return 5;
     case MDB_CORRUPTED:
@@ -199,6 +222,25 @@ int32_t classify_code(int32_t code) {
 }
 
 uint64_t describe_code(int32_t code, strat_uint8_buffer *output) {
+#ifdef _WIN32
+  if (code > 0 && code != ENOMEM && code != EINVAL) {
+    wchar_t message[256];
+    DWORD length = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0,
+                                   message, sizeof message / sizeof *message, NULL);
+    if (length != 0 && output->capacity > 0) {
+      int bytes = WideCharToMultiByte(CP_UTF8, 0, message, length, (char *)output->data, (int)output->capacity, NULL, NULL);
+      if (bytes > 0) {
+        output->length = bytes;
+        return bytes;
+      }
+    }
+    char fallback[48];
+    int bytes = snprintf(fallback, sizeof fallback, "Windows error %d", code);
+    output->length = bytes < output->capacity ? bytes : output->capacity;
+    memcpy(output->data, fallback, output->length);
+    return output->length;
+  }
+#endif
   const char *message = mdb_strerror(code);
   uint64_t length = strlen(message);
   if (length > output->capacity) length = output->capacity;

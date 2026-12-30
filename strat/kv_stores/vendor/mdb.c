@@ -5721,6 +5721,7 @@ mdb_env_reader_dest(void *ptr)
 static pthread_key_t mdb_tls_keys[MAX_TLS_KEYS];
 static int mdb_tls_nkeys;
 
+#ifndef MDB_NO_TLS_CALLBACK
 static void NTAPI mdb_tls_callback(PVOID module, DWORD reason, PVOID ptr)
 {
 	int i;
@@ -5764,6 +5765,7 @@ PIMAGE_TLS_CALLBACK mdb_tls_cbp = mdb_tls_callback;
 #pragma data_seg()
 #endif	/* WIN 32/64 */
 #endif	/* !__GNUC__ */
+#endif
 #endif
 
 /** Downgrade the exclusive lock on the region back to shared */
