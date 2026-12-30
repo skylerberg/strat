@@ -153,7 +153,7 @@ in `main`. A foreign function may declare only `system.foreign_io`, `panic`,
 and `run_forever`.
 
 A package with foreign code lists its headers and linked libraries (including
-macOS `.framework` names, which Linux builds skip) under `[foreign]`. Projects
+macOS `.framework` names, which Linux and Windows builds skip) under `[foreign]`. Projects
 explicitly approve foreign dependency packages under `[project]`:
 
 ```toml
@@ -167,6 +167,12 @@ explicitly approve foreign dependency packages under `[project]`:
 [project]
 foreign = ["acme.sqlite"]
 ```
+
+Windows x86-64 uses the Microsoft x64 calling convention at the C boundary.
+The linker reads AMD64 COFF objects, static archives and short import
+objects. For a library named `example`, it searches directories supplied
+by `-L` in `STRAT_CFLAGS` for `example.lib` and `libexample.a`. Windows
+must be able to load each imported DLL when the executable starts.
 
 Approval trusts the entire package: its C code is not confined by capability
 grants, and a false `ensures` can invalidate proofs elsewhere.

@@ -51,7 +51,7 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 ### Setup and commands
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
-and ARM64) and macOS (ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
+and ARM64), macOS (ARM64) and Windows (x86-64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
 override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
 Systems with musl, such as Alpine, are unsupported.
 
@@ -1422,11 +1422,22 @@ test "file handle" can panic, run_forever {
 }
 ```
 
+On Windows, `files.Path.from_windows` parses drive letters, UNC shares and
+backslashes. `path.windows_text()` renders a path with backslashes.
+`files.Path.new` uses portable slash syntax. Joining a string to a path
+with a Windows volume interprets the string as a Windows path.
+File metadata reports synthetic permission bits. Setting permissions
+changes the read-only attribute. Windows access control lists determine
+access rights.
+
 ### Processes
 
 `processes.Command.new(program)` passes each argument literally. Use an
 absolute path to select a particular executable. `find_executable` searches
-the parent’s `PATH` for a bare name. The child inherits the environment by
+the parent’s `PATH` for a bare name. On Windows the launcher uses
+`CreateProcessW` and quotes arguments for the C runtime. Windows passes a
+single command line to the child. A child with its own parser may interpret
+quoting differently. The child inherits the environment by
 default. The last `variable` or `without_variable` for a name wins.
 `without_inherited_variables` keeps only explicit assignments.
 
@@ -2683,7 +2694,7 @@ test "cost bounds" {
   lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
   (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
-  `linux-arm64`, `macos-arm64`, `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
+  `linux-arm64`, `macos-arm64`, `windows-x86_64`, `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
   or `wasm32-browser` (using `[browser]` `types`/`exports` in `strat.toml` and
   `standard.browser.fetch`). Cross-compiling C bindings requires `clang`,
   including for the standard library when the target lacks a native archive.
