@@ -1,0 +1,205 @@
+import standard.console
+import standard.cryptography
+import standard.environment
+import standard.files
+import standard.network
+import standard.numbers.integers
+import standard.processes
+import standard.random
+import standard.simulation
+import standard.streams
+import standard.tasks
+import standard.time
+import standard.tls
+import standard.x509
+
+type Plaintext(content_type: UInt8, content: List[UInt8])
+
+fun byte(value: UInt64) -> UInt8
+  can panic
+{
+  integers.from_integer(value)
+}
+
+fun array_of(bytes: List[UInt8]) -> Array[UInt8, 32]
+  can panic
+{
+  var array: Array[UInt8, 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  val width: UInt64 = 32
+  for index in 0..width {
+    array[index] = bytes[index]
+  }
+  array
+}
+
+fun hash(bytes: List[UInt8]) -> List[UInt8] {
+  val digest = cryptography.sha256(bytes)
+  copy(digest[..])
+}
+
+fun keyed_hash(key: List[UInt8], message: List[UInt8]) -> List[UInt8] {
+  val code = cryptography.hmac_sha256(key, message: message)
+  copy(code[..])
+}
+
+fun expand(secret: List[UInt8], label: String, context: List[UInt8], length: UInt64) -> List[UInt8]
+  can panic
+{
+  val name = "tls13 ${label}"
+  var input: List[UInt8] = [0, byte(length), byte(name.bytes().length())]
+  input.append_items(name.bytes())
+  input.push(byte(context.length()))
+  input.append_items(context)
+  input.push(1)
+  var output = keyed_hash(secret, message: input)
+  output.truncate(length)
+  output
+}
+
+fun traffic_key(secret: List[UInt8]) -> cryptography.SecretKey
+  can panic
+{
+  cryptography.SecretKey.from_bytes(array_of(expand(secret, label: "key", context: [], length: 32)))
+}
+
+fun nonce_of(secret: List[UInt8], sequence: UInt8) -> cryptography.Nonce
+  can panic
+{
+  val iv = expand(secret, label: "iv", context: [], length: 12)
+  var bytes: Array[UInt8, 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  val width: UInt64 = 12
+  for index in 0..width {
+    bytes[index] = iv[index]
+  }
+  bytes[11] = iv[11] ^ sequence
+  cryptography.Nonce(bytes: move bytes)
+}
+
+fun sealed_record(secret: List[UInt8], sequence: UInt8, plaintext: Plaintext) -> List[UInt8]
+  can panic
+{
+  var inner = copy(plaintext.content)
+  inner.push(plaintext.content_type)
+  val length = inner.length() + 16
+  var record: List[UInt8] = [23, 3, 3, byte(length / 256), byte(length % 256)]
+  val sealed = cryptography.seal(
+    traffic_key(secret),
+    nonce: nonce_of(secret, sequence: sequence),
+    plaintext: inner,
+    associated_data: record,
+    cipher: cryptography.Cipher.ChaCha20Poly1305,
+  )
+  record.append(move sealed)
+  record
+}
+
+fun opened_message(record: List[UInt8], secret: List[UInt8], sequence: UInt8) -> List[UInt8]
+  can panic
+{
+  val opened = cryptography.open(
+    traffic_key(secret),
+    nonce: nonce_of(secret, sequence: sequence),
+    sealed: record[5..],
+    associated_data: record[..5],
+    cipher: cryptography.Cipher.ChaCha20Poly1305,
+  )
+  match opened {
+    Ok(inner) => copy(inner[..inner.length() - 1])
+    Err(_) => panic("a record that does not authenticate")
+  }
+}
+
+fun next_record(connection: network.Connection) -> List[UInt8]
+  can streams.Handles, tasks.Run, panic, run_forever
+{
+  var record: List[UInt8] = []
+  connection.receive_exactly(ref record, count: 5).expect("a header")
+  val high: UInt64 = integers.from_integer(record[3])
+  val low: UInt64 = integers.from_integer(record[4])
+  connection.receive_exactly(ref record, count: high * 256 + low).expect("a body")
+  record
+}
+
+fun finish_handshake(connection: network.Connection) -> List[UInt8]
+  can streams.Handles, tasks.Run, panic, run_forever
+{
+  val key = cryptography.AgreementKey.from_bytes(array_of(List.filled(7, count: 32)))
+  val public_key = key.public_key()
+  var hello: List[UInt8] = [22, 3, 1, 0, 112, 1, 0, 0, 108, 3, 3]
+  hello.append(List.filled(7, count: 32))
+  hello.append_items([0, 0, 2, 19, 3, 1, 0, 0, 65])
+  hello.append_items([0, 43, 0, 3, 2, 3, 4])
+  hello.append_items([0, 10, 0, 4, 0, 2, 0, 29])
+  hello.append_items([0, 13, 0, 4, 0, 2, 8, 7])
+  hello.append_items([0, 51, 0, 38, 0, 36, 0, 29, 0, 32])
+  hello.append_items(public_key.bytes[..])
+  connection.send_all(hello).expect("sends")
+  val reply = next_record(connection)
+  var transcript: List[UInt8] = copy(hello[5..])
+  transcript.append_items(reply[5..])
+  val server_key = cryptography.AgreementPublicKey(bytes: array_of(reply[reply.length() - 32..]))
+  val secret = key.agree(server_key).expect("a shared secret")
+  val shared = secret.expose()
+  val zeros: List[UInt8] = List.filled(0, count: 32)
+  val early = keyed_hash(zeros, message: zeros)
+  val handshake = keyed_hash(expand(early, label: "derived", context: hash([]), length: 32), message: shared[..])
+  val client_secret = expand(handshake, label: "c hs traffic", context: hash(transcript), length: 32)
+  val server_secret = expand(handshake, label: "s hs traffic", context: hash(transcript), length: 32)
+  val flight: UInt8 = 4
+  for sequence in 0..flight {
+    transcript.append_items(opened_message(next_record(connection), secret: server_secret, sequence: sequence))
+  }
+  var finished: List[UInt8] = [20, 0, 0, 32]
+  finished.append(keyed_hash(expand(client_secret, label: "finished", context: [], length: 32), message: hash(transcript)))
+  connection.send_all(sealed_record(client_secret, sequence: 0, plaintext: Plaintext(content_type: 22, content: move finished))).expect("sends")
+  val master = keyed_hash(expand(handshake, label: "derived", context: hash([]), length: 32), message: zeros)
+  expand(master, label: "c ap traffic", context: hash(transcript), length: 32)
+}
+
+fun server_config() -> tls.ServerConfig
+  can random.next
+{
+  tls.ServerConfig(
+    identity: tls.Identity(chain: [], key: x509.PrivateKey.Ed25519(key: cryptography.SigningKey.generate())),
+    protocols: [],
+    client_certificates: tls.ClientCertificates.Ignored,
+  )
+}
+
+fun describe_receive(sent: List[Plaintext]) -> String
+  can tasks.Run, time.Clock, network.Server, network.Client, streams.Handles, random.next, panic, run_forever
+{
+  var listener = network.listen(network.SocketAddress(address: copy(network.IpAddress.loopback), port: 8443)).expect("listens")
+  var outcome = ""
+  concurrent {
+    {
+      val connection = listener.accept().expect("accepts")
+      val session = tls.accept(streams.Duplex.Tcp(connection: move connection), config: server_config()).expect("a session")
+      var received: List[UInt8] = []
+      outcome = match session.receive(ref received, limit: 16) {
+        Ok(_) => "received"
+        Err(System(_)) => "waited for more"
+        Err(_) => "refused"
+      }
+    }
+    {
+      val connection = network.connect_to_host("example.test", port: 8443, timeout: None).expect("connects")
+      val secret = finish_handshake(connection)
+      var sequence: UInt8 = 0
+      for plaintext in sent {
+        val _ = connection.send_all(sealed_record(secret, sequence: sequence, plaintext: plaintext))
+        sequence += 1
+      }
+      val _ = connection.close_sending()
+    }
+  }
+  outcome
+}
+
+test "a session refuses an encrypted record with more than 16384 bytes of content" can panic, run_forever {
+  val setup = simulation.Setup.new().with_host("example.test", address: network.IpAddress.loopback)
+  provide (time.Clock, console.All, environment.Read, files.Read, files.Write, streams.Handles, network.Client, network.Server, processes.Run, random.next, processes.wait_signal, tasks.Run) from simulation.World.from(move setup) {
+    val sent: List[Plaintext] = [Plaintext(content_type: 23, content: List.filled(120, count: 16385))]
+    assert describe_receive(sent) == "refused"
+  }
+}
