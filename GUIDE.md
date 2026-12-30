@@ -93,6 +93,11 @@ fun main(arguments: List[String]) -> ExitCode
 - `fun main` takes either no parameters or a `List[String]` of command-line
   arguments (starting with the program name), and returns `Unit` (exit status
   `0`) or an `ExitCode`.
+- `ExitCode.code` and `processes.ExitStatus.Exited.code` are `UInt32`.
+  Windows preserves all 32 bits through `processes.run`, `Child.wait` and
+  `strat run`. POSIX reports the low eight bits of a normal exit.
+  Code that passes a `UInt8` variable to either constructor must now widen
+  it with `standard.numbers.integers.from_integer`.
 - `can console.print_line` declares the I/O capability; without it, `strat check`
   rejects the call.
 - The final expression of a block is its return value. Strat has no semicolons:

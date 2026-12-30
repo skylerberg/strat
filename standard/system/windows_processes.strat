@@ -14,6 +14,7 @@ import standard.system.windows
 import standard.system.windows_text
 import standard.system.windows_environment
 import standard.system.windows_statistics
+import standard.system.windows_wait
 
 foreign nonblocking fun create_pipe(reader: ref UInt64, writer: ref UInt64, attributes: UInt64, size: UInt32) -> Int32
   = "CreatePipe" from "KERNEL32.dll"
@@ -244,8 +245,7 @@ internal fun reap(handle: UInt64) -> Result[calls.ProcessEnd, Int32]
   var status: UInt32 = 0
   val success = windows.wait(handle, milliseconds: UInt32.maximum) == 0 && exit_status(handle, ref status) != 0
   if !success { return Err(windows.last_error()) }
-  if status > 255 { return Err(status.to_signed_bits()) }
-  Ok(calls.ProcessEnd(code: intrinsic.convert(status), ending_signal: 0))
+  Ok(calls.ProcessEnd(code: status, ending_signal: 0))
 }
 
 foreign nonblocking fun pipe_mode(handle: UInt64, mode: Array[UInt32, 1], maximum: UInt64, timeout: UInt64) -> Int32
@@ -432,6 +432,20 @@ internal fun signal(process: streams.Handle, signal: processes.Signal, group: Bo
   stop(intrinsic.windows_handle_number(handle).to_unsigned_bits(), job, group)
 }
 
+fun wait_for_exit(handle: UInt64, blocking: Bool, cancellable: Bool) -> Result[Bool, Int32]
+  can system.foreign_io, run_forever
+{
+  while true {
+    match windows.wait(handle, milliseconds: 0) {
+      0 => return Ok(true)
+      258 => if !blocking { return Ok(false) }
+      _ => return Err(windows.last_error())
+    }
+    val key = tasks.enter_scheduler().address
+    windows_wait.await(handle, key, ticket: tasks.watch_key(key), timeout: None, cancellable)?
+  }
+}
+
 internal fun observe(process: streams.Handle, request: streams.Wait) -> Result[Option[processes.Event], SystemError]
   can system.foreign_io, run_forever
 {
@@ -440,39 +454,25 @@ internal fun observe(process: streams.Handle, request: streams.Wait) -> Result[O
   if request is Finish(group) {
     if stop(handle, job, group) is Err(error) && windows.wait(handle, milliseconds: 0) != 0 { return Err(error) }
   }
-  while true {
-    val result = windows.wait(handle, milliseconds: 0)
-    if result == 0 {
-      var status: UInt32 = 0
-      if exit_status(handle, ref status) == 0 { return Err(errors.describe(windows.last_error(), is_cancelled: false)) }
-      if request is Finish(_) { return Ok(None) }
-      if status > 255 { return Err(SystemError.Other(code: status.to_signed_bits())) }
-      return Ok(Some(processes.Event.Completed(status: processes.ExitStatus.Exited(code: intrinsic.convert(status)), usage: None)))
-    }
-    if result != 258 { return Err(errors.describe(windows.last_error(), is_cancelled: false)) }
-    if request is Observe(blocking: false, ..) { return Ok(None) }
-    if tasks.is_cancelled() && request is Observe(..) { return Err(SystemError.Cancelled) }
-    val key = tasks.enter_scheduler().address
-    val _ = tasks.wait_on(key, tasks.watch_key(key), cancellable: request is Observe(..), timeout: Some(1000000))
-  }
+  val blocking = !(request is Observe(blocking: false, ..))
+  val signaled = system_handles.with_file_error(wait_for_exit(handle, blocking, cancellable: request is Observe(..)))?
+  if !signaled || request is Finish(_) { return Ok(None) }
+  val end = system_handles.with_file_error(reap(handle))?
+  Ok(Some(processes.Event.Completed(status: system_handles.exit_status_from(end), usage: None)))
 }
 
 internal fun finish(process: calls.WindowsHandle, job: Option[calls.WindowsHandle], collected: Result[Unit, Int32]) -> Result[calls.ProcessEnd, Int32]
   can system.foreign_io, run_forever
 {
   val handle = intrinsic.windows_handle_number(process).to_unsigned_bits()
-  if collected is Ok(_) {
-    while windows.wait(handle, milliseconds: 0) == 258 {
-      if tasks.is_cancelled() { break }
-      val key = tasks.enter_scheduler().address
-      val _ = tasks.wait_on(key, tasks.watch_key(key), cancellable: true, timeout: Some(1000000))
-    }
+  val waited: Result[Bool, Int32] = match collected {
+    Ok(_) => wait_for_exit(handle, blocking: true, cancellable: true)
+    Err(error) => Err(error)
   }
-  if collected is Err(_) || tasks.is_cancelled() {
+  if waited is Err(error) {
     val _ = stop(handle, job, group: job is Some(_))
     val _ = reap(handle)
-    collected?
-    return Err(errors.windows.eintr)
+    return Err(error)
   }
   reap(handle)
 }
