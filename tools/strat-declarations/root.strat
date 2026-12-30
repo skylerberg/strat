@@ -1,7 +1,8 @@
+import backend.c_objects.archives
 import backend.c_objects.library_files
 import backend.system
 import compilation
-import core.foreign
+import foreign.system_libraries
 import database
 import strat_declarations.comparison
 import strat_declarations.declarations
@@ -20,7 +21,7 @@ import support.platform
 
 val oldest_supported_version: List[UInt64] = [2, 34]
 
-type Headers(system: system.Posix, compiler_flags: List[String], c_library: Option[files.Path])
+type Headers(system: system.Native, compiler_flags: List[String], c_library: Option[files.Path])
 
 fun show(directory: files.Path) -> String { format.path(directory) }
 
@@ -29,47 +30,48 @@ fun list_headers(repository: files.Path, x86_64: files.Path, arm64: files.Path) 
   val of_x86_64 = x86_64.join("include")
   [
     Headers(
-      system: system.Posix.Linux(platform.Architecture.X8664),
+      system: system.System.Posix(system.Posix.Linux(platform.Architecture.X8664)),
       compiler_flags: [
         "--target=${multiarch}", "-nostdlibinc", "-isystem", show(of_x86_64.join(multiarch)), "-isystem", show(of_x86_64),
       ],
       c_library: Some(x86_64.join("lib").join(multiarch).join("libc.so.6")),
     ),
     Headers(
-      system: system.Posix.Linux(platform.Architecture.Arm64),
+      system: system.System.Posix(system.Posix.Linux(platform.Architecture.Arm64)),
       compiler_flags: ["--target=aarch64-linux-gnu", "-nostdlibinc", "-isystem", show(arm64.join("include"))],
       c_library: Some(arm64.join("lib").join("libc.so.6")),
     ),
     Headers(
-      system: system.Posix.Macos, compiler_flags: ["--target=arm64-apple-macos13", "-isysroot", show(repository.join("tools").join("macos-sysroot"))], c_library: None,
+      system: system.System.Posix(system.Posix.Macos), compiler_flags: ["--target=arm64-apple-macos13", "-isysroot", show(repository.join("tools").join("macos-sysroot"))], c_library: None,
     ),
   ]
 }
 
-fun select(compared: declarations.LibraryDeclarations, posix: system.Posix) -> comparison.Declarations {
+fun select(compared: declarations.LibraryDeclarations, native: system.Native) -> comparison.Declarations {
   comparison.Declarations(
     functions: compared.functions.filter_map(fun(function) {
-      if declarations.is_present(function.library.name, is_macos: posix is Macos) { Some(copy(function.declared)) } else { None }
+      if system_libraries.is_present(function.library.name, native, function.declared.name) { Some(copy(function.declared)) } else { None }
     }),
     tables: compared.tables.filter_map(fun(table) {
-      match posix {
-        Linux(X8664) => copy(table.linux_x86_64)
-        Linux(Arm64) => copy(table.linux_arm64)
-        Macos => copy(table.macos)
+      match native {
+        Posix(Linux(X8664)) => copy(table.linux_x86_64)
+        Posix(Linux(Arm64)) => copy(table.linux_arm64)
+        Posix(Macos) => copy(table.macos)
+        Windows => copy(table.windows)
       }
     }),
   )
 }
 
-fun compile(text: String, headers: Headers, included: files.Path) -> Result[String, String]
+fun compile(compiler: String, text: String, headers: Headers, included: files.Path) -> Result[String, String]
   can environment.Read, files.Read, files.Write, processes.Run, random.next, run_forever
 {
-  val compiler = environment.variable("STRAT_CC").filter(fun(command) { !command.is_empty() }).unwrap_or("clang")
+  val action = if headers.system is Windows { ["-fsyntax-only"] } else { ["-S", "-o", "-"] }
   val outcome = files.with_temporary_directory(fun(directory) {
     val source = directory.join("declarations.cpp")
     files.write_text(source, text)?
     val command = processes.Command.new(compiler)
-      .arguments(["-std=c++17", "-w", "-S", "-ferror-limit=0", "-o", "-", "-I", show(included)]).arguments(headers.compiler_flags).arguments([show(source)])
+      .arguments(["-std=c++17", "-w", "-ferror-limit=0", "-I", show(included)]).arguments(action).arguments(headers.compiler_flags).arguments([show(source)])
       .output(processes.Redirect.Capture).error_output(processes.Redirect.Capture)
     processes.run(command)
   })
@@ -96,9 +98,9 @@ fun compare_versions(compared: declarations.LibraryDeclarations, headers: Header
   can files.Read, run_forever
 {
   val Some(library) = headers.c_library else { return [] }
-  val Linux(architecture) = headers.system else { return [] }
+  val Posix(Linux(architecture)) = headers.system else { return [] }
   val Ok(contents) = files.read(library) else { return ["cannot read ${show(library)}"] }
-  val Ok(Shared((library: read, ..))) = library_files.read(show(library), "libc.so.6", move contents, system.System.Posix(headers.system)) else {
+  val Ok(Shared((library: read, ..))) = library_files.read(show(library), "libc.so.6", move contents, headers.system) else {
     return ["${show(library)} is no shared library"]
   }
   var problems: List[String] = []
@@ -116,12 +118,68 @@ fun compare_versions(compared: declarations.LibraryDeclarations, headers: Header
   problems
 }
 
+fun compare_imports(compared: declarations.LibraryDeclarations, libraries: files.Path) -> List[String]
+  can files.Read
+{
+  var names: Map[platform.WindowsLibrary, Set[String]] = [:]
+  for function in compared.functions {
+    val Windows(dll) = function.library.name else { continue }
+    names.get_or_insert(dll, default: []).insert(copy(function.declared.name))
+  }
+  var problems: List[String] = []
+  for (dll, functions) in names {
+    val library = dll.dll_name()
+    val basename = (copy(library.strip_suffix(".dll").unwrap_or(library))).to_ascii_lowercase()
+    val file = libraries.join("lib${basename}.a")
+    val Ok(bytes) = files.read(file) else {
+      problems.push("cannot read ${show(file)}")
+      continue
+    }
+    val Ok(archive) = archives.read(show(file), move bytes) else {
+      problems.push("${show(file)} is no import library")
+      continue
+    }
+    for name in functions {
+      if !archive.members.contains("__imp_${name}") { problems.push("${library} does not export ${name}") }
+    }
+  }
+  problems
+}
+
+fun compare_windows(
+  compiler: String, compared: declarations.LibraryDeclarations, selected: move comparison.Declarations,
+  headers: Headers, included: files.Path,
+) -> List[String]
+  can environment.Read, files.Read, files.Write, processes.Run, random.next, run_forever
+{
+  val Some(root) = files.Path.new(compiler).parent().and_then(fun(bin) { bin.parent() }) else {
+    return ["set STRAT_CC to the path to LLVM-MinGW clang"]
+  }
+  val prefix = root.join("x86_64-w64-mingw32")
+  var problems = compare_imports(compared, prefix.join("lib"))
+  var (functions, tables) = move selected
+  var drivers: List[comparison.Function] = []
+  var desktop: List[comparison.Function] = []
+  for function in move functions {
+    if function.name == "RtlGetVersion" { drivers.push(move function) } else { desktop.push(move function) }
+  }
+  val sdk = comparison.Declarations(functions: move desktop, move tables)
+  if compile(compiler, comparison.render(sdk), headers, included) is Err(message) { problems.push(move message) }
+  var ddk = copy(headers)
+  ddk.compiler_flags.append(["-DSTRAT_DDK", "-I", show(prefix.join("include").join("ddk"))])
+  val driver = comparison.Declarations(functions: move drivers, tables: [])
+  if compile(compiler, comparison.render(driver), ddk, included) is Err(message) { problems.push(move message) }
+  problems
+}
+
 fun compare(compared: declarations.LibraryDeclarations, headers: Headers, included: files.Path) -> List[String]
   can environment.Read, files.Read, files.Write, processes.Run, random.next, run_forever
 {
-  val is_macos = headers.system is Macos
+  val compiler = environment.variable("STRAT_CC").filter(fun(command) { !command.is_empty() }).unwrap_or("clang")
+  val is_macos = headers.system is Posix(Macos)
   val selected = select(compared, headers.system)
-  var problems = match compile(comparison.render(selected), headers, included) {
+  if headers.system is Windows { return compare_windows(compiler, compared, move selected, headers, included) }
+  var problems = match compile(compiler, comparison.render(selected), headers, included) {
     Ok(assembly) => compare_symbols(selected.functions.map(fun(function) { copy(function.name) }), comparison.list_symbols(assembly, is_macos))
     Err(message) => [move message]
   }
@@ -168,8 +226,9 @@ internal fun find_declarations(packages: move List[project.Package]) -> Result[d
 fun main(arguments: List[String]) -> ExitCode
   can console.All, environment.Read, files.Read, files.Write, panic, processes.Run, random.next, run_forever, tasks.Run
 {
-  if arguments.length() != 4 {
-    console.print_error("usage: strat-declarations REPOSITORY LINUX_X86_64_PREFIX LINUX_ARM64_PREFIX\n")
+  val windows = arguments.length() == 3 && arguments[2] == "--windows"
+  if arguments.length() != 4 && !windows {
+    console.print_error("usage: strat-declarations REPOSITORY (LINUX_X86_64_PREFIX LINUX_ARM64_PREFIX | --windows)\n")
     return ExitCode(2)
   }
   val repository = files.Path.new(arguments[1])
@@ -182,8 +241,13 @@ fun main(arguments: List[String]) -> ExitCode
   }
   var problems = copy(compared.problems)
   val included = repository.join("tools").join("strat-declarations")
-  for headers in list_headers(repository, files.Path.new(arguments[2]), arm64: files.Path.new(arguments[3])) {
-    for problem in compare(compared, headers, included) { problems.push("${system.System.Posix(headers.system).name()}: ${problem}") }
+  val targets = if windows {
+    [Headers(system: system.System.Windows, compiler_flags: ["--target=x86_64-w64-windows-gnu"], c_library: None)]
+  } else {
+    list_headers(repository, files.Path.new(arguments[2]), arm64: files.Path.new(arguments[3]))
+  }
+  for headers in targets {
+    for problem in compare(compared, headers, included) { problems.push("${headers.system.name()}: ${problem}") }
   }
   for problem in problems { console.print_line(problem) }
   console.print_line("${compared.functions.length()} functions and ${compared.tables.length()} tables are compared, with ${problems.length()} problems")
