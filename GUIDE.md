@@ -95,9 +95,12 @@ fun main(arguments: List[String]) -> ExitCode
   `0`) or an `ExitCode`.
 - `ExitCode.code` and `processes.ExitStatus.Exited.code` are `UInt32`.
   Windows preserves all 32 bits through `processes.run`, `Child.wait` and
-  `strat run`. POSIX reports the low eight bits of a normal exit.
-  Code that passes a `UInt8` variable to either constructor must now widen
-  it with `standard.numbers.integers.from_integer`.
+  `strat run`. POSIX reports the low eight bits of a normal exit, so
+  `ExitCode(256)` reports success there. Code that passes a `UInt8` variable
+  to either constructor must now widen it with
+  `standard.numbers.integers.from_integer`. Field access and pattern matching
+  now produce a `UInt32`. Use `standard.numbers.integers.try_from_integer`
+  when a consumer needs a `UInt8`.
 - `can console.print_line` declares the I/O capability; without it, `strat check`
   rejects the call.
 - The final expression of a block is its return value. Strat has no semicolons:
