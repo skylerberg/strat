@@ -56,6 +56,9 @@ The Node.js host passes the environment and preopens the working directory
 as `.` and the filesystem root as `/`. Run only trusted code. A different host
 can supply a narrower set of preopened directories.
 
+A WASI program cannot run tasks. A build refuses a program that reaches
+`concurrent`, or that suspends under `tasks.SeededTasks`.
+
 WASI Preview 1 omits Unix mode bits. For WASI filesystem metadata,
 `permissions.is_synthetic()` returns true. The virtual mode is `0755` for
 directories and `0644` otherwise. These modes convey no host access rights.
