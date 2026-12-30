@@ -734,34 +734,51 @@ fun Body.switch_stack(
 ) {
   val saved = self.locate(suspended, suspended_pointer)
   val restored = self.locate(resumed, resumed_pointer)
-  self.run(Target.Machine(symbol.MachineRoutine.SwitchStack), [saved.address, restored.address])
+  if self.system is Windows {
+    windows.switch_stack(ref self, saved.address, restored.address)
+  } else {
+    self.run(Target.Machine(symbol.MachineRoutine.SwitchStack), [saved.address, restored.address])
+  }
 }
 
 fun Body.start_strand(ref self, entry: routines.Routine, size: UInt64, cleared: List[records.Field]) {
   val code = self.parameter()
   val environment = self.parameter()
   val item = self.parameter()
-  val stack = self.call(Target.Routine(routines.Routine.AcquireStack), [])
-  val position = self.subtract(self.load_static(routines.StaticObject.StackBytes), self.builder.word(size))
-  val strand = self.builder.element(stack, index: position, stride: 1)
+  val strand = if self.system is Windows {
+    self.call(Target.Routine(routines.Routine.AllocateBuffer), [self.builder.word(size)])
+  } else {
+    val stack = self.call(Target.Routine(routines.Routine.AcquireStack), [])
+    val position = self.subtract(self.load_static(routines.StaticObject.StackBytes), self.builder.word(size))
+    val record = self.builder.element(stack, index: position, stride: 1)
+    self.store_field(record, objects.strand.stack, value: stack)
+    record
+  }
   self.clear_field(strand, objects.strand.finished)
   for field in cleared { self.clear_field(strand, field) }
-  self.store_field(strand, objects.strand.stack, value: stack)
   self.store_field(strand, objects.strand.code, value: code)
   self.store_field(strand, objects.strand.environment, value: environment)
   self.store_field(strand, objects.strand.item, value: item)
   val entry_code = self.symbol_address(routines.routine_symbol(entry))
-  val stack_pointer = self.call(Target.Machine(symbol.MachineRoutine.StartStack), [strand, entry_code, strand])
+  val stack_pointer = if self.system is Windows {
+    windows.create_fiber(ref self, entry_code, strand)
+  } else {
+    self.call(Target.Machine(symbol.MachineRoutine.StartStack), [strand, entry_code, strand])
+  }
   self.store_field(strand, objects.strand.stack_pointer, value: stack_pointer)
   self.builder.return_values([self.to_word(strand)])
 }
 
-fun Body.return_suspended(ref self, strand: tables.Id[ssa.Node]) {
+fun Body.return_suspended(ref self, strand: tables.Id[ssa.Node], size: UInt64) {
   val finished = self.load_field(strand, objects.strand.finished)
   val suspended = self.builder.constant(byte, bits: 1)
   self.return_if(self.is_zero(scalar.Width.Bits64, finished), [suspended])
-  val stack = self.load_field(strand, objects.strand.stack)
-  self.run(Target.Routine(routines.Routine.ReleaseStack), [stack])
+  if self.system is Windows {
+    windows.delete_fiber(ref self, strand, size)
+  } else {
+    val stack = self.load_field(strand, objects.strand.stack)
+    self.run(Target.Routine(routines.Routine.ReleaseStack), [stack])
+  }
   self.builder.return_values([self.builder.constant(byte, bits: 0)])
 }
 
@@ -774,7 +791,7 @@ fun lower_coroutine_resume(body: ref Body) {
   body.switch_stack(coroutine, objects.coroutine.resumer, coroutine, objects.strand.stack_pointer)
   val current_thread = services.find_thread(ref body)
   body.store_field(current_thread, objects.thread.coroutine, value: resumer)
-  body.return_suspended(coroutine)
+  body.return_suspended(coroutine, objects.coroutine.size)
 }
 
 fun lower_coroutine_suspend(body: ref Body) {
@@ -1079,6 +1096,16 @@ fun initialize_seeds(body: ref Body) {
   body.run(Target.Program(routines.ProgramFunction.InitializeSeeds), [seeds])
 }
 
+fun run_program(body: ref Body, count: tables.Id[ssa.Node], vector: tables.Id[ssa.Node]) -> tables.Id[ssa.Node] {
+  val program = body.slot(objects.program_call.size)
+  body.store_field(program, objects.program_call.vector, value: vector)
+  body.store_field(program, objects.program_call.count, value: count)
+  val code = body.symbol_address(routines.routine_symbol(routines.Routine.EnterProgram))
+  val item = body.builder.word(0)
+  body.run(Target.Routine(routines.Routine.RunRoot), [code, program, item])
+  body.load_field(program, objects.program_call.status)
+}
+
 fun lower_program_start(body: ref Body, posix: system.Posix, is_test_runner: Bool) {
   val passed_count = body.parameter()
   val passed_vector = body.parameter()
@@ -1093,7 +1120,7 @@ fun lower_program_start(body: ref Body, posix: system.Posix, is_test_runner: Boo
     val result = body.call(Target.Program(routines.ProgramFunction.RunProgram), [count, vector])
     body.builder.return_values([result])
   } else {
-    body.builder.return_values([process.run_program(ref body, count, vector)])
+    body.builder.return_values([run_program(ref body, count, vector)])
   }
 }
 
@@ -1121,7 +1148,12 @@ public fun lower_routine(
   can panic, run_forever
 {
   val (symbol: name, signature: described) = routines.define_routine(routine)
-  var body = Body.create(move described, system)
+  val entry_signature = if system is Windows && routine is EnterFiber | EnterCoroutine {
+    windows.describe_entry()
+  } else {
+    move described
+  }
+  var body = Body.create(move entry_signature, system)
   match routine {
     StartProgram if system is Windows => {
       val _ = body.parameter()
@@ -1129,7 +1161,7 @@ public fun lower_routine(
       windows.prepare(ref body)
       initialize_seeds(ref body)
       val (count, vector) = windows.load_arguments(ref body)
-      val status = body.call(Target.Program(routines.ProgramFunction.RunProgram), [count, vector])
+      val status = run_program(ref body, count, vector)
       windows.exit(ref body, status)
     }
     StartProgram | StartTestRunner => {
@@ -1494,7 +1526,7 @@ fun lower_fiber_resume(body: ref Body) {
   val suspended_coroutine = body.load_field(thread, objects.thread.coroutine)
   body.store_field(fiber, objects.fiber.coroutine, value: suspended_coroutine)
   body.store_field(thread, objects.thread.coroutine, value: null)
-  body.return_suspended(fiber)
+  body.return_suspended(fiber, objects.fiber.size)
 }
 
 fun lower_fiber_suspend(body: ref Body) {
