@@ -567,9 +567,51 @@ async function initializeLanguageComparison() {
   select(selected);
 }
 
+function initializeTourBrowser(browser) {
+  const tabs = Array.from(browser.querySelectorAll('[role="tab"]'));
+  if (tabs.length === 0) {
+    return;
+  }
+
+  function activate(index, focusTab = false) {
+    tabs.forEach((tab, tabIndex) => {
+      const isSelected = tabIndex === index;
+      tab.setAttribute("aria-selected", String(isSelected));
+      tab.tabIndex = isSelected ? 0 : -1;
+      const panel = document.getElementById(tab.getAttribute("aria-controls"));
+      if (panel) {
+        panel.hidden = !isSelected;
+      }
+    });
+    if (focusTab) {
+      tabs[index].focus();
+    }
+  }
+
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => activate(index));
+    tab.addEventListener("keydown", (event) => {
+      const last = tabs.length - 1;
+      const next = {
+        ArrowDown: index === last ? 0 : index + 1,
+        ArrowRight: index === last ? 0 : index + 1,
+        ArrowUp: index === 0 ? last : index - 1,
+        ArrowLeft: index === 0 ? last : index - 1,
+        Home: 0,
+        End: last,
+      }[event.key];
+      if (next !== undefined) {
+        event.preventDefault();
+        activate(next, true);
+      }
+    });
+  });
+}
+
 document.querySelectorAll("pre.command, pre.commands").forEach(addCopyButton);
 trackGuideContents();
 initializeLanguageComparison();
+document.querySelectorAll(".tour-browser").forEach(initializeTourBrowser);
 document.querySelectorAll(".tour-stage").forEach(initializeTour);
 document.querySelectorAll(".hero > p img").forEach(initializeGiraffe);
 document.querySelectorAll(".tree").forEach(initializeTree);
