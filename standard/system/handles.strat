@@ -1,3 +1,5 @@
+import standard.system.processes as native_processes
+import standard.terminals
 import standard.console
 import standard.files
 import standard.intrinsic
@@ -9,7 +11,7 @@ import standard.system.calls
 import standard.system.errors
 import standard.system.sockets
 import standard.system.statuses
-import standard.system.terminals
+import standard.system.terminals as native_terminals
 import standard.system.wasi_files
 
 internal fun file_error(number: Int32) -> SystemError
@@ -20,7 +22,7 @@ internal fun file_error(number: Int32) -> SystemError
 
 internal fun descriptor_of(handle: streams.Handle) -> Int32 {
   match handle {
-    Owned(descriptor) => calls.number_of(descriptor)
+    Owned(descriptor) | Controller(descriptor) => calls.number_of(descriptor)
     Borrowed(descriptor) => descriptor
     Numbered(_) => -1
   }
@@ -44,7 +46,10 @@ internal fun of_process(process: Int32) -> streams.Handle {
 }
 
 fun process_of(handle: streams.Handle) -> Result[Int32, SystemError] {
-  val number = handle.number()
+  process_identifier(handle.number())
+}
+
+internal fun process_identifier(number: UInt64) -> Result[Int32, SystemError] {
   if number == 0 || number > 2147483647 {
     Err(SystemError.InvalidInput)
   } else {
@@ -66,7 +71,13 @@ internal fun signal_from(number: Int32) -> processes.Signal
   can system.foreign_io
 {
   val numbers = calls.signal_numbers.here()
-  if number == numbers.sigusr1 {
+  if number == numbers.sigstop {
+    processes.Signal.Stop
+  } else if number == numbers.sigtstp {
+    processes.Signal.TerminalStop
+  } else if number == numbers.sigcont {
+    processes.Signal.Continue
+  } else if number == numbers.sigusr1 {
     processes.Signal.User1
   } else if number == numbers.sigusr2 {
     processes.Signal.User2
@@ -79,6 +90,9 @@ internal fun signal_number(signal: processes.Signal) -> Int32
   can system.foreign_io
 {
   match signal {
+    Stop => calls.signal_numbers.here().sigstop
+    TerminalStop => calls.signal_numbers.here().sigtstp
+    Continue => calls.signal_numbers.here().sigcont
     HangUp => 1
     Interrupt => 2
     Quit => 3
@@ -113,7 +127,10 @@ internal fun controlling_terminal() -> streams.Handle
     )
   }
   match move terminal {
-    Ok(descriptor) => of_descriptor(move descriptor)
+    Ok(descriptor) => {
+      if calls.without_blocking(calls.number_of(descriptor)) is Err(_) { return streams.Handle.simulated(0) }
+      of_descriptor(move descriptor)
+    }
     Err(_) => streams.Handle.simulated(0)
   }
 }
@@ -166,22 +183,34 @@ internal fun write_file(file: files.Path, bytes: intrinsic.Storage[UInt8]) -> Re
 
 internal type SystemHandles()
 
-capability fun SystemHandles.read(self, handle: streams.Handle, buffer: ref List[UInt8], limit: UInt64) -> Result[UInt64, SystemError]
-  implements streams.read
+capability fun SystemHandles.read_bytes(self, handle: streams.Handle, buffer: ref List[UInt8], limit: UInt64, blocking: Bool) -> Result[UInt64, SystemError]
+  implements streams.read_bytes
   can run_forever, system.foreign_io
 {
   val descriptor = descriptor_of(handle)
   var storage = buffer.take_storage()
-  val outcome = calls.read_onto_end(descriptor, buffer: ref storage, count: limit, mode: calls.ReadMode.Wait)
+  val mode = if blocking { calls.ReadMode.Wait } else { calls.ReadMode.Available }
+  val outcome = calls.read_onto_end(descriptor, buffer: ref storage, count: limit, mode)
   buffer = List.from_storage(move storage)
+  if handle is Controller(_) && outcome == Err(errors.numbers().eio) { return Ok(0) }
   with_file_error(outcome)
 }
 
-capability fun SystemHandles.write(self, handle: streams.Handle, bytes: List[UInt8]) -> Result[UInt64, SystemError]
+capability fun SystemHandles.write(self, handle: streams.Handle, bytes: List[UInt8], blocking: Bool) -> Result[UInt64, SystemError]
   implements streams.write
   can run_forever, system.foreign_io
 {
-  with_file_error(calls.write_some(descriptor_of(handle), bytes: bytes.storage))
+  val descriptor = descriptor_of(handle)
+  if blocking { return with_file_error(calls.write_some(descriptor, bytes: bytes.storage)) }
+  match intrinsic.target() {
+    Wasi | Browser => Err(SystemError.Unsupported)
+    LinuxX8664 | LinuxArm64 | Macos => while true {
+      match calls.write(descriptor, bytes.storage, length: bytes.length()) {
+        Ok(count) => return Ok(intrinsic.convert(count))
+        Err(error) => if !calls.can_retry(error) { return Err(file_error(error)) }
+      }
+    }
+  }
 }
 
 capability fun SystemHandles.read_at(
@@ -295,7 +324,7 @@ capability fun SystemHandles.close(self, handle: move streams.Handle) -> Result[
   can system.foreign_io
 {
   match move handle {
-    Owned(descriptor) => {
+    Owned(descriptor) | Controller(descriptor) => {
       val outcome = match intrinsic.target() {
         Wasi | Browser => wasi_files.close(intrinsic.descriptor_into_number(move descriptor))
         LinuxX8664 | LinuxArm64 | Macos => calls.close(move descriptor)
@@ -398,51 +427,49 @@ capability fun SystemHandles.receive_from(
   }
 }
 
-capability fun SystemHandles.wait(self, process: streams.Handle) -> Result[processes.ExitStatus, SystemError]
+capability fun SystemHandles.wait(self, process: streams.Handle, request: streams.Wait) -> Result[Option[processes.Event], SystemError]
   implements streams.wait
   can run_forever, system.foreign_io
 {
   match intrinsic.target() {
     Wasi | Browser => Err(SystemError.Unsupported)
     LinuxX8664 | LinuxArm64 | Macos => {
-      val status = with_file_error(calls.wait_for(process_of(process)?))?
-      Ok(exit_status_from(status))
+      val identifier = process_of(process)?
+      match request {
+        Observe(blocking, transitions) => native_processes.wait_child(identifier, blocking, transitions)
+        Finish(group) => {
+          with_file_error(calls.end_process(identifier, group))?
+          Ok(None)
+        }
+      }
     }
   }
 }
 
-capability fun SystemHandles.signal(self, process: streams.Handle, signal: processes.Signal) -> Result[Unit, SystemError]
+internal fun send_signal(identifier: Int32, group: Bool, signal: processes.Signal) -> Result[Unit, SystemError]
+  can system.foreign_io
+{
+  val number = signal_number(signal)
+  if number <= 0 || identifier <= 0 || (group && identifier == 1) { return Err(SystemError.InvalidInput) }
+  with_file_error(calls.signal_process(if group { -identifier } else { identifier }, number))
+}
+
+capability fun SystemHandles.signal(self, process: streams.Handle, signal: processes.Signal, group: Bool) -> Result[Unit, SystemError]
   implements streams.signal
   can system.foreign_io
 {
   match intrinsic.target() {
     Wasi | Browser => Err(SystemError.Unsupported)
-    LinuxX8664 | LinuxArm64 | Macos => {
-      val number = signal_number(signal)
-      if number <= 0 {
-        return Err(SystemError.InvalidInput)
-      }
-      with_file_error(calls.signal_process(process_of(process)?, number))
-    }
+    LinuxX8664 | LinuxArm64 | Macos => send_signal(process_of(process)?, group, signal)
   }
 }
 
-capability fun SystemHandles.terminal_size(self, terminal: streams.Handle) -> Result[console.Size, SystemError]
+capability fun SystemHandles.terminal_size(self, terminal: streams.Handle) -> Result[terminals.Size, SystemError]
   implements streams.terminal_size
   can system.foreign_io
 {
   match intrinsic.target() {
     Wasi | Browser => Err(SystemError.Unsupported)
-    LinuxX8664 | LinuxArm64 | Macos => with_file_error(terminals.size(descriptor_of(terminal)))
-  }
-}
-
-capability fun SystemHandles.set_raw_mode(self, terminal: streams.Handle, enabled: Bool) -> Result[Unit, SystemError]
-  implements streams.set_raw_mode
-  can system.foreign_io
-{
-  match intrinsic.target() {
-    Wasi | Browser => Err(SystemError.Unsupported)
-    LinuxX8664 | LinuxArm64 | Macos => with_file_error(terminals.set_raw_mode(descriptor_of(terminal), enabled: enabled))
+    LinuxX8664 | LinuxArm64 | Macos => with_file_error(native_terminals.size(descriptor_of(terminal)))
   }
 }

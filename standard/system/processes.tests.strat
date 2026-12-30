@@ -1,3 +1,4 @@
+import standard.terminals
 import standard.environment
 import standard.files
 import standard.processes
@@ -47,4 +48,271 @@ test "a program does not keep the pipe of a program that started before it"
   var received: List[UInt8] = []
   assert output.read(ref received, limit: 1) == Ok(0)
   val _ = ((second.take_input()).expect("a piped input")).close()
+}
+
+test "a terminal child receives resized dimensions on its controlling terminal"
+  can terminals.spawn, terminals.Configure, streams.Handles, panic, run_forever
+{
+  val command = processes.Command.new("sh").argument("-c").argument("read line && stty size </dev/tty")
+  val initial = terminals.Size(columns: 80, rows: 24)
+  var session = terminals.spawn(command, initial, terminals.Mode.NoEcho).expect("spawn")
+  assert session.terminal.size() == Ok(initial)
+  session.terminal.resize(terminals.Size(columns: 91, rows: 33)).expect("resize")
+  session.terminal.write_text("go\n").expect("write")
+  var bytes: List[UInt8] = []
+  val _ = session.terminal.read_to_end(ref bytes).expect("read")
+  assert session.child.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert String.from_utf8(move bytes) == Ok("33 91\r\n")
+}
+
+test "a reaped process retains its status and rejects signals"
+  can processes.spawn, streams.Handles, panic
+{
+  var child = processes.spawn(processes.Command.new("cat").input(processes.Redirect.Pipe)).expect("spawn")
+  assert child.try_wait() == Ok(None)
+  assert child.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert child.try_wait() == Ok(Some(processes.ExitStatus.Exited(code: 0)))
+  assert child.signal(processes.Signal.Terminate) == Err(SystemError.Closed)
+}
+
+test "run sends binary input and merges standard error into captured output" can processes.run, panic {
+  val command = processes.Command.new("sh").argument("-c").argument("cat; printf end >&2")
+    .output(processes.Redirect.Capture)
+    .merge_errors()
+  val output = processes.run_with_input(command, input: [0, 255]).expect("run")
+  assert output.output == [0, 255, 101, 110, 100] && output.error_output.is_empty()
+}
+
+test "removing a variable overrides both inheritance and earlier assignments" can processes.run, panic {
+  val command = processes.Command.new("env").variable("PATH", value: "/bin").without_variable("PATH")
+    .output(processes.Redirect.Capture)
+  val output = processes.run(command).expect("run")
+  assert output.status.is_success() && !output.text().expect("text").lines().any(fun(line) { line.starts_with("PATH=") })
+}
+
+test "a timeout leaves a child available for process group termination"
+  can processes.spawn, streams.Handles, time.Clock, tasks.Run, panic, run_forever
+{
+  val command = processes.Command.new("cat").group(processes.Group.New).input(processes.Redirect.Pipe)
+  var child = processes.spawn(command).expect("spawn")
+  assert child.wait_for(Duration.milliseconds(1)) == Ok(None)
+  child.signal_group(processes.Signal.Kill).expect("signal")
+  assert child.wait() == Ok(processes.ExitStatus.Signaled(signal: processes.Signal.Kill))
+}
+
+test "file redirection resolves paths in the child directory and supports append"
+  can environment.Read, files.Read, files.Write, panic, processes.run, random.next, run_forever
+{
+  val directory = files.create_temporary_directory(files.temporary_root(), prefix: "redirect-").expect("directory")
+  val file = files.Path.new("output")
+  val command = processes.Command.new("printf").argument("x").directory(copy(directory))
+  val first = copy(command).write_to(copy(file), mode: processes.WriteMode.Replace)
+  assert processes.run(first).expect("write").status.is_success()
+  val second = command.write_to(copy(file), mode: processes.WriteMode.Append)
+  assert processes.run(second).expect("append").status.is_success()
+  val contents = files.read_text(directory.join_path(file))
+  files.remove_all(directory).expect("cleanup")
+  assert contents == Ok("xx")
+}
+
+test "raw terminals deliver binary input without a newline" can terminals.spawn, streams.Handles, panic, run_forever {
+  val command = processes.Command.new("dd").argument("bs=1").argument("count=1")
+  var session = terminals.spawn(command, terminals.Size(columns: 80, rows: 24), terminals.Mode.Raw).expect("spawn")
+  session.terminal.write_all([3]).expect("write")
+  var bytes: List[UInt8] = []
+  assert session.terminal.read(ref bytes, limit: 1) == Ok(1) && bytes == [3]
+  assert session.child.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  session.terminal.close().expect("close")
+}
+
+test "a new session makes its leader the process group leader"
+  can processes.spawn, processes.inspect, streams.Handles, panic
+{
+  val command = processes.Command.new("cat").group(processes.Group.NewSession).input(processes.Redirect.Pipe)
+  var child = processes.spawn(command).expect("spawn")
+  val identifier = child.identifier()
+  val membership = processes.inspect(identifier)
+  val _ = child.wait().expect("wait")
+  assert membership == Ok(processes.Membership(group: identifier, session: identifier))
+}
+
+test "an explicit process target receives its signal"
+  can processes.spawn, processes.send_signal, streams.Handles, panic
+{
+  var child = processes.spawn(processes.Command.new("cat").input(processes.Redirect.Pipe)).expect("spawn")
+  val target = processes.SignalTarget.Process(identifier: child.identifier())
+  processes.send_signal(target, processes.Signal.Kill).expect("kill")
+  assert child.wait() == Ok(processes.ExitStatus.Signaled(signal: processes.Signal.Kill))
+}
+
+test "a terminal distinguishes an empty queue from a closed slave"
+  can terminals.spawn, streams.Handles, panic
+{
+  val command = processes.Command.new("sh").argument("-c").argument("read line")
+  val initial = terminals.Size(columns: 80, rows: 24)
+  var session = terminals.spawn(command, initial, terminals.Mode.NoEcho).expect("spawn")
+  var bytes: List[UInt8] = []
+  assert session.terminal.try_read(ref bytes, limit: 1) == Ok(None)
+  session.terminal.write_text("done\n").expect("write")
+  assert session.child.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert session.terminal.try_read(ref bytes, limit: 1) == Ok(Some(0))
+}
+
+test "a pipeline passes stdout directly to the next child" can processes.pipeline, streams.Handles, panic, run_forever {
+  val source = processes.Command.new("printf").argument("word")
+  val sink = processes.Command.new("tr").arguments(["a-z", "A-Z"]).output(processes.Redirect.Pipe)
+  var children = processes.pipeline([move source, move sink]).expect("pipeline")
+  var last = children.pop()
+  var first = children.pop()
+  var output = last.take_output().expect("pipe")
+  var bytes: List[UInt8] = []
+  val _ = output.read_to_end(ref bytes).expect("drain")
+  assert first.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert last.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert bytes == "WORD".bytes()
+}
+
+test "the capture budget covers both streams" can processes.run {
+  val command = processes.Command.new("sh").arguments(["-c", "printf abc; printf de >&2"])
+    .output(processes.Redirect.Capture).error_output(processes.Redirect.Capture).capture_up_to(4)
+  assert processes.run(command) == Err(SystemError.OutOfStorage)
+}
+
+test "a child scope reaps an unfinished child" can processes.spawn, processes.inspect, streams.Handles, panic {
+  val command = processes.Command.new("cat").input(processes.Redirect.Pipe)
+  val identifier = processes.with_child(command, body: fun(child) { child.identifier() }).expect("child")
+  assert processes.inspect(identifier) == Err(SystemError.NotFound)
+}
+
+test "a soft resource limit cannot exceed its hard limit" can processes.set_limit {
+  val limit = processes.Limit(soft: Some(10), hard: Some(9))
+  assert processes.set_limit(processes.Resource.OpenFiles, limit) == Err(SystemError.InvalidInput)
+}
+
+test "a raw terminal pair transfers bytes in both directions" can terminals.open, streams.Handles, panic {
+  val pair = terminals.open(terminals.Size(columns: 80, rows: 24), terminals.Mode.Raw).expect("pair")
+  pair.controller.write_all([3]).expect("controller")
+  var bytes: List[UInt8] = []
+  assert pair.slave.read(ref bytes, limit: 1) == Ok(1)
+  pair.slave.write_all([4]).expect("slave")
+  assert pair.controller.read(ref bytes, limit: 1) == Ok(1)
+  assert bytes == [3, 4]
+}
+
+test "a stopped child resumes before the final wait accounts for its resources"
+  can processes.spawn, streams.Handles, panic
+{
+  var child = processes.spawn(processes.Command.new("cat").input(processes.Redirect.Pipe)).expect("spawn")
+  child.signal(processes.Signal.Stop).expect("stop")
+  assert child.next_event(blocking: true) == Ok(Some(processes.Event.Stopped(signal: processes.Signal.Stop)))
+  child.signal(processes.Signal.Continue).expect("resume")
+  assert child.next_event(blocking: true) == Ok(Some(processes.Event.Continued))
+  assert child.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert child.usage() is Some(_)
+}
+
+test "configured resource limits take effect before execution and leave the parent unchanged"
+  can processes.spawn, processes.configure_child, processes.limit, streams.Handles, panic, run_forever
+{
+  val resource = processes.Resource.OpenFiles
+  val original = processes.limit(resource).expect("limit")
+  val settings = processes.Settings.new().limit(resource, processes.Limit(soft: Some(64), hard: original.hard))
+  val command = processes.Command.new("/bin/sh").arguments(["-c", "ulimit -n"]).output(processes.Redirect.Pipe)
+  var child = processes.spawn(processes.configure_child(move command, move settings)).expect("spawn")
+  var output = child.take_output().expect("output")
+  var bytes: List[UInt8] = []
+  val _ = output.read_to_end(ref bytes).expect("read")
+  assert child.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert bytes == "64\n".bytes() && processes.limit(resource) == Ok(original)
+}
+
+test "configured launch reports exec failure to the parent" can processes.spawn, processes.configure_child {
+  val command = processes.Command.new("/missing/not-a-program")
+  assert processes.spawn(processes.configure_child(move command, processes.Settings.new())) is Err(NotFound)
+}
+
+test "process inspection finds the current executable and its argument vector"
+  can environment.platform, processes.Inspect, panic
+{
+  val pid = environment.platform().process_identifier
+  assert processes.identifiers().expect("pids").contains(pid)
+  assert processes.info(pid).expect("info").resident_bytes > 0
+  assert processes.executable(pid).expect("exe").is_absolute()
+  assert !processes.arguments(pid).expect("argv").is_empty()
+  assert processes.priority(pid) is Ok(_)
+}
+
+test "run_for cancels a child with no output pipes" can processes.run, tasks.Run, time.Clock {
+  val command = processes.Command.new("sleep").argument("5")
+  assert processes.run_for(command, timeout: Duration.milliseconds(20)) == Err(SystemError.TimedOut)
+}
+
+test "execution by name searches the parent path" can processes.find_executable, panic {
+  assert processes.find_executable("sh").expect("shell").file_name() == Some("sh")
+}
+
+test "a failed process replacement returns the executable error" can processes.replace {
+  assert processes.replace(processes.Command.new("/missing/no-such-program")) is Err(NotFound)
+}
+
+test "descriptor inheritance precedes the child open file limit"
+  can processes.spawn, processes.configure_child, streams.Handles, environment.Read, files.Read, files.Write, random.next, panic, run_forever
+{
+  val directory = files.create_temporary_directory(files.temporary_root(), prefix: "inherit-").expect("directory")
+  val path = directory.join("written")
+  val file = files.open_write(path, files.WriteMode.Replace).expect("file")
+  val limit = processes.Limit(soft: Some(32), hard: Some(32))
+  val settings = processes.Settings.new().inherit(move file, descriptor: 32).limit(processes.Resource.OpenFiles, limit)
+  val command = processes.Command.new("/bin/sh").arguments(["-c", "printf received >/dev/fd/32"])
+  var child = processes.spawn(processes.configure_child(move command, move settings)).expect("spawn")
+  val status = child.wait()
+  val contents = files.read_text(path)
+  files.remove_all(directory).expect("cleanup")
+  assert status == Ok(processes.ExitStatus.Exited(code: 0)) && contents == Ok("received")
+}
+
+test "configured commands accept byte input on the normal run path" can processes.configure_child, processes.run, panic {
+  val command = processes.Command.new("cat").output(processes.Redirect.Capture)
+  val configured = processes.configure_child(move command, processes.Settings.new().umask(0o077))
+  val output = processes.run_with_input(configured, input: [0, 65, 255]).expect("run")
+  assert output.output == [0, 65, 255]
+}
+
+test "a configured pipeline stage connects its output before lowering the descriptor limit"
+  can processes.configure_child, processes.pipeline, streams.Transfer, streams.Children, panic, run_forever
+{
+  val limit = processes.Limit(soft: Some(32), hard: Some(32))
+  val settings = processes.Settings.new().limit(processes.Resource.OpenFiles, limit)
+  val source = processes.configure_child(processes.Command.new("/bin/sh").arguments(["-c", "ulimit -n"]), move settings)
+  val sink = processes.configure_child(processes.Command.new("cat").output(processes.Redirect.Pipe), processes.Settings.new())
+  var children = processes.pipeline([move source, move sink]).expect("pipeline")
+  var last = children.pop()
+  var first = children.pop()
+  val output = last.take_output().expect("stdout")
+  var bytes: List[UInt8] = []
+  val _ = output.read_to_end(ref bytes).expect("read")
+  assert first.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert last.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert bytes == "32\n".bytes()
+}
+
+test "a configured interactive program has a controlling terminal"
+  can processes.configure_child, terminals.spawn, streams.Handles, panic, run_forever
+{
+  val command = processes.Command.new("/bin/sh").arguments(["-c", "stty size </dev/tty"])
+  val configured = processes.configure_child(move command, processes.Settings.new().umask(0o077))
+  val size = terminals.Size(columns: 90, rows: 31)
+  var session = terminals.spawn(configured, size, terminals.Mode.Cooked).expect("terminal")
+  var bytes: List[UInt8] = []
+  val _ = session.terminal.read_to_end(ref bytes).expect("read")
+  assert session.child.wait() == Ok(processes.ExitStatus.Exited(code: 0))
+  assert bytes == "31 90\r\n".bytes()
+}
+
+test "a timed wait caches an exit without closing input first"
+  can processes.spawn, streams.Children, tasks.Run, time.sleep, panic
+{
+  var child = processes.spawn(processes.Command.new("true").input(processes.Redirect.Pipe)).expect("spawn")
+  assert child.wait_for(Duration.seconds(3)) == Ok(Some(processes.ExitStatus.Exited(code: 0)))
+  assert child.wait() == Ok(processes.ExitStatus.Exited(code: 0))
 }
