@@ -3,8 +3,14 @@ param([Parameter(Mandatory)][string]$Compiler)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $version = '20261215'
-$name = "llvm-mingw-$version-ucrt-x86_64"
-$digest = '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797'
+if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'Arm64') {
+    $cpu = 'aarch64'
+    $digest = '229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6'
+} else {
+    $cpu = 'x86_64'
+    $digest = '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797'
+}
+$name = "llvm-mingw-$version-ucrt-$cpu"
 $Compiler = (Get-Item -LiteralPath $Compiler).FullName
 $id = [Guid]::NewGuid().ToString('N')
 $work = Join-Path ([IO.Path]::GetTempPath()) "strat-$id"
@@ -21,7 +27,7 @@ try {
     }
     & "$env:SystemRoot/System32/tar.exe" -xf $archive -C $work
     if ($LASTEXITCODE) { throw 'Could not extract LLVM-MinGW.' }
-    $env:STRAT_CC = Join-Path $work "$name/bin/x86_64-w64-mingw32-clang.exe"
+    $env:STRAT_CC = Join-Path $work "$name/bin/$cpu-w64-mingw32-clang.exe"
     $env:STRAT_CFLAGS = $null
     $env:STRAT_DATABASE = Join-Path $work 'database'
     & $Compiler build --release --skip-proofs -C "$PSScriptRoot/../../strat/driver" -o $rebuilt

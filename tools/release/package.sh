@@ -114,7 +114,7 @@ else
   "${stage_dir}/bin/strat" test -C "$smoketest_dir" --target "$target" -o "$work_dir/tests"
   "${stage_dir}/bin/strat" build -C "$smoketest_dir" --target "$target" -o "$work_dir/smoketest-program"
 fi
-if [ "$target" = windows-x86_64 ]; then
+if [ "${target%%-*}" = windows ]; then
   rm "${stage_dir}/bin/strat"
   cp "$compiler" "${stage_dir}/bin/strat.exe"
 else

@@ -2715,7 +2715,8 @@ test "cost bounds" {
   lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
   (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
-  `linux-arm64`, `macos-arm64`, `windows-x86_64`, `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
+  `linux-arm64`, `macos-arm64`, `windows-x86_64`, `windows-arm64`,
+  `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
   or `wasm32-browser` (using `[browser]` `types`/`exports` in `strat.toml` and
   `standard.browser.fetch`). Cross-compiling C bindings requires `clang`,
   including for the standard library when the target lacks a native archive.

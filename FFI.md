@@ -169,7 +169,8 @@ foreign = ["acme.sqlite"]
 ```
 
 Windows x86-64 uses the Microsoft x64 calling convention at the C boundary.
-The linker reads AMD64 COFF objects, static archives and short import
+Windows ARM64 uses the Windows ARM64 calling convention. The linker reads
+COFF objects for the selected CPU, static archives and short import
 objects. For a library named `example`, it searches directories supplied
 by `-L` in `STRAT_CFLAGS` for `example.lib` and `libexample.a`. Windows
 must be able to load each imported DLL when the executable starts.
