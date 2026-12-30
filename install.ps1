@@ -41,7 +41,7 @@ try {
     if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $Sha256) {
         throw 'The Strat archive failed SHA-256 verification.'
     }
-    tar.exe -xzf $Archive --strip-components=1 -C $stage
+    & "$env:SystemRoot/System32/tar.exe" -xzf $Archive --strip-components=1 -C $stage
     if ($LASTEXITCODE -ne 0) { throw 'Could not extract Strat.' }
     foreach ($file in 'bin/strat.exe', 'share/strat/standard/core.strat', 'share/strat/standard.db', 'share/strat/standard.windows-x86_64.native') {
         if (-not (Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) { throw "Missing $file" }

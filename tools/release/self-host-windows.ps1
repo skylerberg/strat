@@ -19,7 +19,7 @@ try {
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $digest) {
         throw 'LLVM-MinGW failed SHA-256 verification.'
     }
-    tar.exe -xf $archive -C $work
+    & "$env:SystemRoot/System32/tar.exe" -xf $archive -C $work
     if ($LASTEXITCODE) { throw 'Could not extract LLVM-MinGW.' }
     $env:STRAT_CC = Join-Path $work "$name/bin/x86_64-w64-mingw32-clang.exe"
     $env:STRAT_CFLAGS = $null
