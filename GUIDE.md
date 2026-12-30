@@ -51,7 +51,7 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 ### Setup and commands
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
-and ARM64), macOS (ARM64) and Windows (x86-64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
+and ARM64), macOS (ARM64) and Windows (x86-64 and ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
 override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
 Systems with musl, such as Alpine, are unsupported.
 
