@@ -8,7 +8,10 @@ for argument in "$@"; do
     target=$argument
     break
   fi
-  if [ "$argument" = -- ]; then break; fi
+  case "$argument" in
+    --target=*) target=${argument#--target=}; break ;;
+    --) break ;;
+  esac
   previous=$argument
 done
 case "$target" in
