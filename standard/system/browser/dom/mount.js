@@ -42,7 +42,7 @@
     const state = mount
     const { root, listeners, queue } = state
     mount = undefined
-    for (const detach of listeners.values()) detach()
+    for (const { detach } of listeners.values()) detach()
     for (const node of state.resources.keys()) releaseNode(state, node)
     queue.stop(closed)
     root.removeEventListener('submit', preventSubmission, true)

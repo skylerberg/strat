@@ -85,3 +85,62 @@ export async function checkDownloads(api, check) {
     else delete globalThis.showSaveFilePicker
   }
 }
+
+export async function checkSelectedFiles(api, instantiate, source, check) {
+  const worker = new Worker('./syncfile-check.mjs', { type: 'module' })
+  try {
+    const contents = await new Promise((resolve, reject) => {
+      worker.onmessage = event => resolve(event.data)
+      worker.onerror = event => reject(new Error(event.message))
+    })
+    check(contents, 'dedicated worker reads and writes OPFS offsets')
+  } finally { worker.terminate() }
+  const restore = []
+  function install(target, name, value) {
+    const original = Object.getOwnPropertyDescriptor(target, name)
+    restore.push(() => {
+      if (original) Object.defineProperty(target, name, original)
+      else delete target[name]
+    })
+    Object.defineProperty(target, name, { configurable: true, value })
+  }
+  const storage = await navigator.storage.getDirectory()
+  const workspace = await storage.getDirectoryHandle('picked-files', { create: true })
+  try {
+    install(globalThis, 'showDirectoryPicker', async ({ mode }) => {
+      check(mode === 'readwrite', 'directory access mode')
+      return workspace
+    })
+    install(globalThis, 'showOpenFilePicker', async ({ multiple, id, types, startIn, excludeAcceptAllOption }) => {
+      check(multiple && id === 'editor' && excludeAcceptAllOption && types[0].accept['text/plain'][0] === '.txt' &&
+        await startIn.isSameEntry(workspace), 'file picker filters and starting directory')
+      return [await workspace.getFileHandle('example.txt')]
+    })
+    check(await api.choose_documents(), 'file handle key does not shadow a byte record')
+    const file = await (await workspace.getFileHandle('example.txt')).getFile()
+    check(String(new Uint8Array(await file.arrayBuffer())) === '1,9', 'seek and truncate committed bytes')
+    const next = await instantiate(source, { storageNamespace: 'records' })
+    check(await next.reopen_documents(), 'directory handle survives a fresh Wasm instance')
+    install(globalThis, 'showSaveFilePicker', async ({ suggestedName }) =>
+      workspace.getFileHandle(suggestedName, { create: true }))
+    check(await api.save_picker(), 'save picker returns the suggested handle without opening a writer')
+    install(globalThis, 'showDirectoryPicker', async () => ({
+      name: 'workspace', kind: 'directory',
+      async getFileHandle() { throw new DOMException('read-only directory', 'NotAllowedError') },
+      queryPermission: async ({ mode }) => mode === 'read' ? 'prompt' : 'denied',
+      requestPermission: async ({ mode }) => mode === 'readwrite' ? 'denied' : 'granted'
+    }))
+    check(await api.access_modes(), 'handle permissions preserve prompts and denials')
+    install(globalThis, 'showOpenFilePicker', async () => { throw new DOMException('dismissed', 'AbortError') })
+    check(await api.cancelled_picker(), 'dismissing the open picker cancels the request')
+    let clipboard
+    install(navigator, 'clipboard', {
+      async write(items) { clipboard = items },
+      async read() { return clipboard }
+    })
+    check(await api.clipboard_formats(), 'clipboard item representations share one byte limit')
+  } finally {
+    for (const reset of restore.reverse()) reset()
+    await storage.removeEntry('picked-files', { recursive: true })
+  }
+}

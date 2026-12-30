@@ -1,9 +1,9 @@
-  host.web_async_network_open_transport = pending(async (reader, request) => {
+  async function openTransport(reader, request) {
     if (!globalThis.WebTransport) return unsupported
     const url = new URL(reader.text())
     if (url.protocol !== 'https:') return invalid
-    const transport = new WebTransport(url)
-    const state = { transport, streams: new Set() }
+    const transport = new WebTransport(url, reader.done() ? undefined : transportOptions(reader))
+    const state = { transport, streams: new Set(), groups: new Set() }
     const id = transports.add(state)
     if (id < 0) { transport.close(); return id }
     const close = () => transports.close(id)
@@ -14,7 +14,9 @@
       if (state.ended) { close(); return closed }
       return [unsigned(id)]
     } catch { close(); return -11 }
-  })
+  }
+  host.web_async_network_open_transport = pending(openTransport)
+  host.web_async_wt_connect_transport = pending(openTransport)
   function transportHandles(state, request, input, output) {
     const writer = output?.getWriter()
     const entry = { reading: false, ioError: -11 }
@@ -40,8 +42,19 @@
     if (request.stopped || state.ended) { endRead(); endWrite(); throw closed }
     return [bodyId, destination].filter(value => value !== undefined).map(unsigned)
   }
-  host.web_async_network_transport_stream = pending(async (reader, request) => {
-    const state = transportState(reader)
-    const stream = await state.transport.createBidirectionalStream()
-    return transportHandles(state, request, stream.readable, stream.writable)
-  })
+  function outgoingStream(bidirectional) {
+    return pending(async (reader, request) => {
+      const state = transportState(reader)
+      const options = reader.done() ? undefined : sendOptions(reader, state)
+      if (bidirectional) {
+        const stream = await state.transport.createBidirectionalStream(options)
+        return transportHandles(state, request, stream.readable, stream.writable)
+      }
+      const stream = await state.transport.createUnidirectionalStream(options)
+      return transportHandles(state, request, undefined, stream)
+    })
+  }
+  host.web_async_network_transport_stream = outgoingStream(true)
+  host.web_async_wt_open_stream = outgoingStream(true)
+  host.web_async_wt_create_sender = outgoingStream(false)
+  host.web_async_wt_open_sender = outgoingStream(false)

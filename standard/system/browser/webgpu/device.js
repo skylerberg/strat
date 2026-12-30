@@ -1,7 +1,8 @@
   const gpuStates = new WeakMap()
   const devices = resources(4, device => {
     const state = gpuStates.get(device)
-    for (const release of state.surfaces) release()
+    for (const surface of state.surfaces) surface.release()
+    for (const queue of state.errors) queue.stop(closed)
     state.objects.forEach(table => table.clear())
     device.destroy()
   })
@@ -13,7 +14,7 @@
     if (request.stopped) { device.destroy(); return closed }
     const id = devices.add(device)
     if (id < 0) { device.destroy(); return id }
-    gpuStates.set(device, { adapter, surfaces: new Set(), objects: Array.from({ length: 8 }, () => new Map()) })
+    gpuStates.set(device, { adapter, surfaces: new Set(), errors: new Set(), objects: Array.from({ length: 10 }, () => new Map()) })
     device.lost.then(() => devices.close(id))
     return [unsigned(id)]
   }

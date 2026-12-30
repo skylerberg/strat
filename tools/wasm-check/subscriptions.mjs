@@ -32,6 +32,60 @@ public fun pointer() -> String can browser.try_next_event {
 
 public opaque type Watch(subscription: browser.Subscription)
 
+public fun hit_test() -> Bool can browser.active_element, browser.element_from_point, browser.measure, browser.apply {
+  var batch = browser.Batch.new()
+  batch.push(browser.Command.Attribute(id: observed, name: "tabindex", value: "0"))
+  batch.push(browser.Command.Focus(id: observed))
+  val Ok(rect) = browser.measure(observed) else {return false}
+  browser.apply(batch).is_ok() && browser.active_element() == Ok(Some(observed)) &&
+    browser.element_from_point(rect.x + 1, rect.y + 1) == Ok(Some(observed)) &&
+    browser.element_from_point(-1, -1) == Ok(None)
+}
+
+public fun custom_event() -> Bool can browser.apply, browser.try_next_event {
+  var batch = browser.Batch.new()
+  batch.push(browser.Command.AddListener(node: container, listener: browser.ListenerId(800),
+    kind: browser.EventKind.Named("painted"), flags: browser.listen))
+  batch.push(browser.Command.DispatchCustom(id: observed, name: "painted",
+    detail: browser.CustomDetail.Bytes([0, 255]), bubbles: true, cancelable: true, composed: false))
+  if browser.apply(batch) is Err(_) {return false}
+  val Ok(Some(event)) = browser.try_next_event() else {return false}
+  event.target == Some(observed) && event.detail is Custom(Bytes(bytes)) && bytes == [0, 255]
+}
+
+public fun invalid_custom() -> Bool can browser.apply {
+  var batch = browser.Batch.new()
+  batch.push(browser.Command.DispatchCustom(id: observed, name: "painted",
+    detail: browser.CustomDetail.Json("{"), bubbles: true, cancelable: true, composed: false))
+  browser.apply(batch) is Err(Invalid)
+}
+
+public fun custom_json() -> String can browser.try_next_event {
+  val Ok(Some(event)) = browser.try_next_event() else {return ""}
+  if event.detail is Custom(Json(value)) {copy(value)} else {""}
+}
+
+public fun visual_size() -> Bool can browser.visual_viewport {
+  browser.visual_viewport() is Ok(size) && size.width > 0 && size.height > 0 && size.scale > 0
+}
+public fun viewport_events() -> Watch can browser.watch_visual_viewport, panic {
+  Watch(browser.watch_visual_viewport().expect("visual viewport"))
+}
+public fun media_events() -> Watch can browser.watch_media, panic {
+  Watch(browser.watch_media("(min-width: 1px)").expect("media"))
+}
+public fun gamepad_events() -> Watch can browser.watch_gamepads, panic {
+  Watch(browser.watch_gamepads().expect("gamepads"))
+}
+public fun haptics() -> Bool can browser.gamepad_effects, browser.play_gamepad_effect, browser.reset_gamepad {
+  val params = browser.Rumble(effect: browser.GamepadEffect.DualRumble, duration_ms: 42, delay_ms: 0,
+    strong: 0.5, weak: 0.25, left_trigger: 0, right_trigger: 0)
+  browser.gamepad_effects(1) == Ok([browser.GamepadEffect.DualRumble]) &&
+    browser.play_gamepad_effect(1, params) is Ok(Complete) &&
+    browser.play_gamepad_effect(1, params with (weak: 2)) is Err(Invalid) &&
+    browser.play_gamepad_effect(0, params) is Err(Unavailable) && browser.reset_gamepad(1) is Ok(Preempted)
+}
+
 public fun resize() -> Watch can browser.observe_resize, panic {
   Watch(browser.observe_resize(observed, browser.ResizeBox.Content).expect("resize"))
 }
@@ -56,6 +110,20 @@ fun describe(change: browser.Observation) -> String {
       if node == observed && intersecting && ratio > 0.0 && bounds.height == 32.0 && root_bounds is Some(_) { "visible" } else { "hidden" }
     }
     Page(event) => copy(event.name)
+    GpuError(message, ..) => copy(message)
+    ViewportChanged(event, viewport) => {
+      if viewport.scale <= 0 { return "invalid scale" }
+      match event {
+        Resize => "resize"
+        Scroll => "scroll"
+        ScrollEnd => "end"
+      }
+    }
+    MediaChanged(media, matches) => if matches {copy(media)} else {"unmatched"}
+    GamepadChanged(connected, gamepad, timestamp_ms) => {
+      if gamepad.index != 1 || timestamp_ms != 42 || gamepad.axes.first() != Some(0.5) { return "invalid gamepad" }
+      if connected {copy(gamepad.id)} else {"disconnected"}
+    }
     Position(_) | Sensor(_) => "sensor"
     Performance(_) => "timing"
     Usb(connected: _, descriptor: _) => "usb"
@@ -128,6 +196,7 @@ public fun Connection.next(self) -> String can browser.receive {
 }
 `
 
-export const observers = ['mount_observers', 'remove_container', 'resize', 'intersection', 'mutations',
+export const observers = ['hit_test', 'custom_event', 'custom_json', 'invalid_custom', 'visual_size', 'viewport_events', 'media_events', 'gamepad_events',
+  'mount_observers', 'remove_container', 'resize', 'intersection', 'mutations',
   'Watch.poll', 'Watch.stop', 'poll_history', 'stop_history', 'pointer']
-export const waits = ['Watch.wait', 'Watch.cancel', 'wait_history', 'Connection.next']
+export const waits = ['haptics', 'Watch.wait', 'Watch.cancel', 'wait_history', 'Connection.next']

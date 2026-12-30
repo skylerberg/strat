@@ -187,6 +187,12 @@ the ABI and the local browser checks.
 
 #### Web applications
 
+The [browser workbench](examples/browser-workbench/) exercises input,
+drawing, editing, WebGL, audio, MIDI, storage and a local WebRTC call.
+Build it with `strat build --target wasm32-browser -C examples/browser-workbench`.
+Serve `examples/` over loopback HTTP to open both examples. See the
+[browser application plan and test matrix](design/browser-applications.md).
+
 [The task manager](examples/browser-tasks/) renders and updates a form and
 a list in Strat while a second task fetches the heading. Build it with
 `strat build --target wasm32-browser -C examples/browser-tasks` and serve
@@ -242,19 +248,40 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   markup at the end of an element. The inserted descendants have no
   Strat IDs. Use the same capability for subsequent changes to nodes
   created by an unsafe batch.
-- `EventKind.Named` subscribes to any DOM event name. The event includes
-  the listener ID and the target node ID when available. Input, keyboard,
-  pointer, wheel, composition and data transfer events have typed payloads.
-  Other events report `Simple`. Capture and once follow DOM listener semantics.
-  Listener flags take effect during dispatch. Passive listeners cannot
-  prevent the default action. `browser.next_event` suspends with JSPI.
-  A synchronous host can supply `onEvents` and call an export that drains
-  `browser.try_next_event` until it returns `Ok(None)`. Choose one consumer.
-  Each queue admits one waiter. Modifier bits represent Shift, Control,
-  Alt and Meta from low to high. The queue coalesces adjacent pointer
-  moves, scrolls and resizes for the same listener, target and pointer. It reports `Overflow`
-  after 256 entries or 1 MiB. Remount to resynchronize. Unmounting wakes
-  a pending event wait with `Closed`.
+- `EventKind.Named` subscribes to a DOM event by name. The event
+  includes the listener ID, timestamp, phase, target, current target
+  and related target. Only managed nodes have IDs. `detail` carries
+  form, key, pointer, wheel, composition, data transfer, editing or
+  custom event data. `input` adds keyboard, pointer or touch data.
+  Modifier bits represent Shift, Control, Alt and Meta from low to
+  high. `modifier_states` lists the active standard modifiers.
+- Listener flags take effect during dispatch. Use
+  `Command.ListenerRules` after `AddListener` to install or replace
+  up to 256 rules. An empty list clears the rules. Match a key value,
+  physical code, changed button or held button mask with exact modifier
+  bits. `InputCondition.Modifier` tests a named modifier independently.
+  Each matching rule can prevent the default action, stop propagation
+  or stop subsequent listeners on the same target as well. Passive
+  listeners cannot prevent the default action.
+- `browser.next_event` suspends with JSPI. A synchronous host can supply
+  `onEvents` and call an export that drains `browser.try_next_event`
+  until it returns `Ok(None)`. Choose one consumer. Each queue admits
+  one waiter and coalesces adjacent pointer moves, mouse moves, scrolls
+  and resizes for the same listener, target and pointer. The queue
+  reports `Overflow` beyond 256 entries or 1 MiB. Remount to
+  resynchronize. Unmounting wakes a pending event wait with `Closed`.
+- For games, request `browser.pointer_lock(Some(canvas), false)` during
+  a user gesture. Pass `true` to request unadjusted movement. Observe
+  `pointerlockchange` on the document with `watch_page`. Read
+  `pointer_lock_element()` to identify the locked node after Escape.
+  Release the lock with `pointer_lock(None, false)`. Pointer capture
+  is separate. Check `has_pointer_capture` for the pointer ID.
+- `Input.Pointer` sums relative motion across adjacent moves.
+  Use `movement_x` and `movement_y` once per event for turning.
+  For drawing, iterate `samples` in order. Each dispatch contributes
+  its coalesced samples or the event itself. `predictions` belong
+  only to the latest dispatch. `Input.Touches` reports current,
+  target and changed contacts with signed identifiers.
 - `browser.next_frame` suspends until the next animation frame and returns
   the browser timestamp in milliseconds. Requests in one frame can share
   a timestamp.

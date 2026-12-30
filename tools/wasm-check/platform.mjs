@@ -1,7 +1,8 @@
+import { inputSource, inputExports } from './input.mjs'
 import { featureSource, featureExports } from './features.mjs'
 import { persistence, persistenceExports } from './persistence.mjs'
 import { observers, subscriptions, waits } from './subscriptions.mjs'
-import { files } from './files.mjs'
+import { files, fileExports } from './files.mjs'
 import { streaming, streamServer } from './streaming.mjs'
 import { imports, features, webExports } from './web.mjs'
 import assert from 'node:assert/strict'
@@ -190,7 +191,7 @@ public fun Connection.close(move self) -> Bool can browser.close, browser.receiv
 export async function buildPlatform(compiler, directory) {
   mkdirSync(directory, { recursive: true })
   const board = readFileSync(new URL('../../examples/browser-tasks/root.strat', import.meta.url), 'utf8')
-  writeFileSync(join(directory, 'root.strat'), imports + 'import standard.http\n' + board + sync + asyncSource + features + streaming + files + subscriptions + persistence)
+  writeFileSync(join(directory, 'root.strat'), imports + 'import standard.http\n' + board + inputSource + sync + asyncSource + features + streaming + files + subscriptions + persistence)
   function build(name, exports, types = []) {
     writeFileSync(join(directory, 'strat.toml'), `[package]
 name = "platform"
@@ -202,9 +203,9 @@ exports = ${JSON.stringify(exports)}
     execFileSync(compiler, ['build', '--skip-proofs', '--target', 'wasm32-browser', '-C', directory,
       '-o', join(directory, name + '.wasm')], { stdio: ['ignore', 'pipe', 'inherit'] })
   }
-  build('sync', [...observers, 'blob_lifetime', 'paint_pixel', 'render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'], ['Watch'])
+  build('sync', [...observers, 'blob_lifetime', 'text_clipboard_supported', 'paint_pixel', 'render', 'graphics', 'link', 'controls', 'painted', 'picture', 'markup', 'discard', 'poll', 'rejected', 'storage', 'crash', 'stop'], ['Watch'])
   assert.doesNotMatch(readFileSync(join(directory, 'sync.mjs'), 'utf8'), /WebAssembly.Suspending|createScheduler|WebSocket/)
-  build('board', [...persistenceExports, ...observers, ...waits, ...webExports, 'file_slice', 'preview', 'save', 'cancel_save', 'events_stream', 'acknowledge', 'cancel_open', 'scoped_error', 'download_stream', 'Download.cancel', 'Download.read', 'Download.close', 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'], ['Connection', 'Download', 'Watch'])
+  build('board', [...inputExports, ...persistenceExports, ...observers, ...waits, ...webExports, ...fileExports, 'file_slice', 'preview', 'save', 'cancel_save', 'events_stream', 'acknowledge', 'cancel_open', 'scoped_error', 'download_stream', 'Download.cancel', 'Download.read', 'Download.close', 'start', 'stop', 'frame', 'post', 'timed_out', 'navigate', 'external', 'connect', 'Connection.send', 'Connection.read', 'Connection.echo', 'Connection.close'], ['Connection', 'Download', 'Watch'])
   writeFileSync(join(directory, 'root.strat'), featureSource)
   build('form', ['unmounted_form'])
   const form = await import(pathToFileURL(join(directory, 'form.mjs')))
@@ -222,6 +223,16 @@ export function servePlatform(server, directory) {
   })
   return (request, response) => {
     if (streams(request, response)) return true
+    if (request.url === '/popup') {
+      response.writeHead(200, { 'Content-Type': 'text/html' }).end(`<script>
+        const peer = opener || parent
+        addEventListener('message', event => {
+          if (event.source === peer && event.origin === location.origin) peer.postMessage(event.data, event.origin)
+        })
+        peer.postMessage('OK', location.origin)
+      </script>`)
+      return true
+    }
     if (request.url === '/source') {
       response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('id: 3\nevent: status\ndata: ready\n\n')
       return true

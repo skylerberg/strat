@@ -1,7 +1,8 @@
+import { checkInput } from './input-check.mjs'
 import { checkFeatures } from './feature-check.mjs'
 import { checkPersistence } from './persistence-check.mjs'
 import { checkPolling, checkWaits, checkSocketEnd } from './subscription-check.mjs'
-import { checkBlobUrls, checkDownloads } from './file-check.mjs'
+import { checkBlobUrls, checkDownloads, checkSelectedFiles } from './file-check.mjs'
 import { checkStreams } from './stream-check.mjs'
 import { checkWeb } from './web-check.mjs'
 import * as sync from './sync.mjs'
@@ -30,6 +31,7 @@ export async function checkPlatform() {
   })
   localStorage.setItem('unrelated', 'keep')
   check(app.storage() && localStorage.getItem('unrelated') === 'keep', 'storage namespace')
+  check(app.text_clipboard_supported() === !!globalThis.ClipboardItem?.supports?.('text/plain'), 'synchronous clipboard query')
   checkBlobUrls(app, check)
   check(app.render(), 'synchronous render')
   for (const args of [['script', 'title', ''], ['iframe', 'srcdoc', ''], ['div', 'onclick', ''],
@@ -82,10 +84,13 @@ export async function checkPlatform() {
   await checkWaits(api, root, check)
   await checkSocketEnd(api, check)
   check(raw.strat_live_blocks() === baseline, 'subscription allocations')
+  await checkSelectedFiles(api, board.instantiate, source, check)
   await checkDownloads(api, check)
   check(raw.strat_live_blocks() === baseline, 'download allocations')
   await checkStreams(api, check)
   check(raw.strat_live_blocks() === baseline, 'stream allocations')
+  await checkInput(api, root, check)
+  check(raw.strat_live_blocks() === baseline, 'input allocations')
   await checkWeb(api, root, check)
   check(raw.strat_live_blocks() === baseline, 'web API allocations')
   const running = api.start()

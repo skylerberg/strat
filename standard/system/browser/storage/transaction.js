@@ -4,7 +4,7 @@
     if (bytes.length > 1024) throw tooLarge
     return decodeText.decode(bytes)
   }
-  function transaction(mode, decode) {
+  function transaction(mode, decode, publish) {
     return suspendOperation((request, address, length) => {
       if (Number(length) > recordLimit) return tooLarge
       const reader = input(address, length)
@@ -25,7 +25,11 @@
         }
         entry.pending.add(request.close)
         request.cancelWith(() => abort(-3))
-        tx.oncomplete = () => done(result)
+        tx.oncomplete = () => {
+          if (request.stopped) return done(closed)
+          try { done(publish ? publish(result) : result) }
+          catch (error) { done(webError(error)) }
+        }
         tx.onabort = () => done(failure ?? webError(tx.error))
         function step(action) {
           if (failure !== undefined) return

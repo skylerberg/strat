@@ -18,6 +18,28 @@ export async function checkPolling(sync, root, check, until) {
     api.pointer() === '103/2' && api.pointer() === 'click' && api.pointer() === '102/1' && api.pointer() === '',
     'coalesce adjacent moves by listener, target and pointer')
 
+  check(api.hit_test(), 'focus and hit testing return mounted IDs')
+  check(api.custom_event(), 'a custom byte payload bubbles to a mounted ancestor')
+  check(api.invalid_custom(), 'invalid custom event JSON rejected before dispatch')
+  target.dispatchEvent(new CustomEvent('painted', { bubbles: true, detail: { count: 1 } }))
+  check(api.custom_json() === '{"count":1}', 'custom event copies JSON detail')
+  check(api.visual_size(), 'visual viewport snapshot')
+  const viewport = api.viewport_events()
+  visualViewport.dispatchEvent(new Event('resize'))
+  visualViewport.dispatchEvent(new Event('scroll'))
+  check(viewport.poll() === 'resize' && viewport.poll() === 'scroll', 'visual viewport event order')
+  viewport.stop()
+  viewport.dispose()
+  const originalMedia = window.matchMedia
+  const query = matchMedia('(min-width: 1px)')
+  try {
+    window.matchMedia = text => text === query.media ? query : originalMedia.call(window, text)
+    const media = api.media_events()
+    query.dispatchEvent(new MediaQueryListEvent('change', { media: query.media, matches: true }))
+    check(media.poll() === query.media, 'media change includes query')
+    media.stop()
+    media.dispose()
+  } finally { window.matchMedia = originalMedia }
   const resize = api.resize()
   await until(() => resize.poll() === 'initial', 'initial resize')
   const initial = notifications
@@ -70,11 +92,12 @@ export async function checkPolling(sync, root, check, until) {
 }
 
 export async function checkWaits(api, root, check) {
+  await checkGamepad(api, check)
   check(await api.mount_observers(), 'mount asynchronous observers')
   const observed = root.firstChild.firstChild
-  const resize = api.resize()
+  const resize = await api.resize()
   check(await resize.wait() === 'initial', 'wait for resize')
-  const changes = api.mutations(false)
+  const changes = await api.mutations(false)
   check(await changes.cancel(), 'cancel one observer wait')
   const waiting = changes.wait()
   check(await changes.wait() === 'busy' && await changes.poll() === 'busy', 'one waiter per subscription')
@@ -88,7 +111,7 @@ export async function checkWaits(api, root, check) {
   resize.dispose()
   api.stop()
   const history = api.wait_history()
-  check(api.stop_history() && await history, 'unsubscribe wakes history waiter')
+  check(await api.stop_history() && await history, 'unsubscribe wakes history waiter')
 }
 
 export async function checkSocketEnd(api, check) {
@@ -123,5 +146,34 @@ export async function checkSocketEnd(api, check) {
     large.dispose()
   } finally {
     globalThis.WebSocket = Native
+  }
+}
+
+async function checkGamepad(api, check) {
+  const original = Object.getOwnPropertyDescriptor(navigator, 'getGamepads')
+  const pad = {
+    id: 'pad', index: 1, connected: true, timestamp: 42, mapping: 'standard', axes: [0.5], buttons: [],
+    vibrationActuator: {
+      effects: ['dual-rumble'],
+      async playEffect(type, options) {
+        check(type === 'dual-rumble' && options.duration === 42 && options.strongMagnitude === 0.5, 'rumble parameters')
+        return 'complete'
+      },
+      async reset() { return 'preempted' }
+    }
+  }
+  try {
+    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [null, pad] })
+    check(await api.haptics(), 'gamepad effect validation and completion')
+    const pads = await api.gamepad_events()
+    dispatchEvent(Object.assign(new Event('gamepadconnected'), { gamepad: pad }))
+    pad.connected = false
+    dispatchEvent(Object.assign(new Event('gamepaddisconnected'), { gamepad: pad }))
+    check(await pads.poll() === 'pad' && await pads.poll() === 'disconnected', 'gamepad snapshots include disconnect')
+    await pads.stop()
+    pads.dispose()
+  } finally {
+    if (original) Object.defineProperty(navigator, 'getGamepads', original)
+    else delete navigator.getGamepads
   }
 }

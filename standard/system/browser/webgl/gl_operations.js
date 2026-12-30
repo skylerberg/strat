@@ -35,7 +35,7 @@
       table.delete(id)
     }
     function constant(name) {
-      if (!/^[A-Z][A-Z0-9_]*$/.test(name) || typeof gl[name] !== 'number') throw invalid
+      if (!/^[A-Z][A-Z0-9_x]*$/.test(name) || typeof gl[name] !== 'number') throw invalid
       return gl[name]
     }
     function bufferBytes(target, offset, size) {

@@ -1,4 +1,3 @@
-  const mediaFrames = resources(128, frame => frame.close())
   const codecs = resources(32, state => state.queue.stop(closed))
   function codecConfiguration(reader) {
     const kind = reader.number()
@@ -20,16 +19,6 @@
       if (description.length) config.description = description.slice()
     }
     return { kind, type, config }
-  }
-  function frameId(frame) {
-    const id = mediaFrames.add(frame)
-    if (id < 0) { frame.close(); throw id }
-    return id
-  }
-  function getFrame(reader) {
-    const frame = mediaFrames.get(reader.number())
-    if (!frame) throw closed
-    return frame
   }
   function getCodec(reader) {
     const state = codecs.get(reader.number())
@@ -150,10 +139,24 @@
     const frame = getFrame(reader)
     if (!frame.codedRect) return invalid
     const rect = value => doubles(value.x, value.y, value.width, value.height)
+    const color = frame.colorSpace
+    const component = value => value == null ? [unsigned(0)] : [unsigned(1), ...field(value)]
     return [...(frame.format ? [unsigned(1), ...field(frame.format)] : [unsigned(0)]),
       unsigned(frame.codedWidth), unsigned(frame.codedHeight), rect(frame.codedRect), rect(frame.visibleRect),
       unsigned(frame.rotation ?? 0), unsigned(+!!frame.flip), unsigned(frame.displayWidth), unsigned(frame.displayHeight),
-      ...durationFields(frame.duration), doubles(frame.timestamp)]
+      ...durationFields(frame.duration), doubles(frame.timestamp),
+      ...component(color?.primaries), ...component(color?.transfer), ...component(color?.matrix),
+      ...(color?.fullRange == null ? [unsigned(0)] : [unsigned(1), unsigned(+color.fullRange)])]
+  })
+  host.web_codecs_video_metadata = operation(reader => {
+    const frame = getFrame(reader)
+    if (!frame.codedRect) return invalid
+    if (!frame.metadata) return unsupported
+    const { backgroundSegmentationMask, ...metadata } = frame.metadata()
+    const properties = field(JSON.stringify(metadata))
+    if (!backgroundSegmentationMask) return [...properties, unsigned(0)]
+    const mask = storeBitmap(backgroundSegmentationMask)
+    return typeof mask === 'number' ? mask : [...properties, unsigned(1), ...mask]
   })
   host.web_codecs_audio_frame_info = operation(reader => {
     const frame = getFrame(reader)

@@ -1,4 +1,4 @@
-  host.web_async_opfs_private_files = privateOperation(async (reader, request) => {
+  host.web_async_opfs_private_files = fileOperation(async (reader, request) => {
     const limit = reader.number()
     const names = []
     let directory

@@ -1,6 +1,8 @@
 interface _BrowserOptions {
   readonly templates?: Readonly<Record<string, globalThis.HTMLTemplateElement>>
   readonly elements?: readonly string[]
+  readonly frames?: Readonly<Record<string, globalThis.HTMLIFrameElement>>
+  readonly windowOrigins?: readonly string[]
   readonly workers?: Readonly<Record<string, string>>
   readonly serviceWorkers?: Readonly<Record<string, string>>
   readonly audioWorklets?: Readonly<Record<string, string>>

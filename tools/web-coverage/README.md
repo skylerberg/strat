@@ -14,7 +14,7 @@ Use the definition picker to inspect one type and its ancestors and
 mixins. Expand a member to see each source declaration. A type with no
 members still appears in the picker. The JSON representation lives at
 `_build/web-coverage/inventory.json`. Both files are generated locally.
-This tool adds no dependency to the compiler, generated modules or CI.
+This tool adds no dependency to the compiler, generated modules or application bundles.
 
 ## Counting rules
 
@@ -47,6 +47,7 @@ only to implement another operation does not establish a public binding.
 
 | Status | Evidence |
 |---|---|
+| Excluded | A documented language or platform decision rules out this binding. |
 | Unreviewed | No decision recorded. The API may already be supported. |
 | Missing | No independently usable operation or event delivery was found. |
 | Partial | A named capability exposes some behavior with a documented restriction. |
@@ -67,3 +68,12 @@ kind, scope and name. Review changed signatures and event targets even
 when the name is unchanged. New names start unreviewed. Update the
 [coverage guide](../../design/web-platform.md) when counts or priorities
 change. Keep the generated extracts out of version control.
+
+## Review gate
+
+The CI audit fails if any declaration of a selected owner lacks a decision.
+The family totals count every owned row, including constants and iterables.
+Reviewing one method on a large interface does not add that interface to the
+gate. The report includes individual decisions outside the selected families.
+The [application plan](../../design/browser-applications.md) lists the remaining
+review and the observable checks for each workflow.
