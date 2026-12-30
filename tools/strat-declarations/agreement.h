@@ -58,8 +58,11 @@ template <unsigned long Bytes, unsigned long Alignment> struct block {
 };
 #ifdef _WIN32
 #define STRAT_ABI __attribute__((ms_abi))
+#define STRAT_EXPANDED_NAME(name) #name
+#define STRAT_CHECK_NAME(name) static_assert(__builtin_strcmp(#name, STRAT_EXPANDED_NAME(name)) == 0, #name " is redirected")
 #else
 #define STRAT_ABI
+#define STRAT_CHECK_NAME(name)
 #endif
 template <class Output, class... Declared> struct declaration {
   template <class Result, class... Inputs> static constexpr bool agrees() {
