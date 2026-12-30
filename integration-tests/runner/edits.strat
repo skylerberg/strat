@@ -1,0 +1,138 @@
+import incremental
+import integration_tests.discovery
+import integration_tests.unified_diff
+import standard.environment
+import standard.files
+import standard.ordering
+import standard.processes
+import standard.random
+import support.format
+
+type Step(index: UInt64, stem: String, name: String)
+
+fun read_source(path: files.Path) -> Result[String, String]
+  can files.Read
+{
+  files.read_text(path).map_error(fun(error) { "could not read ${format.path(path)}: ${format.system_error(error)}" })
+}
+
+fun list_directory(path: files.Path) -> Result[List[files.DirectoryEntry], String]
+  can files.Read
+{
+  var entries = files.list(path).map_error(fun(error) { "could not list ${format.path(path)}: ${format.system_error(error)}" })?
+  entries.sort_by_stable(fun(left, right) { ordering.compare(left.name, right.name) })
+  Ok(move entries)
+}
+
+fun read_version(directory: files.Path) -> Result[List[unified_diff.File], String]
+  can files.Read, run_forever
+{
+  var version: List[unified_diff.File] = []
+  var pending: List[String] = [""]
+  while pending.try_pop() is Some(parent) {
+    for entry in list_directory(if parent.is_empty() { copy(directory) } else { directory.join(parent) })? {
+      if entry.name == "_build" { continue }
+      val path = if parent.is_empty() { copy(entry.name) } else { "${parent}/${entry.name}" }
+      match entry.kind {
+        Directory => pending.push(move path)
+        File => {
+          val text = read_source(directory.join(path))?
+          version.push(unified_diff.File(move path, move text))
+        }
+        _ => return Err("`${path}` is neither a file nor a directory")
+      }
+    }
+  }
+  Ok(move version)
+}
+
+internal fun parse_outcome(stem: String) -> Result[incremental.Outcome, String] {
+  val segments = stem.split("-")
+  var failed_tests: List[String] = []
+  for segment in segments {
+    if segment.strip_prefix("failed.") is Some(name) { failed_tests.push(name.replace("_", replacement: " ")) }
+  }
+  if failed_tests.is_empty() {
+    val (_, codes) = discovery.parse_test_stem(stem, discovery.TestMode.Check)?
+    return Ok(if codes.is_empty() { incremental.Outcome.Accepted } else { incremental.Outcome.Rejected(move codes) })
+  }
+  if failed_tests.length() + 1 != segments.length() { return Err("`${stem}` names both failed tests and diagnostic codes") }
+  Ok(incremental.Outcome.FailedTests(names: move failed_tests))
+}
+
+internal fun parse_command(preamble: List[String], subcommand: String) -> Result[List[String], String] {
+  val written = copy(preamble).filter(fun(line) { !line.trim().is_empty() })
+  val words = match written.length() {
+    0 => [copy(subcommand)]
+    1 => match written[0].strip_prefix("strat ") {
+      Some(rest) => rest.split_whitespace().map(fun(word) { copy(word) })
+      None => return Err("`${written[0]}` before a diff is not a `strat` command")
+    }
+    _ => return Err("a diff begins with at most one command")
+  }
+  if words.is_empty() { return Err("a diff begins with a `strat` command that has no subcommand") }
+  var command = [copy(words[0]), "--json"]
+  for word in words[1..] { command.push(copy(word)) }
+  Ok(move command)
+}
+
+fun make_step(version: List[unified_diff.File], command: List[String], outcome: incremental.Outcome) -> incremental.Step {
+  incremental.Step(
+    command: copy(command),
+    files: version.map(fun(file) { incremental.File(path: copy(file.path), text: copy(file.text)) }),
+    outcome: copy(outcome),
+  )
+}
+
+fun parse_step(entry_name: String) -> Result[Step, String] {
+  val invalid = "`${entry_name}` is not a step; expected `0-CODES-name/` or `INDEX-CODES-name.diff`"
+  val Some((index_text, rest)) = entry_name.split_once("-") else { return Err(move invalid) }
+  val Ok(index) = UInt64.parse(index_text) else { return Err(move invalid) }
+  if index == 0 { return Ok(Step(index, stem: copy(rest), name: copy(entry_name))) }
+  val Some(stem) = rest.strip_suffix(".diff") else { return Err(move invalid) }
+  Ok(Step(index, stem: copy(stem), name: copy(entry_name)))
+}
+
+internal fun is_edit_sequence(directory: files.Path) -> Bool
+  can files.Read
+{
+  match files.list(directory) {
+    Ok(entries) => entries.any(fun(entry) { entry.name.starts_with("0-") })
+    Err(_) => false
+  }
+}
+
+fun load_steps(directory: files.Path, subcommand: String) -> Result[List[incremental.Step], String]
+  can files.Read, run_forever
+{
+  var written: List[Step] = []
+  for entry in list_directory(directory)? {
+    if !entry.name.starts_with(".") { written.push(parse_step(entry.name)?) }
+  }
+  written.sort_by_stable(fun(left, right) { ordering.compare(left.index, right.index) })
+  if written.length() < 2 { return Err("an edit sequence has a first version and at least one diff") }
+  var version: List[unified_diff.File] = []
+  var steps: List[incremental.Step] = []
+  for (position, step) in written.enumerate() {
+    if step.index != position { return Err("step `${step.name}` should have the index ${position}") }
+    val explain = fun(message: move String) { "${step.name}: ${message}" }
+    val path = directory.join(step.name)
+    var preamble: List[String] = []
+    if position == 0 {
+      version = read_version(path)?
+    } else {
+      val diff = unified_diff.parse(read_source(path)?).map_error(explain)?
+      version = unified_diff.apply(version, diff).map_error(explain)?
+      preamble = copy(diff.preamble)
+    }
+    steps.push(make_step(version, parse_command(preamble, subcommand).map_error(explain)?, parse_outcome(step.stem).map_error(explain)?))
+  }
+  Ok(move steps)
+}
+
+internal fun run_sequence(directory: files.Path, subcommand: String) -> Result[Unit, String]
+  can environment.Read, files.Read, files.Write, panic, processes.Run, random.next, run_forever
+{
+  val steps = load_steps(directory, subcommand)?
+  incremental.with_workspace(fun() { incremental.compare_with_clean(steps) })
+}

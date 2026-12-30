@@ -1,0 +1,156 @@
+import support.format
+
+internal type File(path: String, text: String)
+
+type Edit =
+  | Keep(text: String)
+  | Remove(text: String)
+  | Add(text: String)
+
+type Hunk(old_start: UInt64, old_count: UInt64, edits: List[Edit])
+
+type Change(old_path: Option[String], new_path: Option[String], hunks: List[Hunk])
+
+internal type Diff(preamble: List[String], changes: List[Change])
+
+type Section(start: UInt64, count: UInt64)
+
+fun parse_section(written: String, sign: String) -> Result[Section, String] {
+  val invalid = "invalid hunk range `${written}`"
+  val Some(range) = written.strip_prefix(sign) else { return Err(move invalid) }
+  val (start_text, count_text) = range.split_once(",").unwrap_or((range, "1"))
+  match (UInt64.parse(start_text), UInt64.parse(count_text)) {
+    (Ok(start), Ok(count)) => Ok(Section(start, count))
+    _ => Err(move invalid)
+  }
+}
+
+fun parse_hunk_header(line: String) -> Result[(Section, Section), String] {
+  val words = line.split(" ")
+  if words.length() < 4 || words[0] != "@@" || words[3] != "@@" { return Err("invalid hunk header `${line}`") }
+  Ok((parse_section(words[1], sign: "-")?, parse_section(words[2], sign: "+")?))
+}
+
+fun parse_path(written: String, prefix: String) -> Option[String] {
+  if written == "/dev/null" { return None }
+  Some(copy(written.strip_prefix(prefix).unwrap_or(written)))
+}
+
+fun is_git_header(line: String) -> Bool {
+  ["diff --git ", "index ", "new file mode ", "deleted file mode "].any(fun(prefix) { line.starts_with(prefix) })
+}
+
+fun parse_edit(line: String) -> Result[Edit, String] {
+  if line.is_empty() { return Ok(Edit.Keep("")) }
+  if line.strip_prefix(" ") is Some(text) { return Ok(Edit.Keep(copy(text))) }
+  if line.strip_prefix("-") is Some(text) { return Ok(Edit.Remove(copy(text))) }
+  if line.strip_prefix("+") is Some(text) { return Ok(Edit.Add(copy(text))) }
+  Err("invalid line in a hunk: `${line}`")
+}
+
+fun last_of[Item](items: ref List[Item]) -> Option[ref Item] {
+  if items.is_empty() { return None }
+  items.get_mut(items.length() - 1)
+}
+
+internal fun parse(text: String) -> Result[Diff, String] {
+  var preamble: List[String] = []
+  var changes: List[Change] = []
+  var old_path: Option[Option[String]] = None
+  var old_remaining: UInt64 = 0
+  var new_remaining: UInt64 = 0
+  for line in text.strip_suffix("\n").unwrap_or(text).split("\n") {
+    if old_remaining > 0 || new_remaining > 0 {
+      val edit = parse_edit(line)?
+      if !(edit is Add(_)) {
+        if old_remaining == 0 { return Err("a hunk has more old lines than its header states") }
+        old_remaining -= 1
+      }
+      if !(edit is Remove(_)) {
+        if new_remaining == 0 { return Err("a hunk has more new lines than its header states") }
+        new_remaining -= 1
+      }
+      if last_of(ref changes) is Some(change) && last_of(ref change.hunks) is Some(hunk) { hunk.edits.push(move edit) }
+      continue
+    }
+    if line.strip_prefix("--- ") is Some(written) {
+      old_path = Some(parse_path(written, prefix: "a/"))
+      continue
+    }
+    if line.strip_prefix("+++ ") is Some(written) {
+      val Some(source) = move old_path else { return Err("`${line}` follows no `---` line") }
+      old_path = None
+      changes.push(Change(old_path: move source, new_path: parse_path(written, prefix: "b/"), hunks: []))
+      continue
+    }
+    if line.starts_with("@@ ") {
+      val (old_section, new_section) = parse_hunk_header(line)?
+      val Some(change) = last_of(ref changes) else { return Err("a hunk precedes the first file") }
+      change.hunks.push(Hunk(old_start: old_section.start, old_count: old_section.count, edits: []))
+      old_remaining = old_section.count
+      new_remaining = new_section.count
+      continue
+    }
+    if is_git_header(line) { continue }
+    if !changes.is_empty() || old_path is Some(_) { return Err("unexpected line `${line}` between two files") }
+    preamble.push(copy(line))
+  }
+  if old_remaining > 0 || new_remaining > 0 { return Err("the last hunk has fewer lines than its header states") }
+  Ok(Diff(move preamble, move changes))
+}
+
+fun apply_hunks(path: String, text: String, hunks: List[Hunk]) -> Result[String, String] {
+  val old_lines = text.split("\n")
+  var lines: List[String] = []
+  var position: UInt64 = 0
+  for hunk in hunks
+    invariant position <= old_lines.length()
+  {
+    val misplaced = "a hunk of `${path}` starts at line ${hunk.old_start}, which is out of order or past the end"
+    if hunk.old_count > 0 && hunk.old_start == 0 { return Err(move misplaced) }
+    val first = if hunk.old_count == 0 { hunk.old_start } else { hunk.old_start - 1 }
+    if first < position || first > old_lines.length() { return Err(move misplaced) }
+    for line in old_lines[position..first] { lines.push(copy(line)) }
+    position = first
+    for edit in hunk.edits
+      invariant position <= old_lines.length()
+    {
+      match edit {
+        Add(added) => lines.push(copy(added))
+        Keep(expected) | Remove(expected) => {
+          if position == old_lines.length() || old_lines[position] != expected {
+            return Err("line ${position} of `${path}` is not `${expected}`")
+          }
+          if edit is Keep(_) { lines.push(copy(expected)) }
+          position += 1
+        }
+      }
+    }
+  }
+  for line in old_lines[position..] { lines.push(copy(line)) }
+  Ok(format.join(lines, separator: "\n"))
+}
+
+internal fun apply(files: List[File], diff: Diff) -> Result[List[File], String] {
+  var edited = copy(files)
+  for change in diff.changes {
+    val source = match change.old_path {
+      None => ""
+      Some(path) => match edited.find_index(fun(file) { file.path == path }) {
+        Some(index) => edited.remove_at(index).text
+        None => return Err("the previous version has no file `${path}`")
+      }
+    }
+    match change.new_path {
+      Some(path) => {
+        if edited.any(fun(file) { file.path == path }) { return Err("the previous version already has a file `${path}`") }
+        edited.push(File(path: copy(path), text: apply_hunks(path, source, change.hunks)?))
+      }
+      None => {
+        val path = copy(change.old_path).unwrap_or("/dev/null")
+        if !apply_hunks(path, source, change.hunks)?.is_empty() { return Err("the deletion of `${path}` leaves lines behind") }
+      }
+    }
+  }
+  Ok(move edited)
+}
