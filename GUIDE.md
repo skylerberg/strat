@@ -1849,6 +1849,9 @@ types), `<`/`<=`/`>`/`>=` compare fields and variant tags in declaration order,
 and equal values hash identically. `Map` and `Set` do not implement
 `Comparable`; compare them with `has_equal_entries` and `has_same_elements`.
 
+A named refinement satisfies `Comparable` exactly when its base does.
+Equality, ordering, and hashing use the base type's operations.
+
 A method named `compare` has no effect on operators or generic ordering.
 For example, `first < second` and `ordering.max(first, second)` use the
 structural order of `math.BigInteger`. For numerical order, write
