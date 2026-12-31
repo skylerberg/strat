@@ -291,6 +291,13 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   HTTPS, mailto and tel. The host adds `noopener noreferrer` and prevents
   native form submission. Rejected commands leave the DOM unchanged.
   A browser exception during mutation unmounts the root.
+- Set `onDomError` in the factory options to receive a diagnostic in a
+  microtask after a failed DOM batch. The `phase` is `validation` when the
+  host rejected the batch before applying it, or `mutation` when a browser
+  exception forced an unmount. Each diagnostic carries a `reason`. When
+  available, `index` is the zero-based command position, `command` names
+  the variant and `node` and `listener` identify the operands. The callback
+  receives no application text or exception messages.
 - `browser.Resources` grants `apply_resources` for batches with resource
   attributes such as `src`, `srcset` and `poster`, stylesheets and CSS
   values that may load resources. Use a Content Security Policy to

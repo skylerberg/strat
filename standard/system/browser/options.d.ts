@@ -8,6 +8,14 @@ interface _BrowserOptions {
   readonly audioWorklets?: Readonly<Record<string, string>>
   readonly parentPort?: globalThis.MessagePort
   readonly root?: globalThis.Element
+  readonly onDomError?: (failure: {
+    readonly phase: 'validation' | 'mutation'
+    readonly reason: string
+    readonly index?: number
+    readonly command?: string
+    readonly node?: number
+    readonly listener?: number
+  }) => void
   readonly onEvents?: () => void
   readonly storageNamespace?: string
   readonly signal?: globalThis.AbortSignal

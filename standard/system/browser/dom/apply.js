@@ -58,7 +58,7 @@
     }
     state.listeners.set(id, registration)
   }
-  function prepare(state, reader, resources, unsafe) {
+  function prepare(state, reader, resources, unsafe, trace) {
     const { nodes, listeners, subscriptions, root } = state
     const created = new Map()
     const parents = new Map()
@@ -76,21 +76,31 @@
     const parent = node => parents.has(node) ? parents.get(node) : managedParent(state, node)
     function lookup(id) {
       const node = created.get(id) ?? nodes.get(id)
-      requireDom(node)
+      requireDom(node, 'unknown-node')
       const ancestor = ancestors(node, current => requireDom(!removed.has(current) && (unsafe || !state.trusted.has(current))))
       requireDom(ancestor === root || created.has(id))
       return node
     }
     function create(id, node) {
-      requireDom(!nodes.has(id) && !created.has(id))
+      requireDom(!nodes.has(id) && !created.has(id), 'duplicate-node')
       created.set(id, node)
+      if (trace) trace.created.set(id, trace.current)
       if (unsafe) state.trusted.add(node)
       operations.push(() => nodes.set(id, node))
     }
+    let index = 0
     while (!reader.done()) {
-      requireDom(operations.length < 65536)
+      if (trace) trace.current = { index }
+      requireDom(index++ < 65536, 'command-limit')
       const command = reader.number()
       const id = reader.number()
+      if (trace) {
+        const location = trace.current
+        location.command = domCommandNames[command]
+        if (command === $$browserCommand.RemoveListener$$ || command === $$browserCommand.ListenerRules$$) location.listener = id
+        else location.node = id
+        trace.operations[operations.length] = location
+      }
       if (command === $$browserCommand.Element$$) {
         const tag = reader.text()
         checkElement(tag, null, resources, unsafe)
@@ -147,7 +157,7 @@
       }
       if (command === $$browserCommand.SetText$$) {
         const text = reader.text()
-        requireDom(node.nodeType === 3)
+        requireDom(node.nodeType === 3, 'expected-text-node')
         operations.push(() => { node.data = text })
         continue
       }
@@ -167,8 +177,11 @@
         const kind = index === namedEvent ? reader.text() : eventKinds[index]
         const prevent = reader.flag(), stop = reader.flag(), passive = reader.flag()
         const capturing = reader.flag(), once = reader.flag()
-        requireDom(!(registrations.get(listener) ?? listeners.has(listener)))
-        requireDom(kind && (kind !== 'resize' || node === root) && !(prevent && passive))
+        if (trace) trace.current.listener = listener
+        requireDom(!(registrations.get(listener) ?? listeners.has(listener)), 'duplicate-listener')
+        requireDom(kind, 'unknown-event')
+        requireDom(kind !== 'resize' || node === root, 'resize-requires-root')
+        requireDom(!(prevent && passive), 'passive-prevention')
         registrations.set(listener, { passive })
         operations.push(() => subscribe(state, node, listener, index, kind, prevent, stop, passive, capturing, once))
         continue
@@ -291,22 +304,39 @@
       }
     }
     for (const [id, node] of created) {
-      if (!removed.has(node)) requireDom(parent(node))
+      if (trace) trace.current = trace.created.get(id)
+      if (!removed.has(node)) requireDom(parent(node), 'unattached-node')
       state.identities.set(node, id)
     }
     return operations
   }
   function applyBatch(address, length, resources, unsafe) {
-    if (!mount) return closed
-    if (Number(length) > 8388608) return -2
+    const report = platform.onDomError
+    const trace = report && { operations: [], created: new Map() }
+    function fail(status, phase, reason) {
+      if (trace) {
+        const error = { phase, reason, ...trace.current }
+        queueMicrotask(() => report(error))
+      }
+      return status
+    }
+    if (!mount) return fail(closed, 'validation', 'not-mounted')
+    if (Number(length) > 8388608) return fail(tooLarge, 'validation', 'batch-limit')
     let operations
-    try { operations = prepare(mount, input(address, length), resources, unsafe) } catch { return invalid }
     try {
-      for (const operation of operations) operation()
+      operations = prepare(mount, input(address, length), resources, unsafe, trace)
+    } catch (error) {
+      return fail(invalid, 'validation', error instanceof DomValidationError ? error.message : 'invalid-command')
+    }
+    try {
+      for (let index = 0; index < operations.length; index++) {
+        if (trace) trace.current = trace.operations[index]
+        operations[index]()
+      }
       return 0
     } catch {
       unmount()
-      return unavailable
+      return fail(unavailable, 'mutation', 'mutation-failed')
     }
   }
   host.web_dom_apply = (address, length) => applyBatch(address, length, false, false)
