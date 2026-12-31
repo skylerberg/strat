@@ -120,6 +120,28 @@ async function exercise(page, origin, engine) {
     await expectText('Hit!')
     await page.evaluate(() => document.exitPointerLock())
   }
+  await page.evaluate(async () => {
+    const { instantiate } = await import('./workbench.mjs')
+    const root = document.createElement('div')
+    document.body.append(root)
+    const api = await instantiate(await fetch('./workbench.wasm'), {root, storageNamespace: 'restart'})
+    for (let run = 0; run < 2; run++) {
+      const running = api.start()
+      const input = root.querySelector('[aria-label="Notes"]')
+      input.value = 'run ' + run
+      input.dispatchEvent(new Event('input'))
+      const deadline = performance.now() + 3000
+      while (!root.textContent.includes('Saved locally')) {
+        if (performance.now() >= deadline) throw new Error('workbench stopped reading input')
+        await new Promise(resolve => setTimeout(resolve, 0))
+      }
+      api.stop()
+      await running
+      api.stop()
+      if (root.childNodes.length) throw new Error('workbench did not unmount')
+    }
+    root.remove()
+  })
   await page.goto(origin + '/browser-tasks/')
   await field('New task').fill('Check controls')
   await field('New task').press('Enter')
