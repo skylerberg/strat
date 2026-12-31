@@ -6,16 +6,17 @@
     'manifest', 'lowsrc', 'dynsrc', 'style', 'action', 'formaction'])
   const presentation = new Set(['fill', 'stroke', 'marker', 'marker-start', 'marker-mid', 'marker-end', 'clip-path',
     'mask', 'filter', 'cursor', 'color-profile'])
-  function requireDom(condition) {
-    if (!condition) throw new RangeError('Invalid DOM command')
+  class DomValidationError extends RangeError {}
+  function requireDom(condition, reason = 'invalid-command') {
+    if (!condition) throw new DomValidationError(reason)
   }
   function checkElement(tag, namespace, resources, unsafe) {
     if (unsafe) return
     const name = tag.toLowerCase()
-    requireDom(!name.includes(':') && !activeTags.has(name))
+    requireDom(!name.includes(':') && !activeTags.has(name), 'forbidden-element')
     if (!namespace) {
       requireDom(!name.includes('-') || (platform.elements?.includes(name) && customElements.get(name)))
-      requireDom(resources || name !== 'link')
+      requireDom(resources || name !== 'link', 'resource-grant-required')
     }
   }
   function localStyle(value) {
@@ -24,10 +25,10 @@
   function attribute(node, name, value, resources, unsafe) {
     if (unsafe) return value
     const key = name.toLowerCase().split(':').pop()
-    requireDom(!key.startsWith('on') && !['srcdoc', 'is', 'nonce'].includes(key))
+    requireDom(!key.startsWith('on') && !['srcdoc', 'is', 'nonce'].includes(key), 'forbidden-attribute')
     if (value === undefined) return
-    if (resourceAttributes.has(key)) requireDom(resources)
-    if (!resources && presentation.has(key)) requireDom(localStyle(value))
+    if (resourceAttributes.has(key)) requireDom(resources, 'resource-grant-required')
+    if (!resources && presentation.has(key)) requireDom(localStyle(value), 'resource-grant-required')
     if (key === 'href' || key === 'action' || key === 'formaction' || key === 'src') {
       const link = key === 'href' && ['a', 'area'].includes(node.localName)
       if (!link && !resources) {

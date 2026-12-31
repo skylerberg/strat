@@ -44,6 +44,8 @@ for (const source of program.getSourceFiles()) {
   visit(source)
 }
 const lines = commandTags(program.getSourceFiles())
+const domCommands = lines.find(line => line.startsWith('enum browserCommand ')).split(' ').slice(2)
+generated(new URL('dom/commands.js', directory), '  const domCommandNames = ' + JSON.stringify(domCommands) + '\n')
 const visiting = new Set()
 function emit(file) {
   if (!consumers.has(file)) return

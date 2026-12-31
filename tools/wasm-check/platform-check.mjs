@@ -26,8 +26,9 @@ export async function checkPlatform() {
   await checkFeatures(check)
   await checkPolling(sync, root, check, until)
   let key
+  const failures = []
   const app = await sync.instantiate(await fetch('./sync.wasm'), {
-    root, storageNamespace: 'tests', onEvents() { key = app.poll() }
+    root, storageNamespace: 'tests', onDomError: error => failures.push(error), onEvents() { key = app.poll() }
   })
   localStorage.setItem('unrelated', 'keep')
   check(app.storage() && localStorage.getItem('unrelated') === 'keep', 'storage namespace')
@@ -38,6 +39,12 @@ export async function checkPlatform() {
     ['a', 'href', 'java\nscript:alert(1)'], ['div', 'style', ''], ['div', 'oNcLiCk', ''], ['x-component', 'id', 'test'], ['img', 'src', '/x']]) {
     check(app.rejected(...args) && root.childNodes.length === 1, 'unsafe mutation ' + args[0])
   }
+  check(!failures.length, 'DOM failures are deferred')
+  await Promise.resolve()
+  const attribute = failures.find(error => error.reason === 'forbidden-attribute')
+  check(attribute.phase === 'validation' && attribute.command === 'Attribute' && attribute.index === 2 &&
+    attribute.node === 2, 'rejected attribute location')
+  check(!JSON.stringify(failures).includes('alert(1)'), 'omit DOM payloads')
   const input = root.firstChild
   const press = () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, cancelable: true }))
   check(!press() && key === undefined, 'synchronous default action')
@@ -63,6 +70,18 @@ export async function checkPlatform() {
   app.stop()
   check(press() && !root.childNodes.length, 'detached listener')
   check(app.render(), 'remount')
+  const append = root.insertBefore
+  root.insertBefore = () => { throw new Error('private text') }
+  try {
+    check(!app.rejected('div', 'title', 'safe') && !root.childNodes.length, 'mutation failure unmounts')
+    await Promise.resolve()
+    const failure = failures.at(-1)
+    check(failure.phase === 'mutation' && failure.index === 1 && failure.command === 'Append' &&
+      failure.node === 0 && failure.reason === 'mutation-failed', 'failed mutation location')
+  } finally {
+    root.insertBefore = append
+  }
+  check(app.render(), 'remount after failed mutation')
   try { app.crash() } catch (error) { check(error.message.includes('platform failure'), 'panic') }
   check(!root.childNodes.length, 'failure cleanup')
 
