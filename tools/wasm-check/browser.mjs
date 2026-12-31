@@ -57,6 +57,7 @@ public fun narrow() -> Bool can system.foreign_io { small(-128, 255, -32768, 655
 public fun identity(x: UInt32) -> UInt32 { x }
 public type Outcome = Denied | Unavailable
 public opaque type Secret = First | Second
+public fun unit_outcome() -> Result[Option[Unit], Unit] { Ok(Some(Unit)) }
 public fun outcome() -> Result[Option[UInt64], Outcome] { Ok(Some(7)) }
 public fun hidden_choice() -> Option[Secret] { Some(Secret.First) }
 public fun option_parameter(input: Option[UInt32]) {}
@@ -356,7 +357,7 @@ try {
   const invalidFloat = await scalarLoader.instantiate(scalars, { application: { ...callbacks, sample_float: () => null } })
   assert.throws(() => invalidFloat.round_single(1), TypeError)
   assert.throws(() => invalidFloat.double(1), /Failed Strat instance/)
-  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic', 'outcome'])
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic', 'outcome', 'unit_outcome'])
   const module = compile('--release')
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
@@ -427,6 +428,12 @@ try {
     const real: number = api.single(api.double(1.25))
     const bytes: Uint8Array = api.invert(new Uint8Array())
     const word: bigint = api.wide(3n)
+    const unit = api.unit_outcome()
+    if (unit.tag === 'err') {
+      const error: undefined = unit.error
+    } else if (unit.value.tag === 'some') {
+      const value: undefined = unit.value.value
+    }
     const result = api.outcome()
     if (result.tag === 'err') {
       const reason: 'Denied' | 'Unavailable' = result.error.tag
