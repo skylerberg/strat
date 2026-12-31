@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 const program = process.argv[2]
 const { instantiate } = await import(program.replace(/\.wasm$/, '.mjs'))
 const api = await instantiate(readFileSync(program))
-const row = title => ({client: 4294967295, clock: 9n, title, data: Uint8Array.of(1,255)})
+const row = title => ({client: 4294967295, clock: 9n, title, data: Uint8Array.of(1,255), samples: Float64Array.of(-2.5,3.75)})
 assert.deepEqual(api.row('title'), row('title'))
 assert.deepEqual(api.rows(true), [])
 const rows = api.rows(false)

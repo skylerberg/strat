@@ -55,6 +55,10 @@ public fun flag(x: Bool) -> Bool can system.foreign_io { sample_flag(x) }
 public fun narrow() -> Bool can system.foreign_io { small(-128, 255, -32768, 65535) == -1 }
 
 public fun identity(x: UInt32) -> UInt32 { x }
+public fun samples() -> List[Float32] { [0.5] }
+public type Mesh(indices: List[UInt32], offsets: List[Int64], timestamps: List[UInt64])
+public fun mesh() -> Mesh { Mesh(indices: [1], offsets: [-1], timestamps: [2]) }
+
 public type Cell(id: UInt64, label: String, bytes: List[UInt8], marker: Unit)
 public fun cell() -> Cell { Cell(id: 7, label: "A1", bytes: [1], marker: Unit) }
 public fun cells() -> List[Cell] { [cell()] }
@@ -361,7 +365,7 @@ try {
   const invalidFloat = await scalarLoader.instantiate(scalars, { application: { ...callbacks, sample_float: () => null } })
   assert.throws(() => invalidFloat.round_single(1), TypeError)
   assert.throws(() => invalidFloat.double(1), /Failed Strat instance/)
-  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic', 'outcome', 'unit_outcome', 'cell', 'cells'])
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic', 'outcome', 'unit_outcome', 'cell', 'cells', 'samples', 'mesh'])
   const module = compile('--release')
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
@@ -433,6 +437,11 @@ try {
     const bytes: Uint8Array = api.invert(new Uint8Array())
     const word: bigint = api.wide(3n)
     type Cell = { readonly id: bigint; readonly label: string; readonly bytes: Uint8Array; readonly marker: undefined }
+    const samples: Float32Array = api.samples()
+    const mesh = api.mesh()
+    const indices: Uint32Array = mesh.indices
+    const offsets: BigInt64Array = mesh.offsets
+    const timestamps: BigUint64Array = mesh.timestamps
     const cell: Cell = api.cell()
     const cells: Cell[] = api.cells()
     const unit = api.unit_outcome()
