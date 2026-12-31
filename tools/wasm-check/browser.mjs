@@ -55,6 +55,10 @@ public fun flag(x: Bool) -> Bool can system.foreign_io { sample_flag(x) }
 public fun narrow() -> Bool can system.foreign_io { small(-128, 255, -32768, 65535) == -1 }
 
 public fun identity(x: UInt32) -> UInt32 { x }
+public type Cell(id: UInt64, label: String, bytes: List[UInt8], marker: Unit)
+public fun cell() -> Cell { Cell(id: 7, label: "A1", bytes: [1], marker: Unit) }
+public fun cells() -> List[Cell] { [cell()] }
+
 public type Outcome = Denied | Unavailable
 public opaque type Secret = First | Second
 public fun unit_outcome() -> Result[Option[Unit], Unit] { Ok(Some(Unit)) }
@@ -357,7 +361,7 @@ try {
   const invalidFloat = await scalarLoader.instantiate(scalars, { application: { ...callbacks, sample_float: () => null } })
   assert.throws(() => invalidFloat.round_single(1), TypeError)
   assert.throws(() => invalidFloat.double(1), /Failed Strat instance/)
-  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic', 'outcome', 'unit_outcome'])
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic', 'outcome', 'unit_outcome', 'cell', 'cells'])
   const module = compile('--release')
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
@@ -428,6 +432,9 @@ try {
     const real: number = api.single(api.double(1.25))
     const bytes: Uint8Array = api.invert(new Uint8Array())
     const word: bigint = api.wide(3n)
+    type Cell = { readonly id: bigint; readonly label: string; readonly bytes: Uint8Array; readonly marker: undefined }
+    const cell: Cell = api.cell()
+    const cells: Cell[] = api.cells()
     const unit = api.unit_outcome()
     if (unit.tag === 'err') {
       const error: undefined = unit.error
