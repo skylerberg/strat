@@ -182,6 +182,12 @@ The loader copies each field into a fresh object and the declarations
 preserve field names. An opaque record must use a declared handle.
 Records with proof fields and records containing handles are excluded.
 
+A returned list of fixed-width integers or floats becomes a copied
+JavaScript typed array of the same element type. For example, a list of
+mesh coordinates in `List[Float32]` becomes a `Float32Array`. The 64-bit
+integer lists use `BigInt64Array` and `BigUint64Array`. A numeric list
+parameter still requires byte elements.
+
 `Float32` and `Float64` use JavaScript `number`. Both accept signed zero,
 infinities and NaNs. The boundary rounds `Float32` to binary32 with ties
 to even. Overflow can produce infinity and underflow can produce signed
