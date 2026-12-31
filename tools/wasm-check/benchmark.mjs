@@ -1,4 +1,5 @@
 import { buildOverlap, observeMemory } from './overlap.mjs'
+import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,6 +15,7 @@ import standard.console
 import standard.random
 import standard.time
 public fun identity(value: UInt32) -> UInt32 { value }
+public fun invert_pixel(byte: UInt8) -> UInt8 { 255 - byte }
 public fun invert(bytes: List[UInt8]) -> List[UInt8] { bytes.map(fun(byte) { 255 - byte }) }
 public fun fail() can panic { panic("failure") }
 public fun print(text: String) can console.print { console.print(text) }
@@ -27,7 +29,9 @@ function sizes(path) {
 }
 
 async function measure(profile, operation) {
-  const exports = operation === 'identity' ? ['identity'] : ['identity', operation]
+  const exports = ['identity']
+  if (operation !== 'identity') exports.push(operation)
+  if (operation === 'invert') exports.push('invert_pixel')
   writeFileSync(file('strat.toml'), `[package]
 name = "sample"
 strat = "0.1"
@@ -63,7 +67,11 @@ exports = ${JSON.stringify(exports)}
     const begin = performance.now()
     for (let i = 0; i < frames; i++) api.invert(pixels)
     metrics.MiBps = Math.round(frames * 1000 / (performance.now() - begin))
-    metrics.peakPages = pagesAfterTransfer(module, pixels.length)
+    const { api: measured, raw } = await observeMemory(instantiate, module)
+    measured.invert(pixels)
+    metrics.peakPages = raw.memory.buffer.byteLength / 65536
+    console.log(profile, 'inverted frame')
+    console.table(await transfers(instantiate, module, api))
   }
   return metrics
 }
@@ -73,14 +81,52 @@ function pages(module) {
   return new WebAssembly.Instance(module, { strat_browser: host }).exports.memory.buffer.byteLength / 65536
 }
 
-function pagesAfterTransfer(module, length) {
-  const host = { fail() { throw new Error('Wasm panic') }, return_bytes() {}, write() {} }
-  const raw = new WebAssembly.Instance(module, { strat_browser: host }).exports
-  raw._initialize()
-  const address = raw.strat_alloc(BigInt(length))
-  raw['invert:Bytes:Bytes'](Number(address), length)
-  raw.strat_free(address, BigInt(length))
-  return raw.memory.buffer.byteLength / 65536
+async function transfers(instantiate, module, api) {
+  const input = Uint8Array.from({length: 160 * 144}, (_, index) => index % 256)
+  const expected = input.map(byte => 255 - byte)
+  const output = new Uint8Array(input.length)
+  const measurements = []
+  for (const chunk of [1, 160, input.length]) {
+    const rows = []
+    if (chunk > 1) {
+      for (let i = 0; i < input.length; i += chunk) rows.push(input.subarray(i, i + chunk))
+    }
+    function frame(library) {
+      if (chunk === 1) {
+        for (let i = 0; i < input.length; i++) output[i] = library.invert_pixel(input[i])
+      } else {
+        for (const row of rows) output.set(library.invert(row), row.byteOffset)
+      }
+    }
+    let allocations = 0, stagedBytes = 0
+    const { api: observed, raw } = await observeMemory(instantiate, module, undefined, (_, name, size) => {
+      if (name === 'strat_alloc') {
+        allocations++
+        stagedBytes += Number(size)
+      }
+    })
+    output.fill(0)
+    const live = raw.strat_live_blocks?.()
+    frame(observed)
+    assert.deepEqual(output, expected)
+    assert.equal(raw.strat_live_blocks?.(), live)
+    for (let i = 0; i < 5; i++) frame(api)
+    const samples = []
+    for (let i = 0; i < 21; i++) {
+      const start = performance.now()
+      frame(api)
+      samples.push((performance.now() - start) * 1000)
+    }
+    assert.deepEqual(output, expected)
+    samples.sort((left, right) => left - right)
+    measurements.push({
+      chunk, calls: input.length / chunk, allocations, stagedBytes,
+      returnedBytes: chunk === 1 ? 0 : output.byteLength,
+      medianUs: Math.round(samples[10]), p95Us: Math.round(samples[19]),
+      pages: raw.memory.buffer.byteLength / 65536,
+    })
+  }
+  return measurements
 }
 
 async function overlapping(profile) {
