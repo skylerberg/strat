@@ -70,8 +70,7 @@ exports = ${JSON.stringify(exports)}
     const { api: measured, raw } = await observeMemory(instantiate, module)
     measured.invert(pixels)
     metrics.peakPages = raw.memory.buffer.byteLength / 65536
-    console.log(profile, 'inverted frame')
-    console.table(await transfers(instantiate, module, api))
+    metrics.transfers = await transfers(instantiate, module)
   }
   return metrics
 }
@@ -81,7 +80,7 @@ function pages(module) {
   return new WebAssembly.Instance(module, { strat_browser: host }).exports.memory.buffer.byteLength / 65536
 }
 
-async function transfers(instantiate, module, api) {
+async function transfers(instantiate, module) {
   const input = Uint8Array.from({length: 160 * 144}, (_, index) => index % 256)
   const expected = input.map(byte => 255 - byte)
   const output = new Uint8Array(input.length)
@@ -91,12 +90,19 @@ async function transfers(instantiate, module, api) {
     if (chunk > 1) {
       for (let i = 0; i < input.length; i += chunk) rows.push(input.subarray(i, i + chunk))
     }
+    const api = await instantiate(module)
     function frame(library) {
+      let returned = 0
       if (chunk === 1) {
         for (let i = 0; i < input.length; i++) output[i] = library.invert_pixel(input[i])
       } else {
-        for (const row of rows) output.set(library.invert(row), row.byteOffset)
+        for (const row of rows) {
+          const bytes = library.invert(row)
+          output.set(bytes, row.byteOffset)
+          returned += bytes.byteLength
+        }
       }
+      return returned
     }
     let allocations = 0, stagedBytes = 0
     const { api: observed, raw } = await observeMemory(instantiate, module, undefined, (_, name, size) => {
@@ -107,10 +113,11 @@ async function transfers(instantiate, module, api) {
     })
     output.fill(0)
     const live = raw.strat_live_blocks?.()
-    frame(observed)
+    const returnedBytes = frame(observed)
     assert.deepEqual(output, expected)
     assert.equal(raw.strat_live_blocks?.(), live)
     for (let i = 0; i < 5; i++) frame(api)
+    output.fill(0)
     const samples = []
     for (let i = 0; i < 21; i++) {
       const start = performance.now()
@@ -121,7 +128,7 @@ async function transfers(instantiate, module, api) {
     samples.sort((left, right) => left - right)
     measurements.push({
       chunk, calls: input.length / chunk, allocations, stagedBytes,
-      returnedBytes: chunk === 1 ? 0 : output.byteLength,
+      returnedBytes,
       medianUs: Math.round(samples[10]), p95Us: Math.round(samples[19]),
       pages: raw.memory.buffer.byteLength / 65536,
     })
@@ -186,7 +193,12 @@ try {
   const metrics = []
   for (const profile of ['dev', 'release']) {
     for (const operation of ['identity', 'invert', 'fail', 'print', 'now', 'draw']) {
-      metrics.push(await measure(profile, operation))
+      const { transfers, ...measurement } = await measure(profile, operation)
+      metrics.push(measurement)
+      if (transfers) {
+        console.log(profile, 'inverted frame')
+        console.table(transfers)
+      }
     }
   }
   console.table(metrics)
