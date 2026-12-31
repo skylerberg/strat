@@ -167,6 +167,15 @@ values. Use `bigint` for 64-bit integers, `number` for narrower integers,
 argument has exactly `N` bytes before entering Wasm. A `Unit` result
 returns `undefined`.
 
+A browser export can return an `Option`, a `Result`, or a public
+monomorphic sum with no payloads. The loader returns an object with
+a `tag` field. `Some` and `Ok` use the tags `some` and `ok` and carry
+`value`. `None` uses `none`. `Err` uses `err` and carries `error`.
+Fieldless variants keep their declared names. Payloads can be nested
+outcomes, supported values or declared handles. Dispose returned handles
+as usual. A suspending export resolves its promise with the outcome,
+including an `Err`. A returned error does not undo mutations or moves.
+
 `Float32` and `Float64` use JavaScript `number`. Both accept signed zero,
 infinities and NaNs. The boundary rounds `Float32` to binary32 with ties
 to even. Overflow can produce infinity and underflow can produce signed

@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+const program = process.argv[2]
+const { instantiate } = await import(program.replace(/\.wasm$/, '.mjs'))
+const api = await instantiate(readFileSync(program))
+const some = value => ({tag: 'some', value})
+const ok = value => ({tag: 'ok', value})
+const empty = new Uint8Array()
+assert.deepEqual(api.read(false, empty), ok({tag: 'none'}))
+assert.deepEqual(api.read(true, empty), ok(some(empty)))
+assert.deepEqual(api.read(true, Uint8Array.of(1,2,3)), {tag: 'err', error: {tag: 'Conflict'}})
+assert.deepEqual(api.choose(false), {tag: 'err', error: 'bad input'})
+assert.deepEqual(api.choose(true), ok(undefined))
+const pending = api.delay('α')
+assert.deepEqual(api.read(true, Uint8Array.of(2,3)), ok(some(Uint8Array.of(2,3))))
+assert.equal(api.plain('plain'), 'plain')
+assert.deepEqual(await pending, some('α'))
+assert.deepEqual(api.item(''), {tag: 'err', error: {tag: 'Missing'}})
+const item = api.item('box')
+assert.equal(item.tag, 'ok')
+assert.equal(item.value.name(), 'box')
+item.value.dispose()
+assert.throws(() => item.value.name(), /Disposed/)
+assert.deepEqual(api.flag(false), some(false))
+assert.deepEqual(api.narrow(-128), some(-128))
+assert.deepEqual(api.wide(0xffffffffffffffffn), some(0xffffffffffffffffn))
+assert.deepEqual(api.sample(-0), some(-0))
