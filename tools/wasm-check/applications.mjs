@@ -104,7 +104,7 @@ async function exercise(page, origin, engine) {
       await expectText('Rotation 0%')
       await field('Rotation').press('End')
       await expectText('Rotation 100%')
-    }
+    } else console.log(engine, 'WEBGL_lose_context unavailable')
     await loss.dispose()
   } else console.log(engine, 'WebGL unavailable')
   if (engine === 'chromium') {
