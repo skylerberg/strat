@@ -44,7 +44,7 @@ capability fun SystemBrowser.${name}${qualified}
   implements browser.${name}
   can system.foreign_io
 {
-  match intrinsic.target() {
+  match intrinsic.operating_system() {
     Browser => ${body}
     _ => Err(browser.Error.Unsupported)
   }
