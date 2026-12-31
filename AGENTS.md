@@ -350,9 +350,8 @@ The compiler version is the path, size, and modification time of the
 
 `strat/database` defines the tables over the interface of `strat/kv`. A
 transaction changes every table or none. `STRAT_KV_BACKEND` selects the store:
-`lmdb`, the default, or `cow`, the B+tree of `strat/kv`. The two have different
-file formats, so a prebuilt `standard.db` opens only with the store that wrote
-it.
+`cow`, the default copy-on-write B+tree in `strat/kv`, or `memory` for testing.
+A prebuilt `standard.db` opens only with the store that wrote it.
 
 You do not need to use a fresh database unless you are debugging a database
 related issue. Always making a fresh database is just wasting system resources.

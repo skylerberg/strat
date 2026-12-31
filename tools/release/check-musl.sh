@@ -48,6 +48,7 @@ strat test --skip-proofs -C strat/kv_stores
 strat run --release --skip-proofs -C integration-tests/codegen/foreign/mixed_stack_parameters_in_a_callback
 strat run --release --skip-proofs -C integration-tests/codegen/foreign/variable_of_the_loader
 strat run --release --skip-proofs integration-tests/codegen/concurrent/concurrent_sockets.strat
+export STRAT_CC=/nonexistent
 strat build --release --skip-proofs -C strat/driver -o /opt/strat/bin/rebuilt
 check_image /opt/strat/bin/rebuilt
 rebuilt build --release --skip-proofs integration-tests/codegen/wasi/arguments.strat -o /tmp/arguments

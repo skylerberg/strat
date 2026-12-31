@@ -38,8 +38,8 @@ without a C compiler. Each release includes native bindings for
 `standard.sqlite`. Programs that use them need the SQLite shared library.
 
 Packages that supply C code or bind C headers need `clang` or `cc` on `PATH`,
-or the compiler named by `STRAT_CC`. Building Strat from source also needs a
-C compiler. The compiler proves programs with Z3
+or the compiler named by `STRAT_CC`. Strat builds its own compiler from source
+without a C compiler. The compiler proves programs with Z3
 5.3.3, `z3` on `PATH` or the one that `STRAT_Z3` names.
 
 ## Windows x86-64 and ARM64
@@ -63,8 +63,7 @@ Install [Z3 5.3.3](https://github.com/Z3Prover/z3/releases/tag/z3-5.3.3)
 and put its `bin` directory on `PATH` for proofs.
 
 The Windows compiler emits PE32+ executables. The standard library uses
-the system's `winsqlite3.dll`. To compile C companions or rebuild the
-compiler, set `STRAT_CC` to the full path of
+the system's `winsqlite3.dll`. To compile C companions, set `STRAT_CC` to the full path of
 `x86_64-w64-mingw32-clang.exe` or `aarch64-w64-mingw32-clang.exe` from
 the corresponding UCRT distribution of
 [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases).
@@ -757,14 +756,21 @@ strat install --skip-proofs --root _build/toolchain --name strat strat/driver
 ```
 
 `--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
-CI builds the compiler the same way, from the latest release.
+CI builds the compiler the same way, from the latest release. It disables
+the C compiler for all three bootstrap stages. Building the SQLite bindings
+for a release and running the foreign interface tests still require a C toolchain.
+
+The compiler stores its cache in Strat’s copy-on-write B+tree. Existing
+LMDB caches are version-specific and the new compiler creates its own.
+Remove any `STRAT_KV_BACKEND=lmdb` override before using this version.
 
 ### Linux targets and libc
 
-The compiler defaults to the libc it was built against. The installer
+On Linux the compiler reads the ELF interpreter from `/proc/self/exe`
+to identify the libc it runs with. The installer
 selects the musl archive on Alpine. Install `sqlite-libs` for programs
 that use SQLite and `clang build-base linux-headers sqlite-dev` to
-rebuild Strat. For proofs, use a native build of
+build C companions and the SQLite bindings from source. For proofs, use a native build of
 [Z3 5.3.3](https://github.com/Z3Prover/z3/releases/tag/z3-5.3.3)
 on `PATH` or set `STRAT_Z3` to the executable.
 
