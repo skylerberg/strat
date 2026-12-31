@@ -1801,9 +1801,14 @@ fixtures = []
   `[dependencies]` when a package appears in both). Production code cannot
   reference test dependencies or declarations in `.tests.strat` files.
 - **Projects and external paths:** a parent `strat.toml` with `[project]`
-  builds child packages together, configures `[test] time_limit = 10` or
-  `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`), and includes
-  external packages via `[paths]` (such as `lexer = "../toolchain/lexer"`).
+  builds child packages together, configures `[test] time_limit = 10`, and
+  includes external packages via `[paths]` (such as `lexer = "../toolchain/lexer"`).
+- **CPU features:** In `[build]`, `x86_64_level = "v2"` selects the x86-64
+  instruction level (`"v1"` through `"v4"`, default `"v3"`).
+  `arm64_features = ["crc", "lse"]` enables CRC instructions and Large System
+  Extensions on ARM64. Each feature is optional and may appear once. Apple
+  silicon already provides both. Only enable extensions available on every
+  CPU that will run the program.
 - **Dependency cycles:** packages may depend on each other, though `strat-lint`
   warns on production dependency cycles.
 - **Standard library overview:** `standard` includes `json`, `toml`, `csv`,

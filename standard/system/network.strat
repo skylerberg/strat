@@ -1,4 +1,7 @@
 import standard.system.statistics
+import standard.system.handles
+import standard.system.errors
+import standard.binary
 import standard.system.memory
 import standard.files
 import standard.intrinsic
@@ -83,10 +86,109 @@ capability fun SystemNetwork.bind_datagram(self, address: network.SocketAddress)
   }
 }
 
-fun read_name(address: UInt64) -> String
+type Ifaddrs(size: UInt64, ifa_next: system.Field, ifa_name: system.Field, ifa_flags: system.Field, ifa_addr: system.Field)
+  invariant size <= 128
+  invariant ifa_next.is_inside(16) && ifa_name.is_inside(16) && ifa_addr.is_inside(16) && ifa_flags.is_inside(16)
+
+val ifaddrs: system.Layout.Posix[Ifaddrs] = system.Layout.Posix(Ifaddrs(
+  size: 56, ifa_next: system.unsigned(0, bytes: 8), ifa_name: system.unsigned(8, bytes: 8),
+  ifa_flags: system.unsigned(16, bytes: 4), ifa_addr: system.unsigned(24, bytes: 8),
+))
+
+type InterfaceFlags(iff_up: UInt64, iff_running: UInt64, iff_loopback: UInt64)
+
+val flags: system.Layout.Posix[InterfaceFlags] = system.Layout.Posix(InterfaceFlags(iff_up: 1, iff_running: 64, iff_loopback: 8))
+
+foreign fun getifaddrs(first: ref UInt64) -> Result[Int32, Int32] from "libc"
   can system.foreign_io
+
+foreign nonblocking fun freeifaddrs(first: system.Address) from "libc"
+  can system.foreign_io
+
+fun entry(interfaces: ref Map[String, network.Interface], name: String, bits: UInt64) -> network.Interface {
+  val masks = flags.row
+  interfaces.take(name).unwrap_or(network.Interface(
+    name: copy(name), addresses: [], up: (bits & masks.iff_up) != 0, running: (bits & masks.iff_running) != 0,
+    loopback: (bits & masks.iff_loopback) != 0, traffic: None,
+  ))
+}
+
+fun list_interfaces() -> Result[Map[String, network.Interface], SystemError]
+  can system.foreign_io, run_forever
 {
-  String.from_bytes(memory.copy_text(system.Address(number: address)))
+  val layout = ifaddrs.row
+  var first: UInt64 = 0
+  val _ = handles.with_file_error(getifaddrs(ref first))?
+  var interfaces: Map[String, network.Interface] = [:]
+  var next = system.Address(first)
+  while !next.is_null() {
+    var words: Array[UInt64, 16] = intrinsic.array_filled(0)
+    val _ = sockets.copy_words(ref words, source: next, length: layout.size)
+    next = system.Address(layout.ifa_next.read(words[..]))
+    val source = system.Address(layout.ifa_addr.read(words[..]))
+    if source.is_null() { continue }
+    val Some(address) = sockets.interface_address(source) else { continue }
+    val name = String.from_bytes(memory.copy_text(system.Address(layout.ifa_name.read(words[..]))))
+    var interface = entry(ref interfaces, name, layout.ifa_flags.read(words[..]))
+    if address is Ip(ip) { interface.addresses.push(copy(ip)) }
+    interfaces.insert(move name, value: move interface)
+  }
+  if first != 0 { freeifaddrs(system.Address(first)) }
+  Ok(move interfaces)
+}
+
+type IfMsghdr2(
+  size: UInt64, ifm_msglen: system.Field, ifm_type: system.Field, ifm_flags: system.Field, ifm_index: system.Field,
+  ifm_data__ifi_ibytes: system.Field, ifm_data__ifi_obytes: system.Field,
+)
+  invariant size == 160 && ifm_msglen.offset == 0 && ifm_msglen.bytes == 2
+  invariant ifm_type.offset < size && ifm_flags.offset + 4 <= size && ifm_index.offset + 2 <= size
+  invariant ifm_data__ifi_ibytes.offset + 8 <= size && ifm_data__ifi_obytes.offset + 8 <= size
+
+val message: system.Layout.Macos[IfMsghdr2] = system.Layout.Macos(IfMsghdr2(
+  size: 160, ifm_msglen: system.unsigned(0, bytes: 2), ifm_type: system.unsigned(3, bytes: 1), ifm_flags: system.signed(8, bytes: 4),
+  ifm_index: system.unsigned(12, bytes: 2), ifm_data__ifi_ibytes: system.unsigned(96, bytes: 8), ifm_data__ifi_obytes: system.unsigned(104, bytes: 8),
+))
+
+type RouteNumbers(ctl_net: Int32, pf_route: Int32, net_rt_iflist2: Int32, rtm_ifinfo2: UInt8, if_namesize: UInt64)
+  invariant if_namesize == 16
+
+val route: system.Layout.Macos[RouteNumbers] = system.Layout.Macos(
+  RouteNumbers(ctl_net: 4, pf_route: 17, net_rt_iflist2: 6, rtm_ifinfo2: 18, if_namesize: 16),
+)
+
+foreign nonblocking fun if_indextoname(index: UInt32, name: ref List[UInt8]) -> Result[system.Address, Int32] from "libSystem"
+  requires name.length() == 16
+  can system.foreign_io
+
+fun read_traffic(interfaces: ref Map[String, network.Interface], data: List[UInt8]) -> Result[Unit, SystemError]
+  can system.foreign_io, run_forever
+{
+  val layout = message.row
+  val order = binary.ByteOrder.LittleEndian
+  var offset: UInt64 = 0
+  while offset < data.length() {
+    if data.length() - offset < 4 { return Err(errors.io_error()) }
+    val size: UInt64 = intrinsic.convert(binary.read_uint16(data, offset, order))
+    if size < 4 || size > data.length() - offset { return Err(errors.io_error()) }
+    if size >= layout.size && data[offset + layout.ifm_type.offset] == route.row.rtm_ifinfo2 {
+      val index = binary.read_uint16(data, offset + layout.ifm_index.offset, order)
+      var buffer: List[UInt8] = List.filled(0, count: route.row.if_namesize)
+      if if_indextoname(intrinsic.convert(index), ref buffer) is Ok(_) {
+        if buffer.index_of(0) is Some(end) { buffer.truncate(end) }
+        val name = String.from_bytes(move buffer.storage)
+        val bits = binary.read_uint32(data, offset + layout.ifm_flags.offset, order)
+        var interface = entry(ref interfaces, name, intrinsic.convert(bits))
+        interface.traffic = Some(network.Traffic(
+          received_bytes: binary.read_uint64(data, offset + layout.ifm_data__ifi_ibytes.offset, order),
+          sent_bytes: binary.read_uint64(data, offset + layout.ifm_data__ifi_obytes.offset, order),
+        ))
+        interfaces.insert(move name, value: move interface)
+      }
+    }
+    offset += size
+  }
+  Ok(Unit)
 }
 
 capability fun SystemNetwork.interfaces(self) -> Result[List[network.Interface], SystemError]
@@ -98,21 +200,7 @@ capability fun SystemNetwork.interfaces(self) -> Result[List[network.Interface],
     Wasi | Browser => return Err(SystemError.Unsupported)
     Linux | Macos => {}
   }
-  var interfaces: Map[String, network.Interface] = [:]
-  val error = statistics.visit_interfaces(fun(pointer, flags, address, received, sent) modifies interfaces {
-    val name = read_name(pointer)
-    var interface = interfaces.take(name).unwrap_or(network.Interface(
-      name: copy(name), addresses: [], up: (flags & 1) != 0, running: (flags & 2) != 0,
-      loopback: (flags & 4) != 0, traffic: None,
-    ))
-    if address == 0 {
-      interface.traffic = Some(network.Traffic(received_bytes: received, sent_bytes: sent))
-    } else if network.IpAddress.parse(read_name(address)) is Ok(ip) {
-      interface.addresses.push(move ip)
-    }
-    interfaces.insert(move name, value: move interface)
-  })
-  statistics.check(error)?
+  var interfaces = list_interfaces()?
   match intrinsic.operating_system() {
     Linux => {
       if statistics.text("/proc/net/dev") is Ok(contents) {
@@ -128,7 +216,12 @@ capability fun SystemNetwork.interfaces(self) -> Result[List[network.Interface],
         }
       }
     }
-    Macos | Browser | Wasi | Windows => {}
+    Macos => {
+      val numbers = route.row
+      val key = [numbers.ctl_net, numbers.pf_route, 0, 0, numbers.net_rt_iflist2, 0]
+      read_traffic(ref interfaces, statistics.read_sysctl(key, maximum: None)?)?
+    }
+    Browser | Wasi | Windows => return Err(SystemError.Unsupported)
   }
   var result: List[network.Interface] = []
   for interface in interfaces.values() { result.push(copy(interface)) }
