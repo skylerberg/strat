@@ -324,6 +324,9 @@ native and WASI targets. Tests can use `provide` to substitute a provider.
   and resizes for the same listener, target and pointer. The queue
   reports `Overflow` beyond 256 entries or 1 MiB. Remount to
   resynchronize. Unmounting wakes a pending event wait with `Closed`.
+  Handle that result as the end of the event loop. Await the running
+  export after calling `stop()` before mounting another session. Calling
+  `expect` on the closed queue panics and fails the instance.
 - For games, request `browser.pointer_lock(Some(canvas), false)` during
   a user gesture. Pass `true` to request unadjusted movement. Observe
   `pointerlockchange` on the document with `watch_page`. Read
