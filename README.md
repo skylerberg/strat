@@ -507,10 +507,10 @@ one store of byte values under string keys. Copies of a handle share one
 connection. Closing it cancels outstanding transactions and invalidates
 all copies. An instance admits 16 open or opening connections.
 
-- `read_records(database, keys, limit)` reads a consistent snapshot in
+- `read_records(database, keys, max_bytes)` reads a consistent snapshot in
   request order. The limit counts the sum of the value lengths. A
   missing key yields `None` and an empty value yields `Some([])`.
-- `record_keys(database, after, limit)` returns keys in IndexedDB order.
+- `record_keys(database, after, max_keys)` returns keys in IndexedDB order.
   Start with `None` and pass the last key of a page to resume after it.
   A page holds between 1 and 1,024 requested keys.
 - `commit_records(database, edits)` submits one read-write transaction.
@@ -527,6 +527,13 @@ the transaction is active. If commit has already begun, check the stored
 state before retrying. A batch accepts up to 1,024 operations and 16 MiB
 of encoded input. Read results allow up to 16 MiB of value bytes.
 Keys and database names are limited to 1,024 UTF-8 bytes.
+
+An 8 MiB value in `Expect` and another in `Put` exceed the batch limit
+once the keys and framing are included. For large values, read a small
+revision and the value in one snapshot. In one batch, compare the
+revision with `Expect` and write both the new revision and the new
+value. Every writer must advance the revision without reusing an older
+one. On `Conflict`, read the pair again before merging changes.
 
 **Private files.** Use a single filename within the namespace. Empty
 names, dot segments, separators and NUL are invalid. `private_files`
