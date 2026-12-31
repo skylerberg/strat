@@ -81,7 +81,7 @@ export async function observeMemory(instantiate, module, pause, inspectAllocator
       const checked = { ...raw }
       for (const name of ['strat_alloc', 'strat_free']) {
         checked[name] = (...args) => {
-          inspectAllocator(raw)
+          inspectAllocator(raw, name, ...args)
           return raw[name](...args)
         }
       }

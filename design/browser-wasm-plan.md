@@ -502,6 +502,15 @@ node tools/wasm-check/benchmark.mjs _build/toolchain/bin/strat
 ```
 
 The benchmark compares a scalar export with the same library plus one
-operation. Sizes are bytes. Timings use the local JS engine. The bulk
-workload inverts 32 one-MiB byte arrays. Initial and peak memory are in
-64 KiB pages. Run it by hand when evaluating ABI or allocator changes.
+operation. The image library includes scalar and bulk inversion. Sizes
+are bytes. Timings use the local JS engine. The bulk workload inverts
+32 one-MiB byte arrays. Initial and peak memory are in 64 KiB pages.
+Run it by hand when evaluating ABI or allocator changes.
+
+The frame benchmark inverts the same 160 × 144 byte plane by pixel, row
+and frame. It checks the output against JavaScript and measures the median
+and p95 in microseconds over 21 frames after five warmups. A separate
+instance counts staging allocations and staged input bytes for one frame.
+Returned bytes count the byte arrays delivered to JavaScript. Scalar
+results use registers. Pages describe the observed instance after that
+frame. The counters exclude internal allocations in the Strat function.
