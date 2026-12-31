@@ -1,0 +1,144 @@
+import backend.arm64.machine
+import backend.arm64.stack_frame
+import backend.object
+import backend.selection.frame_layout
+import standard.binary
+import standard.numbers.integers
+import support.rounding
+
+type Operation(enter: UInt32, leave: UInt32, unwind: List[UInt8])
+
+internal type Boundaries(entry: List[UInt32], exit: List[UInt32], codes: List[UInt8])
+
+val nop: UInt8 = 0xE3
+val end: UInt8 = 0xE4
+val continuation: UInt8 = 0xE5
+
+fun save(number: UInt32, vector: Bool, offset: UInt32) -> Operation
+  can panic
+{
+  val displacement = if vector { offset / 16 } else { offset / 8 }
+  val store: UInt32 = if vector { 0x3D80_03E0 } else { 0xF900_03E0 }
+  val enter = store | (displacement << 10) | number
+  val leave = enter | machine.load_access
+  if !vector && number < 16 { return Operation(enter, leave, unwind: [nop]) }
+  val first: UInt32 = if vector { 8 } else { 19 }
+  val opcode: UInt32 = if vector { 0xDC } else { 0xD0 }
+  val index = number - first
+  Operation(enter, leave, unwind: [
+    integers.from_integer(opcode | (index >> 2)), integers.from_integer(((index & 3) << 6) | (offset / 8)),
+  ])
+}
+
+fun operations(frame: frame_layout.Frame) -> List[Operation]
+  can panic
+{
+  if frame.saved.is_empty() {
+    return [
+      Operation(enter: stack_frame.store_frame_record, leave: stack_frame.load_frame_record, unwind: [0x81]),
+      Operation(enter: stack_frame.set_frame_pointer, leave: stack_frame.restore_stack_pointer, unwind: [0xE1]),
+    ]
+  }
+  val saved: UInt32 = integers.from_integer(frame.saved_bytes)
+  val size = saved + 16
+  if size >= 512 || size % 16 != 0 { panic("the ARM64 register save area cannot be encoded") }
+  var steps = [
+    Operation(enter: 0xD100_03FF | (size << 10), leave: 0x9100_03FF | (size << 10), unwind: [integers.from_integer(size / 16)]),
+    Operation(enter: 0xA900_7BFD | ((saved / 8) << 15), leave: 0xA940_7BFD | ((saved / 8) << 15), unwind: [integers.from_integer(0x40 + saved / 8)]),
+  ]
+  var offset: UInt32 = 0
+  for vector in [true, false] {
+    for register in frame.saved {
+      if (register.index >= machine.first_float_register) != vector { continue }
+      steps.push(save(machine.register_number(register), vector, offset))
+      offset += if vector { 16 } else { 8 }
+    }
+  }
+  if offset > saved { panic("the saved registers exceed the ARM64 frame") }
+  steps.push(Operation(
+    enter: 0x9100_03FD | (saved << 10), leave: 0xD100_03BF | (saved << 10),
+    unwind: [0xE2, integers.from_integer(saved / 8)],
+  ))
+  move steps
+}
+
+internal fun assemble(frame: frame_layout.Frame) -> Boundaries
+  can panic
+{
+  val steps = operations(frame)
+  var entry = steps.map(fun(step) { step.enter })
+  entry.append(stack_frame.allocate_stack(frame.bytes - frame.saved_bytes))
+  var exit: List[UInt32] = []
+  var codes: List[UInt8] = []
+  for step in steps.reversed() {
+    exit.push(step.leave)
+    codes.append_items(step.unwind)
+  }
+  codes.push(end)
+  Boundaries(move entry, move exit, move codes)
+}
+
+internal type Epilogue(start: UInt64, branch_words: UInt64)
+
+val maximum_words: UInt64 = 0x3FFFF
+
+fun encode(length: UInt64, start: UInt64, unwind: List[UInt8], epilogues: List[Epilogue]) -> List[UInt8]
+  can panic
+{
+  var codes: List[UInt8] = []
+  if start > 0 { codes.push(continuation) }
+  val normal = codes.length()
+  codes.append_items(unwind)
+  val extended = codes.length()
+  if epilogues.any(fun(scope) { scope.branch_words == 3 }) {
+    codes.append_items(unwind[..unwind.length() - 1])
+    codes.append([nop, nop, end])
+  }
+  codes.append(List.filled(nop, count: rounding.find_padding(codes.length(), alignment: 4)))
+  val count = epilogues.length()
+  val words = codes.length() / 4
+  val little = binary.ByteOrder.LittleEndian
+  var header = binary.Encoder.new()
+  if count > 31 || words > 31 {
+    header.uint32(integers.from_integer(length), little)
+    header.uint32(integers.from_integer(count | (words << 16)), little)
+  } else {
+    header.uint32(integers.from_integer(length | (count << 22) | (words << 27)), little)
+  }
+  for scope in epilogues {
+    val index = if scope.branch_words == 3 { extended } else { normal }
+    header.uint32(integers.from_integer((scope.start - start) | (index << 22)), little)
+  }
+  header.bytes(codes)
+  header.finish()
+}
+
+internal fun ranges(frame: Boundaries, words: UInt64, epilogues: List[Epilogue]) -> List[object.UnwindRange]
+  can panic
+{
+  var result: List[object.UnwindRange] = []
+  var start: UInt64 = 0
+  var first: UInt64 = 0
+  while start < words
+    decreases words - start
+  {
+    var limit = if words - start > maximum_words { start + maximum_words } else { words }
+    var stop = first
+    while stop < epilogues.length() && epilogues[stop].start < limit
+      decreases epilogues.length() - stop
+    {
+      val scope = epilogues[stop]
+      if scope.start + frame.exit.length() + scope.branch_words > limit || stop - first == 0xFFFF {
+        limit = scope.start
+        break
+      }
+      stop += 1
+    }
+    if limit <= start { panic("the ARM64 epilogue exceeds its unwind range") }
+    val bytes = encode(length: limit - start, start, frame.codes, epilogues[first..stop])
+    result.push(object.UnwindRange(start: start * 4, end: limit * 4, info: object.UnwindInfo.Record(move bytes)))
+    start = limit
+    first = stop
+  }
+  move result
+}

@@ -2,8 +2,11 @@ import backend.image.pe_unwind
 import backend.image.strings
 import backend.linker
 import backend.linker.layout
+import backend.linker.relocation
+import backend.object
 import standard.binary
 import standard.numbers.integers
+import support.platform
 import support.rounding
 
 val little: binary.ByteOrder = binary.ByteOrder.LittleEndian
@@ -30,6 +33,12 @@ internal fun advance(rva: UInt64, length: UInt64) -> Result[UInt64, linker.LinkE
   ensures result is Ok(end) ==> end == rva + length && end <= address_limit
 {
   if rva > address_limit || length > address_limit - rva { Err(linker.LinkError.TooLarge) } else { Ok(rva + length) }
+}
+
+internal fun next_section(rva: UInt64, length: UInt64) -> Result[UInt64, linker.LinkError]
+  can panic
+{
+  Ok(rounding.round_up(advance(rva, length)?, page))
 }
 
 type Section(name: String, flags: UInt32, rva: UInt64, length: UInt64, offset: UInt64, file_length: UInt64)
@@ -66,7 +75,7 @@ type Directory(rva: UInt64, length: UInt64)
 val absent: Directory = Directory(rva: 0, length: 0)
 
 fun encode_header(
-  sections: List[Section], entry: UInt64, image_length: UInt64,
+  architecture: platform.Architecture, sections: List[Section], entry: UInt64, image_length: UInt64,
   imports: Directory, addresses: Directory, exceptions: Directory, relocations: Directory,
 ) -> List[UInt8]
   can panic
@@ -76,7 +85,7 @@ fun encode_header(
   header.bytes(List.filled(0, count: 58))
   header.uint32(64, little)
   header.bytes([0x50, 0x45, 0, 0])
-  header.uint16(0x8664, little)
+  header.uint16(integers.from_integer(object.coff_machine(architecture)), little)
   header.uint16(integers.from_integer(sections.length()), little)
   strings.append_uint32s(ref header, [0, 0, 0])
   header.uint16(240, little)
@@ -208,7 +217,7 @@ fun append_relative(code: ref binary.Encoder, rva: UInt64, target: UInt64) -> Re
   Ok(Unit)
 }
 
-fun encode_start(rva: UInt64, slots: List[linker.ImportSlot], thunks: List[UInt64], entry: UInt64) -> Result[List[UInt8], linker.LinkError]
+fun encode_x86_64_start(rva: UInt64, slots: List[linker.ImportSlot], thunks: List[UInt64], entry: UInt64) -> Result[List[UInt8], linker.LinkError]
   can panic
 {
   var code = binary.Encoder.new()
@@ -227,21 +236,66 @@ fun encode_start(rva: UInt64, slots: List[linker.ImportSlot], thunks: List[UInt6
   Ok(code.finish())
 }
 
+type Arm64Address = Import | Slot | Entry
+
+fun append_address(
+  code: ref binary.Encoder, rva: UInt64, target: UInt64, kind: Arm64Address,
+) -> Result[Unit, linker.LinkError]
+  can panic
+{
+  val pc = advance(rva, code.length())?
+  val (page_instruction, low_instruction, scale): (UInt64, UInt64, UInt8) = match kind {
+    Import => (0x9000_0010, 0xF940_0210, 3)
+    Slot => (0x9000_0011, 0x9100_0231, 0)
+    Entry => (0x9000_0010, 0x9100_0210, 0)
+  }
+  val high = relocation.encode_field(object.Field.Arm64PageHigh21, page_instruction, pc, target, addend: 0)
+    .map_error(fun(_) { linker.LinkError.TooLarge })?
+  val low = relocation.encode_field(object.Field.Arm64PageLow12(scale), low_instruction, pc, target, addend: 0)
+    .expect("the PE import address table is aligned")
+  code.uint32(strings.narrow(high), little)
+  code.uint32(strings.narrow(low), little)
+  Ok(Unit)
+}
+
+fun encode_arm64_start(
+  rva: UInt64, slots: List[linker.ImportSlot], thunks: List[UInt64], entry: UInt64,
+) -> Result[List[UInt8], linker.LinkError]
+  can panic
+{
+  var code = binary.Encoder.new()
+  for (index, slot) in slots.enumerate() {
+    append_address(ref code, rva, target: thunks[index], kind: Arm64Address.Import)?
+    if slot.offset != 0 {
+      val addend = strings.narrow(slot.offset.to_unsigned_bits() & 0xFFFF_FFFF)
+      code.uint32(0x5280_0011 | ((addend & 0xFFFF) << 5), little)
+      code.uint32(0x72A0_0011 | ((addend >> 16) << 5), little)
+      code.uint32(0x8B31_C210, little)
+    }
+    append_address(ref code, rva, target: slot.address - image_base, kind: Arm64Address.Slot)?
+    code.uint32(0xF900_0230, little)
+  }
+  append_address(ref code, rva, target: entry, kind: Arm64Address.Entry)?
+  code.uint32(0xD61F_0200, little)
+  val _ = advance(rva, code.length())?
+  Ok(code.finish())
+}
+
 fun append_section(
   file: ref List[UInt8], sections: ref List[Section], rva: UInt64, name: move String, flags: UInt32, bytes: move List[UInt8],
 ) -> Result[UInt64, linker.LinkError]
   can panic
 {
   val length = bytes.length()
-  val file_length = rounding.round_up(length, page)
-  val end = advance(rva, file_length)?
+  val end = next_section(rva, length)?
+  val file_length = end - rva
   sections.push(Section(move name, flags, rva, length, offset: file.length(), file_length))
   file.append(move bytes)
   strings.pad_to_multiple(ref file, page)
   Ok(end)
 }
 
-public fun render(linked: move linker.Linked) -> Result[List[UInt8], linker.LinkError]
+public fun render(architecture: platform.Architecture, linked: move linker.Linked) -> Result[List[UInt8], linker.LinkError]
   can panic
 {
   var (file, segments, imports: slots, pointers, functions, entry, ..) = move linked
@@ -250,7 +304,7 @@ public fun render(linked: move linker.Linked) -> Result[List[UInt8], linker.Link
   for segment in segments {
     if segment.sections.is_empty() || segment.memory_length == 0 { continue }
     val section = Section.from_segment(segment)
-    end = rounding.round_up(advance(section.rva, section.length)?, page)
+    end = next_section(section.rva, section.length)?
     sections.push(move section)
   }
   strings.pad_to_multiple(ref file, page)
@@ -262,14 +316,20 @@ public fun render(linked: move linker.Linked) -> Result[List[UInt8], linker.Link
     imports = descriptors
     addresses = table
     start = append_section(ref file, ref sections, rva: end, name: ".idata", flags: read_only_data, move bytes)?
-    val code = encode_start(start, slots, thunks, entry: entry - image_base)?
+    val code = match architecture {
+      X8664 => encode_x86_64_start(start, slots, thunks, entry: entry - image_base)?
+      Arm64 => encode_arm64_start(start, slots, thunks, entry: entry - image_base)?
+    }
     end = append_section(ref file, ref sections, rva: start, name: ".start", flags: executable_code, bytes: move code)?
   }
   var exceptions = absent
-  val (records, length) = pe_unwind.encode(functions, image_base, rva: end)?
-  if length > 0 {
-    exceptions = Directory(rva: end, length)
-    end = append_section(ref file, ref sections, rva: end, name: ".pdata", flags: read_only_data, bytes: move records)?
+  val (table, records) = pe_unwind.encode(architecture, functions, image_base, rva: end)?
+  if !table.is_empty() {
+    exceptions = Directory(rva: end, length: table.length())
+    end = append_section(ref file, ref sections, rva: end, name: ".pdata", flags: read_only_data, bytes: move table)?
+  }
+  if !records.is_empty() {
+    end = append_section(ref file, ref sections, rva: end, name: ".xdata", flags: read_only_data, bytes: move records)?
   }
   var relocations = absent
   if !pointers.is_empty() {
@@ -277,7 +337,7 @@ public fun render(linked: move linker.Linked) -> Result[List[UInt8], linker.Link
     relocations = Directory(rva: end, length: blocks.length())
     end = append_section(ref file, ref sections, rva: end, name: ".reloc", flags: 0x4200_0040, bytes: move blocks)?
   }
-  val header = encode_header(sections, entry: start, image_length: end, imports, addresses, exceptions, relocations)
+  val header = encode_header(architecture, sections, entry: start, image_length: end, imports, addresses, exceptions, relocations)
   strings.write_at(ref file, offset: 0, bytes: header)
   Ok(move file)
 }
