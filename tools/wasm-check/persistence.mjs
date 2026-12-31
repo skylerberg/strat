@@ -7,17 +7,19 @@ public fun database_edits() -> Bool can browser.IndexedDB, panic {
     browser.RecordEdit.Put(key: "b", value: []),
   ]
   browser.commit_records(database, edits).expect("initial edits")
-  if browser.read_records(database, ["a"], limit: 1) != Err(browser.Error.TooLarge) { return false }
-  if browser.record_keys(database, after: None, limit: 1) != Ok(["a"]) { return false }
-  if browser.record_keys(database, after: Some("a"), limit: 2) != Ok(["b"]) { return false }
+  if browser.read_records(database, ["a"], max_bytes: 1) != Err(browser.Error.TooLarge) { return false }
+  if browser.record_keys(database, after: None, max_keys: 1) != Ok(["a"]) { return false }
+  if browser.record_keys(database, after: Some("a"), max_keys: 2) != Ok(["b"]) { return false }
   val duplicate = [browser.RecordEdit.Remove("b"), browser.RecordEdit.Insert(key: "a", value: [2])]
   if !(browser.commit_records(database, duplicate) is Err(Conflict)) { return false }
   val stale = [browser.RecordEdit.Put(key: "a", value: [3]), browser.RecordEdit.Expect(key: "b", value: None)]
   if !(browser.commit_records(database, stale) is Err(Conflict)) { return false }
-  val result = browser.read_records(database, ["b", "missing", "a"], limit: 2)
+  if browser.read_records(database, ["a", "a"], max_bytes: 3) != Err(browser.Error.TooLarge) { return false }
+  if browser.read_records(database, ["b", "missing"], max_bytes: 0) != Ok([Some([]), None]) { return false }
+  val result = browser.read_records(database, ["b", "missing", "a"], max_bytes: 2)
   if result != Ok([Some([]), None, Some([0, 255])]) { return false }
   browser.close_database(database).is_ok() && browser.close_database(database).is_ok() &&
-    browser.read_records(database, ["a"], limit: 2) is Err(Closed)
+    browser.read_records(database, ["a"], max_bytes: 2) is Err(Closed)
 }
 
 public fun claim() -> Bool can browser.IndexedDB, panic {
@@ -36,7 +38,7 @@ public fun quota_rollback() -> Bool can browser.IndexedDB, panic {
   val database = browser.open_database("notes").expect("open quota database")
   val edits = [browser.RecordEdit.Remove("b"), browser.RecordEdit.Put(key: "quota", value: [9])]
   val result = browser.commit_records(database, edits)
-  val records = browser.read_records(database, ["b", "quota"], limit: 2)
+  val records = browser.read_records(database, ["b", "quota"], max_bytes: 2)
   browser.close_database(database).expect("close quota database")
   result is Err(QuotaExceeded) && records == Ok([Some([]), None])
 }
@@ -44,7 +46,7 @@ public fun quota_rollback() -> Bool can browser.IndexedDB, panic {
 public fun cancel_edit() -> Bool can browser.IndexedDB, tasks.Run, panic {
   val database = browser.open_database("notes").expect("open cancellation database")
   val cancelled = interrupt_edit(database)
-  val records = browser.read_records(database, ["interrupted"], limit: 1)
+  val records = browser.read_records(database, ["interrupted"], max_bytes: 1)
   browser.close_database(database).expect("close cancellation database")
   cancelled && records == Ok([None])
 }

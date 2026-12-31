@@ -79,7 +79,7 @@ public fun choose_documents() -> Bool can browser.FileHandles, browser.seek_file
   val database = browser.open_database("handles").expect("open handles")
   browser.store_handle(database, key: "workspace", handle: root.handle).expect("persist directory")
   browser.commit_records(database, [browser.RecordEdit.Put(key: "workspace", value: [42])]).expect("write record")
-  val listed = browser.record_keys(database, after: None, limit: 8) == Ok(["workspace"])
+  val listed = browser.record_keys(database, after: None, max_keys: 8) == Ok(["workspace"])
   browser.close_database(database).expect("close handles")
   browser.release_handle(child.handle).expect("release file")
   browser.release_handle(root.handle).expect("release directory")
