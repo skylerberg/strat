@@ -55,6 +55,12 @@ public fun flag(x: Bool) -> Bool can system.foreign_io { sample_flag(x) }
 public fun narrow() -> Bool can system.foreign_io { small(-128, 255, -32768, 65535) == -1 }
 
 public fun identity(x: UInt32) -> UInt32 { x }
+public type Outcome = Denied | Unavailable
+public opaque type Secret = First | Second
+public fun unit_outcome() -> Result[Option[Unit], Unit] { Ok(Some(Unit)) }
+public fun outcome() -> Result[Option[UInt64], Outcome] { Ok(Some(7)) }
+public fun hidden_choice() -> Option[Secret] { Some(Secret.First) }
+public fun option_parameter(input: Option[UInt32]) {}
 public fun negative(x: Int8) -> Bool { x == -1 }
 public fun wide(x: UInt64) -> UInt64 { x }
 public fun echo(text: String) -> String { copy(text) }
@@ -351,7 +357,7 @@ try {
   const invalidFloat = await scalarLoader.instantiate(scalars, { application: { ...callbacks, sample_float: () => null } })
   assert.throws(() => invalidFloat.round_single(1), TypeError)
   assert.throws(() => invalidFloat.double(1), /Failed Strat instance/)
-  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic'])
+  select(['identity', 'negative', 'wide', 'echo', 'invert', 'fail', 'print', 'now', 'monotonic', 'random_word', 'zone', 'browser', 'single', 'double', 'choose', 'before_panic', 'outcome', 'unit_outcome'])
   const module = compile('--release')
   assert.equal(WebAssembly.Module.customSections(module, 'name').length, 0)
   assert(WebAssembly.Module.imports(module).every(entry => entry.module === 'strat_browser'))
@@ -422,6 +428,20 @@ try {
     const real: number = api.single(api.double(1.25))
     const bytes: Uint8Array = api.invert(new Uint8Array())
     const word: bigint = api.wide(3n)
+    const unit = api.unit_outcome()
+    if (unit.tag === 'err') {
+      const error: undefined = unit.error
+    } else if (unit.value.tag === 'some') {
+      const value: undefined = unit.value.value
+    }
+    const result = api.outcome()
+    if (result.tag === 'err') {
+      const reason: 'Denied' | 'Unavailable' = result.error.tag
+    } else if (result.value.tag === 'some') {
+      const data: bigint = result.value.value
+    } else {
+      const missing: 'none' = result.value.tag
+    }
   `)
   select(['identity', 'paint', 'pause', 'download', 'parallel', 'nested', 'rendezvous', 'blocked', 'crash', 'cancel_first'])
   execFileSync(compiler, [...build, '--release', '-o', file('async.wasm')])
@@ -494,6 +514,8 @@ test group "isolation" {
   assert.equal(run.status, 1, run.stdout + run.stderr)
   assert.match(run.stdout + run.stderr, /browser failure/)
   assert.match(run.stdout + run.stderr, /1 failed, 3 passed/)
+  refuse('hidden_choice', /unsupported result/)
+  refuse('option_parameter', /unsupported type/)
   refuse('mutable', /mutable parameter .value./)
   refuse('generic', /generic or capability parameters/)
   refuse('guarded', /requires.*preconditions/)
