@@ -1,0 +1,172 @@
+import backend.linker.relocation
+import backend.linker.resolution
+import backend.object
+import backend.symbol
+import standard.numbers.integers
+
+val instruction_bytes: UInt64 = 4
+val branch_reach: UInt64 = 0x800_0000
+val stub_length: UInt64 = 3 * instruction_bytes
+val page_reach: Int64 = 0x10_0000
+val page_bytes: UInt64 = 0x1000
+
+internal fun encode_branch(unlinked: UInt64, distance: Int64) -> Result[UInt64, relocation.Unencodable]
+  cost time O(1)
+  cost allocations == 0
+{
+  if !relocation.is_within(distance, integers.from_integer(branch_reach)) { return Err(relocation.Unencodable.OutOfReach) }
+  if distance % integers.from_integer(instruction_bytes) != 0 { return Err(relocation.Unencodable.Misaligned) }
+  Ok((unlinked & 0xFC00_0000) | ((distance.to_unsigned_bits() >> 2) & 0x03FF_FFFF))
+}
+
+internal fun encode_page(unlinked: UInt64, address: UInt64, destination: UInt64) -> Result[UInt64, relocation.Unencodable]
+  cost time O(1)
+  cost allocations == 0
+{
+  val source: Int64 = integers.from_integer(address / page_bytes)
+  val target: Int64 = integers.from_integer(destination / page_bytes)
+  val pages = target - source
+  if !relocation.is_within(pages, page_reach) { return Err(relocation.Unencodable.OutOfReach) }
+  val bits = pages.to_unsigned_bits()
+  Ok((unlinked & 0x9F00_001F) | ((bits & 0x3) << 29) | (((bits >> 2) & 0x7_FFFF) << 5))
+}
+
+internal fun encode_page_offset(
+  unlinked: UInt64, destination: UInt64, scale: UInt8,
+) -> Result[UInt64, relocation.Unencodable]
+  requires scale <= 4
+  cost time O(1)
+  cost allocations == 0
+{
+  val shift: UInt64 = integers.from_integer(scale)
+  val page_offset = destination % page_bytes
+  val scaled = page_offset >> shift
+  if (scaled << shift) != page_offset { return Err(relocation.Unencodable.Misaligned) }
+  Ok((unlinked & 0xFFC0_03FF) | (scaled << 10))
+}
+
+type JumpTarget = Function(addend: Int64) | Slot
+
+fun render_jump(
+  held: move symbol.Symbol, name: move String, destination: symbol.Symbol, target: JumpTarget,
+) -> object.Fragment
+  ensures result.bytes.length() == stub_length && result.alignment == instruction_bytes
+{
+  val (bytes, scale, addend): (List[UInt8], UInt8, Int64) = match target {
+    Slot => ([0x10, 0, 0, 0x90, 0x10, 2, 0x40, 0xF9, 0, 2, 0x1F, 0xD6], 3, 0)
+    Function(offset) => ([0x10, 0, 0, 0x90, 0x10, 2, 0, 0x91, 0, 2, 0x1F, 0xD6], 0, offset)
+  }
+  object.Fragment(
+    symbol: move held,
+    move name,
+    section: object.Section.Code([]),
+    alignment: instruction_bytes,
+    move bytes,
+    references: [
+      object.Reference(
+        offset: 0, field: object.Field.Arm64PageHigh21, access: object.Access.Direct,
+        target: symbol.Referent.Defined(destination), addend,
+      ),
+      object.Reference(
+        offset: instruction_bytes, field: object.Field.Arm64PageLow12(scale), access: object.Access.Direct,
+        target: symbol.Referent.Defined(destination), addend,
+      ),
+    ],
+    lines: None,
+  )
+}
+
+internal fun import_stub(held: symbol.Symbol, name: move String, slot: symbol.Symbol) -> object.Fragment {
+  render_jump(held, move name, slot, JumpTarget.Slot)
+}
+
+fun render_far_stub(callee: object.Fragment, region: UInt64, addend: Int64) -> object.Fragment {
+  val target = if addend == 0 {
+    callee.symbol
+  } else {
+    symbol.derive_symbol("branch target", callee.symbol, offset: addend.to_unsigned_bits())
+  }
+  render_jump(
+    symbol.derive_symbol("stub", target, offset: region), "${callee.name}@stub", callee.symbol, JumpTarget.Function(addend),
+  )
+}
+
+val branch_region: UInt64 = branch_reach - 0x40_0000
+
+fun reserve_stubs(length: UInt64, branches: UInt64) -> UInt64
+  can panic
+{
+  length + branches * stub_length
+}
+
+fun divide_code(lengths: List[UInt64]) -> List[UInt64]
+  can panic
+{
+  var ends: List[UInt64] = []
+  var region_length: UInt64 = 0
+  for (index, length) in lengths.enumerate() {
+    if region_length > 0 && region_length + length > branch_region {
+      ends.push(index)
+      region_length = 0
+    }
+    region_length += length
+  }
+  ends.push(lengths.length())
+  move ends
+}
+
+fun add_far_stubs(
+  graph: ref resolution.Graph, region: UInt64, members: List[UInt64], region_of: List[Option[UInt64]],
+) -> List[UInt64]
+  can panic
+{
+  var stubs: List[UInt64] = []
+  var stub_of: Map[(UInt64, Int64), UInt64] = [:]
+  for index in members {
+    for position in 0..graph.targets[index].length() {
+      if !(graph.fragments[index].references[position].field is Arm64Branch26) { continue }
+      val Fragment(callee) = copy(graph.targets[index][position]) else { continue }
+      if region_of[callee] == Some(region) { continue }
+      val addend = graph.fragments[index].references[position].addend
+      if addend % integers.from_integer(instruction_bytes) != 0 { continue }
+      val stub = match stub_of.get((callee, addend)) {
+        Some(existing) => existing
+        None => {
+          val jump = render_far_stub(graph.fragments[callee], region, addend)
+          val added = graph.add_stub(move jump, destination: callee)
+          stub_of.insert((callee, addend), added)
+          stubs.push(added)
+          added
+        }
+      }
+      graph.fragments[index].references[position].addend = 0
+      graph.targets[index][position] = resolution.Target.Fragment(stub)
+    }
+  }
+  move stubs
+}
+
+internal fun order_code(graph: ref resolution.Graph, code: List[UInt64]) -> List[UInt64]
+  can panic
+{
+  val lengths = code.map(fun(index) {
+    val fragment = graph.fragments[index]
+    val branches = fragment.references.count_where(fun(reference) { reference.field is Arm64Branch26 })
+    reserve_stubs(fragment.bytes.length() + fragment.alignment, branches)
+  })
+  val ends = divide_code(lengths)
+  var region_of: List[Option[UInt64]] = List.filled(None, count: graph.fragments.length())
+  var start: UInt64 = 0
+  for (region, end) in ends.enumerate() {
+    for index in code[start..end] { region_of[index] = Some(region) }
+    start = end
+  }
+  var ordered: List[UInt64] = List.with_capacity(code.length())
+  start = 0
+  for (region, end) in ends.enumerate() {
+    ordered.append_items(code[start..end])
+    ordered.append(add_far_stubs(ref graph, region, code[start..end], region_of))
+    start = end
+  }
+  move ordered
+}

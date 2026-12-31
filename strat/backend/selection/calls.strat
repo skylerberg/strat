@@ -13,13 +13,30 @@ public type ValueRegisters(
   general: List[registers.PhysicalRegister], floating_point: List[registers.PhysicalRegister],
 )
 
-public type Packing = WordSlots | NaturalSlots | WindowsX64 | WindowsArm64Variadic
+public type RegisterOrder = ByClass | ByPosition
+
+public type StackSlots(minimum_width: scalar.Width, minimum_alignment: scalar.Width)
+
+public val word_slots: StackSlots = StackSlots(minimum_width: scalar.Width.Bits64, minimum_alignment: scalar.Width.Bits64)
+
+public val natural_slots: StackSlots = StackSlots(minimum_width: scalar.Width.Bits8, minimum_alignment: scalar.Width.Bits8)
 
 public type VariadicRule =
   | LikeFixed
-  | OnStack
+  | OnStack(slots: StackSlots)
+  | FloatsInGeneral
   | DuplicateFloats
-  | CountsVectors(register: registers.PhysicalRegister)
+  | CountVectors(register: registers.PhysicalRegister)
+
+public type ArgumentRules(order: RegisterOrder, slots: StackSlots, home_bytes: UInt64, variadic: VariadicRule)
+  invariant home_bytes <= frame_size.greatest_stack_bytes
+  invariant variadic is DuplicateFloats ==> order is ByPosition
+
+public val native_arguments: ArgumentRules = ArgumentRules(
+  order: RegisterOrder.ByClass, slots: word_slots, home_bytes: 0, variadic: VariadicRule.LikeFixed,
+)
+
+public type IntegerExtension = AsPassed | ZeroExtend
 
 public type Convention(
   arguments: ValueRegisters,
@@ -27,12 +44,11 @@ public type Convention(
   indirect_result: Option[registers.PhysicalRegister],
   preserved: UInt64,
   clobbered: UInt64,
-  packing: Packing,
-  variadic: VariadicRule,
-  extends_received_integers: Bool,
+  rules: ArgumentRules,
+  extension: IntegerExtension,
 )
 
-public type Conventions(native: Convention, cold: Convention, foreign: Convention, variadic: Convention)
+public type Conventions(native: Convention, cold: Convention, foreign: Convention)
 
 public fun Conventions.of(self, described: signature.Signature) -> view Convention
   views self
@@ -41,22 +57,26 @@ public fun Conventions.of(self, described: signature.Signature) -> view Conventi
   match described.convention() {
     Native => self.native
     Cold => self.cold
-    Foreign => self.foreign
-    Variadic(_) => self.variadic
+    Foreign | Variadic(_) => self.foreign
   }
 }
 
 public type Location =
   | InRegister(register: registers.PhysicalRegister)
-  | OnStack(offset: UInt64)
-  invariant self is OnStack(offset) ==> offset <= frame_size.greatest_stack_bytes
+  | Unextended(register: registers.PhysicalRegister, width: scalar.Width)
+  | FloatBits(register: registers.PhysicalRegister, precision: meaning.Precision)
+  | DuplicatedFloat(register: registers.PhysicalRegister, duplicate: registers.PhysicalRegister, precision: meaning.Precision)
+  | OnStack(offset: UInt64, stored: scalar.Scalar)
+  invariant self is OnStack(offset, ..) ==> offset <= frame_size.greatest_stack_bytes
 
 public type Place(type: scalar.Scalar, location: Location)
 
-public type Assignment(places: List[Place], stack_bytes: UInt64)
+type VectorCount(register: registers.PhysicalRegister, count: UInt64)
+
+public type Assignment(places: List[Place], stack_bytes: UInt64, vector_count: Option[VectorCount])
   invariant stack_bytes <= frame_size.greatest_stack_bytes
 
-public type Layout(arguments: Assignment, results: Assignment)
+public type Layout(arguments: Assignment, results: Assignment, clobbered: UInt64)
 
 public fun class_of(type: scalar.Scalar) -> registers.RegisterClass
   ensures result == (match type {
@@ -72,81 +92,91 @@ public fun class_of(type: scalar.Scalar) -> registers.RegisterClass
   }
 }
 
-public fun Packing.home_bytes(self) -> UInt64
-  ensures result <= frame_size.greatest_stack_bytes
-  cost allocations == 0
-{
-  if self is WindowsX64 { 32 } else { 0 }
+fun register_location(register: registers.PhysicalRegister, type: scalar.Scalar, extension: IntegerExtension) -> Location {
+  if extension is ZeroExtend && type is Integer(width) && !(width is Bits64) {
+    Location.Unextended(register, width)
+  } else {
+    Location.InRegister(register)
+  }
+}
+
+fun ValueRegisters.assign(
+  self, position: UInt64, type: scalar.Scalar, variadic: VariadicRule, extension: IntegerExtension,
+) -> Option[Location] {
+  if type is Float32 | Float64 {
+    val precision = if type is Float32 { meaning.Precision.Single } else { meaning.Precision.Double }
+    match variadic {
+      FloatsInGeneral => return Some(Location.FloatBits(register: self.general.get(position)?, precision))
+      DuplicateFloats => return Some(Location.DuplicatedFloat(
+        register: self.floating_point.get(position)?, duplicate: self.general.get(position)?, precision,
+      ))
+      LikeFixed | OnStack(_) | CountVectors(_) => {}
+    }
+  }
+  Some(register_location(self.of(class_of(type)).get(position)?, type, extension))
+}
+
+fun StackSlots.store_type(self, type: scalar.Scalar) -> scalar.Scalar {
+  if type is Integer(width) && width.bytes() < self.minimum_width.bytes() {
+    scalar.Scalar.Integer(self.minimum_width)
+  } else {
+    type
+  }
 }
 
 fun assign(
-  types: List[scalar.Scalar],
-  available: ValueRegisters,
-  packing: Packing,
-  indirect_result: Option[registers.PhysicalRegister],
-  first_on_stack: Option[UInt64],
+  types: List[scalar.Scalar], available: ValueRegisters, rules: ArgumentRules, extension: IntegerExtension,
+  indirect_result: Option[registers.PhysicalRegister], variadic_from: Option[UInt64],
 ) -> Result[Assignment, frame_size.FrameTooLarge]
   ensures result is Ok(assignment) ==> assignment.places.length() == types.length()
 {
+  val variadic = if variadic_from is Some(_) { rules.variadic } else { VariadicRule.LikeFixed }
   var places: List[Place] = List.with_capacity(types.length())
   var general_count: UInt64 = 0
   var float_count: UInt64 = 0
-  var stack_bytes = packing.home_bytes()
+  var stack_bytes = rules.home_bytes
   for (index, type) in types.enumerate()
     invariant places.length() == visited.length() && stack_bytes <= frame_size.greatest_stack_bytes
     invariant general_count <= visited.length() && float_count <= visited.length()
   {
-    val is_forced_to_stack = first_on_stack is Some(first) && index >= first
-    val register: Option[registers.PhysicalRegister] = if index == 0 && indirect_result is Some(_) {
-      indirect_result
-    } else if is_forced_to_stack {
-      None
-    } else if packing is WindowsX64 {
-      copy(available.of(class_of(type)).get(index))
-    } else {
-      match (if packing is WindowsArm64Variadic { registers.RegisterClass.General } else { class_of(type) }) {
-        General => {
-          general_count += 1
-          copy(available.general.get(general_count - 1))
-        }
-        FloatingPoint => {
-          float_count += 1
-          copy(available.floating_point.get(float_count - 1))
-        }
-      }
-    }
-    if register is Some(assigned) {
-      places.push(Place(type, location: Location.InRegister(assigned)))
+    if index == 0 && indirect_result is Some(register) {
+      places.push(Place(type, location: Location.InRegister(register)))
       continue
     }
-    val natural_bytes = type.bytes()
-    val slot_bytes = if !(packing is NaturalSlots) || is_forced_to_stack {
-      ordering.max(scalar.Width.Bits64.bytes(), natural_bytes)
+    val slots = if variadic is OnStack(slots) && variadic_from is Some(first) && index >= first {
+      slots
     } else {
-      natural_bytes
+      val floating = class_of(type) is FloatingPoint && !(variadic is FloatsInGeneral && type is Float32 | Float64)
+      val position = if rules.order is ByPosition { index } else if floating { float_count } else { general_count }
+      if available.assign(position, type, variadic, extension) is Some(location) {
+        if floating { float_count += 1 } else { general_count += 1 }
+        places.push(Place(type, move location))
+        continue
+      }
+      rules.slots
     }
-    val offset = stack_bytes + rounding.find_padding(stack_bytes, alignment: slot_bytes)
-    val end = offset + slot_bytes
-    frame_size.require_fitting_frame(end)?
-    stack_bytes = end
-    places.push(Place(type, location: Location.OnStack(offset)))
+    val alignment = ordering.max(slots.minimum_alignment.bytes(), type.bytes())
+    val width = ordering.max(slots.minimum_width.bytes(), type.bytes())
+    val offset = stack_bytes + rounding.find_padding(stack_bytes, alignment)
+    stack_bytes = offset + width
+    frame_size.require_fitting_frame(stack_bytes)?
+    places.push(Place(type, location: Location.OnStack(offset, stored: slots.store_type(type))))
   }
-  Ok(Assignment(move places, stack_bytes))
+  val vector_count = match variadic {
+    CountVectors(register) => Some(VectorCount(register, count: float_count))
+    _ => None
+  }
+  Ok(Assignment(move places, stack_bytes, vector_count))
 }
 
 public fun Convention.lay_out(self, described: signature.Signature) -> Result[Layout, frame_size.FrameTooLarge]
   ensures result is Ok(layout) ==> passes_values_of(layout, described)
 {
-  val first_on_stack = match described.convention(), self.variadic {
-    Variadic(fixed_count), OnStack => Some(fixed_count)
-    _, _ => None
-  }
+  val variadic_from = if described.convention() is Variadic(fixed_count) { Some(fixed_count) } else { None }
   val indirect_result = if described.has_indirect_result() { self.indirect_result } else { None }
-  val arguments = assign(described.parameters(), self.arguments, self.packing, indirect_result, first_on_stack)?
-  val results = assign(
-    described.results(), self.results, Packing.WordSlots, indirect_result: None, first_on_stack: None,
-  )?
-  Ok(Layout(move arguments, move results))
+  val arguments = assign(described.parameters(), self.arguments, self.rules, self.extension, indirect_result, variadic_from)?
+  val results = assign(described.results(), self.results, native_arguments, self.extension, indirect_result: None, variadic_from: None)?
+  Ok(Layout(move arguments, move results, clobbered: self.clobbered))
 }
 
 public transparent proof fun passes_values_of(layout: Layout, described: signature.Signature) -> Bool {
@@ -167,7 +197,7 @@ public fun ValueRegisters.of(self, class: registers.RegisterClass) -> view List[
   }
 }
 
-fun assign_first(type: scalar.Scalar, count: UInt64, available: ValueRegisters) -> Assignment
+fun assign_first(type: scalar.Scalar, count: UInt64, available: ValueRegisters, extension: IntegerExtension) -> Assignment
   requires count <= available.of(class_of(type)).length()
   ensures result.places.length() == count && result.stack_bytes == 0
 {
@@ -176,9 +206,9 @@ fun assign_first(type: scalar.Scalar, count: UInt64, available: ValueRegisters) 
   for index in 0..count
     invariant places.length() == index
   {
-    places.push(Place(type, location: Location.InRegister(candidates[index])))
+    places.push(Place(type, location: register_location(candidates[index], type, extension)))
   }
-  Assignment(move places, stack_bytes: 0)
+  Assignment(move places, stack_bytes: 0, vector_count: None)
 }
 
 public fun Convention.lay_out_in_registers(
@@ -187,11 +217,12 @@ public fun Convention.lay_out_in_registers(
   requires argument_count <= self.arguments.of(class_of(type)).length()
   requires result_count <= self.results.of(class_of(type)).length()
   ensures result.arguments.places.length() == argument_count && result.results.places.length() == result_count
-  ensures result.stack_bytes() == self.packing.home_bytes()
+  ensures result.stack_bytes() == self.rules.home_bytes
 {
   Layout(
-    arguments: assign_first(type, count: argument_count, self.arguments) with (stack_bytes: self.packing.home_bytes()),
-    results: assign_first(type, count: result_count, self.results),
+    arguments: assign_first(type, count: argument_count, self.arguments, self.extension) with (stack_bytes: self.rules.home_bytes),
+    results: assign_first(type, count: result_count, self.results, self.extension),
+    clobbered: self.clobbered,
   )
 }
 
@@ -271,15 +302,19 @@ public fun Convention.can_jump_to(
   callee_layout.fits_in_area_of(layout)
     && (self.preserved & callee.clobbered) == 0
     && (restored & callee_layout.arguments.registers()) == 0
-    && (self.extends_received_integers || !callee.extends_received_integers)
+    && (self.extension is ZeroExtend || callee.extension is AsPassed)
 }
 
 public fun Assignment.registers(self) -> UInt64
   cost allocations == 0
 {
-  var mask: UInt64 = 0
+  var mask: UInt64 = if self.vector_count is Some((register, ..)) { registers.mask_of(register) } else { 0 }
   for place in self.places {
-    if place.location is InRegister(register) { mask = mask | registers.mask_of(register) }
+    match place.location {
+      InRegister(register) | FloatBits(register, ..) | Unextended(register, ..) => mask = mask | registers.mask_of(register)
+      DuplicatedFloat(register, duplicate, ..) => mask = mask | registers.mask_of(register) | registers.mask_of(duplicate)
+      OnStack(..) => {}
+    }
   }
   mask
 }
@@ -325,21 +360,8 @@ public type Move =
 
 public type Transfer(moves: List[Move], operands: List[registers.FixedOperand])
 
-fun slot_type(type: scalar.Scalar, packing: Packing) -> scalar.Scalar
-  cost allocations == 0
-{
-  match type, packing {
-    Integer(_), WordSlots | WindowsX64 | WindowsArm64Variadic => scalar.Scalar.Integer(scalar.Width.Bits64)
-    _, _ => type
-  }
-}
-
 fun pass(
-  values: List[PassedValue],
-  assignment: Assignment,
-  packing: Packing,
-  duplicates: List[registers.PhysicalRegister],
-  area: Area,
+  values: List[PassedValue], assignment: Assignment, area: Area,
   add_register: (fun(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
 ) -> Transfer
   requires values.length() == assignment.places.length()
@@ -347,46 +369,45 @@ fun pass(
   var moves: List[Move] = []
   var operands: List[registers.FixedOperand] = []
   var passed: Set[registers.VirtualRegister] = []
-  for index in 0..values.length() {
-    val (value, place) = (values[index], assignment.places[index])
+  for (value, place) in values.zip(assignment.places) {
     match place.location {
-      OnStack(offset) => moves.push(Move.Store(type: slot_type(place.type, packing), value, area, offset))
-      InRegister(physical) => {
-        val register = match value {
-          Held(register) if passed.insert_new(register) => register
-          Held(register) => {
+      OnStack(offset, stored) => moves.push(Move.Store(type: stored, value, area, offset))
+      InRegister(register) | Unextended(register, ..) | FloatBits(register, ..) | DuplicatedFloat(register, ..) => {
+        val source = match value {
+          Held(source) if place.location is FloatBits(..) || passed.insert_new(source) => source
+          Held(source) => {
             val class = class_of(place.type)
-            val duplicate = add_register(class)
-            moves.push(Move.Copy(class, source: register, target: duplicate))
-            duplicate
+            val target = add_register(class)
+            moves.push(Move.Copy(class, source, target))
+            target
           }
           IntegerZero => {
-            val zero = add_register(registers.RegisterClass.General)
-            moves.push(Move.LoadInteger(bits: 0, target: zero))
-            zero
+            val target = add_register(registers.RegisterClass.General)
+            moves.push(Move.LoadInteger(bits: 0, target))
+            target
           }
         }
-        val integer_only = packing is WindowsArm64Variadic && place.type is Float32 | Float64
-        if !integer_only {
-          operands.push(registers.FixedOperand(operand: registers.Operand.Input(register), register: physical))
+        if !(place.location is FloatBits(..)) {
+          operands.push(registers.FixedOperand(operand: registers.Operand.Input(source), register))
         }
-        if (index < duplicates.length() || integer_only) && place.type is Float32 | Float64 {
+        if place.location is FloatBits(register: carrier, precision) | DuplicatedFloat(duplicate: carrier, precision, ..) {
           val bits = add_register(registers.RegisterClass.General)
-          val precision = if place.type is Float32 { meaning.Precision.Single } else { meaning.Precision.Double }
-          moves.push(Move.FloatToBits(precision, source: register, target: bits))
-          operands.push(registers.FixedOperand(operand: registers.Operand.Input(bits), register: if index < duplicates.length() { duplicates[index] } else { physical }))
+          moves.push(Move.FloatToBits(precision, source, target: bits))
+          operands.push(registers.FixedOperand(operand: registers.Operand.Input(bits), register: carrier))
         }
       }
     }
+  }
+  if assignment.vector_count is Some((register, count)) {
+    val target = add_register(registers.RegisterClass.General)
+    moves.push(Move.LoadInteger(bits: count, target))
+    operands.push(registers.FixedOperand(operand: registers.Operand.Input(target), register))
   }
   Transfer(move moves, move operands)
 }
 
 fun receive(
-  targets: List[Option[registers.VirtualRegister]],
-  assignment: Assignment,
-  area: Area,
-  extends_integers: Bool, packing: Packing,
+  targets: List[Option[registers.VirtualRegister]], assignment: Assignment, area: Area,
   add_register: (fun(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
 ) -> Transfer
   requires targets.length() == assignment.places.length()
@@ -395,26 +416,24 @@ fun receive(
   var operands: List[registers.FixedOperand] = []
   for (demanded, place) in targets.zip(assignment.places) {
     val Some(target) = demanded else { continue }
-    match place.location {
-      OnStack(offset) => moves.push(Move.Load(type: place.type, area, offset, target))
-      InRegister(physical) => {
-        val received = match place.type {
-          Float32 | Float64 if packing is WindowsArm64Variadic => {
-            val bits = add_register(registers.RegisterClass.General)
-            val precision = if place.type is Float32 { meaning.Precision.Single } else { meaning.Precision.Double }
-            moves.push(Move.BitsToFloat(precision, source: bits, target))
-            bits
-          }
-          Integer(width) if extends_integers && width != scalar.Width.Bits64 => {
-            val unextended = add_register(registers.RegisterClass.General)
-            moves.push(Move.ZeroExtend(width, source: unextended, target))
-            unextended
-          }
-          _ => target
-        }
-        operands.push(registers.FixedOperand(operand: registers.Operand.Output(received), register: physical))
+    val (register, received) = match place.location {
+      OnStack(offset, ..) => {
+        moves.push(Move.Load(type: place.type, area, offset, target))
+        continue
+      }
+      InRegister(register) | DuplicatedFloat(register, ..) => (register, target)
+      FloatBits(register, precision) => {
+        val source = add_register(registers.RegisterClass.General)
+        moves.push(Move.BitsToFloat(precision, source, target))
+        (register, source)
+      }
+      Unextended(register, width) => {
+        val source = add_register(registers.RegisterClass.General)
+        moves.push(Move.ZeroExtend(width, source, target))
+        (register, source)
       }
     }
+    operands.push(registers.FixedOperand(operand: registers.Operand.Output(received), register))
   }
   Transfer(move moves, move operands)
 }
@@ -427,7 +446,7 @@ public type TailCallTarget =
   | Symbol(symbol: symbol.Referent)
   | Indirect
 
-fun Convention.find_clobbered(self, callee: Callee, callee_clobbers: Map[symbol.Symbol, UInt64]) -> UInt64
+fun Layout.find_clobbered(self, callee: Callee, callee_clobbers: Map[symbol.Symbol, UInt64]) -> UInt64
   cost allocations == 0
 {
   if callee is Known(Defined(function)) && callee_clobbers.get(function) is Some(mask) {
@@ -437,79 +456,60 @@ fun Convention.find_clobbered(self, callee: Callee, callee_clobbers: Map[symbol.
   }
 }
 
-fun Convention.duplicate_registers(self) -> view List[registers.PhysicalRegister]
-  views self
-  cost allocations == 0
-{
-  if self.variadic is DuplicateFloats { self.arguments.general } else { [] }
-}
-
 public type Call(before: List[Move], operands: List[registers.FixedOperand], clobbers: UInt64, after: List[Move])
 
-public fun Convention.call(
+public fun Layout.call(
   self,
   callee: Callee,
-  layout: Layout,
   arguments: List[PassedValue],
   results: List[Option[registers.VirtualRegister]],
   callee_clobbers: Map[symbol.Symbol, UInt64],
   add_register: (fun(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
 ) -> Call
-  requires arguments.length() == layout.arguments.places.length() && results.length() == layout.results.places.length()
+  requires arguments.length() == self.arguments.places.length() && results.length() == self.results.places.length()
 {
-  var (moves: before, operands) = pass(arguments, layout.arguments, self.packing, self.duplicate_registers(), Area.Outgoing, add_register)
-  if self.variadic is CountsVectors(counter) {
-    val count = layout.arguments.places.count_where(fun(place) {
-      place.location is InRegister(register) && self.arguments.floating_point.contains(register)
-    })
-    val target = add_register(registers.RegisterClass.General)
-    before.push(Move.LoadInteger(bits: count, target))
-    operands.push(registers.FixedOperand(operand: registers.Operand.Input(target), register: counter))
-  }
-  val received = receive(results, layout.results, Area.Outgoing, self.extends_received_integers, Packing.WordSlots, add_register)
+  var (moves: before, operands) = pass(arguments, self.arguments, Area.Outgoing, add_register)
+  val received = receive(results, self.results, Area.Outgoing, add_register)
   val outputs = registers.mask_of_registers(received.operands.map(fun(output) { output.register }))
   val clobbered = self.find_clobbered(callee, callee_clobbers)
   operands.append_items(received.operands)
-  val clobbers = find_lost(clobbered, returned: layout.results.registers(), outputs)
+  val clobbers = find_lost(clobbered, returned: self.results.registers(), outputs)
   Call(move before, move operands, clobbers, after: move received.moves)
 }
 
-public fun Convention.receive_parameters(
+public fun Layout.receive_parameters(
   self,
-  layout: Layout,
   targets: List[Option[registers.VirtualRegister]],
   add_register: (fun(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
 ) -> Transfer
-  requires targets.length() == layout.arguments.places.length()
+  requires targets.length() == self.arguments.places.length()
 {
-  receive(targets, layout.arguments, Area.Incoming, self.extends_received_integers, self.packing, add_register)
+  receive(targets, self.arguments, Area.Incoming, add_register)
 }
 
-public fun Convention.pass_results(
+public fun Layout.pass_results(
   self,
-  layout: Layout,
   values: List[PassedValue],
   add_register: (fun(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
 ) -> Transfer
-  requires values.length() == layout.results.places.length()
+  requires values.length() == self.results.places.length()
 {
-  pass(values, layout.results, Packing.WordSlots, [], Area.Incoming, add_register)
+  pass(values, self.results, Area.Incoming, add_register)
 }
 
 public type TailCall(before: List[Move], operands: List[registers.FixedOperand], clobbers: UInt64)
 
-public fun Convention.tail_call(
+public fun Layout.tail_call(
   self,
   callee: Callee,
-  layout: Layout,
   arguments: List[PassedValue],
   callee_clobbers: Map[symbol.Symbol, UInt64],
   add_register: (fun(registers.RegisterClass) -> registers.VirtualRegister modifies captures),
 ) -> TailCall
-  requires arguments.length() == layout.arguments.places.length()
+  requires arguments.length() == self.arguments.places.length()
 {
-  val (moves: before, operands) = pass(arguments, layout.arguments, self.packing, self.duplicate_registers(), Area.Incoming, add_register)
+  val (moves: before, operands) = pass(arguments, self.arguments, Area.Incoming, add_register)
   val clobbered = self.find_clobbered(callee, callee_clobbers)
-  val clobbers = find_lost(clobbered, returned: layout.results.registers(), outputs: 0)
+  val clobbers = find_lost(clobbered, returned: self.results.registers(), outputs: 0)
   TailCall(move before, move operands, clobbers)
 }
