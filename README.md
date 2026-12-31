@@ -729,7 +729,10 @@ Use `strat build --target linux-x86_64-musl` or
 linked program. The destination needs the matching musl loader. When
 building C sources, set `STRAT_CC=clang` and
 `STRAT_CFLAGS="--sysroot=/path/to/alpine"` with the target's headers and
-libraries under that root. The release checks use Alpine 3.22.
+libraries under that root. Include the target's GCC package for C code
+that needs compiler helpers such as 128-bit division. Strat recognizes
+Alpine's GCC directory and selects the corresponding Clang target.
+The release checks use Alpine 3.22.
 
 The targets `linux-x86_64` and `linux-arm64` select glibc. Target names
 identify the ABI in the build database, the C object cache and the native

@@ -54,7 +54,6 @@ The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
 and ARM64), macOS (ARM64) and Windows (x86-64 and ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
 override with `STRAT_Z3`). The default Linux targets use glibc 2.34 or later. The Linux targets
 ending in `-musl` use the musl dynamic loader.
-Systems with musl, such as Alpine, are unsupported.
 
 Strat compiles the scheduler and test runner directly on each native target.
 Neither requires a C compiler. Each release includes the native bindings for

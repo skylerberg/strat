@@ -39,6 +39,22 @@ cleanup() {
   rm -rf "$staging"
 }
 
+uses_musl() {
+  if [ -r "/proc/$$/maps" ]; then
+    if grep -Eq '/(ld-musl-|libc[.]musl-)' "/proc/$$/maps"; then return 0; fi
+    if grep -Eq '/(ld-linux-|libc[.]so[.]6)' "/proc/$$/maps"; then return 1; fi
+  fi
+  case "$(ldd --version 2>&1 || true)" in
+    *musl*) return 0 ;;
+    *GLIBC* | *"GNU libc"*) return 1 ;;
+  esac
+  case "$architecture" in
+    x86_64 | amd64) [ -f /lib/ld-musl-x86_64.so.1 ] ;;
+    aarch64 | arm64) [ -f /lib/ld-musl-aarch64.so.1 ] ;;
+    *) return 1 ;;
+  esac
+}
+
 main() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -96,11 +112,8 @@ main() {
     *) fail "Strat has no release for $operating_system on $architecture" ;;
   esac
 
-  if [ "$operating_system" = Linux ]; then
-    if ldd --version 2>&1 | grep -qi musl ||
-      { [ -r "/proc/$$/maps" ] && grep -q '/ld-musl-' "/proc/$$/maps"; }; then
-      target=$target-musl
-    fi
+  if [ "$operating_system" = Linux ] && uses_musl; then
+    target=$target-musl
   fi
 
   if [ -n "$local_archive" ]; then

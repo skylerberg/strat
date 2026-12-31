@@ -8,7 +8,14 @@ case "$(uname -m)" in
   *) exit 1 ;;
 esac
 
-sh install.sh --prefix /opt/strat --archive "$archive" --sha256 "$(sha256sum "$archive" | cut -d' ' -f1)"
+checksum=$(sha256sum "$archive" | cut -d' ' -f1)
+sh install.sh --prefix /opt/strat --archive "$archive" --sha256 "$checksum"
+mkdir /tmp/static
+for command in uname grep mkdir mktemp tar gzip sha256sum awk mv rm; do
+  ln -s /bin/busybox.static "/tmp/static/$command"
+done
+PATH=/tmp/static /bin/busybox.static sh install.sh --prefix /tmp/minimal --archive "$archive" --sha256 "$checksum"
+cmp /opt/strat/bin/strat /tmp/minimal/bin/strat
 export PATH="/opt/strat/bin:$PATH"
 test -s "/opt/strat/share/strat/standard.$target.native"
 check_image() {
@@ -20,6 +27,9 @@ check_image() {
 }
 
 check_image /opt/strat/bin/strat
+install -m 755 "/archive/helpers-$target" /tmp/helpers
+check_image /tmp/helpers
+/tmp/helpers
 export STRAT_CC=/nonexistent
 STRAT_SOLVER=z3 strat check -C smoketest
 strat test -C smoketest
@@ -33,6 +43,7 @@ strat test --skip-proofs -C standard sqlite.tests.strat system/calls.tests.strat
   system/events.tests.strat system/signals.tests.strat system/processes.tests.strat system/tasks.tests.strat \
   system/sockets.tests.strat system/network.tests.strat system/files.tests.strat system/clock.tests.strat
 strat test --skip-proofs -C strat/backend/system_library
+strat test --skip-proofs -C strat/pipeline --match "unbounded recursion" runtime_behavior.tests.strat
 strat test --skip-proofs -C strat/kv_stores
 strat run --release --skip-proofs -C integration-tests/codegen/foreign/mixed_stack_parameters_in_a_callback
 strat run --release --skip-proofs -C integration-tests/codegen/foreign/variable_of_the_loader
