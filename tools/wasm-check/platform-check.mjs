@@ -41,9 +41,9 @@ export async function checkPlatform() {
   }
   check(!failures.length, 'DOM failures are deferred')
   await Promise.resolve()
-  const attribute = failures[2]
+  const attribute = failures.find(error => error.reason === 'forbidden-attribute')
   check(attribute.phase === 'validation' && attribute.command === 'Attribute' && attribute.index === 2 &&
-    attribute.node === 2 && attribute.reason === 'forbidden-attribute', 'rejected attribute location')
+    attribute.node === 2, 'rejected attribute location')
   check(!JSON.stringify(failures).includes('alert(1)'), 'omit DOM payloads')
   const input = root.firstChild
   const press = () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, cancelable: true }))

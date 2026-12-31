@@ -16,7 +16,7 @@
     requireDom(!name.includes(':') && !activeTags.has(name), 'forbidden-element')
     if (!namespace) {
       requireDom(!name.includes('-') || (platform.elements?.includes(name) && customElements.get(name)))
-      requireDom(resources || name !== 'link')
+      requireDom(resources || name !== 'link', 'resource-grant-required')
     }
   }
   function localStyle(value) {
@@ -28,7 +28,7 @@
     requireDom(!key.startsWith('on') && !['srcdoc', 'is', 'nonce'].includes(key), 'forbidden-attribute')
     if (value === undefined) return
     if (resourceAttributes.has(key)) requireDom(resources, 'resource-grant-required')
-    if (!resources && presentation.has(key)) requireDom(localStyle(value))
+    if (!resources && presentation.has(key)) requireDom(localStyle(value), 'resource-grant-required')
     if (key === 'href' || key === 'action' || key === 'formaction' || key === 'src') {
       const link = key === 'href' && ['a', 'area'].includes(node.localName)
       if (!link && !resources) {

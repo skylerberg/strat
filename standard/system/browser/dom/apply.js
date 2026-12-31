@@ -65,6 +65,10 @@
     const removed = new Set()
     const registrations = new Map()
     const operations = []
+    function schedule(operation) {
+      if (trace) trace.operations.push(trace.current)
+      operations.push(operation)
+    }
     function ancestors(node, visit) {
       let depth = 0
       for (; node && node !== root; node = parent(node)) {
@@ -86,7 +90,7 @@
       created.set(id, node)
       if (trace) trace.created.set(id, trace.current)
       if (unsafe) state.trusted.add(node)
-      operations.push(() => nodes.set(id, node))
+      schedule(() => nodes.set(id, node))
     }
     let index = 0
     while (!reader.done()) {
@@ -94,12 +98,11 @@
       requireDom(index++ < 65536, 'command-limit')
       const command = reader.number()
       const id = reader.number()
-      if (trace) {
+      if (trace && command < domCommandNames.length) {
         const location = trace.current
         location.command = domCommandNames[command]
         if (command === $$browserCommand.RemoveListener$$ || command === $$browserCommand.ListenerRules$$) location.listener = id
         else location.node = id
-        trace.operations[operations.length] = location
       }
       if (command === $$browserCommand.Element$$) {
         const tag = reader.text()
@@ -121,21 +124,21 @@
       if (command === $$browserCommand.RemoveListener$$) {
         requireDom(registrations.get(id) ?? listeners.has(id))
         registrations.set(id, false)
-        operations.push(() => listeners.get(id)?.detach())
+        schedule(() => listeners.get(id)?.detach())
         continue
       }
       if (command === $$browserCommand.ListenerRules$$) {
         const registration = registrations.get(id) ?? listeners.get(id)
         requireDom(registration)
         const rules = listenerRules(reader, registration.passive)
-        operations.push(() => { listeners.get(id).rules = rules })
+        schedule(() => { listeners.get(id).rules = rules })
         continue
       }
       const node = lookup(id)
       if (command === $$browserCommand.Remove$$) {
         requireDom(node !== root && node.nodeType !== 11)
         removed.add(node)
-        operations.push(() => {
+        schedule(() => {
           const stack = [node]
           while (stack.length) {
             const descendant = stack.pop()
@@ -158,7 +161,7 @@
       if (command === $$browserCommand.SetText$$) {
         const text = reader.text()
         requireDom(node.nodeType === 3, 'expected-text-node')
-        operations.push(() => { node.data = text })
+        schedule(() => { node.data = text })
         continue
       }
       requireDom(node.nodeType === 1 || (node.nodeType === 11 && (command === $$browserCommand.Append$$ || command === $$browserCommand.InsertBefore$$)))
@@ -169,7 +172,7 @@
         requireDom(!reference || parent(reference) === node)
         ancestors(node, ancestor => requireDom(ancestor !== child))
         parents.set(child, node)
-        operations.push(() => node.insertBefore(child, reference))
+        schedule(() => node.insertBefore(child, reference))
         continue
       }
       if (command === $$browserCommand.AddListener$$) {
@@ -183,7 +186,7 @@
         requireDom(kind !== 'resize' || node === root, 'resize-requires-root')
         requireDom(!(prevent && passive), 'passive-prevention')
         registrations.set(listener, { passive })
-        operations.push(() => subscribe(state, node, listener, index, kind, prevent, stop, passive, capturing, once))
+        schedule(() => subscribe(state, node, listener, index, kind, prevent, stop, passive, capturing, once))
         continue
       }
       requireDom(node !== root || command === $$browserCommand.AppendHtml$$ && unsafe)
@@ -199,7 +202,7 @@
           if (namespaced) document.createAttributeNS(namespace, name)
           else document.createAttribute(name)
           const value = attribute(node, name, remove ? undefined : reader.text(), resources, unsafe)
-          operations.push(() => {
+          schedule(() => {
             if (namespaced) {
               if (remove) node.removeAttributeNS(namespace, name.split(':').pop())
               else node.setAttributeNS(namespace, name, value)
@@ -212,64 +215,64 @@
         case $$browserCommand.Value$$: {
           const value = reader.text()
           requireDom(['INPUT', 'TEXTAREA', 'SELECT', 'OPTION'].includes(node.tagName))
-          operations.push(() => { if (node.value !== value) node.value = value })
+          schedule(() => { if (node.value !== value) node.value = value })
           break
         }
         case $$browserCommand.Toggle$$: {
           const property = ['checked', 'disabled', 'selected', 'hidden'][reader.number()]
           const enabled = reader.flag()
           requireDom(property && property in node)
-          operations.push(() => { node[property] = enabled })
+          schedule(() => { node[property] = enabled })
           break
         }
         case $$browserCommand.Class$$: {
           const name = reader.text(), enabled = reader.flag()
           requireDom(name && !/\s/.test(name))
-          operations.push(() => node.classList.toggle(name, enabled))
+          schedule(() => node.classList.toggle(name, enabled))
           break
         }
-        case $$browserCommand.Focus$$: operations.push(() => node.focus()); break
-        case $$browserCommand.Blur$$: operations.push(() => node.blur()); break
-        case $$browserCommand.ScrollIntoView$$: operations.push(() => node.scrollIntoView()); break
+        case $$browserCommand.Focus$$: schedule(() => node.focus()); break
+        case $$browserCommand.Blur$$: schedule(() => node.blur()); break
+        case $$browserCommand.ScrollIntoView$$: schedule(() => node.scrollIntoView()); break
         case $$browserCommand.SetStyle$$:
         case $$browserCommand.RemoveStyle$$: {
           const property = reader.text()
           requireDom(property && node.style)
-          if (command === $$browserCommand.RemoveStyle$$) operations.push(() => node.style.removeProperty(property))
+          if (command === $$browserCommand.RemoveStyle$$) schedule(() => node.style.removeProperty(property))
           else {
             const value = reader.text(), important = reader.flag()
             requireDom(CSS.supports(property, value) && (resources || localStyle(value)))
-            operations.push(() => node.style.setProperty(property, value, important ? 'important' : ''))
+            schedule(() => node.style.setProperty(property, value, important ? 'important' : ''))
           }
           break
         }
         case $$browserCommand.AppendHtml$$: {
           requireDom(unsafe)
           const markup = reader.text()
-          operations.push(() => node.insertAdjacentHTML('beforeend', markup))
+          schedule(() => node.insertAdjacentHTML('beforeend', markup))
           break
         }
         case $$browserCommand.ShowDialog$$: {
           requireDom(node instanceof HTMLDialogElement)
           const modal = reader.flag()
-          operations.push(() => modal ? node.showModal() : node.show())
+          schedule(() => modal ? node.showModal() : node.show())
           break
         }
         case $$browserCommand.CloseDialog$$: {
           requireDom(node instanceof HTMLDialogElement)
           const value = reader.text()
-          operations.push(() => node.close(value))
+          schedule(() => node.close(value))
           break
         }
         case $$browserCommand.SetSelection$$: {
           const start = reader.number(), end = reader.number()
           requireDom(node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement)
-          operations.push(() => node.setSelectionRange(start, end))
+          schedule(() => node.setSelectionRange(start, end))
           break
         }
         case $$browserCommand.CapturePointer$$: {
           const pointer = reader.number(), acquire = reader.flag()
-          operations.push(() => {
+          schedule(() => {
             if (acquire) node.setPointerCapture(pointer)
             else node.releasePointerCapture(pointer)
           })
@@ -282,7 +285,7 @@
           requireDom(count <= 256)
           for (let i = 0; i < count; i++) entries.push([reader.text(), reader.text()])
           const table = command === $$browserCommand.DragData$$ ? state.drag : state.clipboard
-          operations.push(() => table.set(node, entries))
+          schedule(() => table.set(node, entries))
           break
         }
         case $$browserCommand.DispatchCustom$$: {
@@ -291,13 +294,13 @@
           const event = new CustomEvent(name, {
             detail, bubbles: reader.flag(), cancelable: reader.flag(), composed: reader.flag()
           })
-          operations.push(() => node.dispatchEvent(event))
+          schedule(() => node.dispatchEvent(event))
           break
         }
         case $$browserCommand.DropEffect$$: {
           const effect = effects[reader.number()]
           requireDom(effect)
-          operations.push(() => state.effects.set(node, effect))
+          schedule(() => state.effects.set(node, effect))
           break
         }
         default: requireDom(false)
@@ -321,7 +324,7 @@
       return status
     }
     if (!mount) return fail(closed, 'validation', 'not-mounted')
-    if (Number(length) > 8388608) return fail(tooLarge, 'validation', 'batch-limit')
+    if (Number(length) > 8388608) return fail(-2, 'validation', 'batch-limit')
     let operations
     try {
       operations = prepare(mount, input(address, length), resources, unsafe, trace)
