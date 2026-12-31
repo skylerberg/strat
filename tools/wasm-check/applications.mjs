@@ -94,6 +94,18 @@ async function exercise(page, origin, engine) {
   if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl'))) {
     await field('Rotation').press('End')
     await expectText('Rotation 100%')
+    const scene = field('Wireframe model')
+    const loss = await scene.evaluateHandle(canvas => canvas.getContext('webgl').getExtension('WEBGL_lose_context'))
+    if (await loss.evaluate(extension => !!extension)) {
+      await loss.evaluate(extension => extension.loseContext())
+      await expectText('WebGL context lost')
+      await field('Rotation').press('Home')
+      await loss.evaluate(extension => extension.restoreContext())
+      await expectText('Rotation 0%')
+      await field('Rotation').press('End')
+      await expectText('Rotation 100%')
+    } else console.log(engine, 'WEBGL_lose_context unavailable')
+    await loss.dispose()
   } else console.log(engine, 'WebGL unavailable')
   if (engine === 'chromium') {
     await field('Connect or hang up').click()

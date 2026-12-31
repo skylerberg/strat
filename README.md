@@ -568,8 +568,10 @@ can substitute for the browser in tests.
   offsets are bytes. Matrices are column-major. `Failed` gives the
   zero-based command index and the shader log or WebGL error. Commands
   before a failure can already have run. Delete resources when no longer
-  needed. After context loss, rebuild them when the browser restores the
-  context. `gl_pixels` reads RGBA from the bottom left. Read the drawing
+  needed. To opt into restoration, listen for `webglcontextlost` on the
+  canvas with `prevent_default` enabled on a nonpassive listener. Suspend
+  drawing on loss. Relink programs and upload buffers again on
+  `webglcontextrestored` as in the [workbench](examples/browser-workbench/root.strat). `gl_pixels` reads RGBA from the bottom left. Read the drawing
   buffer before the browser composites it. Both graphics APIs limit
   pixel regions to 16,777,216 pixels.
 - [Media](standard/browser/media.strat) uses `browser.play` to start
