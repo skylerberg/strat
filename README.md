@@ -143,7 +143,9 @@ public fun invert(bytes: List[UInt8]) -> List[UInt8] {
 Deploy `image.mjs` and `image.wasm` together. Serve Wasm as
 `application/wasm` for streaming compilation. TypeScript resolves
 `image.d.mts` beside the ES module. With `-o`, give the output a `.wasm`
-extension. The other two files take the same base name.
+extension. The other two files take the same base name. Use
+`strat build --verbose --target wasm32-browser` to see the compiler,
+standard library, build profile and paths of all three artifacts.
 
 ```js
 import { instantiate } from './image.mjs'
