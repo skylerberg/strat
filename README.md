@@ -176,7 +176,7 @@ outcomes, supported values or declared handles. Dispose returned handles
 as usual. A suspending export resolves its promise with the outcome,
 including an `Err`. A returned error does not undo mutations or moves.
 
-A public monomorphic record with scalar, text or byte fields can be a
+A public monomorphic record with scalar, text, byte or numeric list fields can be a
 browser result. A list of these records becomes a JavaScript array.
 The loader copies each field into a fresh object and the declarations
 preserve field names. An opaque record must use a declared handle.
