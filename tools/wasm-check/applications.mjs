@@ -127,7 +127,14 @@ async function exercise(page, origin, engine) {
     const api = await instantiate(await fetch('./workbench.wasm'), {root, storageNamespace: 'restart'})
     for (let run = 0; run < 2; run++) {
       const running = api.start()
-      if (!root.querySelector('canvas')) throw new Error('missing workbench canvas')
+      const input = root.querySelector('[aria-label="Notes"]')
+      input.value = 'run ' + run
+      input.dispatchEvent(new Event('input'))
+      const deadline = performance.now() + 3000
+      while (!root.textContent.includes('Saved locally')) {
+        if (performance.now() >= deadline) throw new Error('workbench stopped reading input')
+        await new Promise(resolve => setTimeout(resolve, 0))
+      }
       api.stop()
       await running
       api.stop()
