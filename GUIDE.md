@@ -52,7 +52,8 @@ Appendix: [The strat Command](#appendix-the-strat-command).
 
 The `strat` binary checks, tests, builds, and runs Strat code on Linux (x86-64
 and ARM64), macOS (ARM64) and Windows (x86-64 and ARM64). The prover uses Z3 5.3.3 (`z3` on `PATH`,
-override with `STRAT_Z3`). A program for Linux needs glibc 2.34 or later.
+override with `STRAT_Z3`). The default Linux targets use glibc 2.34 or later. The Linux targets
+ending in `-musl` use the musl dynamic loader.
 Systems with musl, such as Alpine, are unsupported.
 
 Strat compiles the scheduler and test runner directly on each native target.
@@ -2715,7 +2716,8 @@ test "cost bounds" {
   lists every passing test. Exit codes are `0` (ok), `1` (code error), and `2`
   (invocation/tool error).
 - **Building for another system:** `--target` names `linux-x86_64`,
-  `linux-arm64`, `macos-arm64`, `windows-x86_64`, `windows-arm64`,
+  `linux-arm64`, `linux-x86_64-musl`, `linux-arm64-musl`,
+  `macos-arm64`, `windows-x86_64`, `windows-arm64`,
   `wasm32-wasi` (run with `STRAT_WASM_RUNNER`),
   or `wasm32-browser` (using `[browser]` `types`/`exports` in `strat.toml` and
   `standard.browser.fetch`). Cross-compiling C bindings requires `clang`,
