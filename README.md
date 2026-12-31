@@ -163,7 +163,9 @@ The loader checks arity, types and ranges. It copies byte arrays and
 strings in both directions. Strings must contain valid Unicode scalar
 values. Use `bigint` for 64-bit integers, `number` for narrower integers,
 `boolean` for `Bool`, `string` for `String` and `Uint8Array` for
-`List[UInt8]`. A `Unit` result returns `undefined`.
+`List[UInt8]` and `Array[UInt8, N]`. The loader checks that a fixed array
+argument has exactly `N` bytes before entering Wasm. A `Unit` result
+returns `undefined`.
 
 `Float32` and `Float64` use JavaScript `number`. Both accept signed zero,
 infinities and NaNs. The boundary rounds `Float32` to binary32 with ties
