@@ -13,13 +13,14 @@ curl -fsSL https://raw.githubusercontent.com/skylerberg/strat/main/install.sh | 
 `install.sh` downloads the latest release from GitHub, checks the archive
 against the release's `SHA256SUMS`, and installs the compiler as
 `~/.strat/bin/strat` and its standard library under
-`~/.strat/share/strat/standard`. Releases are built for Linux on x86-64,
-with glibc 2.34 or later, macOS on ARM64, and Windows on x86-64 and ARM64. Put
+`~/.strat/share/strat/standard`. Releases support Linux with glibc 2.34 or later on x86-64,
+Linux with musl on x86-64 and ARM64, macOS on ARM64, and Windows on both CPUs. Put
 `~/.strat/bin` on `PATH`.
 
 | Option | Default |
 |---|---|
 | `--version TAG` | The latest release |
+| `--archive FILE --sha256 HASH` | Install a local archive with its original release name and expected digest. |
 | `--prefix DIRECTORY` | `STRAT_HOME`, else `~/.strat` |
 
 Pass an option to the piped script after `sh -s --`:
@@ -760,7 +761,24 @@ CI builds the compiler the same way, from the latest release.
 
 ### Linux targets and libc
 
-The targets `linux-x86_64` and `linux-arm64` select glibc. Their names
+The compiler defaults to the libc it was built against. The installer
+selects the musl archive on Alpine. Install `sqlite-libs` for programs
+that use SQLite and `clang build-base linux-headers sqlite-dev` to
+rebuild Strat. For proofs, use a native build of
+[Z3 5.3.3](https://github.com/Z3Prover/z3/releases/tag/z3-5.3.3)
+on `PATH` or set `STRAT_Z3` to the executable.
+
+Use `strat build --target linux-x86_64-musl` or
+`strat build --target linux-arm64-musl` to cross-compile a dynamically
+linked program. The destination needs the matching musl loader. When
+building C sources, set `STRAT_CC=clang` and
+`STRAT_CFLAGS="--sysroot=/path/to/alpine"` with the target's headers and
+libraries under that root. Include the target's GCC package for C code
+that needs compiler helpers such as 128-bit division. Strat recognizes
+Alpine's GCC directory and selects the corresponding Clang target.
+The release checks use Alpine 3.22.
+
+The targets `linux-x86_64` and `linux-arm64` select glibc. Target names
 identify the ABI in the build database, the C object cache and the native
 standard library archive. The linker selects the glibc export of each C
 and math function in [the glibc binding rules](strat/backend/object/glibc.strat).
@@ -785,9 +803,13 @@ git tag v0.0.98 origin/main
 git push origin v0.0.98
 ```
 
-The Release workflow builds the `linux-x86_64`, `macos-arm64`,
-`windows-x86_64` and `windows-arm64` archives on Linux. The latest release builds the Linux
-and macOS compilers. The Linux compiler builds both Windows compilers.
+The Release workflow builds the `linux-x86_64`, `linux-x86_64-musl`,
+`linux-arm64-musl`, `macos-arm64`, `windows-x86_64` and `windows-arm64`
+archives on Linux. The latest release builds the Linux
+and macOS compilers. The Linux compiler builds both Windows compilers
+and both musl compilers. Each musl archive must install, compile and run
+programs, and rebuild the compiler on its native CPU under Alpine before
+publication.
 The macOS build uses the headers of `tools/macos-sysroot`. The Windows
 build uses `tools/release/windows.sh`. A native Windows job for each CPU
 installs its archive and runs the smoketest before publication.

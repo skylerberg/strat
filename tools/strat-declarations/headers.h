@@ -51,16 +51,12 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
-#define CONTINUED_STATUS __W_CONTINUED
-#define STOP_CODE __W_STOPCODE(0)
 #include <dlfcn.h>
 #include <linux/fs.h>
 #include <sys/epoll.h>
 #include <sys/statvfs.h>
 #include <sys/timerfd.h>
 #else
-#define CONTINUED_STATUS W_STOPCODE(SIGCONT)
-#define STOP_CODE W_STOPCODE(0)
 #include <crt_externs.h>
 #include <libproc.h>
 #include <os/lock.h>
