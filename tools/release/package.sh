@@ -75,7 +75,7 @@ host_compiler=${host_compiler:-$compiler}
 [ -d smoketest ] || fail "run package.sh from the repository root (smoketest/ not found)"
 
 case "$target" in
-  linux-*) "$(dirname "$0")/check_glibc.sh" "$compiler" ;;
+  linux-x86_64 | linux-arm64) "$(dirname "$0")/check_glibc.sh" "$compiler" ;;
 esac
 
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/strat-package.XXXXXX")

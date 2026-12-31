@@ -714,6 +714,24 @@ strat install --skip-proofs --root _build/toolchain --name strat strat/driver
 `--skip-proofs` skips the proofs, which `strat check -C strat/driver` runs.
 CI builds the compiler the same way, from the latest release.
 
+### Linux targets and libc
+
+The targets `linux-x86_64` and `linux-arm64` select glibc. Their names
+identify the ABI in the build database, the C object cache and the native
+standard library archive. The linker selects the glibc export of each C
+and math function in [the glibc binding rules](strat/backend/object/glibc.strat).
+An explicit version on a foreign declaration overrides the default for
+that symbol, subject to the architecture’s minimum glibc version.
+`tools/strat-declarations` compares the selected versions with the exports
+of both Linux system libraries.
+
+[The standard library](standard/system/posix_abi.strat) owns the ABI
+constants it shares with the runtime. The bootstrap compiler uses its
+released standard library, so the backend needs a copy of these constants
+in its own package. After editing the source, refresh the copy with
+`cp standard/system/posix_abi.strat strat/backend/system_library/posix_abi.strat`.
+CI checks that the files agree and tests the layouts against system headers.
+
 ## Cutting a release
 
 Push a `v*` tag on a commit of `main`:
